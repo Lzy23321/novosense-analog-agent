@@ -32,3 +32,47 @@
 
 - `colleague1`（普通用户，无 `sudo`）
 - `colleague2`（普通用户，无 `sudo`）
+
+## 里程碑 1 快速上手（零 `sudo` 共享只读底座）
+
+详细里程碑规划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+
+### 1. 构建与部署只读共享底座（开发者 / 发布者执行，零 `sudo`）
+
+```bash
+# 环境体检
+./scripts/check-env.sh
+
+# 构建自包含底座（含独立 Node 26.13.1、pnpm、DSH 0.2.3、离线侧栏与插件商城 .tgz）
+./scripts/build-base.sh
+
+# 部署到任意共享目录并锁定只读（本机验收默认 /var/tmp/novosense-analog-agent-base）
+./scripts/deploy-base.sh --prefix /var/tmp/novosense-analog-agent-base --readonly --check
+```
+
+> 拷到公司内网服务器时，普通账号直接把底座目录复制到任意团队共享目录，用 `chmod -R a+rX`（可选 `a-w`）开放只读权限即可，无需管理员或 `sudo`。
+
+### 2. 同事日常使用（零 `sudo`，开箱即用）
+
+```bash
+BASE=/var/tmp/novosense-analog-agent-base
+
+# 首次离线初始化（自动装好并启用增强侧边栏与离线插件商城）
+"$BASE/bin/novosense-dsh" init
+
+# 进入自己的项目工作目录后后台启动（自动按 UID 分配独立端口，关闭终端不断服）
+cd /path/to/your/project/user_dir
+"$BASE/bin/novosense-dsh" start
+
+# 查看带令牌的登录地址 / 状态 / 日志 / 停止
+"$BASE/bin/novosense-dsh" url
+"$BASE/bin/novosense-dsh" status
+"$BASE/bin/novosense-dsh" logs
+"$BASE/bin/novosense-dsh" stop
+```
+
+### 3. 多同事验收脚本
+
+```bash
+./scripts/accept-colleagues.sh --base /var/tmp/novosense-analog-agent-base --mode single-user
+```

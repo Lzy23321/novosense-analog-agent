@@ -1,0 +1,530 @@
+#!/usr/bin/env bash
+# The shared base is read-only; mutable state is private to the invoking user.
+set -Eeuo pipefail
+umask 077
+unset LD_LIBRARY_PATH LD_PRELOAD NODE_OPTIONS NODE_PATH
+export DSH_TELEMETRY_MODE=DISABLED DSH_TELEMETRY_DISABLED=1
+export CHOKIDAR_USEPOLLING=true CHOKIDAR_INTERVAL=1000
+die() { local code=$1; shift; printf '错误：%s\n' "$*" >&2; exit "$code"; }
+usage() {
+  cat <<'HELP'
+用法：novosense-dsh [--base DIR] <命令> [选项]
+  init [--reinit-plugins]                 初始化个人配置和离线插件
+  start|restart [--foreground] [--port PORT] [--workspace DIR]
+  stop                                   停止个人服务
+  status [--json]                         查看状态（不输出登录令牌）
+  url                                    查看最新登录地址（含令牌，请勿分享）
+  logs [-f|--follow] [-n LINES]            查看私密日志
+底座：--base > NOVOSENSE_BASE_DIR > bin 所在安装目录 > 默认路径。
+个人配置：$HOME/.novosense-analog-agent/user.env（KEY=value）。
+HELP
+}
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}") || die 3 '无法解析入口路径'
+SELF_DIR=${SELF%/*}
+BASE_ARG= COMMAND= PORT_ARG= WORKSPACE_ARG=
+FOREGROUND=0 REINIT=0 JSON=0 FOLLOW=0 LINES=80
+while (($#)); do
+  case $1 in
+    --base|--port|--workspace|-n)
+      (($# >= 2)) && [[ -n $2 ]] || die 2 "$1 需要参数"
+      case $1 in
+        --base) BASE_ARG=$2 ;; --port) PORT_ARG=$2 ;;
+        --workspace) WORKSPACE_ARG=$2 ;; -n) LINES=$2 ;;
+      esac
+      shift 2 ;;
+    --foreground) FOREGROUND=1; shift ;;
+    --reinit-plugins) REINIT=1; shift ;;
+    --json) JSON=1; shift ;;
+    -f|--follow) FOLLOW=1; shift ;;
+    -h|--help|help) usage; exit 0 ;;
+    init|start|stop|restart|status|url|logs)
+      [[ -z $COMMAND ]] || die 2 '只能指定一个子命令'
+      COMMAND=$1; shift ;;
+    *) die 2 "未知参数：$1（使用 --help 查看用法）" ;;
+  esac
+done
+[[ -n $COMMAND ]] || { usage; exit 2; }
+[[ $COMMAND == start || $COMMAND == restart ]] ||
+  { [[ -z $PORT_ARG && -z $WORKSPACE_ARG && $FOREGROUND == 0 ]] || die 2 '启动选项仅用于 start/restart'; }
+[[ $COMMAND == init || $COMMAND == start || $COMMAND == restart || $REINIT == 0 ]] || die 2 '--reinit-plugins 用于初始化或启动'
+[[ $COMMAND == status || $JSON == 0 ]] || die 2 '--json 仅用于 status'
+[[ $COMMAND == logs || ( $FOLLOW == 0 && $LINES == 80 ) ]] || die 2 '日志选项仅用于 logs'
+[[ $LINES =~ ^[0-9]+$ && ${#LINES} -le 6 ]] || die 2 '日志行数须为非负整数（最多六位）'
+INFERRED_BASE=/var/tmp/novosense-analog-agent-base
+[[ ${SELF_DIR##*/} != bin ]] || INFERRED_BASE=${SELF_DIR%/*}
+BASE_DIR=$(readlink -m -- "${BASE_ARG:-${NOVOSENSE_BASE_DIR:-$INFERRED_BASE}}") || die 2 '底座路径无效'
+NODE="$BASE_DIR/runtime/node/bin/node"
+DSH_BIN="$BASE_DIR/dsh/node_modules/.bin/dsh"
+export PATH="$BASE_DIR/runtime/node/bin:$BASE_DIR/runtime/pnpm/bin:$PATH"
+export NOVOSENSE_BASE_DIR="$BASE_DIR"
+USER_KEY=$(id -un) || die 3 '无法识别当前用户'
+[[ $USER_KEY =~ ^[a-zA-Z0-9_.-]+$ ]] || die 3 '用户名无法安全用于临时目录'
+USER_UID=$(id -u)
+PERSONAL_DIR="$HOME/.novosense-analog-agent"
+export DSH_HOME="${DSH_HOME:-$PERSONAL_DIR/dsh}"
+[[ $DSH_HOME == /* ]] || die 2 'DSH_HOME 必须是绝对路径'
+RUNTIME_DIR="/tmp/novosense-analog-agent-$USER_KEY"
+export TMPDIR="$RUNTIME_DIR/tmp"
+export DSH_MARKET_POLICY="$RUNTIME_DIR/dsh-market-policy.json"
+export PNPM_CONFIG_OFFLINE=true
+export PNPM_CONFIG_STORE_DIR="$RUNTIME_DIR/pnpm-store"
+export PNPM_CONFIG_CACHE_DIR="$RUNTIME_DIR/pnpm-cache"
+export NOVOSENSE_DSH_INSTANCE="$RUNTIME_DIR"
+PID_FILE="$RUNTIME_DIR/dsh.pid"
+PORT_FILE="$RUNTIME_DIR/dsh.port"
+META_FILE="$RUNTIME_DIR/dsh.meta"
+LOG_FILE="$RUNTIME_DIR/dsh.log"
+LOCK_DIR="$RUNTIME_DIR/start.lock"
+LOCK_HELD=0 FOREGROUND_PID= STARTING_PID=
+for private_path in "$PERSONAL_DIR" "$DSH_HOME" "$RUNTIME_DIR"; do
+  resolved=$(readlink -m -- "$private_path") || die 3 '无法解析个人目录'
+  [[ $resolved != "$BASE_DIR" && $resolved != "$BASE_DIR/"* ]] || die 3 '个人目录不能位于共享底座内'
+done
+secure_dir() {
+  local dir=$1
+  [[ ! -L $dir ]] || die 3 "个人目录不能是符号链接：$dir"
+  mkdir -p -- "$dir" || die 3 "无法创建个人目录：$dir"
+  [[ -d $dir && $(stat -c %u -- "$dir") == "$USER_UID" ]] || die 3 "目录不属于当前用户：$dir"
+  chmod 0700 -- "$dir" || die 3 "无法保护目录：$dir"
+}
+secure_file() {
+  [[ ! -L $1 && ( ! -e $1 || -f $1 ) ]] || die 3 "拒绝写入非普通个人文件：$1"
+  if [[ -e $1 ]]; then
+    [[ $(stat -c %u -- "$1") == "$USER_UID" ]] || die 3 "文件不属于当前用户：$1"
+    chmod 0600 -- "$1" || die 3 "无法保护文件：$1"
+  fi
+}
+runtime_setup() { secure_dir "$RUNTIME_DIR"; secure_dir "$TMPDIR"; }
+check_base() {
+  [[ -d $BASE_DIR && -r $BASE_DIR && -x $BASE_DIR ]] || die 3 "底座不存在或不可读：$BASE_DIR"
+  [[ -x $NODE && -x $DSH_BIN && -x $BASE_DIR/runtime/pnpm/bin/pnpm ]] || die 3 '底座缺少可执行的 Node、pnpm 或 DSH'
+  command -v timeout >/dev/null || die 3 '系统缺少 coreutils timeout'
+}
+proc_ticks() {
+  local raw
+  [[ $1 =~ ^[1-9][0-9]*$ && -r /proc/$1/stat ]] || return 1
+  IFS= read -r raw < "/proc/$1/stat" || return 1
+  raw=${raw##*) }
+  local -a fields
+  read -r -a fields <<< "$raw"
+  [[ ${fields[0]:-Z} != Z && ${fields[0]:-X} != X && -n ${fields[19]:-} ]] || return 1
+  printf '%s' "${fields[19]}"
+}
+owned_pid() {
+  [[ $1 =~ ^[1-9][0-9]*$ && -d /proc/$1 ]] &&
+    [[ $(stat -c %u -- "/proc/$1" 2>/dev/null) == "$USER_UID" ]] && kill -0 "$1" 2>/dev/null
+}
+read_pid() {
+  PID=
+  [[ ! -L $PID_FILE && -f $PID_FILE ]] || return 1
+  IFS= read -r PID < "$PID_FILE" || return 1
+  [[ $PID =~ ^[1-9][0-9]*$ ]]
+}
+is_our_process() {
+  local pid=$1 ticks arg marker=0 home=0 dsh=0 web=0 expected= expected_home=
+  owned_pid "$pid" || return 1
+  ticks=$(proc_ticks "$pid") || return 1
+  [[ ! -L $META_FILE && -r $META_FILE ]] || return 1
+  while IFS= read -r arg; do
+    [[ $arg != proc_start=* ]] || expected=${arg#proc_start=}
+    [[ $arg != dsh_home=* ]] || expected_home=${arg#dsh_home=}
+  done < "$META_FILE"
+  [[ -n $expected_home ]] || expected_home=$DSH_HOME
+  [[ -n $expected && $ticks == "$expected" ]] || return 1
+  while IFS= read -r -d '' arg; do
+    [[ $arg != "NOVOSENSE_DSH_INSTANCE=$RUNTIME_DIR" ]] || marker=1
+    [[ $arg != "DSH_HOME=$expected_home" ]] || home=1
+  done < "/proc/$pid/environ" 2>/dev/null || return 1
+  while IFS= read -r -d '' arg; do
+    [[ $arg != "$BASE_DIR/dsh/"* ]] || dsh=1
+    [[ $arg != web ]] || web=1
+  done < "/proc/$pid/cmdline" 2>/dev/null || return 1
+  ((marker && home && dsh && web))
+}
+lock_release() {
+  if ((LOCK_HELD)); then
+    rm -f -- "$LOCK_DIR/pid" "$LOCK_DIR/ticks"
+    rmdir -- "$LOCK_DIR" 2>/dev/null || true
+    LOCK_HELD=0
+  fi
+}
+lock_acquire() {
+  runtime_setup
+  local owner= ticks= actual= attempt
+  for attempt in 1 2 3; do
+    if mkdir -- "$LOCK_DIR" 2>/dev/null; then
+      LOCK_HELD=1
+      printf '%s\n' "$$" > "$LOCK_DIR/pid"
+      proc_ticks "$$" > "$LOCK_DIR/ticks"
+      return
+    fi
+    [[ ! -L $LOCK_DIR && -d $LOCK_DIR && $(stat -c %u -- "$LOCK_DIR") == "$USER_UID" ]] || die 4 '启动锁不可用'
+    sleep 0.2
+    owner= ticks=
+    [[ ! -f $LOCK_DIR/pid ]] || IFS= read -r owner < "$LOCK_DIR/pid" || true
+    [[ ! -f $LOCK_DIR/ticks ]] || IFS= read -r ticks < "$LOCK_DIR/ticks" || true
+    if [[ -n $owner ]] && owned_pid "$owner"; then
+      actual=$(proc_ticks "$owner") || actual=
+      [[ -z $ticks || $actual != "$ticks" ]] || die 4 "本用户另一个操作正在执行（PID $owner）"
+    fi
+    [[ -n $owner && -n $ticks ]] || die 4 '启动锁正在建立或已损坏，请稍后重试'
+    rm -f -- "$LOCK_DIR/pid" "$LOCK_DIR/ticks"
+    rmdir -- "$LOCK_DIR" 2>/dev/null || die 4 '无法清理失效启动锁'
+  done
+  die 4 '启动锁冲突，请重试'
+}
+clear_state() { rm -f -- "$PID_FILE" "$PORT_FILE" "$META_FILE"; }
+cleanup() {
+  local rc=$? child deadline
+  # A cancelled launch must not leave an unreported background service.
+  child=${FOREGROUND_PID:-$STARTING_PID}
+  if [[ -n $child ]] && is_our_process "$child"; then
+    kill -TERM "$child" 2>/dev/null || true
+    deadline=$((SECONDS + 8))
+    while is_our_process "$child" && ((SECONDS < deadline)); do sleep 0.2; done
+    if is_our_process "$child"; then kill -KILL "$child" 2>/dev/null || true; fi
+    wait "$child" 2>/dev/null || true
+  fi
+  if [[ -n $FOREGROUND_PID ]]; then
+    if read_pid && [[ $PID == "$FOREGROUND_PID" ]]; then clear_state; fi
+  fi
+  if [[ -n $STARTING_PID ]] && read_pid && [[ $PID == "$STARTING_PID" ]]; then clear_state; fi
+  lock_release
+  return "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# Treat env files as data; never execute their contents.
+SITE_PORT= USER_PORT= SITE_WORKSPACE= USER_WORKSPACE= SITE_PATCH= USER_PATCH=
+expand_value() {
+  local value=$1
+  value=${value//\$\{HOME\}/$HOME}
+  value=${value//\$HOME/$HOME}
+  value=${value//\$\{NOVOSENSE_BASE_DIR\}/$BASE_DIR}
+  value=${value//\$NOVOSENSE_BASE_DIR/$BASE_DIR}
+  value=${value//\$\{BASE_DIR\}/$BASE_DIR}
+  printf '%s' "$value"
+}
+read_env() {
+  local file=$1 prefix=$2 line key value
+  [[ -r $file ]] || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ $line != export\ * ]] || line=${line#export }
+    [[ $line =~ ^([A-Z_][A-Z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
+    key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:${#value}-2}; else value=${value%%[[:space:]]#*}; fi
+    value=$(expand_value "$value")
+    case $key in
+      NOVOSENSE_DSH_PORT) printf -v "${prefix}_PORT" '%s' "$value" ;;
+      NOVOSENSE_DEFAULT_WORKSPACE) printf -v "${prefix}_WORKSPACE" '%s' "$value" ;;
+      NOVOSENSE_SITE_MODELS_PATCH) printf -v "${prefix}_PATCH" '%s' "$value" ;;
+    esac
+  done < "$file"
+}
+load_config() {
+  read_env "$BASE_DIR/config/site.env" SITE
+  read_env "$PERSONAL_DIR/user.env" USER
+  PATCH_FILE=${NOVOSENSE_SITE_MODELS_PATCH:-${USER_PATCH:-$SITE_PATCH}}
+  if [[ -n $PATCH_FILE ]]; then
+    [[ $PATCH_FILE == /* ]] || PATCH_FILE="$BASE_DIR/$PATCH_FILE"
+    [[ -f $PATCH_FILE && -r $PATCH_FILE ]] || die 2 "模型补丁不存在或不可读：$PATCH_FILE"
+  fi
+}
+generate_policy() {
+  local template="$BASE_DIR/config/dsh-market-policy.json.template" temporary
+  [[ -r $template ]] || die 3 "缺少离线市场策略模板：$template"
+  secure_file "$DSH_MARKET_POLICY"
+  temporary=$(mktemp "$RUNTIME_DIR/.policy.XXXXXX") || die 3 '无法创建市场策略'
+  if ! "$NODE" - "$template" "$temporary" "$BASE_DIR/plugins-offline" <<'JS'
+const fs = require('node:fs');
+const [src, dest, offline] = process.argv.slice(2);
+try {
+  const tree = JSON.parse(fs.readFileSync(src, 'utf8'));
+  function replace(value) {
+    if (typeof value === 'string') return value.split('__OFFLINE_PLUGINS_DIR__').join(offline);
+    if (Array.isArray(value)) return value.map(replace);
+    if (value && typeof value === 'object')
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, replace(v)]));
+    return value;
+  }
+  fs.writeFileSync(dest, JSON.stringify(replace(tree), null, 2) + '\n', { mode: 0o600 });
+} catch (error) { console.error('市场策略生成失败：' + error.message); process.exitCode = 1; }
+JS
+  then rm -f -- "$temporary"; die 5 '市场策略模板无效'; fi
+  mv -f -- "$temporary" "$DSH_MARKET_POLICY"
+}
+plugins_installed() {
+  "$NODE" - "$DSH_HOME/profiles/web/package.json" <<'JS'
+const fs = require('node:fs');
+try {
+  const p = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+  const deps = { ...p.dependencies, ...p.devDependencies };
+  process.exitCode = ['dsh-better-sidebar', 'dshmarket'].every(k => Boolean(deps[k])) ? 0 : 1;
+} catch { process.exitCode = 1; }
+JS
+}
+check_plugins() {
+  local dump
+  dump=$(mktemp "$RUNTIME_DIR/.config-check.XXXXXX") || die 3 '无法创建配置校验临时文件'
+  local -a args=(web)
+  [[ -z $PATCH_FILE ]] || args+=(--patch "$PATCH_FILE")
+  args+=(--dump-config)
+  if ! (cd -- "$DSH_HOME" && timeout 60s "$DSH_BIN" "${args[@]}") > "$dump" 2>&1; then
+    rm -f -- "$dump"; die 5 'DSH 最终配置校验失败，请检查个人配置和插件'
+  fi
+  if ! grep -q 'better-sidebar' "$dump" || ! grep -q 'dsh-market' "$dump"; then
+    rm -f -- "$dump"; die 5 '最终配置缺少 better-sidebar 或 dsh-market'
+  fi
+  rm -f -- "$dump"
+}
+init_user() {
+  check_base
+  runtime_setup
+  secure_dir "$PERSONAL_DIR"
+  secure_dir "$DSH_HOME"
+  local name src dest
+  for name in user.env workspaces.yaml; do
+    dest="$PERSONAL_DIR/$name"
+    secure_file "$dest"
+    if [[ ! -e $dest ]]; then
+      src="$BASE_DIR/config/$name.example"
+      [[ -r $src ]] || die 3 "缺少个人配置模板：$src"
+      cp -- "$src" "$dest" || die 3 "无法生成个人配置：$dest"
+      chmod 0600 -- "$dest"
+    fi
+  done
+  secure_file "$DSH_HOME/.credentials.yaml"
+  if [[ ! -e $DSH_HOME/.credentials.yaml ]]; then
+    if [[ -r $BASE_DIR/config/credentials.yaml.example ]]; then
+      cp -- "$BASE_DIR/config/credentials.yaml.example" "$DSH_HOME/.credentials.yaml"
+    else
+      printf 'version: 1\nrefs: {}\n' > "$DSH_HOME/.credentials.yaml"
+    fi
+    chmod 0600 -- "$DSH_HOME/.credentials.yaml"
+  fi
+  load_config
+  generate_policy
+  secure_dir "$PNPM_CONFIG_STORE_DIR"
+  secure_dir "$PNPM_CONFIG_CACHE_DIR"
+  if ((REINIT)) || ! plugins_installed; then
+    local sidebar="$BASE_DIR/plugins-offline/tarballs/dsh-better-sidebar-0.34.0-alpha.3.tgz"
+    local market="$BASE_DIR/plugins-offline/tarballs/dshmarket-1.86.0.tgz"
+    [[ -r $sidebar && -r $market ]] || die 3 '缺少两只插件的离线 tgz 包'
+    printf '正在从本地离线包装入侧栏和插件商城……\n'
+    (cd -- "$DSH_HOME" && timeout 180s "$DSH_BIN" plugin --profile web add --offline --ignore-scripts "$sidebar" "$market") ||
+      die 5 '离线插件安装失败'
+  fi
+  check_plugins
+  printf '个人初始化完成：%s（侧栏和插件商城已校验）\n' "$DSH_HOME"
+}
+valid_port() { [[ $1 =~ ^[0-9]+$ && ${#1} -le 5 ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
+read_port() {
+  PORT=
+  [[ ! -L $PORT_FILE && -f $PORT_FILE ]] || return 1
+  IFS= read -r PORT < "$PORT_FILE" || return 1
+  valid_port "$PORT"
+}
+http_ready() {
+  [[ -x $NODE ]] || return 1
+  "$NODE" - "$1" <<'JS' >/dev/null 2>&1
+const http = require('node:http');
+const req = http.get({ host: '127.0.0.1', port: Number(process.argv[2]), path: '/favicon.svg', agent: false }, res => {
+  const ok = res.statusCode === 200; res.resume(); res.on('end', () => { process.exitCode = ok ? 0 : 1; });
+});
+const timer = setTimeout(() => req.destroy(new Error('timeout')), 900);
+req.once('close', () => clearTimeout(timer));
+req.on('error', () => { process.exitCode = 1; });
+JS
+}
+port_free() {
+  [[ -x $NODE ]] || return 1
+  "$NODE" - "$1" <<'JS' >/dev/null 2>&1
+const net = require('node:net');
+const server = net.createServer();
+server.once('error', () => { process.exitCode = 1; });
+server.listen({ host: '127.0.0.1', port: Number(process.argv[2]), exclusive: true }, () => server.close());
+JS
+}
+choose_port() {
+  local requested=$1
+  valid_port "$requested" || die 2 "端口须为 1 至 65535 的整数：$requested"
+  PORT=$("$NODE" - "$requested" <<'JS'
+const net = require('node:net');
+const first = Number(process.argv[2]);
+function tryPort(port) {
+  if (port >= first + 200 || port > 65535) { process.exitCode = 4; return; }
+  const server = net.createServer();
+  server.once('error', error => {
+    if (['EADDRINUSE', 'EACCES'].includes(error.code)) tryPort(port + 1);
+    else { console.error(error.message); process.exitCode = 4; }
+  });
+  server.listen({ host: '127.0.0.1', port, exclusive: true }, () => server.close(() => console.log(port)));
+}
+tryPort(first);
+JS
+  ) || die 4 '连续 200 个候选端口均不可用'
+}
+record_process() {
+  local pid=$1 ticks state_file
+  ticks=$(proc_ticks "$pid") || die 5 '启动进程已经退出'
+  for state_file in "$PID_FILE" "$PORT_FILE" "$META_FILE"; do secure_file "$state_file"; done
+  printf 'pid=%s\nuid=%s\nproc_start=%s\nstarted=%s\nworkspace=%s\ncmdline=' \
+    "$pid" "$USER_UID" "$ticks" "$(date -u +%FT%TZ)" "$WORKSPACE" > "$META_FILE"
+  printf '%q ' "${WEB_ARGS[@]}" >> "$META_FILE"
+  printf '\n' >> "$META_FILE"
+  printf 'dsh_home=%s\n' "$DSH_HOME" >> "$META_FILE"
+  printf '%s\n' "$PORT" > "$PORT_FILE"
+  # Publish PID last: status never sees incomplete identity metadata.
+  printf '%s\n' "$pid" > "$PID_FILE"
+}
+show_address() {
+  printf 'DSH 已就绪：http://127.0.0.1:%s/\n端口：%s\n' "$PORT" "$PORT"
+  printf '远程访问：ssh -L %s:127.0.0.1:%s %s@%s\n' "$PORT" "$PORT" "$USER_KEY" "$(hostname)"
+  printf '登录地址带有令牌，请在本用户终端运行 novosense-dsh url 查看。\n'
+  printf '日志：%s（仅本用户可读）\n' "$LOG_FILE"
+}
+stop_user() {
+  local pid= port= deadline
+  if ! read_pid; then clear_state; printf '当前没有运行中的个人 DSH。\n'; return 0; fi
+  pid=$PID
+  if ! is_our_process "$pid"; then
+    clear_state; printf '已清理失效 PID；没有向其他进程发送信号。\n'; return 0
+  fi
+  read_port && port=$PORT || true
+  kill -TERM "$pid" 2>/dev/null || true
+  deadline=$((SECONDS + 8))
+  while ((SECONDS < deadline)); do
+    if ! is_our_process "$pid" && { [[ -z $port ]] || port_free "$port"; }; then break; fi
+    sleep 0.2
+  done
+  if is_our_process "$pid"; then
+    kill -KILL "$pid" 2>/dev/null || true
+    for _ in {1..20}; do is_our_process "$pid" || break; sleep 0.1; done
+  fi
+  is_our_process "$pid" && die 5 '进程未能停止，请检查日志'
+  if [[ -n $port ]] && ! port_free "$port"; then
+    clear_state; die 5 '个人进程已退出，但端口仍被占用，请检查占用'
+  fi
+  clear_state
+  printf '个人 DSH 已停止，PID 和端口记录已清理。\n'
+}
+start_user() {
+  check_base
+  secure_dir "$PERSONAL_DIR"
+  secure_dir "$DSH_HOME"
+  secure_file "$DSH_HOME/.credentials.yaml"
+  if read_pid && is_our_process "$PID"; then
+    read_port || die 5 '服务在运行，但端口记录无效'
+    printf '本用户 DSH 已在运行（PID %s）：http://127.0.0.1:%s/\n' "$PID" "$PORT"
+    return 0
+  fi
+  clear_state
+  if [[ ! -f $DSH_HOME/profiles/web/package.json ]] || ((REINIT)); then init_user; fi
+  load_config
+  generate_policy
+  WORKSPACE=${WORKSPACE_ARG:-${NOVOSENSE_DEFAULT_WORKSPACE:-${USER_WORKSPACE:-${SITE_WORKSPACE:-$PWD}}}}
+  [[ -d $WORKSPACE && -r $WORKSPACE && -x $WORKSPACE ]] || die 2 "工作区不存在或不可进入：$WORKSPACE"
+  WORKSPACE=$(cd -- "$WORKSPACE" && pwd -P) || die 3 '无法进入工作区'
+  local requested=${PORT_ARG:-${NOVOSENSE_DSH_PORT:-${USER_PORT:-${SITE_PORT:-$((30000 + USER_UID % 20000))}}}}
+  choose_port "$requested"
+  [[ $PORT == "$requested" ]] || printf '端口 %s 已占用，自动选择 %s。\n' "$requested" "$PORT"
+  local -a WEB_ARGS=("$DSH_BIN" web)
+  [[ -z $PATCH_FILE ]] || WEB_ARGS+=(--patch "$PATCH_FILE")
+  WEB_ARGS+=(--host 127.0.0.1 --port "$PORT" --no-open)
+  secure_file "$LOG_FILE"
+  touch -- "$LOG_FILE"; chmod 0600 -- "$LOG_FILE"
+  printf '\n--- novosense-dsh start %s ---\n' "$(date -u +%FT%TZ)" >> "$LOG_FILE"
+  local offset pid deadline ready=0
+  offset=$(wc -c < "$LOG_FILE")
+  if ((FOREGROUND)); then
+    (cd -- "$WORKSPACE" && exec "${WEB_ARGS[@]}") &
+    pid=$!; FOREGROUND_PID=$pid
+    record_process "$pid"
+    lock_release
+    printf '正在前台运行，端口 %s；按 Ctrl+C 停止。\n' "$PORT"
+    local rc=0
+    wait "$pid" || rc=$?
+    clear_state; FOREGROUND_PID=
+    ((rc == 0)) || die 5 "前台 DSH 已退出（原退出码 $rc）"
+    return
+  fi
+  command -v nohup >/dev/null && command -v setsid >/dev/null || die 3 '后台启动需要系统自带 nohup 和 setsid'
+  (cd -- "$WORKSPACE" && exec nohup setsid "${WEB_ARGS[@]}") </dev/null >> "$LOG_FILE" 2>&1 &
+  pid=$!; STARTING_PID=$pid
+  record_process "$pid"
+  deadline=$((SECONDS + 30))
+  while ((SECONDS < deadline)); do
+    owned_pid "$pid" && proc_ticks "$pid" >/dev/null || break
+    if is_our_process "$pid" &&
+      tail -c "+$((offset + 1))" -- "$LOG_FILE" | grep -F "dsh web: http://127.0.0.1:$PORT/" >/dev/null &&
+      http_ready "$PORT"; then ready=1; break; fi
+    sleep 0.25
+  done
+  if ((!ready)); then
+    stop_user >/dev/null || true
+    die 5 "DSH 未在 30 秒内就绪，请运行 novosense-dsh logs 排查（$LOG_FILE）"
+  fi
+  STARTING_PID=
+  show_address
+}
+json_string() {
+  local value=$1
+  value=${value//\\/\\\\}; value=${value//\"/\\\"}
+  value=${value//$'\n'/\\n}; value=${value//$'\r'/\\r}; value=${value//$'\t'/\\t}
+  printf '"%s"' "$value"
+}
+status_user() {
+  local running=false healthy=false pid=null port=null rc=1 stale=0
+  if read_pid && is_our_process "$PID"; then
+    running=true; pid=$PID; rc=0
+    if read_port; then port=$PORT; http_ready "$port" && healthy=true || true; fi
+    [[ $healthy != true ]] || rc=0
+  elif [[ -d $RUNTIME_DIR && ! -L $RUNTIME_DIR && $(stat -c %u -- "$RUNTIME_DIR") == "$USER_UID" ]]; then
+    if [[ ! -d $LOCK_DIR && ( -e $PID_FILE || -e $PORT_FILE || -e $META_FILE ) ]]; then
+      stale=1
+      clear_state
+    fi
+  fi
+  if ((JSON)); then
+    printf '{"running":%s,"healthy":%s,"pid":%s,"port":%s,"user":' "$running" "$healthy" "$pid" "$port"
+    json_string "$USER_KEY"
+    printf ',"dsh_home":'; json_string "$DSH_HOME"
+    printf ',"runtime_dir":'; json_string "$RUNTIME_DIR"
+    printf ',"log":'; json_string "$LOG_FILE"
+    printf '}\n'
+  else
+    if [[ $running == true ]]; then
+      printf 'DSH 进程：运行中（PID %s）\n地址：http://127.0.0.1:%s/\nHTTP 探活：%s\n' "$pid" "$port" "$healthy"
+    elif ((stale)); then
+      printf 'DSH 未运行（失效 PID 已清理）。\n'
+    else
+      printf 'DSH 未运行。\n'
+    fi
+    printf '个人目录：%s\n临时目录：%s\n日志：%s\n' "$DSH_HOME" "$RUNTIME_DIR" "$LOG_FILE"
+  fi
+  return "$rc"
+}
+case $COMMAND in
+  init) lock_acquire; init_user ;;
+  start) lock_acquire; start_user ;;
+  stop) lock_acquire; stop_user ;;
+  restart) lock_acquire; stop_user; start_user ;;
+  status) status_user ;;
+  url)
+    [[ ! -L $LOG_FILE && -r $LOG_FILE ]] || die 5 '还没有可读取的个人日志'
+    secure_file "$LOG_FILE"
+    login_url=$(grep -Eo 'dsh web: http://127\.0\.0\.1:[0-9]+/[^[:space:]]*' "$LOG_FILE" | tail -n 1) ||
+      die 5 '日志中还没有登录地址'
+    [[ -n $login_url ]] || die 5 '日志中还没有登录地址'
+    printf '%s\n' "${login_url#dsh web: }" ;;
+  logs)
+    [[ ! -L $LOG_FILE && -r $LOG_FILE ]] || die 5 '还没有可读取的个人日志'
+    secure_file "$LOG_FILE"
+    if ((FOLLOW)); then tail -n "$LINES" -f -- "$LOG_FILE"; else tail -n "$LINES" -- "$LOG_FILE"; fi ;;
+esac

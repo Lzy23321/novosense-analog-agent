@@ -1,0 +1,11 @@
+{
+  "catalogs": [{"id":"novosense-offline","label":{"zh":"纳芯微离线插件库","en":"Novosense Offline Plugins"},"file":"__OFFLINE_PLUGINS_DIR__"}],
+  "publicCatalog": false,
+  "userCatalogs": false,
+  "telemetry": false,
+  "comments": false,
+  "externalImages": false,
+  "sponsors": false,
+  "selfUpdate": false,
+  "submitUrl": false
+}

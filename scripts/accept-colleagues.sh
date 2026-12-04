@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+# Non-destructive acceptance: use a fresh DSH_HOME instead of deleting user data.
+set -Eeuo pipefail
+umask 077
+unset LD_LIBRARY_PATH LD_PRELOAD NODE_OPTIONS NODE_PATH
+BASE_DIR=/var/tmp/novosense-analog-agent-base
+USERS_TEXT='colleague1 colleague2'
+MODE=auto KEEP=0 PHASE=all RUN_ID=
+SELF_SOURCE=${BASH_SOURCE[0]:-}
+SELF=
+if [[ -n $SELF_SOURCE ]]; then SELF=$(readlink -f -- "$SELF_SOURCE") || exit 3; fi
+# bash -s workers receive their script on stdin, so SELF is not used there.
+while (($#)); do
+  case $1 in
+    --base|--users|--mode|--phase|--run-id)
+      (($# >= 2)) || { printf '错误：%s 需要参数\n' "$1" >&2; exit 2; }
+      case $1 in
+        --base) BASE_DIR=$2 ;; --users) USERS_TEXT=$2 ;; --mode) MODE=$2 ;;
+        --phase) PHASE=$2 ;; --run-id) RUN_ID=$2 ;;
+      esac
+      shift 2 ;;
+    --keep-running) KEEP=1; shift ;;
+    -h|--help)
+      cat <<'HELP'
+用法：accept-colleagues.sh [--base DIR] [--users "colleague1 colleague2"]
+                          [--keep-running] [--mode auto|single-user]
+默认自动切换至两个普通账号，并发启动后验收；结束时停止并清理。
+single-user 供没有切换权限的同事本人执行，只证明该账号的单人流程。
+测试使用全新的个人 acceptance 子目录，不删除已有配置。已有服务运行时会拒绝测试。
+HELP
+      exit 0 ;;
+    *) printf '错误：未知参数 %s\n' "$1" >&2; exit 2 ;;
+  esac
+done
+fail() { printf 'FAIL：%s\n' "$*" >&2; exit 5; }
+pass() { printf 'PASS：%s\n' "$*"; }
+[[ $MODE == auto || $MODE == single-user ]] || fail '--mode 应为 auto 或 single-user'
+[[ $PHASE == all || $PHASE == init || $PHASE == start || $PHASE == inspect || $PHASE == restart || $PHASE == stop || $PHASE == cleanup ]] || fail '无效验收阶段'
+BASE_DIR=$(readlink -f -- "$BASE_DIR") || fail '底座路径不存在'
+NODE="$BASE_DIR/runtime/node/bin/node"
+CLI="$BASE_DIR/bin/novosense-dsh"
+[[ -x $NODE && -x $CLI ]] || fail '底座缺少 Node 或 bin/novosense-dsh'
+export PATH="$BASE_DIR/runtime/node/bin:$BASE_DIR/runtime/pnpm/bin:$PATH"
+[[ -n $RUN_ID ]] || RUN_ID="run-$(date +%Y%m%dT%H%M%S)-$$"
+[[ $RUN_ID =~ ^run-[a-zA-Z0-9-]+$ ]] || fail '无效验收标识'
+CURRENT_USER=$(id -un)
+declare -a TEST_USERS=()
+read -r -a TEST_USERS <<< "$USERS_TEXT"
+(("${#TEST_USERS[@]}" > 0)) || fail '账号列表为空'
+for user in "${TEST_USERS[@]}"; do
+  [[ $user =~ ^[a-zA-Z0-9_.-]+$ ]] || fail "无效账号：$user"
+done
+
+worker_setup() {
+  TEST_ROOT="$HOME/.novosense-analog-agent/acceptance/$RUN_ID"
+  export DSH_HOME="$TEST_ROOT/dsh"
+  RUNTIME="/tmp/novosense-analog-agent-$CURRENT_USER"
+  # Override inherited per-user runtime settings, never the user's env files.
+  unset NOVOSENSE_DSH_PORT NOVOSENSE_DEFAULT_WORKSPACE NOVOSENSE_SITE_MODELS_PATCH
+  export NOVOSENSE_BASE_DIR="$BASE_DIR"
+  EXPECT_PORT=31001
+  [[ $CURRENT_USER != colleague2 ]] || EXPECT_PORT=31002
+  local index
+  for index in "${!TEST_USERS[@]}"; do
+    [[ $CURRENT_USER != "${TEST_USERS[$index]}" ]] || EXPECT_PORT=$((31001 + index))
+  done
+}
+worker_cli() { "$CLI" --base "$BASE_DIR" "$@" </dev/null; }
+worker_status() {
+  local output rc=0
+  output=$(worker_cli status --json) || rc=$?
+  [[ $rc == 0 || $rc == 1 ]] || fail '无法读取个人状态'
+  printf '%s' "$output"
+}
+assert_running() {
+  local status
+  status=$(worker_status)
+  "$NODE" - "$status" "$DSH_HOME" "$RUNTIME" "$EXPECT_PORT" <<'JS'
+const fs = require('node:fs');
+const [raw, home, runtime, expected] = process.argv.slice(2);
+function assert(ok, text) { if (!ok) throw new Error(text); }
+try {
+  const s = JSON.parse(raw);
+  assert(s.running && s.healthy, '进程未运行或 /favicon.svg 不是 HTTP 200');
+  assert(s.port === Number(expected), '指定验收端口被其他服务占用：' + s.port);
+  assert(s.dsh_home === home && s.runtime_dir === runtime, '个人路径不匹配');
+  for (const p of [home, runtime, runtime + '/tmp']) {
+    const st = fs.lstatSync(p);
+    assert(st.isDirectory() && !st.isSymbolicLink() && (st.mode & 0o777) === 0o700, '目录权限不是 0700：' + p);
+    assert(st.uid === process.getuid(), '目录属于其他账号：' + p);
+  }
+  for (const p of [home + '/.credentials.yaml', runtime + '/dsh.log']) {
+    const st = fs.lstatSync(p);
+    assert(st.isFile() && (st.mode & 0o777) === 0o600, '私密文件权限不是 0600：' + p);
+  }
+  const policy = JSON.stringify(JSON.parse(fs.readFileSync(runtime + '/dsh-market-policy.json', 'utf8')));
+  assert(!policy.includes('__OFFLINE_PLUGINS_DIR__'), '市场策略未完成路径替换');
+  assert(policy.includes(process.env.NOVOSENSE_BASE_DIR + '/plugins-offline'), '市场策略不是当前底座绝对路径');
+  console.log('PASS：' + s.user + ' 进程、HTTP 200、端口 ' + s.port + '、个人权限和市场路径正常');
+} catch (error) { console.error('FAIL：' + error.message); process.exitCode = 1; }
+JS
+}
+worker_init() {
+  # With a different DSH_HOME, CLI status deliberately rejects an older instance.
+  # Also refuse an existing PID file so that we cannot orphan a real user service.
+  if [[ -e $RUNTIME/dsh.pid || -d $RUNTIME/start.lock ]]; then
+    fail "$CURRENT_USER 已有服务记录或锁，请先用原 DSH_HOME 执行 stop"
+  fi
+  [[ ! -e $TEST_ROOT ]] || fail "验收目录已存在：$TEST_ROOT"
+  mkdir -p -- "$TEST_ROOT" || fail "无法创建验收目录"
+  chmod 0700 -- "$TEST_ROOT"
+  printf "%s\n" "$RUN_ID" > "$TEST_ROOT/.owned"
+  printf '正在验收 %s，独立 DSH_HOME=%s\n' "$CURRENT_USER" "$DSH_HOME"
+  env http_proxy=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 \
+      HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 \
+      ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 \
+      NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
+      "$CLI" --base "$BASE_DIR" init </dev/null || fail "$CURRENT_USER 干净离线初始化失败"
+  # init itself runs web --dump-config and checks both required bundle IDs.
+  [[ -f $DSH_HOME/profiles/web/package.json ]] || fail '离线 init 没有生成 web profile'
+  pass "$CURRENT_USER 干净离线 init 和两个插件的最终配置校验通过"
+  worker_cli init || fail '重复 init 失败'
+  pass "$CURRENT_USER 重复 init 可用"
+}
+worker_start() {
+  worker_cli start --port "$EXPECT_PORT" --workspace "$HOME" || fail "$CURRENT_USER 启动失败"
+  assert_running || fail "$CURRENT_USER 运行校验失败"
+  local first second
+  first=$(cat -- "$RUNTIME/dsh.pid")
+  worker_cli start --port "$EXPECT_PORT" --workspace "$HOME" || fail '重复 start 失败'
+  second=$(cat -- "$RUNTIME/dsh.pid")
+  [[ $first == "$second" ]] || fail '重复 start 生成了第二个进程'
+  pass "$CURRENT_USER 重复 start 保持同一 PID"
+}
+worker_stop() {
+  [[ -f $TEST_ROOT/.owned ]] || return 0
+  local old_pid= old_ticks= raw=
+  if [[ -f $RUNTIME/dsh.pid ]]; then
+    old_pid=$(cat -- "$RUNTIME/dsh.pid")
+    if [[ $old_pid =~ ^[1-9][0-9]*$ && -r /proc/$old_pid/stat ]]; then
+      raw=$(cat "/proc/$old_pid/stat"); raw=${raw##*) }
+      read -r -a stat_fields <<< "$raw"; old_ticks=${stat_fields[19]:-}
+    fi
+  fi
+  worker_cli stop || fail "$CURRENT_USER 停止失败"
+  [[ ! -e $RUNTIME/dsh.pid && ! -e $RUNTIME/dsh.port && ! -e $RUNTIME/start.lock ]] ||
+    fail "$CURRENT_USER 停止后仍有 PID、端口记录或锁"
+  local stopped rc=0
+  stopped=$(worker_cli status --json) || rc=$?
+  [[ $rc == 1 && $stopped == *'"running":false'* ]] || fail '停止后 status 没有返回未运行（退出码 1）'
+  if [[ -n $old_pid && -r /proc/$old_pid/stat ]]; then
+    raw=$(cat "/proc/$old_pid/stat"); raw=${raw##*) }
+    read -r -a stat_fields <<< "$raw"
+    [[ ${stat_fields[19]:-} != "$old_ticks" ]] || fail "$CURRENT_USER 原进程仍残留（含僵尸进程）"
+  fi
+  "$NODE" - "$EXPECT_PORT" <<'JS'
+const net = require('node:net');
+const s = net.createServer();
+s.once('error', () => { console.error('FAIL：停止后端口仍占用'); process.exitCode = 1; });
+s.listen({ host: '127.0.0.1', port: Number(process.argv[2]), exclusive: true }, () => s.close());
+JS
+  pass "$CURRENT_USER stop 后没有残留进程、锁或端口占用"
+}
+worker_restart() {
+  worker_stop
+  worker_cli start --port "$EXPECT_PORT" --workspace "$HOME" || fail "$CURRENT_USER 停止后无法恢复"
+  local before_pid
+  before_pid=$(cat -- "$RUNTIME/dsh.pid")
+  worker_cli restart --port "$EXPECT_PORT" --workspace "$HOME" || fail "$CURRENT_USER restart 失败"
+  [[ $(cat -- "$RUNTIME/dsh.pid") != "$before_pid" ]] || fail 'restart 没有更换服务进程'
+  assert_running || fail "$CURRENT_USER 重启后不可用"
+  pass "$CURRENT_USER restart 恢复正常"
+}
+worker_cleanup() {
+  [[ -f $TEST_ROOT/.owned ]] || return 0
+  # This path is constructed locally; do not recursively touch default user data.
+  [[ $TEST_ROOT == "$HOME/.novosense-analog-agent/acceptance/"run-* ]] || fail '验收清理路径不安全'
+  "$NODE" - "$TEST_ROOT" <<'JS'
+const fs = require('node:fs');
+fs.rmSync(process.argv[2], { recursive: true, force: true });
+JS
+}
+if [[ $PHASE != all ]]; then
+  worker_setup
+  case $PHASE in
+    init) worker_init ;; start) worker_start ;; inspect) assert_running ;;
+    restart) worker_restart ;; stop) worker_stop ;; cleanup) worker_cleanup ;;
+  esac
+  exit 0
+fi
+
+# Manifest records permissions, ownership, inode metadata and content hashes.
+# It deliberately excludes atime: simply reading a base may legitimately update it.
+manifest() {
+  "$NODE" - "$BASE_DIR" "$1" <<'JS'
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+const [base, dest] = process.argv.slice(2);
+const records = [], problems = [];
+function visit(rel) {
+  const p = path.join(base, rel), st = fs.lstatSync(p, { bigint: true });
+  const mode = Number(st.mode & 0o777n);
+  const link = st.isSymbolicLink();
+  if (!link) {
+    if (mode & 0o222) problems.push('仍有写权限：' + p);
+    if (st.isDirectory() && (mode & 0o555) !== 0o555) problems.push('目录缺少 a+rX：' + p);
+    if (st.isFile() && (mode & 0o444) !== 0o444) problems.push('文件缺少 a+r：' + p);
+    if ((mode & 0o111) && (mode & 0o111) !== 0o111) problems.push('可执行文件缺少 a+X：' + p);
+  }
+  const r = { path: rel, mode, uid: String(st.uid), gid: String(st.gid), size: String(st.size),
+    mtime: String(st.mtimeNs), ctime: String(st.ctimeNs), type: link ? 'symlink' : st.isDirectory() ? 'dir' : 'file' };
+  if (link) r.target = fs.readlinkSync(p);
+  else if (st.isFile()) r.sha256 = crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+  records.push(r);
+  if (st.isDirectory()) for (const item of fs.readdirSync(p).sort()) visit(path.join(rel, item));
+}
+try {
+  visit('.');
+  if (problems.length) throw new Error(problems.slice(0, 15).join('\n'));
+  fs.writeFileSync(dest, JSON.stringify(records), { mode: 0o600 });
+  console.log('PASS：共享底座只读且可供同事读取，共检查 ' + records.length + ' 个路径');
+} catch (error) { console.error('FAIL：' + error.message); process.exitCode = 1; }
+JS
+}
+declare -A RUNNER=()
+choose_runner() {
+  local user=$1
+  id "$user" >/dev/null 2>&1 || fail "账号不存在：$user"
+  if [[ $user == "$CURRENT_USER" ]]; then RUNNER[$user]=self
+  elif [[ $(id -u) == 0 ]] && command -v su >/dev/null; then RUNNER[$user]=su
+  elif command -v sudo >/dev/null && sudo -n -H -u "$user" true 2>/dev/null; then RUNNER[$user]=sudo
+  else
+    printf '无法自动切换到 %s。请分别登录 colleague1、colleague2 后执行：\n' "$user" >&2
+    printf '  bash %q --base %q --mode single-user\n' "$SELF" "$BASE_DIR" >&2
+    printf '单人模式只报告本人流程；双人并发验收仍需有切换权限的账号统一执行。\n' >&2
+    exit 3
+  fi
+}
+run_as() {
+  local user=$1 phase=$2 cmd
+  local -a args=(--base "$BASE_DIR" --users "$USERS_TEXT" --mode single-user --phase "$phase" --run-id "$RUN_ID")
+  local -a clean=(env -u LD_LIBRARY_PATH -u LD_PRELOAD -u NODE_OPTIONS -u NODE_PATH -u DSH_HOME -u NOVOSENSE_BASE_DIR
+    -u NOVOSENSE_DSH_PORT -u NOVOSENSE_DEFAULT_WORKSPACE -u NOVOSENSE_SITE_MODELS_PATCH)
+  case ${RUNNER[$user]} in
+    self) "${clean[@]}" bash "$SELF" "${args[@]}" ;;
+    sudo) sudo -n -H -u "$user" "${clean[@]}" bash -s -- "${args[@]}" < "$SELF" ;;
+    su)
+      printf -v cmd '%q ' "${clean[@]}" bash -s -- "${args[@]}"
+      su -s /bin/bash "$user" -c "$cmd" < "$SELF" ;;
+  esac
+}
+if [[ $MODE == single-user ]]; then
+  [[ $(id -u) != 0 ]] || fail 'single-user 模式请用普通被测账号运行'
+  TEST_USERS=("$CURRENT_USER"); USERS_TEXT=$CURRENT_USER
+else
+  (("${#TEST_USERS[@]}" == 2)) || fail '双人模式需要恰好两个账号'
+  [[ ${TEST_USERS[0]} != "${TEST_USERS[1]}" ]] || fail '双人账号不能相同'
+  for user in "${TEST_USERS[@]}"; do
+    [[ $(id -u "$user") != 0 ]] || fail '被测账号必须是普通用户'
+  done
+fi
+for user in "${TEST_USERS[@]}"; do choose_runner "$user"; done
+REPORT_DIR=$(mktemp -d /tmp/novosense-acceptance.XXXXXX) || fail '无法创建验收临时目录'
+declare -a STARTED_USERS=() JOBS=()
+MANIFEST_READY=0 FINISHED=0
+finish() {
+  local rc=$? user job changed=0
+  trap - EXIT INT TERM HUP
+  for job in "${JOBS[@]}"; do wait "$job" 2>/dev/null || rc=5; done
+  if (( !KEEP || rc != 0 )); then
+    for user in "${STARTED_USERS[@]}"; do
+      run_as "$user" stop >/dev/null 2>&1 || rc=5
+      run_as "$user" cleanup >/dev/null 2>&1 || rc=5
+    done
+  fi
+  if ((MANIFEST_READY)); then
+    if manifest "$REPORT_DIR/after.json" && cmp -s "$REPORT_DIR/before.json" "$REPORT_DIR/after.json"; then
+      pass '验收前后共享底座清单、权限、时间戳和内容哈希零变更'
+    else printf 'FAIL：共享底座发生变化，清单保留在 %s\n' "$REPORT_DIR" >&2; rc=5; changed=1; fi
+  fi
+  if ((!changed)); then rm -f -- "$REPORT_DIR/before.json" "$REPORT_DIR/after.json"; rmdir -- "$REPORT_DIR"; fi
+  if ((rc == 0 && FINISHED)); then
+    if [[ $MODE == single-user ]]; then
+      pass '单账号流程全部通过；此结果不代表双人并发隔离已通过'
+    else pass '双同事离线初始化、并发隔离和重启清理全部通过'; fi
+    if ((KEEP)); then
+      printf '按 --keep-running 保留服务；操作时请设置 DSH_HOME=$HOME/.novosense-analog-agent/acceptance/%s/dsh\n' "$RUN_ID"
+    fi
+  else printf 'FAIL：验收未全部通过，已尝试停止本次服务并清理。\n' >&2; fi
+  exit "$rc"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+manifest "$REPORT_DIR/before.json" || fail '共享底座权限检查失败'
+MANIFEST_READY=1
+for user in "${TEST_USERS[@]}"; do
+  # Register before init so an interrupted initialization is also cleaned.
+  STARTED_USERS+=("$user")
+  run_as "$user" init || fail "$user 初始化阶段失败"
+done
+for user in "${TEST_USERS[@]}"; do run_as "$user" start & JOBS+=("$!"); done
+start_failed=0
+for job in "${JOBS[@]}"; do wait "$job" || start_failed=1; done
+((!start_failed)) || fail '并发启动阶段失败'
+for user in "${TEST_USERS[@]}"; do run_as "$user" inspect || fail "$user 并发运行检查失败"; done
+if [[ $MODE == auto ]]; then
+  # Worker checks require exactly 31001 and 31002, so success proves distinct ports.
+  pass '两位同事同时在线，分别监听 31001、31002；各用独立 DSH_HOME 和 0700 临时目录'
+fi
+for user in "${TEST_USERS[@]}"; do run_as "$user" restart || fail "$user 重启清理阶段失败"; done
+if ((!KEEP)); then
+  for user in "${TEST_USERS[@]}"; do run_as "$user" stop || fail "$user 最终清理失败"; done
+fi
+FINISHED=1

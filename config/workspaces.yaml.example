@@ -1,0 +1,15 @@
+# 一人一个 DSH 实例，每工作区记录独立工程、cds.lib、可选 PDK 覆盖和备注。
+version: 1
+workspaces:
+  - id: isolated-driver
+    name: 隔离驱动
+    projectDir: "$NOVOSENSE_PROJECTS_ROOT/驱动/DRV-001/$USER"
+    cdsLib: "$NOVOSENSE_PROJECTS_ROOT/驱动/DRV-001/$USER/cds.lib"
+    pdkRoot: ""
+    notes: "隔离驱动项目，可单独覆盖 PDK。"
+  - id: signal-chain
+    name: 信号链
+    projectDir: "$NOVOSENSE_PROJECTS_ROOT/信号链/AFE-001/$USER"
+    cdsLib: "$NOVOSENSE_PROJECTS_ROOT/信号链/AFE-001/$USER/cds.lib"
+    pdkRoot: ""
+    notes: "信号链项目使用独立工程目录与 cds.lib。"
