@@ -1,28 +1,34 @@
 # Novosense Analog Agent（纳芯微模拟电路 Agent 平台）
 
-面向公司内网部署的模拟电路 Agent 工作台。基于 **DeepSeek Harness（DSH）**，集成增强边栏、插件市场、**Analog Canvas** 及后续 Cadence Virtuoso 能力，并支持多同事共享底座、各自独立运行。
+面向公司内网部署的模拟电路 Agent 工作台。基于 **DeepSeek Harness（DSH）**，集成增强边栏、插件市场、**Analog Canvas** 及后续 Cadence Virtuoso 能力，支持多同事共享底座、各自独立运行。
+
+> **开发前必读**：所有开发者与 AI 请先阅读根目录 [AGENTS.md](AGENTS.md)，并按任务查阅 [docs/engineering/](docs/engineering/) 下的完整专项规范。
 
 ## 目录地图
 
-| 目录 | 放什么 | 是否进主 Git |
+| 路径 | 放什么 | 是否进 GitHub |
 |---|---|---|
-| `plugins/` | 我们自己开发的 DSH 插件（如 Analog Canvas 接入、Virtuoso 联动等） | 是 |
-| `patches/` | 对开源软件做的最小化改动与适配脚本 | 是 |
+| `AGENTS.md`（及 `CLAUDE.md`） | AI 与团队共同遵守的开发总纲（自动加载） | 是 |
+| `docs/engineering/frontend.md` | 完整前端、视觉、响应式与 UI/UX 评审规范 | 是 |
+| `docs/engineering/backend-and-plugins.md` | 完整后端、Cordis 插件、创造模式、工具与市场规范 | 是 |
+| `docs/engineering/server-baseline.md` | 公司内网服务器版本基线与多同事验收规范 | 是 |
+| `.agents/skills/` | 项目级 AI 技能（含需求边界访谈 `grill-me` / `grilling`） | 是 |
+| `plugins/` | 我们自己开发的 DSH 插件（如 Analog Canvas 集成、Virtuoso 联动等） | 是 |
+| `patches/` | 对开源软件做的最小化改动与离线适配脚本 | 是 |
 | `scripts/` | 一键环境准备、构建、启动与多用户验收脚本 | 是 |
 | `config/` | 服务器与个人配置模板（内网 API、PDK/EDA 路径、端口等） | 是 |
-| `docs/` | 架构说明、开发记录与公司部署手册 | 是 |
 | `upstream/` | 4 个开源项目的原始仓库（各自独立 Git，方便对照与升级） | 否（已忽略） |
-| `.runtime/` | 运行时数据、缓存与日志（运行后自动生成） | 否（已忽略） |
+| `.runtime/` | 本地运行态数据、缓存与日志（运行后自动生成） | 否（已忽略） |
 
-## 依赖的 4 个开源项目（位于 `upstream/`）
+## 依赖的开源与外部底座
 
-1. **DeepSeek Harness (`deepseek-harness`)**：https://github.com/deepseek-ai/deepseek-harness
-2. **增强边栏 (`DSH-better-sidebar`)**：https://github.com/omdsh-dev/DSH-better-sidebar
-3. **插件市场 (`dsh-market`)**：https://github.com/dsh-market/dsh-market
-4. **模拟电路画布 (`analog-canvas`)**：https://github.com/cascode-ai/analog-canvas
+- `upstream/deepseek-harness`（0.2.3-alpha.3）：https://github.com/deepseek-ai/deepseek-harness
+- `upstream/DSH-better-sidebar`（0.34.0-alpha.3）：https://github.com/omdsh-dev/DSH-better-sidebar
+- `upstream/dsh-market`（1.86.0）：https://github.com/dsh-market/dsh-market
+- `upstream/analog-canvas`（0.9.2）：https://github.com/cascode-ai/analog-canvas
+- 外部系统组件 `virtuoso-bridge-lite`（装于 `/opt/virtuoso-bridge-lite`）：https://github.com/Arcadia-1/virtuoso-bridge-lite
 
-## 环境约定（Rocky Linux 8.10）
+## 本地模拟同事测试账号（Rocky 8.10 WSL）
 
-- **Node.js**：按需加载 `~/.nvm` 中的 Node v24（不写入默认 PATH，避免干扰 Cadence）。
-- **Python**：统一使用 `python3.11` 创建项目虚拟环境 `.venv`（不使用系统默认的 3.6）。
-- **EDA 隔离**：运行非 EDA 的网络/Node 工具时，避免混入 Cadence 的 `LD_LIBRARY_PATH`（尤其是 `wicked/contrib/lib` 中的旧版 `libcurl`）。
+- `colleague1`（普通用户，无 `sudo`）
+- `colleague2`（普通用户，无 `sudo`）
