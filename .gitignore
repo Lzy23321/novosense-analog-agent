@@ -1,0 +1,24 @@
+# 第三方开源源码（各自在 upstream/ 下保持独立 Git 仓库，不混入主仓库）
+upstream/
+
+# 依赖与构建缓存
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+dist/
+build/
+
+# 本地运行态数据、个人配置与日志
+.runtime/
+.env
+.env.local
+*.log
+*.pid
+*.sock
+
+# 编辑器与系统临时文件
+.DS_Store
+.vscode/
+.idea/
+*.swp
