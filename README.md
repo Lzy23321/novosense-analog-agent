@@ -64,6 +64,9 @@ BASE=/var/tmp/novosense-analog-agent-base
 cd /path/to/your/project/user_dir
 "$BASE/bin/novosense-dsh" start
 
+# 用底座自带中文输入法（便携 IBus + Rime，零公司依赖）直接打开 Firefox 访问 DSH
+"$BASE/bin/novosense-firefox" --dsh &
+
 # 查看带令牌的登录地址 / 状态 / 日志 / 停止
 "$BASE/bin/novosense-dsh" url
 "$BASE/bin/novosense-dsh" status

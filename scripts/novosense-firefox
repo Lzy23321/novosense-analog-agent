@@ -1,186 +1,316 @@
 #!/bin/bash
-# novosense-firefox —— 面向公司内网与本机桌面的独立 Firefox 启动包装脚本
-# 特点：
-#   1. 仅对本次 Firefox 进程注入 IBus 中文输入法环境变量，绝不干扰 Virtuoso / Spectre / 终端等其他程序；
-#   2. 自动清理 Cadence 注入的 LD_LIBRARY_PATH，防止命中旧版 libcurl / libstdc++；
-#   3. 支持公司无 sudo 服务器上的私有 IBus/GTK 依赖目录（NOVOSENSE_IME_DIR），自动生成个人 GTK_IM_MODULE_FILE；
-#   4. 支持 --dsh 直接打开当前用户的 DSH 登录链接。
+# 只为本次 Firefox 管理便携 IBus；不改桌面、共享底座或 EDA 环境。
 set -euo pipefail
-
-# 先隔离 Cadence 等第三方库路径，保持外部工具环境干净
 unset LD_LIBRARY_PATH LD_PRELOAD
-
-SELF_PATH=$(readlink -f -- "$0" 2>/dev/null || realpath -- "$0" 2>/dev/null || printf '%s\n' "$0")
-SELF_DIR=$(cd -- "$(dirname -- "$SELF_PATH")" && pwd -P)
-if [[ -f "$SELF_DIR/../manifest/BASE_MARKER" ]]; then
-  DEFAULT_BASE=$(cd -- "$SELF_DIR/.." && pwd -P)
-else
-  DEFAULT_BASE="${NOVOSENSE_BASE_DIR:-/var/tmp/novosense-analog-agent-base}"
-fi
-
-BASE_DIR="$DEFAULT_BASE"
-IME_DIR="${NOVOSENSE_IME_DIR:-}"
-FIREFOX_BIN="${NOVOSENSE_FIREFOX_BIN:-}"
-OPEN_DSH=0
-DRY_RUN=0
+umask 077
+fail() { printf '错误：%s\n' "$*" >&2; exit 3; }
+SELF_PATH=$(readlink -f -- "$0")
+SELF_DIR=${SELF_PATH%/*}
+BASE_DIR=${NOVOSENSE_BASE_DIR:-/var/tmp/novosense-analog-agent-base}
+[[ ! -f "$SELF_DIR/../manifest/BASE_MARKER" ]] || BASE_DIR=$(cd "$SELF_DIR/.." && pwd -P)
+IME_DIR=${NOVOSENSE_IME_DIR:-}
+FIREFOX_BIN=${NOVOSENSE_FIREFOX_BIN:-}
+PROFILE_DIR=${NOVOSENSE_FIREFOX_PROFILE:-$HOME/.novosense-analog-agent/firefox-profile}
+SYSTEM_IME=0 OPEN_DSH=0 DRY_RUN=0
 PASS_ARGS=()
-
 usage() {
-  cat <<'USAGE'
+  cat <<'HELP'
 用法：novosense-firefox [选项] [--] [Firefox 参数或 URL...]
-
-选项：
-  --dsh             自动读取当前用户的 novosense-dsh url 并用 Firefox 打开
-  --base DIR        指定共享底座目录（默认自动按脚本位置推导）
-  --ime-dir DIR     指定公司服务器私有拷贝的 IBus/GTK 输入法目录（无 sudo 场景）
-  --firefox BIN     指定 Firefox 可执行文件路径（默认查找系统 firefox）
-  --dry-run         仅打印最终注入的环境变量与启动命令，不实际弹出浏览器
-  -h, --help        显示本帮助
-
-示例：
-  novosense-firefox --dsh
-  novosense-firefox --ime-dir /proj/shared/ibus-bundle --dsh
-  novosense-firefox http://127.0.0.1:31000/
-USAGE
+  --dsh           打开当前用户的 DSH 登录地址
+  --base DIR      指定只读共享底座
+  --ime-dir DIR   指定便携 runtime/ime 或旧式 im-ibus.so 目录
+  --system-ime    显式使用系统 IBus，不启动私有服务
+  --firefox BIN   指定 Firefox（默认查找 firefox / firefox-esr）
+  --profile DIR   独立 profile（默认 ~/.novosense-analog-agent/firefox-profile）
+  --dry-run       打印模式、路径、环境和命令，不创建文件或启动服务
+  -h, --help      显示帮助
+默认优先使用 <BASE>/runtime/ime/IME_MARKER 标记的便携输入法。
+例：novosense-firefox --dsh
+HELP
 }
-
 while (($#)); do
-  case "$1" in
+  case $1 in
     --dsh) OPEN_DSH=1; shift ;;
-    --base) (($# >= 2)) || { echo "错误：--base 需要目录参数" >&2; exit 2; }; BASE_DIR="$2"; shift 2 ;;
-    --ime-dir) (($# >= 2)) || { echo "错误：--ime-dir 需要目录参数" >&2; exit 2; }; IME_DIR="$2"; shift 2 ;;
-    --firefox) (($# >= 2)) || { echo "错误：--firefox 需要路径参数" >&2; exit 2; }; FIREFOX_BIN="$2"; shift 2 ;;
+    --system-ime) SYSTEM_IME=1; shift ;;
+    --base|--ime-dir|--firefox|--profile)
+      (($# >= 2)) && [[ -n $2 ]] || fail "$1 需要参数"
+      case $1 in
+        --base) BASE_DIR=$2 ;; --ime-dir) IME_DIR=$2 ;;
+        --firefox) FIREFOX_BIN=$2 ;; --profile) PROFILE_DIR=$2 ;;
+      esac
+      shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; PASS_ARGS+=("$@"); break ;;
     *) PASS_ARGS+=("$1"); shift ;;
   esac
 done
-
-USER_KEY=$(id -un 2>/dev/null || printf '%s' "${USER:-uid$(id -u)}")
-USER_UID=$(id -u)
-PERSONAL_DIR="$HOME/.novosense-analog-agent"
-RUNTIME_DIR="/tmp/novosense-analog-agent-$USER_KEY"
-
-# 读取可选的站点与个人配置中的 NOVOSENSE_IME_DIR / NOVOSENSE_FIREFOX_BIN（命令行与环境变量优先）
+# 不执行配置文件中的 shell；只读取原有的两个可选字符串键。
 read_env_key() {
   local file=$1 key=$2 line val
-  [[ -f $file && -r $file && ! -L $file ]] || return 1
+  [[ -r $file && -f $file && ! -L $file ]] || return 1
   line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$file" | tail -n 1 || true)
   [[ -n $line ]] || return 1
-  val="${line#*=}"
-  val="${val%%#*}"
-  val="${val#"${val%%[![:space:]]*}"}"
-  val="${val%"${val##*[![:space:]]}"}"
-  if [[ $val == \"*\" && $val == *\" ]]; then val="${val:1:${#val}-2}"; fi
-  if [[ $val == \'*\' && $val == *\' ]]; then val="${val:1:${#val}-2}"; fi
+  val=${line#*=}; val=${val%%#*}
+  val=${val#"${val%%[![:space:]]*}"}; val=${val%"${val##*[![:space:]]}"}
+  if [[ $val == \"*\" || $val == \'*\' ]]; then val=${val:1:${#val}-2}; fi
   printf '%s' "$val"
 }
-
-if [[ -z $IME_DIR ]]; then
-  IME_DIR=$(read_env_key "$PERSONAL_DIR/user.env" NOVOSENSE_IME_DIR || true)
-fi
-if [[ -z $IME_DIR && -f "$BASE_DIR/config/site.env" ]]; then
-  IME_DIR=$(read_env_key "$BASE_DIR/config/site.env" NOVOSENSE_IME_DIR || true)
-fi
-if [[ -z $FIREFOX_BIN ]]; then
-  FIREFOX_BIN=$(read_env_key "$PERSONAL_DIR/user.env" NOVOSENSE_FIREFOX_BIN || true)
-fi
-if [[ -z $FIREFOX_BIN && -f "$BASE_DIR/config/site.env" ]]; then
-  FIREFOX_BIN=$(read_env_key "$BASE_DIR/config/site.env" NOVOSENSE_FIREFOX_BIN || true)
-fi
-if [[ -z $FIREFOX_BIN ]]; then
-  FIREFOX_BIN=$(command -v firefox 2>/dev/null || command -v firefox-esr 2>/dev/null || true)
-fi
-[[ -n $FIREFOX_BIN && -x $FIREFOX_BIN ]] || { echo "错误：未找到可执行的 Firefox（可用 --firefox 指定）" >&2; exit 3; }
-
-# 准备本用户私有临时目录（0700，避免 NFS 与跨用户冲突）
-umask 077
-mkdir -p -- "$RUNTIME_DIR"
-chmod 0700 -- "$RUNTIME_DIR"
-
-# 仅对本次 Firefox 进程构造隔离的 IBus 环境
-FF_ENV=(
-  "GTK_IM_MODULE=ibus"
-  "QT_IM_MODULE=ibus"
-  "XMODIFIERS=@im=ibus"
-  "MOZ_DISABLE_WAYLAND=1"
-  "LANG=${LANG:-zh_CN.UTF-8}"
-)
-
-EXTRA_LD=""
-EXTRA_PATH=""
-IM_CACHE_FILE=""
-
-if [[ -n $IME_DIR ]]; then
-  [[ -d $IME_DIR && -r $IME_DIR ]] || { echo "错误：NOVOSENSE_IME_DIR 不存在或不可读：$IME_DIR" >&2; exit 3; }
-  IME_DIR=$(cd -- "$IME_DIR" && pwd -P)
-
-  # 收集私有库目录（仅供给本次 Firefox，不污染外部环境）
-  for libd in "$IME_DIR/lib64" "$IME_DIR/lib" "$IME_DIR/usr/lib64" "$IME_DIR/usr/lib"; do
-    [[ -d $libd ]] && EXTRA_LD="${EXTRA_LD:+$EXTRA_LD:}$libd"
-  done
-  for bind in "$IME_DIR/bin" "$IME_DIR/usr/bin"; do
-    [[ -d $bind ]] && EXTRA_PATH="${EXTRA_PATH:+$EXTRA_PATH:}$bind"
-  done
-
-  # 查找私有 im-ibus.so 并生成个人专属 GTK_IM_MODULE_FILE
-  IM_IBUS_SO=$(find "$IME_DIR" -maxdepth 6 -name 'im-ibus.so' -type f -readable 2>/dev/null | head -n 1 || true)
-  if [[ -n $IM_IBUS_SO ]]; then
-    IM_CACHE_FILE="$RUNTIME_DIR/gtk3-immodules.cache"
-    {
-      if [[ -r /usr/lib64/gtk-3.0/3.0.0/immodules.cache ]]; then
-        awk 'BEGIN{skip=0} /im-ibus\.so/{skip=1; next} skip && /^[[:space:]]*$/{skip=0; next} !skip{print}' /usr/lib64/gtk-3.0/3.0.0/immodules.cache || true
-      fi
-      printf '\n"%s"\n"ibus" "IBus (Intelligent Input Bus)" "ibus" "" "ja:ko:zh:*"\n' "$IM_IBUS_SO"
-    } > "$IM_CACHE_FILE"
-    chmod 0600 -- "$IM_CACHE_FILE"
-    FF_ENV+=("GTK_IM_MODULE_FILE=$IM_CACHE_FILE")
-  else
-    echo "提示：在 $IME_DIR 中未找到 im-ibus.so，将回退使用系统 GTK3 IM 模块缓存。" >&2
+for config in "$HOME/.novosense-analog-agent/user.env" "$BASE_DIR/config/site.env"; do
+  [[ -n $IME_DIR ]] || IME_DIR=$(read_env_key "$config" NOVOSENSE_IME_DIR || true)
+  [[ -n $FIREFOX_BIN ]] || FIREFOX_BIN=$(read_env_key "$config" NOVOSENSE_FIREFOX_BIN || true)
+done
+[[ -n $FIREFOX_BIN ]] || FIREFOX_BIN=$(command -v firefox || command -v firefox-esr || true)
+if [[ $FIREFOX_BIN != */* ]]; then FIREFOX_BIN=$(command -v "$FIREFOX_BIN" || true); fi
+[[ -n $FIREFOX_BIN && -x $FIREFOX_BIN ]] || fail '未找到 Firefox，可用 --firefox 指定'
+FIREFOX_BIN=$(readlink -f -- "$FIREFOX_BIN")
+BASE_DIR=$(realpath -m -- "$BASE_DIR")
+PROFILE_DIR=$(realpath -m -s -- "$PROFILE_DIR")
+MODE=system
+if ((!SYSTEM_IME)); then
+  [[ -n $IME_DIR || ! -f "$BASE_DIR/runtime/ime/IME_MARKER" ]] || IME_DIR=$BASE_DIR/runtime/ime
+  if [[ -n $IME_DIR ]]; then
+    [[ -d $IME_DIR && -r $IME_DIR ]] || fail "输入法目录不可读：$IME_DIR"
+    IME_DIR=$(cd -- "$IME_DIR" && pwd -P)
+    if [[ -f $IME_DIR/IME_MARKER ]]; then MODE=portable; else MODE=legacy-ime-dir; fi
   fi
+else
+  IME_DIR=
 fi
-
-[[ -z $EXTRA_LD ]] || FF_ENV+=("LD_LIBRARY_PATH=$EXTRA_LD")
-[[ -z $EXTRA_PATH ]] || FF_ENV+=("PATH=$EXTRA_PATH:$PATH")
-
-# 如未传 URL 且指定了 --dsh（或没有任何参数），自动读取当前用户 DSH 登录地址
+USER_UID=$(id -u)
+USER_KEY=$(id -un)
+USER_KEY=$(printf '%s' "$USER_KEY" | LC_ALL=C tr -c 'a-zA-Z0-9_-' '_')
+DISPLAY_KEY=disp-$(printf '%s' "${DISPLAY:-none}" | LC_ALL=C tr -c 'a-zA-Z0-9_-' '_')
+RUN_ROOT=/tmp/novosense-analog-agent-$USER_KEY
+IME_RUN_DIR=$RUN_ROOT/ime/$DISPLAY_KEY
+RIME_USER_DIR=$RUN_ROOT/rime-user/$DISPLAY_KEY
+BUS_ADDRESS=unix:path=$IME_RUN_DIR/dbus.sock
+IM_CACHE_FILE=
+FF_ENV=("GTK_IM_MODULE=ibus" "IBUS_ENABLE_SYNC_MODE=1" "MOZ_ENABLE_WAYLAND=0" "LANG=${LANG:-zh_CN.UTF-8}")
+# 只在脚本子进程内清除旧的 Qt/XIM 注入，避免带入桌面配置。
+unset QT_IM_MODULE XMODIFIERS MOZ_DISABLE_WAYLAND
+if [[ $MODE == portable ]]; then
+  unset IBUS_ADDRESS IBUS_USE_PORTAL
+  for executable in ibus-daemon ibus ibus-ui-gtk3 ibus-engine-rime dbus-daemon; do
+    [[ -x $IME_DIR/bin/$executable ]] || fail "便携输入法缺少可执行文件：$executable"
+  done
+  for file in immodules/im-ibus.so share/dbus/session.conf.template share/ibus/component/rime.xml.template share/glib-2.0/schemas/gschemas.compiled; do
+    [[ -r $IME_DIR/$file ]] || fail "便携输入法缺少文件：$file"
+  done
+  IM_CACHE_FILE=$IME_RUN_DIR/gtk3-immodules.cache
+  FF_ENV+=("DBUS_SESSION_BUS_ADDRESS=$BUS_ADDRESS" "IBUS_ADDRESS_FILE=$IME_RUN_DIR/bus" "GTK_IM_MODULE_FILE=$IM_CACHE_FILE")
+  DAEMON_ENV=("NOVOSENSE_IME_SESSION=$IME_RUN_DIR" "DBUS_SESSION_BUS_ADDRESS=$BUS_ADDRESS"
+    "IBUS_ADDRESS_FILE=$IME_RUN_DIR/bus" "IBUS_COMPONENT_PATH=$IME_RUN_DIR/components"
+    "IBUS_KEYMAP_PATH=$IME_DIR/share/ibus/keymaps" "GSETTINGS_SCHEMA_DIR=$IME_DIR/share/glib-2.0/schemas"
+    'GSETTINGS_BACKEND=memory' "XDG_CONFIG_HOME=$IME_RUN_DIR/xdg-config" "XDG_CACHE_HOME=$IME_RUN_DIR/xdg-cache"
+    "XDG_DATA_DIRS=$IME_DIR/share" "LD_LIBRARY_PATH=$IME_DIR/lib64")
+  RIME_ENV=("NOVOSENSE_RIME_SHARED_DATA_DIR=$IME_DIR/share/rime-data" "NOVOSENSE_RIME_USER_DATA_DIR=$RIME_USER_DIR"
+    "NOVOSENSE_RIME_ICON_DIR=$IME_DIR/share/ibus-rime/icons" "NOVOSENSE_RIME_LOG_DIR=$IME_RUN_DIR/log")
+  DBUS_CMD=("$IME_DIR/bin/dbus-daemon" "--config-file=$IME_RUN_DIR/session.conf" --nofork --print-address=1)
+  IBUS_CMD=("$IME_DIR/bin/ibus-daemon" "--address=unix:path=$IME_RUN_DIR/ibus.sock" --cache=none --config=disable --emoji-extension=disable "--panel=$IME_RUN_DIR/run-panel.sh")
+elif [[ $MODE == legacy-ime-dir ]]; then
+  IM_IBUS_SO=$(find "$IME_DIR" -maxdepth 6 -name im-ibus.so -type f -readable -print -quit)
+  [[ -n $IM_IBUS_SO ]] || fail "旧式输入法目录没有 im-ibus.so：$IME_DIR"
+  IM_CACHE_FILE=$IME_RUN_DIR/gtk3-immodules.cache
+  FF_ENV+=("GTK_IM_MODULE_FILE=$IM_CACHE_FILE")
+  EXTRA_LD=
+  for lib in "$IME_DIR/lib64" "$IME_DIR/lib" "$IME_DIR/usr/lib64" "$IME_DIR/usr/lib"; do
+    [[ ! -d $lib ]] || EXTRA_LD+=${EXTRA_LD:+:}$lib
+  done
+  [[ -z $EXTRA_LD ]] || FF_ENV+=("LD_LIBRARY_PATH=$EXTRA_LD")
+fi
 if ((OPEN_DSH)) || ((${#PASS_ARGS[@]} == 0)); then
-  DSH_CLI="$BASE_DIR/bin/novosense-dsh"
-  [[ -x $DSH_CLI ]] || DSH_CLI="$SELF_DIR/novosense-dsh"
+  DSH_CLI=$BASE_DIR/bin/novosense-dsh
+  [[ -x $DSH_CLI ]] || DSH_CLI=$SELF_DIR/novosense-dsh
   if [[ -x $DSH_CLI ]]; then
     DSH_URL=$("$DSH_CLI" url 2>/dev/null || true)
-    if [[ -n $DSH_URL ]]; then
-      PASS_ARGS+=("$DSH_URL")
-    elif ((OPEN_DSH)); then
-      echo "错误：当前用户尚未启动 DSH，请先运行 $DSH_CLI start" >&2
-      exit 5
-    fi
-  elif ((OPEN_DSH)); then
-    echo "错误：未找到 novosense-dsh（期望位于 $BASE_DIR/bin/novosense-dsh）" >&2
-    exit 3
-  fi
+    if [[ -n $DSH_URL ]]; then PASS_ARGS+=("$DSH_URL")
+    elif ((OPEN_DSH)); then fail "当前用户尚未启动 DSH，请先运行 $DSH_CLI start"; fi
+  elif ((OPEN_DSH)); then fail "未找到 novosense-dsh：$BASE_DIR/bin/novosense-dsh"; fi
 fi
-
+FF_CMD=("$FIREFOX_BIN" --no-remote --profile "$PROFILE_DIR" "${PASS_ARGS[@]}")
+print_command() { printf ' %q' "$@"; printf '\n'; }
 if ((DRY_RUN)); then
-  printf 'FIREFOX_BIN=%s\n' "$FIREFOX_BIN"
-  printf 'BASE_DIR=%s\n' "$BASE_DIR"
-  printf 'IME_DIR=%s\n' "${IME_DIR:-<system>}"
-  printf 'IM_CACHE_FILE=%s\n' "${IM_CACHE_FILE:-<system>}"
-  for kv in "${FF_ENV[@]}"; do
-    printf 'ENV %s\n' "$kv"
-  done
-  printf 'ARGS (%d):' "${#PASS_ARGS[@]}"
-  for a in "${PASS_ARGS[@]}"; do
-    printf ' %s' "${a%%\?token=*}"
-  done
-  printf '\n'
+  printf 'MODE=%s\nBASE_DIR=%s\nIME_DIR=%s\nFIREFOX_BIN=%s\nFIREFOX_PROFILE_DIR=%s\nIME_RUN_DIR=%s\nRIME_USER_DIR=%s\n' "$MODE" "$BASE_DIR" "${IME_DIR:-<system>}" "$FIREFOX_BIN" "$PROFILE_DIR" "$IME_RUN_DIR" "$RIME_USER_DIR"
+  printf 'UNSET LD_LIBRARY_PATH LD_PRELOAD QT_IM_MODULE XMODIFIERS\n'
+  if [[ $MODE == portable ]]; then
+    printf 'UNSET IBUS_ADDRESS IBUS_USE_PORTAL\nDBUS:'; print_command env "${DAEMON_ENV[@]}" "${DBUS_CMD[@]}"
+    printf 'IBUS:'; print_command env "${DAEMON_ENV[@]}" "${IBUS_CMD[@]}"
+    printf 'RIME:'; print_command env "${DAEMON_ENV[@]}" "${RIME_ENV[@]}" "$IME_DIR/bin/ibus-engine-rime"
+    printf 'PANEL:'; print_command env "${DAEMON_ENV[@]}" "$IME_DIR/bin/ibus-ui-gtk3"
+    printf 'READY: private ibus engine = rime + deployed rime_ice schema (15 seconds maximum)\n'
+  fi
+  for kv in "${FF_ENV[@]}"; do printf 'FIREFOX_ENV %s\n' "$kv"; done
+  # 登录地址里的 token 不写入诊断输出。
+  SAFE_CMD=(); for arg in "${FF_CMD[@]}"; do SAFE_CMD+=("${arg%%\?token=*}"); done
+  printf 'FIREFOX:'; print_command env "${FF_ENV[@]}" "${SAFE_CMD[@]}"
   exit 0
 fi
-
-# 友好提示 IBus 状态（不强行阻断打开浏览器）
-if ! pgrep -u "$USER_UID" -x ibus-daemon >/dev/null 2>&1; then
-  echo "提示：当前用户（$USER_KEY）未检测到运行中的 ibus-daemon；如需中文输入，请确认桌面已启动 IBus。" >&2
+# runtime 的每一级目录都拒绝软链及其他属主，不追随 /tmp 中的预置链接。
+secure_dir() {
+  local dir=$1
+  [[ ! -L $dir ]] || fail "拒绝软链目录：$dir"
+  if [[ ! -e $dir ]]; then mkdir -- "$dir" 2>/dev/null || [[ -d $dir ]] || fail "无法创建目录：$dir"; fi
+  [[ -d $dir && ! -L $dir && $(stat -c %u -- "$dir") == "$USER_UID" ]] || fail "目录不安全或属主错误：$dir"
+  chmod 0700 -- "$dir"
+}
+[[ ! -L $PROFILE_DIR ]] || fail "profile 不可为软链：$PROFILE_DIR"
+mkdir -p -- "${PROFILE_DIR%/*}"
+secure_dir "$PROFILE_DIR"
+# GTK 缓存字符串使用 GLib 风格引号和反斜线转义。
+glib_string() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
+write_im_cache() {
+  { glib_string "$1"; printf '\n"ibus" "IBus (Intelligent Input Bus)" "ibus" "" "ja:ko:zh:*"\n'; } > "$IM_CACHE_FILE"
+}
+if [[ $MODE == system ]]; then exec env "${FF_ENV[@]}" "${FF_CMD[@]}"; fi
+secure_dir "$RUN_ROOT"; secure_dir "$RUN_ROOT/ime"; secure_dir "$IME_RUN_DIR"
+if [[ $MODE == legacy-ime-dir ]]; then
+  write_im_cache "$IM_IBUS_SO"
+  exec env "${FF_ENV[@]}" "${FF_CMD[@]}"
 fi
-
-exec env "${FF_ENV[@]}" "$FIREFOX_BIN" "${PASS_ARGS[@]}"
+command -v flock >/dev/null || fail '便携会话需要系统 flock（util-linux）'
+command -v timeout >/dev/null || fail '便携会话需要系统 timeout（coreutils）'
+# flock 防止 mkdir 锁的陈旧回收竞争；mkdir 保留可读的会话状态。
+[[ ! -L $IME_RUN_DIR/session.guard ]] || fail 'session.guard 不可为软链'
+exec 9>"$IME_RUN_DIR/session.guard"
+flock -n 9 || fail "此用户、此 DISPLAY 已有 Firefox/IBus 会话：$IME_RUN_DIR（请先关闭该 Firefox）"
+[[ ! -L $IME_RUN_DIR/lock ]] || fail 'lock 不可为软链'
+if [[ -d $IME_RUN_DIR/lock ]]; then
+  for record in "$IME_RUN_DIR/lock/"*.pid; do
+    [[ -f $record ]] || continue
+    read -r oldpid < "$record" || true
+    if [[ ${oldpid:-} =~ ^[0-9]+$ ]] && kill -0 "$oldpid" 2>/dev/null; then
+      fail "发现尚未退出的旧会话 PID $oldpid，请确认后再启动：$IME_RUN_DIR"
+    fi
+  done
+  for proc in /proc/[0-9]*/environ; do
+    [[ -r $proc ]] || continue
+    if grep -zFxq "NOVOSENSE_IME_SESSION=$IME_RUN_DIR" "$proc" 2>/dev/null; then
+      fail "发现旧会话残留进程 ${proc#/proc/}，请先退出该会话，避免争用 Rime 数据库"
+    fi
+  done
+  rm -f -- "$IME_RUN_DIR/lock/launcher.pid" "$IME_RUN_DIR/lock/firefox.pid" "$IME_RUN_DIR/lock/ibus.pid" "$IME_RUN_DIR/lock/dbus.pid"
+  rmdir -- "$IME_RUN_DIR/lock" || fail '无法回收旧会话锁'
+fi
+mkdir -- "$IME_RUN_DIR/lock"
+printf '%s\n' "$$" > "$IME_RUN_DIR/lock/launcher.pid"
+DBUS_PID= IBUS_PID= FF_PID=
+private_ibus() { env "${DAEMON_ENV[@]}" timeout 1 "$IME_DIR/bin/ibus" "$@" 9>&-; }
+# 只识别继承本会话标记的进程，不按名字误杀桌面或其他显示号的 IBus。
+session_pids() {
+  local proc pid
+  for proc in /proc/[0-9]*/environ; do
+    pid=${proc#/proc/}; pid=${pid%/environ}
+    [[ $pid != "$DBUS_PID" && $pid != "$$" && -r $proc ]] || continue
+    if grep -zFxq "NOVOSENSE_IME_SESSION=$IME_RUN_DIR" "$proc" 2>/dev/null; then printf '%s\n' "$pid"; fi
+  done
+}
+stop_pids() {
+  local signal=$1 pid
+  shift
+  for pid in "$@"; do [[ -z $pid ]] || kill -"$signal" "$pid" 2>/dev/null || true; done
+}
+cleanup() {
+  local status=$? deadline
+  local -a pids=()
+  trap - EXIT INT TERM
+  set +e
+  if [[ -n $FF_PID ]] && kill -0 "$FF_PID" 2>/dev/null; then
+    kill -TERM "$FF_PID" 2>/dev/null
+    deadline=$((SECONDS+5))
+    while kill -0 "$FF_PID" 2>/dev/null && ((SECONDS < deadline)); do sleep 0.1; done
+    kill -KILL "$FF_PID" 2>/dev/null; wait "$FF_PID" 2>/dev/null
+  fi
+  private_ibus exit >/dev/null 2>&1
+  deadline=$((SECONDS+5))
+  while :; do
+    mapfile -t pids < <(session_pids)
+    ((${#pids[@]})) && ((SECONDS < deadline)) || break
+    sleep 0.1
+  done
+  if ((${#pids[@]})); then
+    stop_pids TERM "${pids[@]}"; sleep 1
+    mapfile -t pids < <(session_pids); stop_pids KILL "${pids[@]}"
+  fi
+  [[ -z $IBUS_PID ]] || wait "$IBUS_PID" 2>/dev/null
+  if [[ -n $DBUS_PID ]]; then
+    stop_pids TERM "$DBUS_PID"
+    deadline=$((SECONDS+2))
+    while kill -0 "$DBUS_PID" 2>/dev/null && ((SECONDS < deadline)); do sleep 0.1; done
+    stop_pids KILL "$DBUS_PID"; wait "$DBUS_PID" 2>/dev/null
+  fi
+  rm -f -- "$IME_RUN_DIR/bus" "$IME_RUN_DIR/ibus.sock" "$IME_RUN_DIR/dbus.sock" "$IME_RUN_DIR/lock/"*.pid
+  rmdir -- "$IME_RUN_DIR/lock"
+  # session.guard 保持同一 inode，避免新旧启动器锁住不同文件。
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+secure_dir "$RUN_ROOT/rime-user"; secure_dir "$RIME_USER_DIR"
+for dir in components log xdg-config xdg-cache; do secure_dir "$IME_RUN_DIR/$dir"; done
+# 首次只复制用户定制，活动数据库永远位于本机 /tmp；不回写 NFS。
+if [[ ! -f $RIME_USER_DIR/.custom-imported ]]; then
+  for custom in "$HOME/.novosense-analog-agent/rime/"*.custom.yaml; do
+    [[ -f $custom && -r $custom ]] || continue
+    [[ -e $RIME_USER_DIR/${custom##*/} ]] || cp -- "$custom" "$RIME_USER_DIR/"
+  done
+  : > "$RIME_USER_DIR/.custom-imported"
+fi
+xml_escape() {
+  local s=$1
+  s=${s//&/\&amp;}; s=${s//</\&lt;}; s=${s//>/\&gt;}; s=${s//\"/\&quot;}; s=${s//\'/\&apos;}
+  printf '%s' "$s"
+}
+render_template() {
+  local template=$1 output=$2 token=$3 value=$4 content
+  content=$(cat -- "$template")
+  [[ $content == *"$token"* ]] || fail "模板缺少 $token：$template"
+  content=${content//"$token"/"$value"}
+  printf '%s\n' "$content" > "$output"
+}
+render_template "$IME_DIR/share/dbus/session.conf.template" "$IME_RUN_DIR/session.conf" __LISTEN_ADDRESS__ "$(xml_escape "$BUS_ADDRESS")"
+{
+  printf '#!/bin/bash\nexec env'; printf ' %q' "${DAEMON_ENV[@]}" "${RIME_ENV[@]}" "$IME_DIR/bin/ibus-engine-rime"; printf ' "$@"\n'
+} > "$IME_RUN_DIR/run-rime.sh"
+{
+  printf '#!/bin/bash\nexec env'; printf ' %q' "${DAEMON_ENV[@]}" "$IME_DIR/bin/ibus-ui-gtk3"; printf ' "$@"\n'
+} > "$IME_RUN_DIR/run-panel.sh"
+chmod 0700 -- "$IME_RUN_DIR/run-rime.sh" "$IME_RUN_DIR/run-panel.sh"
+render_template "$IME_DIR/share/ibus/component/rime.xml.template" "$IME_RUN_DIR/components/rime.xml" __ENGINE_EXEC__ "$(xml_escape "$(glib_string "$IME_RUN_DIR/run-rime.sh")")"
+ICON_FILE=$IME_DIR/share/ibus-rime/icons/ibus-rime.svg
+[[ -f $ICON_FILE ]] || ICON_FILE=$IME_DIR/share/ibus-rime/icons/ibus-rime.png
+render_template "$IME_RUN_DIR/components/rime.xml" "$IME_RUN_DIR/components/rime.xml" __ICON_FILE__ "$(xml_escape "$ICON_FILE")"
+write_im_cache "$IME_DIR/immodules/im-ibus.so"
+if command -v readelf >/dev/null && ! readelf -d "$IME_DIR/immodules/im-ibus.so" 2>/dev/null | grep -Eq '(RUNPATH|RPATH).*\$ORIGIN/../lib64'; then
+  printf '警告：im-ibus.so 未检测到 $ORIGIN/../lib64 RUNPATH，请重新构建便携输入法；Firefox 不注入 LD_LIBRARY_PATH。\n' >&2
+fi
+rm -f -- "$IME_RUN_DIR/bus" "$IME_RUN_DIR/ibus.sock" "$IME_RUN_DIR/dbus.sock"
+env "${DAEMON_ENV[@]}" "${DBUS_CMD[@]}" > "$IME_RUN_DIR/dbus.log" 2>&1 9>&- &
+DBUS_PID=$!; printf '%s\n' "$DBUS_PID" > "$IME_RUN_DIR/lock/dbus.pid"
+deadline=$((SECONDS+5))
+until [[ -S $IME_RUN_DIR/dbus.sock ]]; do
+  kill -0 "$DBUS_PID" 2>/dev/null || fail "私有 D-Bus 退出，请查看 $IME_RUN_DIR/dbus.log"
+  ((SECONDS < deadline)) || fail '私有 D-Bus 启动超时'
+  sleep 0.1
+done
+env "${DAEMON_ENV[@]}" "${IBUS_CMD[@]}" > "$IME_RUN_DIR/ibus.log" 2>&1 9>&- &
+IBUS_PID=$!; printf '%s\n' "$IBUS_PID" > "$IME_RUN_DIR/lock/ibus.pid"
+deadline=$((SECONDS+15)); READY=0
+while ((SECONDS < deadline)); do
+  kill -0 "$IBUS_PID" 2>/dev/null || fail "私有 IBus 退出，请查看 $IME_RUN_DIR/ibus.log"
+  private_ibus engine rime >/dev/null 2>&1 || true
+  if [[ $(private_ibus engine 2>/dev/null || true) == rime ]] && {
+    [[ -s $RIME_USER_DIR/build/rime_ice.schema.yaml ]] ||
+    { [[ -s $RIME_USER_DIR/build/ibus_rime.yaml && -s $RIME_USER_DIR/installation.yaml ]] && [[ -s $IME_DIR/share/rime-data/build/rime_ice.schema.yaml ]]; }
+  }; then READY=1; break; fi
+  sleep 0.1
+done
+((READY)) || fail "15 秒内 Rime 未就绪（引擎及雾凇词库部署），请查看 $IME_RUN_DIR/ibus.log 和 $IME_RUN_DIR/log"
+printf '便携输入法就绪：%s；关闭此 Firefox 后自动释放会话。\n' "$IME_RUN_DIR" >&2
+env "${FF_ENV[@]}" "${FF_CMD[@]}" 9>&- &
+FF_PID=$!; printf '%s\n' "$FF_PID" > "$IME_RUN_DIR/lock/firefox.pid"
+status=0
+wait "$FF_PID" || status=$?
+FF_PID=
+exit "$status"

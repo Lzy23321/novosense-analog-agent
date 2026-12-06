@@ -1,36 +1,110 @@
-# Firefox ESR 中文输入法隔离与远程桌面适配手册
+# Firefox ESR 便携中文输入法
 
-> 面向 Rocky Linux 8.9（公司内网无 `sudo`）与本机 Rocky Linux 8.10 WSL 远程桌面环境。目标：**Firefox 可以稳定输入中文，同时绝不污染 Cadence Virtuoso / Spectre 等 EDA 工具的库路径与输入法状态。**
+适用公司 Rocky Linux 8.9 x86_64（glibc 2.28、无网络、无 sudo、NFS 家目录）及开发机 Rocky 8.10。方案 A 把 IBus、Rime、雾凇拼音和 GTK3 输入模块放进只读共享底座；公司机器无需安装任何输入法包。系统仍需已有 Firefox ESR 140、X11 桌面及普通 GTK/系统基础库。
 
-## 1. 本机 Rocky 8.10 桌面实测定位到的 3 个典型坑
-
-1. **GNOME `per-window = true` + 英文源排首位**：新打开 Firefox 时，GNOME Shell 会自动将新窗口重置为 `sources[0]`（`xkb:us::eng`），导致即使终端里是中文引擎，切进 Firefox 又立刻被强制弹回英文。
-2. **Windows 远程桌面（`mstsc`）截获默认热键**：Windows 简体中文环境下，`Win + Space` 与 `Ctrl + Space` 常被宿主 Windows 截走，远程 Linux 桌面根本收不到切换键。
-3. **只调 `ibus engine` 绕过 GNOME Shell**：直接运行 `ibus engine rime` 不会同步更新 GNOME Shell `InputSourceManager`，窗口焦点一变就会被重置。
-
-### 本机已落地的标准配置
-
-- 关闭按窗重置：`gsettings set org.gnome.desktop.input-sources per-window false`
-- 输入源顺序将 `('ibus', 'rime')` 置首（Rime 雾凇拼音内按 **左 Shift** 即可直接秒切中/英文，不依赖系统切换键）
-- 新增不会被 Windows 远程桌面截获的切换热键：`<Control><Alt>space`（`Ctrl + Alt + Space`）与 `<Alt>grave`（`Alt + ~`）
-- `~/.local/bin/ime` 已升级为通过 `org.gnome.Shell` 同步切换，不再与 GNOME Shell 打架
-
-## 2. 公司无 `sudo` 服务器的隔离方案：`novosense-firefox`
-
-在公司服务器上，为了避免中文输入法依赖污染 Cadence EDA 工具，且解决“终端能打中文、Firefox 不能打中文（常因缺少 GTK3 `im-ibus.so` 缓存或被 Cadence `LD_LIBRARY_PATH` 污染）”，统一使用共享底座自带的 `bin/novosense-firefox`：
+## 日常用法
 
 ```bash
 BASE=/var/tmp/novosense-analog-agent-base
+"$BASE/bin/novosense-firefox" --dsh
 
-# 1. 系统已有 IBus（如本机 Rocky 8.10）：直接隔离启动并打开当前用户的 DSH
-"$BASE/bin/novosense-firefox" --dsh &
+# 直接打开网址；底座可放在含空格的其他路径
+"$BASE/bin/novosense-firefox" http://127.0.0.1:31000/
 
-# 2. 公司无 sudo 服务器：把私有拷贝的 IBus + im-ibus.so 目录填进 site.env 的 NOVOSENSE_IME_DIR，或命令行传入
-"$BASE/bin/novosense-firefox" --ime-dir /path/to/private-ibus-bundle --dsh &
+# 打印模式、路径、环境及命令，不创建文件或启动服务
+"$BASE/bin/novosense-firefox" --dry-run --dsh
+
+# 自定义 Firefox 或独立 profile
+"$BASE/bin/novosense-firefox" --firefox /path/to/firefox --profile "$HOME/my-firefox-profile" --dsh
 ```
 
-### `novosense-firefox` 自动完成的工作
-1. 清理 Cadence 注入的 `LD_LIBRARY_PATH` / `LD_PRELOAD`；
-2. 仅对本次 Firefox 进程注入 `GTK_IM_MODULE=ibus`、`XMODIFIERS=@im=ibus`、`MOZ_DISABLE_WAYLAND=1`（完全不改全局 `~/.bashrc`，零干扰 Virtuoso/Spectre）；
-3. 若配置了 `NOVOSENSE_IME_DIR`，自动扫描其中的 `im-ibus.so`，在 `/tmp/novosense-analog-agent-$USER/gtk3-immodules.cache` 动态生成当前用户专属的 `GTK_IM_MODULE_FILE`，并将私有 `lib64/`、`lib/` 仅注入给 Firefox 进程；
-4. 配合 `--dsh` 自动读取 `novosense-dsh url` 打开当前用户的个人 DSH 工作台。
+`--dsh` 读取当前用户的 `novosense-dsh url`；应先用 `novosense-dsh start` 启动个人工作台。不要把带登录 token 的链接发到共享日志。
+
+默认 profile 为 `~/.novosense-analog-agent/firefox-profile`，权限 `0700`。Firefox 使用 `--no-remote --profile`，不会把网址转交给桌面中已打开的其他 Firefox。启动器前台等待浏览器退出；关闭此专用 Firefox 后，自动停止对应的私有输入法服务。想放后台运行，可在命令末尾加 `&`。
+
+同一用户、同一 `DISPLAY` 同时只允许一套便携 Firefox/IBus 会话。再次运行会提示已有会话，应先关闭前一个专用 Firefox。不同用户或不同显示号使用不同的本机运行目录；如需同一用户多显示号同时运行，另用 `--profile` 分配不同的 Firefox profile，避免 Firefox 自身的 profile 锁冲突。
+
+## 模式选择与兼容
+
+| 条件 | `--dry-run` 模式 | 行为 |
+|---|---|---|
+| 默认底座含 `runtime/ime/IME_MARKER` | `portable` | 启动并管理整套便携 IBus/Rime/D-Bus |
+| `--ime-dir DIR` 或 `NOVOSENSE_IME_DIR` 指向含 `IME_MARKER` 的目录 | `portable` | 使用指定的便携输入法目录 |
+| 显式指定仅含 `im-ibus.so` 的旧目录 | `legacy-ime-dir` | 只生成私有 GTK 缓存，沿用桌面 IBus；旧目录的私有库路径只传给 Firefox |
+| `--system-ime`，或没有配置输入法且底座不含标记 | `system` | 使用已有的桌面系统 IBus，不管理其启停 |
+
+```bash
+# 显式选系统 IBus，覆盖便携目录选择
+"$BASE/bin/novosense-firefox" --system-ime --dsh
+
+# 兼容早期仅拷贝 GTK 模块的安装；这不是零系统输入法依赖的方案 A
+"$BASE/bin/novosense-firefox" --ime-dir /path/to/legacy-ibus --dsh
+```
+
+`NOVOSENSE_FIREFOX_BIN` 可配置 Firefox 路径。`NOVOSENSE_IME_DIR`、`NOVOSENSE_FIREFOX_BIN` 也兼容个人 `~/.novosense-analog-agent/user.env` 与底座 `config/site.env` 的简单字符串赋值；优先级为命令行、环境、个人配置、站点配置、自动发现。脚本不会执行配置中的 shell 代码。`--system-ime` 总是优先。
+
+## 方案 A 的组成和隔离边界
+
+```text
+<BASE>/runtime/ime/
+  IME_MARKER
+  bin/       ibus-daemon, ibus, ibus-ui-gtk3, ibus-engine-rime, dbus-daemon
+  lib64/     私有 libibus、librime 等动态库
+  immodules/ im-ibus.so
+  share/
+    dbus/session.conf.template
+    ibus/component/rime.xml.template
+    ibus/keymaps/
+    ibus-rime/icons/
+    glib-2.0/schemas/gschemas.compiled
+    rime-data/
+```
+
+安装和日常使用不需要 sudo，不需要公司系统里的 IBus/Rime，也不改桌面 GNOME、`~/.bashrc`、Cadence 配置或共享底座。
+
+1. 启动器首先移除继承的 `LD_LIBRARY_PATH`、`LD_PRELOAD`；便携模式还移除 `IBUS_ADDRESS`、`IBUS_USE_PORTAL`，避免连接旧桌面总线。
+2. 按当前真实用户名和净化后的 `${DISPLAY:-none}` 分配 `/tmp/novosense-analog-agent-<USER>/ime/disp-<DISPLAY>/`。每级目录要求当前 UID 所有、不是软链、权限 `0700`；`umask 077`。原子会话锁与 `flock` 防止并发启动及陈旧锁回收竞争。
+3. 从只读模板生成私有 D-Bus 配置、Rime 组件、panel/engine 包装脚本和仅注册私有 `im-ibus.so` 的 GTK 缓存。XML、GLib 引号及 shell 参数分别转义，支持底座路径中的空格。D-Bus 只使用该目录的 Unix socket。
+4. 先启动私有 D-Bus，socket 就绪后启动私有 `ibus-daemon`。不传 `--replace`、`--xim`、`--single`，不替换桌面 IBus，也不为其他 X11 程序接管输入。
+5. 私有 IBus 使用独立 `IBUS_ADDRESS_FILE`、`IBUS_COMPONENT_PATH`、keymaps、XDG config/cache 和内存 GSettings。引擎与 panel 的 `LD_LIBRARY_PATH` 仅指向便携 `lib64`；panel 明确指定便携 GSettings schema。
+6. 最多等待约 15 秒，要求私有 `ibus engine` 返回 `rime`，并且本机用户目录中已有部署好的 `build/rime_ice.schema.yaml`，才启动 Firefox。首启部署失败时返回错误并清理服务，避免词库没就绪时按键直接变英文。
+7. Firefox 只注入 `DBUS_SESSION_BUS_ADDRESS`、`IBUS_ADDRESS_FILE`、`GTK_IM_MODULE=ibus`、私有 `GTK_IM_MODULE_FILE`、`IBUS_ENABLE_SYNC_MODE=1`、`MOZ_ENABLE_WAYLAND=0` 与 `LANG`。不注入 Qt/XIM 变量，不给 Firefox 设置 `LD_LIBRARY_PATH`。`im-ibus.so` 通过自身 `$ORIGIN/../lib64` RUNPATH 找私有 libibus；缺少 RUNPATH 时会警告，应重新构建底座。
+8. Firefox 主进程退出或启动器收到终止信号后，先调用私有 `ibus exit`，等待 Rime 和 IBus 释放数据库；超时后只处理带本会话标记的残留进程，再关闭私有 D-Bus，清理 bus 文件、两个 socket 和锁目录。日志与配置保留用于排错；`session.guard` 保持原 inode 防止并发锁失效。
+
+Rime 引擎包装脚本明确设置四个运行期路径：`NOVOSENSE_RIME_SHARED_DATA_DIR`、`NOVOSENSE_RIME_USER_DATA_DIR`、`NOVOSENSE_RIME_ICON_DIR`、`NOVOSENSE_RIME_LOG_DIR`。共享词库及图标来自底座；日志写在私有运行目录。
+
+### NFS 和 LevelDB 锁
+
+活跃词库、LevelDB、`LOCK` 均放在本机 `/tmp/novosense-analog-agent-<USER>/rime-user/disp-<DISPLAY>/`。不把数据库放进 NFS 家目录，避免 `LOCK: Resource temporarily unavailable`。
+
+每个本机 Rime 用户目录首次启动时，只读复制 `~/.novosense-analog-agent/rime/*.custom.yaml`；不复制历史 LevelDB，不回写 NFS。此后保留本机用户目录，不覆盖已有定制。要重做导入，先关闭此会话，再备份并移走对应的本机 Rime 用户目录。`/tmp` 被系统清理或机器重启后，本机学习记录可能丢失；这里没有自动备份/恢复 NFS 数据库的机制。
+
+## 无系统输入法依赖验收
+
+完整构建底座后，在仓库内运行：
+
+```bash
+bash scripts/verify-portable-ime.sh --base /var/tmp/novosense-analog-agent-base
+```
+
+验收机需要 `bwrap`、`Xvfb`、Firefox，以及普通系统基础工具；这些仅用于自动验收，不是生产机新增的输入法依赖。按键优先用 `xdotool`，其次使用已有 Python 3 的 `ctypes` 调 X11/XTest，无需安装 python-xlib 或 pip 包。缺少两种按键能力时明确打印 `SKIP`，只运行最小验证，不能算真实中文按键通过。沙箱权限不足时直接失败，不回退成依赖系统 IBus 的测试。
+
+脚本会完成以下检查：
+
+- 用 bwrap 将整个系统与底座只读挂载，将底座搬到 `/tmp/novosense ime base`，验证配置不依赖构建时绝对路径。
+- 用空只读目录/文件遮蔽 `/usr/share/ibus`、系统 GTK `im-ibus.so`、`/usr/lib64/libibus-1.0.so.5`、`/usr/local/lib64`、`/usr/local/share/rime-data`、`/opt/rime-build`；隔离网络、PID、IPC 和 `/tmp`，不改宿主文件。
+- 新建 HOME、空白 Firefox profile 和独立 Xvfb，在本地 HTML 输入框上启动底座的 `bin/novosense-firefox`。
+- 私有 `ibus list-engine --name-only` 必须仅有 `rime`。
+- 从 Firefox 主进程及其子进程的 `/proc/<PID>/maps` 检查 `im-ibus.so` 与 libibus：两者必须实际加载，所有匹配路径必须来自搬迁后的便携底座，不能混用系统 libibus。
+- 有按键能力时输入 `nihao` + `1`、左 Shift + `abc`、`Ctrl+Alt+Space` + `nihao` + `1`，读取页面标题中的实时输入值，要求依次出现 `你好`、`你好abc`、`你好abc你好`。切换键必须由交付的 Rime 配置支持；未生效会明确失败。
+- 关闭 Firefox，确认私有 IBus、Rime、D-Bus 及会话标记进程均退出；检查内核 `/proc/locks` 中无 LevelDB `LOCK` 的 POSIX 锁，确认 bus、socket 与会话锁消失。不会错误地用 `flock` 代替 LevelDB 的 POSIX 锁验证。
+
+成功输出分项 `PASS`；失败输出 `FAIL` 和相关日志。空白 HOME、profile、Xvfb、沙箱及测试临时目录在退出时一并清理。该脚本验证功能及隔离，不代替 `colleague1` / `colleague2` 的普通用户并发验收。
+
+## 排错与桌面旧方案
+
+先运行 `--dry-run` 确认 `MODE=portable` 和 `IME_DIR`；启动失败查看提示中的 `ibus.log`、`dbus.log` 和 `log/`。会话运行目录中的 `run-rime.sh`、`run-panel.sh` 及 `components/rime.xml` 可用于检查实际路径。
+
+发现旧会话仍活跃时不会强行抢锁或替换 IBus。应先关闭对应专用 Firefox；若曾用 SIGKILL 杀死启动器，先确认并退出对应 PID 的残留私有服务，再重启，不要删除其他会话的 LevelDB `LOCK`。
+
+旧式 `--system-ime` 仍受 GNOME 输入源及远程桌面热键影响：`per-window=true` 可能在窗口切换时重置为英文，Windows 远程桌面可能拦截 `Win+Space` / `Ctrl+Space`。这些属于桌面配置；便携启动器不会调用 `gsettings set` 修改桌面。便携 Rime 日常中英切换优先使用左 Shift，避免依赖宿主 Windows 的系统热键。

@@ -12,6 +12,7 @@ pnpm_version=11.16.0
 sidebar_version=0.34.0-alpha.3
 market_version=1.86.0
 offline=false
+build_ime=true
 
 die() { printf 'build-base: %s\n' "$*" >&2; exit 1; }
 log() { printf 'build-base: %s\n' "$*" >&2; }
@@ -29,9 +30,10 @@ while (( $# )); do
       shift 2
       ;;
     --offline) offline=true; shift ;;
+    --skip-ime) build_ime=false; shift ;;
     -h|--help)
       printf '%s\n' 'Usage: build-base.sh [--output DIR] [--cache DIR] [--offline]' \
-        '                     [--node-version VER] [--dsh-version VER]' \
+        '                     [--node-version VER] [--dsh-version VER] [--skip-ime]' \
         'Offline builds require the Node archive and populated npm and pnpm caches.'
       exit 0
       ;;
@@ -101,6 +103,13 @@ dist="$stage/base"
 offline_dir="$dist/plugins-offline"
 tarballs="$offline_dir/tarballs"
 mkdir -p -- "$dist"/{bin,config,dsh,manifest,scripts} "$dist/runtime"/{node,pnpm/bin} "$tarballs"
+
+ime_status=disabled
+ime_path=runtime/ime
+if [[ $build_ime == true ]]; then
+  "$repo/scripts/build-ime-runtime.sh" --output "$dist"
+  ime_status=enabled
+fi
 
 archive_name="node-v$node_version-linux-x64.tar.xz"
 archive="$cache/$archive_name"
@@ -372,6 +381,10 @@ built_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
 {
   printf 'novosense-analog-agent-base\nbuilder=build-base.sh\n'
   printf 'built_at=%s\nnode=%s\npnpm=%s\ndsh=%s\n' "$built_at" "${actual_node#v}" "$actual_pnpm" "$dsh_version"
+  printf 'ime=%s\n' "$ime_status"
+  if [[ $build_ime == true ]]; then
+    printf 'ime_marker=%s/IME_MARKER\n' "$ime_path"
+  fi
 } > "$dist/manifest/BASE_MARKER"
 sidebar_hash=$(sha256sum < "$tarballs/$sidebar_tar")
 market_hash=$(sha256sum < "$tarballs/$market_tar")
@@ -390,6 +403,15 @@ plugins:
     tarball: "plugins-offline/tarballs/$market_tar"
     sha256: "${market_hash%% *}"
 EOF
+{
+  printf 'ime:\n  enabled: %s\n' "$build_ime"
+  if [[ $build_ime == true ]]; then
+    printf '  path: "%s"\n' "$ime_path"
+    awk -F= '$1 ~ /^(ibus|ibus_rime|librime|rime_ice|dbus)$/ {
+      printf "  %s: \"%s\"\n", $1, $2
+    }' "$dist/$ime_path/IME_MARKER"
+  fi
+} >> "$dist/manifest/versions.lock.yaml"
 (cd -- "$dist" && find . -type f ! -path './manifest/SHA256SUMS' -print0 |
   LC_ALL=C sort -z | xargs -0 sha256sum -- > manifest/SHA256SUMS)
 

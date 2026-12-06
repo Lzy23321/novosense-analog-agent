@@ -1,0 +1,159 @@
+--- a/rime_main.c
++++ b/rime_main.c
+@@ -22,11 +22,17 @@
+ 
+ RimeApi *rime_api = NULL;
+ 
+-static const char* get_ibus_rime_user_data_dir(char *path) {
+-  const char* home = getenv("HOME");
+-  strcpy(path, home);
+-  strcat(path, "/.config/ibus/rime");
+-  return path;
++static const char* get_env_or_default(const char* name, const char* fallback) {
++  const char* value = g_getenv(name);
++  return value && *value ? value : fallback;
++}
++
++static const char* get_ibus_rime_user_data_dir(void) {
++  static char* default_dir;
++  if (!default_dir) {
++    default_dir = g_build_filename(g_get_home_dir(), ".config", "ibus", "rime", NULL);
++  }
++  return get_env_or_default("NOVOSENSE_RIME_USER_DATA_DIR", default_dir);
+ }
+ 
+ static void show_message(const char* summary, const char* details) {
+@@ -49,14 +55,17 @@
+     }
+     else if (!strcmp(message_value, "failure")) {
+       show_message(_("Rime has encountered an error."),
+-                   _("See /tmp/rime.ibus.ERROR for details."));
++                   _("See the Rime log for details."));
+     }
+     return;
+   }
+ }
+ 
+ static void fill_traits(RimeTraits *traits) {
+-  traits->shared_data_dir = IBUS_RIME_SHARED_DATA_DIR;
++  traits->shared_data_dir =
++      get_env_or_default("NOVOSENSE_RIME_SHARED_DATA_DIR", IBUS_RIME_SHARED_DATA_DIR);
++  traits->user_data_dir = get_ibus_rime_user_data_dir();
++  traits->log_dir = get_env_or_default("NOVOSENSE_RIME_LOG_DIR", "");
+   traits->distribution_name = DISTRIBUTION_NAME;
+   traits->distribution_code_name = DISTRIBUTION_CODE_NAME;
+   traits->distribution_version = DISTRIBUTION_VERSION;
+@@ -64,14 +73,11 @@
+ }
+ 
+ void ibus_rime_start(gboolean full_check) {
+-  char user_data_dir[512] = {0};
+-  get_ibus_rime_user_data_dir(user_data_dir);
+-  if (!g_file_test(user_data_dir, G_FILE_TEST_IS_DIR)) {
+-    g_mkdir_with_parents(user_data_dir, 0700);
+-  }
+   RIME_STRUCT(RimeTraits, ibus_rime_traits);
+   fill_traits(&ibus_rime_traits);
+-  ibus_rime_traits.user_data_dir = user_data_dir;
++  if (g_mkdir_with_parents(ibus_rime_traits.user_data_dir, 0700) != 0) {
++    g_error("cannot create Rime user data directory: %s", ibus_rime_traits.user_data_dir);
++  }
+ 
+   rime_api->initialize(&ibus_rime_traits);
+   if (rime_api->start_maintenance((Bool)full_check)) {
+@@ -120,6 +126,10 @@
+ 
+   RIME_STRUCT(RimeTraits, ibus_rime_traits);
+   fill_traits(&ibus_rime_traits);
++  if (*ibus_rime_traits.log_dir &&
++      g_mkdir_with_parents(ibus_rime_traits.log_dir, 0700) != 0) {
++    g_error("cannot create Rime log directory: %s", ibus_rime_traits.log_dir);
++  }
+   rime_api->setup(&ibus_rime_traits);
+ 
+   gboolean full_check = FALSE;
+--- a/rime_engine.c
++++ b/rime_engine.c
+@@ -9,6 +9,11 @@
+ 
+ extern RimeApi *rime_api;
+ 
++static gchar* ibus_rime_icon_path(const char* filename) {
++  const char* dir = g_getenv("NOVOSENSE_RIME_ICON_DIR");
++  return g_build_filename(dir && *dir ? dir : IBUS_RIME_ICONS_DIR, filename, NULL);
++}
++
+ typedef struct _IBusRimeEngine IBusRimeEngine;
+ typedef struct _IBusRimeEngineClass IBusRimeEngineClass;
+ 
+@@ -119,10 +124,11 @@
+   IBusText* tips;
+   label = ibus_text_new_from_static_string("中文");
+   tips = ibus_text_new_from_static_string("中 ↔ A");
++  g_autofree gchar* zh_icon = ibus_rime_icon_path("zh.png");
+   prop = ibus_property_new("InputMode",
+                            PROP_TYPE_NORMAL,
+                            label,
+-                           IBUS_RIME_ICONS_DIR "/zh.png",
++                           zh_icon,
+                            tips,
+                            TRUE,
+                            TRUE,
+@@ -131,10 +137,11 @@
+   ibus_prop_list_append(rime_engine->props, prop);
+   label = ibus_text_new_from_static_string("部署");
+   tips = ibus_text_new_from_static_string(_("Deploy"));
++  g_autofree gchar* reload_icon = ibus_rime_icon_path("reload.png");
+   prop = ibus_property_new("deploy",
+                            PROP_TYPE_NORMAL,
+                            label,
+-                           IBUS_RIME_ICONS_DIR "/reload.png",
++                           reload_icon,
+                            tips,
+                            TRUE,
+                            TRUE,
+@@ -143,10 +150,11 @@
+   ibus_prop_list_append(rime_engine->props, prop);
+   label = ibus_text_new_from_static_string("同步");
+   tips = ibus_text_new_from_static_string(_("Sync data"));
++  g_autofree gchar* sync_icon = ibus_rime_icon_path("sync.png");
+   prop = ibus_property_new("sync",
+                            PROP_TYPE_NORMAL,
+                            label,
+-                           IBUS_RIME_ICONS_DIR "/sync.png",
++                           sync_icon,
+                            tips,
+                            TRUE,
+                            TRUE,
+@@ -251,19 +259,19 @@
+       status && status->schema_id ? g_strdup(status->schema_id) : NULL;
+ 
+   IBusProperty* prop = ibus_prop_list_get(rime_engine->props, 0);
+-  const gchar* icon;
++  const gchar* icon_name;
+   IBusText* label;
+   if (prop) {
+     if (!status || status->is_disabled) {
+-      icon = IBUS_RIME_ICONS_DIR "/disabled.png";
++      icon_name = "disabled.png";
+       label = ibus_text_new_from_static_string("維護");
+     }
+     else if (status->is_ascii_mode) {
+-      icon = IBUS_RIME_ICONS_DIR "/abc.png";
++      icon_name = "abc.png";
+       label = ibus_text_new_from_static_string("Abc");
+     }
+     else {
+-      icon = IBUS_RIME_ICONS_DIR "/zh.png";
++      icon_name = "zh.png";
+       /* schema_name is ".default" in switcher */
+       if (status->schema_name && status->schema_name[0] != '.') {
+         label = ibus_text_new_from_string(status->schema_name);
+@@ -277,6 +285,7 @@
+       IBusText* symbol = ibus_text_new_from_unichar(c);
+       ibus_property_set_symbol(prop, symbol);
+     }
++    g_autofree gchar* icon = ibus_rime_icon_path(icon_name);
+     ibus_property_set_icon(prop, icon);
+     ibus_property_set_label(prop, label);
+     ibus_engine_update_property((IBusEngine *)rime_engine, prop);
