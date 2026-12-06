@@ -183,7 +183,10 @@ check_x11_display() {
   if ! "$py" -c 'import ctypes, sys; x = ctypes.CDLL("libX11.so.6"); x.XOpenDisplay.restype = ctypes.c_void_p; d = x.XOpenDisplay(None); sys.exit(0 if d else 1)' 2>/dev/null; then
     printf '错误：当前账号（%s）无权访问图形桌面 DISPLAY=%s（常见于在其他账号的远程桌面里 su 切换测试）。\n' "$USER_KEY" "$display_val" >&2
     printf '解决方式（任选其一）：\n' >&2
-    printf '  1. 最省事：运行 %s url，把登录链接复制到你当前已有浏览器的新标签页打开；\n' "${BASE_DIR}/bin/novosense-dsh" >&2
+    printf '  1. 推荐（免改桌面权限）：运行 %s url 获取链接后，\n' "${BASE_DIR}/bin/novosense-dsh" >&2
+    printf '     粘贴到【已打开的内置绿色 Firefox（novosense-firefox）】或【本机 Windows 浏览器】的新标签页；\n' >&2
+    printf '     注意：请勿粘贴进 Linux 系统自带旧 Firefox（无便携中文输入法）。若尚未打开内置绿色 Firefox，可在原桌面账号终端执行：\n' >&2
+    printf "     %s/bin/novosense-firefox '<粘贴上面的登录链接>'\n" "$BASE_DIR" >&2
     printf '  2. 如需本账号直接弹窗口：请回到原桌面主人终端临时执行 xhost +SI:localuser:%s 后再重试。\n' "$USER_KEY" >&2
     exit 3
   fi
