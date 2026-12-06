@@ -6,3 +6,4 @@ firefoxLang: "zh-CN"
 plugins:
   dsh-better-sidebar: "0.34.0-alpha.3"
   dshmarket: "1.86.0"
+  novosense-design-library: "0.1.0"

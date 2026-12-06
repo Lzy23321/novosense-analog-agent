@@ -20,7 +20,8 @@
         "@deepseek-ai/dsh-client-modules"
       ],
       "platform": "web"
-    }
+    },
+    "manifestVersion": 1
   },
   "exports": {
     ".": {
@@ -70,5 +71,7 @@
     "typescript": "~5.9.3",
     "vitest": "^4.1.8",
     "zod": "4.6.6"
-  }
+  },
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts"
 }

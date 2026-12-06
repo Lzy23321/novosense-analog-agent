@@ -265,7 +265,7 @@ const fs = require('node:fs');
 try {
   const p = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
   const deps = { ...p.dependencies, ...p.devDependencies };
-  process.exitCode = ['dsh-better-sidebar', 'dshmarket'].every(k => Boolean(deps[k])) ? 0 : 1;
+  process.exitCode = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library'].every(k => Boolean(deps[k])) ? 0 : 1;
 } catch { process.exitCode = 1; }
 JS
 }
@@ -278,8 +278,8 @@ check_plugins() {
   if ! (cd -- "$DSH_HOME" && timeout 60s "$DSH_BIN" "${args[@]}") > "$dump" 2>&1; then
     rm -f -- "$dump"; die 5 'DSH 最终配置校验失败，请检查个人配置和插件'
   fi
-  if ! grep -q 'better-sidebar' "$dump" || ! grep -q 'dsh-market' "$dump"; then
-    rm -f -- "$dump"; die 5 '最终配置缺少 better-sidebar 或 dsh-market'
+  if ! grep -q 'better-sidebar' "$dump" || ! grep -q 'dsh-market' "$dump" || ! grep -q 'novosense-design-library' "$dump"; then
+    rm -f -- "$dump"; die 5 '最终配置缺少 better-sidebar、dsh-market 或 novosense-design-library'
   fi
   rm -f -- "$dump"
 }
@@ -338,14 +338,15 @@ init_user() {
   if ((REINIT)) || ! plugins_installed; then
     local sidebar="$BASE_DIR/plugins-offline/tarballs/dsh-better-sidebar-0.34.0-alpha.3.tgz"
     local market="$BASE_DIR/plugins-offline/tarballs/dshmarket-1.86.0.tgz"
-    [[ -r $sidebar && -r $market ]] || die 3 '缺少两只插件的离线 tgz 包'
-    printf '正在从本地离线包装入侧栏和插件商城……\n'
-    (cd -- "$DSH_HOME" && timeout 180s "$DSH_BIN" plugin --profile web add --offline --ignore-scripts "$sidebar" "$market") ||
+    local design_lib="$BASE_DIR/plugins-offline/tarballs/novosense-design-library-0.1.0.tgz"
+    [[ -r $sidebar && -r $market && -r $design_lib ]] || die 3 '缺少离线插件 tgz 包'
+    printf '正在从本地离线包装入侧栏、插件商城与设计库插件……\n'
+    (cd -- "$DSH_HOME" && timeout 180s "$DSH_BIN" plugin --profile web add --offline --ignore-scripts "$sidebar" "$market" "$design_lib") ||
       die 5 '离线插件安装失败'
   fi
   ensure_default_locale
   check_plugins
-  printf '个人初始化完成：%s（侧栏和插件商城已校验）\n' "$DSH_HOME"
+  printf '个人初始化完成：%s（侧栏、插件商城与设计库插件已校验）\n' "$DSH_HOME"
 }
 valid_port() { [[ $1 =~ ^[0-9]+$ && ${#1} -le 5 ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
 read_port() {

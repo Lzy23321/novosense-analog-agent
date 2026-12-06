@@ -11,6 +11,7 @@ dsh_version=0.2.3-alpha.3
 pnpm_version=11.16.0
 sidebar_version=0.34.0-alpha.3
 market_version=1.86.0
+design_lib_version=0.1.0
 firefox_version=153.8.0esr
 firefox_lang=zh-CN
 offline=false
@@ -319,7 +320,7 @@ build_plugin() (
     tar -xf - -C "$dir"
   cd -- "$dir"
 
-  if [[ $name == dsh-better-sidebar ]]; then
+  if [[ $name == dsh-better-sidebar || $name == novosense-design-library ]]; then
     # Use the base's pnpm without fetching the CLI version named by upstream.
     node -e '
       const fs = require("node:fs");
@@ -329,7 +330,11 @@ build_plugin() (
     ' "$pnpm_version"
     bounded pnpm install --frozen-lockfile --ignore-scripts "${offline_args[@]}"
     bounded pnpm run build
-    [[ -f lib/index.js && -f lib/clues.js && -f lib/client.js ]] || die "$name build output missing"
+    if [[ $name == dsh-better-sidebar ]]; then
+      [[ -f lib/index.js && -f lib/clues.js && -f lib/client.js ]] || die "$name build output missing"
+    else
+      [[ -f lib/index.js && -f lib/client.js ]] || die "$name build output missing"
+    fi
   else
     bounded npm ci --ignore-scripts "${offline_args[@]}"
     bounded npm run build
@@ -359,7 +364,9 @@ if (name === 'dshmarket') {
   pkg.dependencies.undici = undici.version;
 }
 delete pkg.bundleDependencies;
-pkg.bundledDependencies = Object.keys(pkg.dependencies);
+const runtimeDeps = Object.keys(pkg.dependencies ?? {});
+if (runtimeDeps.length > 0) pkg.bundledDependencies = runtimeDeps;
+else delete pkg.bundledDependencies;
 fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
 NODE
 
@@ -377,6 +384,9 @@ NODE
   [[ -f $archive/lib/index.js && -f $archive/cordis.patch.yml ]] || die "$package is missing runtime files"
   if [[ $name == dsh-better-sidebar ]]; then
     [[ -f $archive/lib/clues.js && -f $archive/lib/client.js ]] || die "$package is missing sidebar assets"
+  elif [[ $name == novosense-design-library ]]; then
+    [[ -f $archive/lib/client.js && -f $archive/icon.svg && -f $archive/locale/zh.json && -f $archive/locale/en.json ]] ||
+      die "$package is missing design library assets"
   else
     [[ -f $archive/client/client.js ]] || die "$package is missing market client assets"
   fi
@@ -395,11 +405,13 @@ NODE
 
 build_plugin "$repo/upstream/DSH-better-sidebar" dsh-better-sidebar "$sidebar_version" ws yaml
 build_plugin "$repo/upstream/dsh-market" dshmarket "$market_version" js-yaml argparse undici
+build_plugin "$repo/plugins/novosense-design-library" novosense-design-library "$design_lib_version"
 sidebar_tar="dsh-better-sidebar-$sidebar_version.tgz"
 market_tar="dshmarket-$market_version.tgz"
+design_lib_tar="novosense-design-library-$design_lib_version.tgz"
 
 # dshmarket resolves a local catalog's tarball field relative to plugins.json.
-node - "$offline_dir" "$sidebar_tar" "$market_tar" <<'NODE'
+node - "$offline_dir" "$sidebar_tar" "$market_tar" "$design_lib_tar" <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
 const [dir, ...tarballs] = process.argv.slice(2);
@@ -409,6 +421,8 @@ const entries = [
     { zh: '增强侧栏', en: 'Enhanced sidebar' }],
   ['dshmarket', 'dsh-market', 'https://github.com/dsh-market/dsh-market',
     { zh: '插件市场', en: 'Plugin market' }],
+  ['novosense-design-library', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent',
+    { zh: 'Virtuoso 设计库侧栏与 CLV 快捷引用', en: 'Virtuoso design library sidebar and CLV citation' }],
 ];
 const plugins = entries.map(([name, owner, url, description], index) => {
   const tarball = tarballs[index];
@@ -424,7 +438,7 @@ const catalog = {
 };
 fs.writeFileSync(path.join(dir, 'plugins.json'), JSON.stringify(catalog, null, 2) + '\n');
 NODE
-(cd -- "$offline_dir" && sha256sum -- plugins.json "tarballs/$sidebar_tar" "tarballs/$market_tar" > SHA256SUMS)
+(cd -- "$offline_dir" && sha256sum -- plugins.json "tarballs/$sidebar_tar" "tarballs/$market_tar" "tarballs/$design_lib_tar" > SHA256SUMS)
 
 log 'testing offline plugin installation with an empty home, store and package cache'
 mkdir -- "$work/smoke-home"
@@ -435,18 +449,19 @@ env -i PATH="$PATH" HOME="$work/smoke-home" DSH_HOME="$work/smoke-home/dsh" \
   HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 NO_PROXY= \
   http_proxy=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 no_proxy= \
   timeout --kill-after=10s 3m "$dsh_bin" plugin --profile web add --offline --ignore-scripts \
-    "$tarballs/$sidebar_tar" "$tarballs/$market_tar"
+    "$tarballs/$sidebar_tar" "$tarballs/$market_tar" "$tarballs/$design_lib_tar"
 profile="$work/smoke-home/dsh/profiles/web"
-node - "$profile" "$sidebar_version" "$market_version" <<'NODE'
+node - "$profile" "$sidebar_version" "$market_version" "$design_lib_version" <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
-const [profile, sidebarVersion, marketVersion] = process.argv.slice(2);
+const [profile, sidebarVersion, marketVersion, designLibVersion] = process.argv.slice(2);
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const bundles = read(path.join(profile, 'package.json')).dsh.profile.bundles;
 for (const [name, version, deps] of [
   ['dsh-better-sidebar', sidebarVersion, ['ws', 'yaml']],
   ['dshmarket', marketVersion, ['js-yaml', 'undici']],
+  ['novosense-design-library', designLibVersion, []],
 ]) {
   const manifest = path.join(profile, 'node_modules', name, 'package.json');
   if (read(manifest).version !== version || !bundles.includes(name)) {
@@ -487,6 +502,7 @@ built_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
 } > "$dist/manifest/BASE_MARKER"
 sidebar_hash=$(sha256sum < "$tarballs/$sidebar_tar")
 market_hash=$(sha256sum < "$tarballs/$market_tar")
+design_lib_hash=$(sha256sum < "$tarballs/$design_lib_tar")
 cat > "$dist/manifest/versions.lock.yaml" <<EOF
 builtAt: "$built_at"
 node: "${actual_node#v}"
@@ -501,6 +517,10 @@ plugins:
     version: "$market_version"
     tarball: "plugins-offline/tarballs/$market_tar"
     sha256: "${market_hash%% *}"
+  novosense-design-library:
+    version: "$design_lib_version"
+    tarball: "plugins-offline/tarballs/$design_lib_tar"
+    sha256: "${design_lib_hash%% *}"
 EOF
 {
   if [[ $build_firefox == true ]]; then

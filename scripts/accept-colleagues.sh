@@ -96,7 +96,30 @@ try {
   const policy = JSON.stringify(JSON.parse(fs.readFileSync(runtime + '/dsh-market-policy.json', 'utf8')));
   assert(!policy.includes('__OFFLINE_PLUGINS_DIR__'), '市场策略未完成路径替换');
   assert(policy.includes(process.env.NOVOSENSE_BASE_DIR + '/plugins-offline'), '市场策略不是当前底座绝对路径');
-  console.log('PASS：' + s.user + ' 进程、HTTP 200、端口 ' + s.port + '、个人权限和市场路径正常');
+  const http = require('node:http');
+  const postProbe = (hostHeader, body) => new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port: s.port, path: '/novosense-design-library/api/workspace.status',
+      method: 'POST', headers: { Host: hostHeader, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+      timeout: 5000,
+    }, res => {
+      let data = '';
+      res.on('data', chunk => { data += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, body: data }));
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(new Error('probe timeout')); });
+    req.end(body);
+  });
+  (async () => {
+    const evil = await postProbe('evil.example:3080', '{}');
+    assert(evil.status === 403, '设计库 API 未拦截非法 Host：HTTP ' + evil.status);
+    const local = await postProbe('127.0.0.1:' + s.port, JSON.stringify({ sessionId: 'accept-probe', cwd: process.env.HOME }));
+    assert(local.status === 200 || local.status === 403, '设计库 API 异常状态码：HTTP ' + local.status);
+    const parsed = JSON.parse(local.body);
+    assert(typeof parsed === 'object' && parsed !== null && typeof parsed.ok === 'boolean', '设计库 API 未返回规范 JSON');
+    console.log('PASS：' + s.user + ' 进程、HTTP 200、端口 ' + s.port + '、个人权限、市场路径和设计库路由守卫正常');
+  })().catch(error => { console.error('FAIL：' + error.message); process.exitCode = 1; });
 } catch (error) { console.error('FAIL：' + error.message); process.exitCode = 1; }
 JS
 }
@@ -118,7 +141,7 @@ worker_init() {
       "$CLI" --base "$BASE_DIR" init </dev/null || fail "$CURRENT_USER 干净离线初始化失败"
   # init itself runs web --dump-config and checks both required bundle IDs.
   [[ -f $DSH_HOME/profiles/web/package.json ]] || fail '离线 init 没有生成 web profile'
-  pass "$CURRENT_USER 干净离线 init 和两个插件的最终配置校验通过"
+  pass "$CURRENT_USER 干净离线 init 和三个插件（侧栏、商城、设计库）的最终配置校验通过"
   worker_cli init || fail '重复 init 失败'
   pass "$CURRENT_USER 重复 init 可用"
 }
