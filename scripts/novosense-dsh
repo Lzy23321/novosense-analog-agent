@@ -283,6 +283,29 @@ check_plugins() {
   fi
   rm -f -- "$dump"
 }
+ensure_default_locale() {
+  local patch="$DSH_HOME/profiles/web/cordis.patch.yml"
+  local locale="${NOVOSENSE_DEFAULT_LOCALE:-zh}"
+  [[ -n $locale && ! -L $patch && -f $patch ]] || return 0
+  "$NODE" - "$patch" "$locale" <<'JS'
+const fs = require('node:fs');
+const [patchPath, locale] = process.argv.slice(2);
+const raw = fs.readFileSync(patchPath, 'utf8');
+if (/^[ \t]*-?[ \t]*id:[ \t]*['"]?locale['"]?[ \t]*$/m.test(raw)) process.exit(0);
+const block = `- id: locale\n  name: "@deepseek-ai/dsh-client-locale"\n  config:\n    preference: ${locale}\n`;
+const nonComment = raw.split(/\r?\n/).filter(l => !/^[ \t]*(#.*)?$/.test(l));
+let next;
+if (nonComment.length === 0) {
+  next = (raw.length && !raw.endsWith('\n') ? raw + '\n' : raw) + block;
+} else if (nonComment.length === 1 && nonComment[0].trim() === '[]') {
+  next = raw.replace(/^[ \t]*\[\][ \t]*$/m, block.trimEnd()) + (raw.endsWith('\n') ? '' : '\n');
+} else {
+  next = (raw.endsWith('\n') ? raw : raw + '\n') + block;
+}
+fs.writeFileSync(patchPath, next, { mode: 0o600 });
+JS
+  chmod 0600 -- "$patch"
+}
 init_user() {
   check_base
   runtime_setup
@@ -320,6 +343,7 @@ init_user() {
     (cd -- "$DSH_HOME" && timeout 180s "$DSH_BIN" plugin --profile web add --offline --ignore-scripts "$sidebar" "$market") ||
       die 5 '离线插件安装失败'
   fi
+  ensure_default_locale
   check_plugins
   printf '个人初始化完成：%s（侧栏和插件商城已校验）\n' "$DSH_HOME"
 }
@@ -443,7 +467,7 @@ start_user() {
   local offset pid deadline ready=0
   offset=$(wc -c < "$LOG_FILE")
   if ((FOREGROUND)); then
-    (cd -- "$WORKSPACE" && exec "${WEB_ARGS[@]}") &
+    (cd -- "$WORKSPACE" && if [[ ${NOVOSENSE_ALLOW_NATIVE_PICKER:-false} != true ]]; then unset DISPLAY WAYLAND_DISPLAY XAUTHORITY; fi && exec "${WEB_ARGS[@]}") &
     pid=$!; FOREGROUND_PID=$pid
     record_process "$pid"
     lock_release
@@ -455,7 +479,7 @@ start_user() {
     return
   fi
   command -v nohup >/dev/null && command -v setsid >/dev/null || die 3 '后台启动需要系统自带 nohup 和 setsid'
-  (cd -- "$WORKSPACE" && exec nohup setsid "${WEB_ARGS[@]}") </dev/null >> "$LOG_FILE" 2>&1 &
+  (cd -- "$WORKSPACE" && if [[ ${NOVOSENSE_ALLOW_NATIVE_PICKER:-false} != true ]]; then unset DISPLAY WAYLAND_DISPLAY XAUTHORITY; fi && exec nohup setsid "${WEB_ARGS[@]}") </dev/null >> "$LOG_FILE" 2>&1 &
   pid=$!; STARTING_PID=$pid
   record_process "$pid"
   deadline=$((SECONDS + 30))
