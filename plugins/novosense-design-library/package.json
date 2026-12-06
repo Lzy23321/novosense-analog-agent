@@ -1,0 +1,74 @@
+{
+  "name": "novosense-design-library",
+  "version": "0.1.0",
+  "description": "Read-only Virtuoso design library catalog for DeepSeek Harness workspaces.",
+  "type": "module",
+  "engines": {
+    "dsh": "^0.2.3-alpha.3",
+    "node": ">=20"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-input-trigger",
+        "@deepseek-ai/dsh-client-modules"
+      ],
+      "platform": "web"
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "types": "./lib/types/client/index.d.ts",
+      "default": "./lib/client.js"
+    },
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "icon": "./icon.svg",
+  "files": [
+    "lib/index.js",
+    "lib/client.js",
+    "lib/types/**/*.d.ts",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "docs/DETAIL.md",
+    "README.md",
+    "README_ZH.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && tsdown",
+    "typecheck": "tsc --noEmit",
+    "typecheck:host": "tsc --noEmit -p tsconfig.host.json",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.2.0-alpha.2",
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-locale": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-slots": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-conversation": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-ui-input-trigger": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-modules": "0.2.3-alpha.3",
+    "@types/node": "^24.0.0",
+    "@types/react": "~18.3.1",
+    "@types/react-dom": "~18.3.1",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "tsdown": "^0.22.2",
+    "typescript": "~5.9.3",
+    "vitest": "^4.1.8",
+    "zod": "4.6.6"
+  }
+}

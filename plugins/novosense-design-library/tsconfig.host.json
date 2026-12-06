@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/index.ts",
+    "src/host",
+    "src/shared",
+    "tsdown.config.ts",
+    "vitest.config.ts"
+  ]
+}
