@@ -21,9 +21,9 @@
 
 | 里程碑 | 名称 | 核心目标 | 当前状态 |
 |---|---|---|---|
-| **M1** | 底座与多用户隔离脚手架 | 跑通零 `sudo` 只读底座：Node 26 + DSH + 侧栏 + 离线商城 + 绿色中文 Firefox + 便携雾凇拼音 + 双用户并发验收 | ✅ 已完成（已推送 `origin/main`） |
-| **M2** | 设计库侧边栏（CLV）与工作区 `cds.lib` 绑定插件 | 工作区可选自动扫描绑定区内 `cds.lib`，右侧 `DSH-better-sidebar` 提供 Library Manager 风格浏览、聊天框快捷搜索引用与复制路径 | 🚧 下一阶段优先实施 |
-| **M3** | Analog Canvas 内网适配与 DSH 深度集成 | 落地 Canvas 最小补丁与自研 Cordis 插件，实现侧栏内打开/管理本地原理图工程与令牌隔离 | ⏳ 待开始 |
+| **M1** | 底座与多用户隔离脚手架 | 跑通零 `sudo` 只读底座：Node 26 + DSH + 侧栏 + 离线商城 + 绿色中文 Firefox + 便携雾凇拼音 + 双用户并发验收 | ✅ 已完成（已打标签 `v0.1.0`） |
+| **M2** | 设计库侧边栏（CLV）与工作区 `cds.lib` 绑定插件 | 工作区可选自动扫描绑定区内 `cds.lib`，右侧 `DSH-better-sidebar` 提供 Library Manager 风格浏览、聊天框快捷搜索引用与复制路径 | ✅ 已完成（待推送 / 可打 `v0.2.0`） |
+| **M3** | Analog Canvas 内网适配与 DSH 深度集成 | 落地 Canvas 最小补丁与自研 Cordis 插件，实现侧栏内打开/管理本地原理图工程与令牌隔离 | 🚧 下一阶段优先实施 |
 | **M4** | Virtuoso / Spectre 联动与模拟电路闭环 | 对接 `virtuoso-bridge-lite`，实现网表回读、仿真触发、波形/结果分析与“拓扑/电气双轨验收” | ⏳ 待开始 |
 | **M5** | 全离线自包含打包与多用户全量验收 | 产出无外网/无 `sudo` 完整离线交付包，完成多账号并发、断网安装与浏览器 UI/UX 全量验收 | ⏳ 待开始 |
 | **M6** | 文档收口与公司内网实机灰度 | 完善管理员与工程师上手手册，补齐公司 Rocky 8.9 服务器实机基线参数并灰度上线 | ⏳ 待开始 |
@@ -43,7 +43,7 @@
 
 ---
 
-### 里程碑 2（M2）：设计库侧边栏（CLV）与工作区 `cds.lib` 绑定插件（🚧 下一步优先）
+### 里程碑 2（M2）：设计库侧边栏（CLV）与工作区 `cds.lib` 绑定插件（✅ 已完成）
 
 **目标**：打造模拟电路 Agent 的最核心地基能力——在 `plugins/novosense-design-library/` 开发独立自包含 Cordis 插件，服务工程师在 Virtuoso 项目中快速浏览/搜索 Library-Cell-View（CLV）、一键引用到对话上下文并复制绝对路径。
 
@@ -52,7 +52,7 @@
    - **普通工作区**：不绑定 `cds.lib`，纯代码/文档项目零打扰；
    - **绑定区内 `cds.lib` 的模拟工作区**：选定工作区文件夹后自动浅层扫描该目录（遇到 `.oalib`/`cdsinfo.tag` 自动剪枝），列出找到的 `cds.lib` 供用户勾选绑定；绑定关系按稳定的 `workspaceId` 存入插件自有 `ctx.storageDomain`（个人 `$DSH_HOME/storages/`），绝不写工作区源码或 `cordis.patch.yml`。
 2. **挂载到 `DSH-better-sidebar` + 聊天框快捷搜索引用**：
-   - 右侧面板通过 `ctx.betterSidebar.registerTab({ id: 'novosense:library-manager', ... })` 注册，支持浏览展开、保留滚动位置、单击选中、点 `＋` 引用、View 行一键复制绝对路径；
+   - 右侧面板通过 `ctx.betterSidebar.registerTab({ id: 'novosense:library-manager', ... })` 注册，支持浏览展开、保留滚动位置、单击选中、点 `＋` 引用、Library/Cell/View 三级行一键复制绝对路径；
    - 聊天框旁通过官方 Slot（`conversation.composer.dock` 或 `conversation.input.left`）提供「引用电路」按钮 + React `createPortal` 快捷搜索浮层（展示前 8 条并支持“在设计库中查看”一键跳右栏），并接入 `@` 触发器与统一结构化引用 `{ workspaceId, cdsLib, library, cell, view }`。
 3. **公司大 PDK + NFS 防卡死**：
    - 首屏仅解析 `cds.lib` 秒级列出 Library；展开时按层分页读 Cell/View；
@@ -66,11 +66,11 @@
    - 严格遵守 `frontend.md`（不导 DSH 内部 UI 包、不用 iframe、`ctx.effect()` 统一注入前缀样式、人话报错、剪贴板降级、完整中英文 `locale/*.json`、兼容明暗主题与 390px 窄屏）；
    - `"engines": { "dsh": "^0.2.3-alpha.3" }`、无安装期脚本、接入 `build-base.sh` 直接上架公司只读离线商城。
 
-**验收标准**：
-1. 选定含 `cds.lib` 的工作区（如本机 `Workspace_IC261/virtuoso_workspace`）可自动扫出并勾选绑定，普通无 `cds.lib` 目录可作为普通工作区正常使用。
-2. 右侧 `DSH-better-sidebar`「设计库」面板、聊天框「引用电路」浮层与 `@` 触发器均可搜索、引用 CLV 并复制路径；点击引用芯片可回跳右栏定位。
-3. Agent 工具 `virtuoso_design_library` 与前端读取同一份隔离索引，跨工作区不串库。
-4. 通过 `colleague1` / `colleague2` 多用户隔离与真实 Firefox 明暗主题/窄屏验收。
+**已通过验收**：
+- [x] `plugins/novosense-design-library` 完整前后端交付：7 个测试文件共 27 项测试全绿，真实 IC26.1 工程 27 个库与 `cdsLibDebug` 100% 对齐，验证 `ASSIGN ... DISPLAY Invisible` 默认隐藏/可切换、`gmid` OA 视图与真实 `storageDomain` 跨重载持久化。
+- [x] 接入 `config/versions.lock.yaml`、`scripts/build-base.sh`、`scripts/novosense-dsh`、`scripts/accept-colleagues.sh`，以零外网自包含 `.tgz` 上架公司离线商城并通过空缓存断网安装校验。
+- [x] 通过真实 `Firefox 153.8.0esr` 实机验收（0 控制台报错）：自动扫出并绑定 `virtuoso_workspace/cds.lib`、三级 CLV 展开/复制路径/置顶、`＋` 与快捷浮层插入 DSH 原生行内芯片、「在设计库中查看 →」带词回跳右栏、明暗主题与 390px 窄屏 0 横向溢出。
+- [x] 通过 `colleague1` / `colleague2` 双人并发离线初始化、端口隔离、设计库路由 Host 守卫与只读底座零变更验收。
 
 ---
 
