@@ -1,0 +1,186 @@
+#!/bin/bash
+# novosense-firefox —— 面向公司内网与本机桌面的独立 Firefox 启动包装脚本
+# 特点：
+#   1. 仅对本次 Firefox 进程注入 IBus 中文输入法环境变量，绝不干扰 Virtuoso / Spectre / 终端等其他程序；
+#   2. 自动清理 Cadence 注入的 LD_LIBRARY_PATH，防止命中旧版 libcurl / libstdc++；
+#   3. 支持公司无 sudo 服务器上的私有 IBus/GTK 依赖目录（NOVOSENSE_IME_DIR），自动生成个人 GTK_IM_MODULE_FILE；
+#   4. 支持 --dsh 直接打开当前用户的 DSH 登录链接。
+set -euo pipefail
+
+# 先隔离 Cadence 等第三方库路径，保持外部工具环境干净
+unset LD_LIBRARY_PATH LD_PRELOAD
+
+SELF_PATH=$(readlink -f -- "$0" 2>/dev/null || realpath -- "$0" 2>/dev/null || printf '%s\n' "$0")
+SELF_DIR=$(cd -- "$(dirname -- "$SELF_PATH")" && pwd -P)
+if [[ -f "$SELF_DIR/../manifest/BASE_MARKER" ]]; then
+  DEFAULT_BASE=$(cd -- "$SELF_DIR/.." && pwd -P)
+else
+  DEFAULT_BASE="${NOVOSENSE_BASE_DIR:-/var/tmp/novosense-analog-agent-base}"
+fi
+
+BASE_DIR="$DEFAULT_BASE"
+IME_DIR="${NOVOSENSE_IME_DIR:-}"
+FIREFOX_BIN="${NOVOSENSE_FIREFOX_BIN:-}"
+OPEN_DSH=0
+DRY_RUN=0
+PASS_ARGS=()
+
+usage() {
+  cat <<'USAGE'
+用法：novosense-firefox [选项] [--] [Firefox 参数或 URL...]
+
+选项：
+  --dsh             自动读取当前用户的 novosense-dsh url 并用 Firefox 打开
+  --base DIR        指定共享底座目录（默认自动按脚本位置推导）
+  --ime-dir DIR     指定公司服务器私有拷贝的 IBus/GTK 输入法目录（无 sudo 场景）
+  --firefox BIN     指定 Firefox 可执行文件路径（默认查找系统 firefox）
+  --dry-run         仅打印最终注入的环境变量与启动命令，不实际弹出浏览器
+  -h, --help        显示本帮助
+
+示例：
+  novosense-firefox --dsh
+  novosense-firefox --ime-dir /proj/shared/ibus-bundle --dsh
+  novosense-firefox http://127.0.0.1:31000/
+USAGE
+}
+
+while (($#)); do
+  case "$1" in
+    --dsh) OPEN_DSH=1; shift ;;
+    --base) (($# >= 2)) || { echo "错误：--base 需要目录参数" >&2; exit 2; }; BASE_DIR="$2"; shift 2 ;;
+    --ime-dir) (($# >= 2)) || { echo "错误：--ime-dir 需要目录参数" >&2; exit 2; }; IME_DIR="$2"; shift 2 ;;
+    --firefox) (($# >= 2)) || { echo "错误：--firefox 需要路径参数" >&2; exit 2; }; FIREFOX_BIN="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; PASS_ARGS+=("$@"); break ;;
+    *) PASS_ARGS+=("$1"); shift ;;
+  esac
+done
+
+USER_KEY=$(id -un 2>/dev/null || printf '%s' "${USER:-uid$(id -u)}")
+USER_UID=$(id -u)
+PERSONAL_DIR="$HOME/.novosense-analog-agent"
+RUNTIME_DIR="/tmp/novosense-analog-agent-$USER_KEY"
+
+# 读取可选的站点与个人配置中的 NOVOSENSE_IME_DIR / NOVOSENSE_FIREFOX_BIN（命令行与环境变量优先）
+read_env_key() {
+  local file=$1 key=$2 line val
+  [[ -f $file && -r $file && ! -L $file ]] || return 1
+  line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$file" | tail -n 1 || true)
+  [[ -n $line ]] || return 1
+  val="${line#*=}"
+  val="${val%%#*}"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  if [[ $val == \"*\" && $val == *\" ]]; then val="${val:1:${#val}-2}"; fi
+  if [[ $val == \'*\' && $val == *\' ]]; then val="${val:1:${#val}-2}"; fi
+  printf '%s' "$val"
+}
+
+if [[ -z $IME_DIR ]]; then
+  IME_DIR=$(read_env_key "$PERSONAL_DIR/user.env" NOVOSENSE_IME_DIR || true)
+fi
+if [[ -z $IME_DIR && -f "$BASE_DIR/config/site.env" ]]; then
+  IME_DIR=$(read_env_key "$BASE_DIR/config/site.env" NOVOSENSE_IME_DIR || true)
+fi
+if [[ -z $FIREFOX_BIN ]]; then
+  FIREFOX_BIN=$(read_env_key "$PERSONAL_DIR/user.env" NOVOSENSE_FIREFOX_BIN || true)
+fi
+if [[ -z $FIREFOX_BIN && -f "$BASE_DIR/config/site.env" ]]; then
+  FIREFOX_BIN=$(read_env_key "$BASE_DIR/config/site.env" NOVOSENSE_FIREFOX_BIN || true)
+fi
+if [[ -z $FIREFOX_BIN ]]; then
+  FIREFOX_BIN=$(command -v firefox 2>/dev/null || command -v firefox-esr 2>/dev/null || true)
+fi
+[[ -n $FIREFOX_BIN && -x $FIREFOX_BIN ]] || { echo "错误：未找到可执行的 Firefox（可用 --firefox 指定）" >&2; exit 3; }
+
+# 准备本用户私有临时目录（0700，避免 NFS 与跨用户冲突）
+umask 077
+mkdir -p -- "$RUNTIME_DIR"
+chmod 0700 -- "$RUNTIME_DIR"
+
+# 仅对本次 Firefox 进程构造隔离的 IBus 环境
+FF_ENV=(
+  "GTK_IM_MODULE=ibus"
+  "QT_IM_MODULE=ibus"
+  "XMODIFIERS=@im=ibus"
+  "MOZ_DISABLE_WAYLAND=1"
+  "LANG=${LANG:-zh_CN.UTF-8}"
+)
+
+EXTRA_LD=""
+EXTRA_PATH=""
+IM_CACHE_FILE=""
+
+if [[ -n $IME_DIR ]]; then
+  [[ -d $IME_DIR && -r $IME_DIR ]] || { echo "错误：NOVOSENSE_IME_DIR 不存在或不可读：$IME_DIR" >&2; exit 3; }
+  IME_DIR=$(cd -- "$IME_DIR" && pwd -P)
+
+  # 收集私有库目录（仅供给本次 Firefox，不污染外部环境）
+  for libd in "$IME_DIR/lib64" "$IME_DIR/lib" "$IME_DIR/usr/lib64" "$IME_DIR/usr/lib"; do
+    [[ -d $libd ]] && EXTRA_LD="${EXTRA_LD:+$EXTRA_LD:}$libd"
+  done
+  for bind in "$IME_DIR/bin" "$IME_DIR/usr/bin"; do
+    [[ -d $bind ]] && EXTRA_PATH="${EXTRA_PATH:+$EXTRA_PATH:}$bind"
+  done
+
+  # 查找私有 im-ibus.so 并生成个人专属 GTK_IM_MODULE_FILE
+  IM_IBUS_SO=$(find "$IME_DIR" -maxdepth 6 -name 'im-ibus.so' -type f -readable 2>/dev/null | head -n 1 || true)
+  if [[ -n $IM_IBUS_SO ]]; then
+    IM_CACHE_FILE="$RUNTIME_DIR/gtk3-immodules.cache"
+    {
+      if [[ -r /usr/lib64/gtk-3.0/3.0.0/immodules.cache ]]; then
+        awk 'BEGIN{skip=0} /im-ibus\.so/{skip=1; next} skip && /^[[:space:]]*$/{skip=0; next} !skip{print}' /usr/lib64/gtk-3.0/3.0.0/immodules.cache || true
+      fi
+      printf '\n"%s"\n"ibus" "IBus (Intelligent Input Bus)" "ibus" "" "ja:ko:zh:*"\n' "$IM_IBUS_SO"
+    } > "$IM_CACHE_FILE"
+    chmod 0600 -- "$IM_CACHE_FILE"
+    FF_ENV+=("GTK_IM_MODULE_FILE=$IM_CACHE_FILE")
+  else
+    echo "提示：在 $IME_DIR 中未找到 im-ibus.so，将回退使用系统 GTK3 IM 模块缓存。" >&2
+  fi
+fi
+
+[[ -z $EXTRA_LD ]] || FF_ENV+=("LD_LIBRARY_PATH=$EXTRA_LD")
+[[ -z $EXTRA_PATH ]] || FF_ENV+=("PATH=$EXTRA_PATH:$PATH")
+
+# 如未传 URL 且指定了 --dsh（或没有任何参数），自动读取当前用户 DSH 登录地址
+if ((OPEN_DSH)) || ((${#PASS_ARGS[@]} == 0)); then
+  DSH_CLI="$BASE_DIR/bin/novosense-dsh"
+  [[ -x $DSH_CLI ]] || DSH_CLI="$SELF_DIR/novosense-dsh"
+  if [[ -x $DSH_CLI ]]; then
+    DSH_URL=$("$DSH_CLI" url 2>/dev/null || true)
+    if [[ -n $DSH_URL ]]; then
+      PASS_ARGS+=("$DSH_URL")
+    elif ((OPEN_DSH)); then
+      echo "错误：当前用户尚未启动 DSH，请先运行 $DSH_CLI start" >&2
+      exit 5
+    fi
+  elif ((OPEN_DSH)); then
+    echo "错误：未找到 novosense-dsh（期望位于 $BASE_DIR/bin/novosense-dsh）" >&2
+    exit 3
+  fi
+fi
+
+if ((DRY_RUN)); then
+  printf 'FIREFOX_BIN=%s\n' "$FIREFOX_BIN"
+  printf 'BASE_DIR=%s\n' "$BASE_DIR"
+  printf 'IME_DIR=%s\n' "${IME_DIR:-<system>}"
+  printf 'IM_CACHE_FILE=%s\n' "${IM_CACHE_FILE:-<system>}"
+  for kv in "${FF_ENV[@]}"; do
+    printf 'ENV %s\n' "$kv"
+  done
+  printf 'ARGS (%d):' "${#PASS_ARGS[@]}"
+  for a in "${PASS_ARGS[@]}"; do
+    printf ' %s' "${a%%\?token=*}"
+  done
+  printf '\n'
+  exit 0
+fi
+
+# 友好提示 IBus 状态（不强行阻断打开浏览器）
+if ! pgrep -u "$USER_UID" -x ibus-daemon >/dev/null 2>&1; then
+  echo "提示：当前用户（$USER_KEY）未检测到运行中的 ibus-daemon；如需中文输入，请确认桌面已启动 IBus。" >&2
+fi
+
+exec env "${FF_ENV[@]}" "$FIREFOX_BIN" "${PASS_ARGS[@]}"

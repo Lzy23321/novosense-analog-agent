@@ -356,6 +356,9 @@ NODE
 if [[ -f $repo/scripts/novosense-dsh ]]; then
   install -m 755 -- "$repo/scripts/novosense-dsh" "$dist/bin/novosense-dsh"
 fi
+if [[ -f $repo/scripts/novosense-firefox ]]; then
+  install -m 755 -- "$repo/scripts/novosense-firefox" "$dist/bin/novosense-firefox"
+fi
 if [[ -f $repo/scripts/check-env.sh ]]; then
   install -m 755 -- "$repo/scripts/check-env.sh" "$dist/scripts/check-env.sh"
 fi
