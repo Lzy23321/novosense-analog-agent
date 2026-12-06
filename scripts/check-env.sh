@@ -31,6 +31,17 @@ if [[ -n $base ]]; then
   node=$base/runtime/node/bin/node; pnpm=$base/runtime/pnpm/bin/pnpm
   if [[ -x $node ]]; then v=$("$node" --version 2>/dev/null || true); [[ $v == v26.13.1 ]] && add runtime_node ok "$v" || add runtime_node fail "Expected v26.13.1, found ${v:-unavailable}"; else add runtime_node fail "Missing executable $node"; fi
   if [[ -x $pnpm ]]; then v=$("$pnpm" --version 2>/dev/null || true); [[ -n $v ]] && add runtime_pnpm ok "$v" || add runtime_pnpm fail "pnpm not runnable"; else add runtime_pnpm fail "Missing executable $pnpm"; fi
+  firefox=$base/runtime/firefox/firefox
+  if [[ -e $firefox || -L $firefox ]]; then
+   if [[ ! -f $firefox || ! -x $firefox ]]; then
+    add runtime_firefox fail "Bundled Firefox is not executable"
+   elif v=$(timeout 30s "$firefox" --version 2>/dev/null) &&
+     [[ $v =~ ^Mozilla\ Firefox\ [0-9]+(\.[0-9]+)+([a-z][a-z0-9]*)?$ ]]; then
+    add runtime_firefox ok "$v"
+   else
+    add runtime_firefox fail "Firefox --version failed or returned an unexpected result"
+   fi
+  fi
   for d in dsh plugins-offline; do [[ -d $base/$d && -r $base/$d && -x $base/$d ]] && add "$d" ok "Readable directory" || add "$d" fail "Missing or unreadable $base/$d"; done
  fi
 else

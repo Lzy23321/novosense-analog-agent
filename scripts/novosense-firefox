@@ -11,7 +11,7 @@ BASE_DIR=${NOVOSENSE_BASE_DIR:-/var/tmp/novosense-analog-agent-base}
 IME_DIR=${NOVOSENSE_IME_DIR:-}
 FIREFOX_BIN=${NOVOSENSE_FIREFOX_BIN:-}
 PROFILE_DIR=${NOVOSENSE_FIREFOX_PROFILE:-$HOME/.novosense-analog-agent/firefox-profile}
-SYSTEM_IME=0 OPEN_DSH=0 DRY_RUN=0
+SYSTEM_IME=0 SYSTEM_FIREFOX=0 OPEN_DSH=0 DRY_RUN=0
 PASS_ARGS=()
 usage() {
   cat <<'HELP'
@@ -20,11 +20,12 @@ usage() {
   --base DIR      指定只读共享底座
   --ime-dir DIR   指定便携 runtime/ime 或旧式 im-ibus.so 目录
   --system-ime    显式使用系统 IBus，不启动私有服务
-  --firefox BIN   指定 Firefox（默认查找 firefox / firefox-esr）
+  --firefox BIN   显式指定 Firefox，优先于配置和自动发现
+  --system-firefox 跳过底座浏览器，回退系统 firefox / firefox-esr
   --profile DIR   独立 profile（默认 ~/.novosense-analog-agent/firefox-profile）
   --dry-run       打印模式、路径、环境和命令，不创建文件或启动服务
   -h, --help      显示帮助
-默认优先使用 <BASE>/runtime/ime/IME_MARKER 标记的便携输入法。
+默认使用 <BASE>/runtime/firefox/firefox 和 runtime/ime/IME_MARKER 标记的便携输入法。
 例：novosense-firefox --dsh
 HELP
 }
@@ -32,6 +33,7 @@ while (($#)); do
   case $1 in
     --dsh) OPEN_DSH=1; shift ;;
     --system-ime) SYSTEM_IME=1; shift ;;
+    --system-firefox) SYSTEM_FIREFOX=1; shift ;;
     --base|--ime-dir|--firefox|--profile)
       (($# >= 2)) && [[ -n $2 ]] || fail "$1 需要参数"
       case $1 in
@@ -60,11 +62,20 @@ for config in "$HOME/.novosense-analog-agent/user.env" "$BASE_DIR/config/site.en
   [[ -n $IME_DIR ]] || IME_DIR=$(read_env_key "$config" NOVOSENSE_IME_DIR || true)
   [[ -n $FIREFOX_BIN ]] || FIREFOX_BIN=$(read_env_key "$config" NOVOSENSE_FIREFOX_BIN || true)
 done
-[[ -n $FIREFOX_BIN ]] || FIREFOX_BIN=$(command -v firefox || command -v firefox-esr || true)
+BASE_DIR=$(realpath -m -- "$BASE_DIR")
+FIREFOX_SOURCE=explicit
+if [[ -z $FIREFOX_BIN ]]; then
+  if ((!SYSTEM_FIREFOX)) && [[ -f $BASE_DIR/runtime/firefox/firefox && -x $BASE_DIR/runtime/firefox/firefox ]]; then
+    FIREFOX_BIN=$BASE_DIR/runtime/firefox/firefox
+    FIREFOX_SOURCE=bundled
+  else
+    FIREFOX_BIN=$(command -v firefox || command -v firefox-esr || true)
+    FIREFOX_SOURCE=system
+  fi
+fi
 if [[ $FIREFOX_BIN != */* ]]; then FIREFOX_BIN=$(command -v "$FIREFOX_BIN" || true); fi
 [[ -n $FIREFOX_BIN && -x $FIREFOX_BIN ]] || fail '未找到 Firefox，可用 --firefox 指定'
 FIREFOX_BIN=$(readlink -f -- "$FIREFOX_BIN")
-BASE_DIR=$(realpath -m -- "$BASE_DIR")
 PROFILE_DIR=$(realpath -m -s -- "$PROFILE_DIR")
 MODE=system
 if ((!SYSTEM_IME)); then
@@ -131,7 +142,7 @@ fi
 FF_CMD=("$FIREFOX_BIN" --no-remote --profile "$PROFILE_DIR" "${PASS_ARGS[@]}")
 print_command() { printf ' %q' "$@"; printf '\n'; }
 if ((DRY_RUN)); then
-  printf 'MODE=%s\nBASE_DIR=%s\nIME_DIR=%s\nFIREFOX_BIN=%s\nFIREFOX_PROFILE_DIR=%s\nIME_RUN_DIR=%s\nRIME_USER_DIR=%s\n' "$MODE" "$BASE_DIR" "${IME_DIR:-<system>}" "$FIREFOX_BIN" "$PROFILE_DIR" "$IME_RUN_DIR" "$RIME_USER_DIR"
+  printf 'MODE=%s\nBASE_DIR=%s\nIME_DIR=%s\nFIREFOX_BIN=%s\nFIREFOX_SOURCE=%s\nFIREFOX_PROFILE_DIR=%s\nIME_RUN_DIR=%s\nRIME_USER_DIR=%s\n' "$MODE" "$BASE_DIR" "${IME_DIR:-<system>}" "$FIREFOX_BIN" "$FIREFOX_SOURCE" "$PROFILE_DIR" "$IME_RUN_DIR" "$RIME_USER_DIR"
   printf 'UNSET LD_LIBRARY_PATH LD_PRELOAD QT_IM_MODULE XMODIFIERS\n'
   if [[ $MODE == portable ]]; then
     printf 'UNSET IBUS_ADDRESS IBUS_USE_PORTAL\nDBUS:'; print_command env "${DAEMON_ENV[@]}" "${DBUS_CMD[@]}"

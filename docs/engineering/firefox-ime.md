@@ -1,6 +1,6 @@
-# Firefox ESR 便携中文输入法
+# 便携 Firefox ESR 与中文输入法
 
-适用公司 Rocky Linux 8.9 x86_64（glibc 2.28、无网络、无 sudo、NFS 家目录）及开发机 Rocky 8.10。方案 A 把 IBus、Rime、雾凇拼音和 GTK3 输入模块放进只读共享底座；公司机器无需安装任何输入法包。系统仍需已有 Firefox ESR 140、X11 桌面及普通 GTK/系统基础库。
+适用公司 Rocky Linux 8.9 x86_64（glibc 2.28、无网络、无 sudo、NFS 家目录）及开发机 Rocky 8.10。共享底座内置官方绿色简体中文版 **Firefox 153.8.0esr**（`runtime/firefox/`），以及自包含的便携 IBus、Rime、雾凇拼音和 GTK3 输入模块（`runtime/ime/`）。公司机器无需安装 Firefox 或任何中文输入法包；仍需 X11 桌面及普通 GTK/系统基础库。浏览器随包提供企业离线策略，禁用自动更新与遥测；版本升级由管理员或开发者重新构建、部署底座完成。前端仍需兼容公司已有的 Firefox ESR 140。
 
 ## 日常用法
 
@@ -11,11 +11,14 @@ BASE=/var/tmp/novosense-analog-agent-base
 # 直接打开网址；底座可放在含空格的其他路径
 "$BASE/bin/novosense-firefox" http://127.0.0.1:31000/
 
-# 打印模式、路径、环境及命令，不创建文件或启动服务
+# 打印输入法模式、浏览器来源、路径、环境及命令，不创建文件或启动服务
 "$BASE/bin/novosense-firefox" --dry-run --dsh
 
 # 自定义 Firefox 或独立 profile
 "$BASE/bin/novosense-firefox" --firefox /path/to/firefox --profile "$HOME/my-firefox-profile" --dsh
+
+# 跳过底座浏览器，使用系统 Firefox（输入法仍默认使用便携版）
+"$BASE/bin/novosense-firefox" --system-firefox --dsh
 ```
 
 `--dsh` 读取当前用户的 `novosense-dsh url`；应先用 `novosense-dsh start` 启动个人工作台。不要把带登录 token 的链接发到共享日志。
@@ -41,11 +44,16 @@ BASE=/var/tmp/novosense-analog-agent-base
 "$BASE/bin/novosense-firefox" --ime-dir /path/to/legacy-ibus --dsh
 ```
 
-`NOVOSENSE_FIREFOX_BIN` 可配置 Firefox 路径。`NOVOSENSE_IME_DIR`、`NOVOSENSE_FIREFOX_BIN` 也兼容个人 `~/.novosense-analog-agent/user.env` 与底座 `config/site.env` 的简单字符串赋值；优先级为命令行、环境、个人配置、站点配置、自动发现。脚本不会执行配置中的 shell 代码。`--system-ime` 总是优先。
+浏览器选择依次为：`--firefox BIN`、环境变量 `NOVOSENSE_FIREFOX_BIN`、个人 `~/.novosense-analog-agent/user.env`、底座 `config/site.env`、可执行的 `<BASE>/runtime/firefox/firefox`，最后才回退系统 `firefox` / `firefox-esr`。`--system-firefox` 只跳过底座浏览器，显式路径及配置仍优先；未找到可用浏览器会明确报错。`--dry-run` 用 `FIREFOX_SOURCE=bundled`、`explicit` 或 `system` 标明实际来源；`MODE` 单独表示输入法模式。
 
-## 方案 A 的组成和隔离边界
+`NOVOSENSE_IME_DIR` 同样支持环境、个人配置、站点配置的简单字符串赋值；命令行优先。脚本不会执行配置中的 shell 代码。`--system-ime` 始终覆盖输入法目录选择，与 `--system-firefox` 相互独立。
+
+## 共享底座的组成和隔离边界
 
 ```text
+<BASE>/runtime/firefox/
+  firefox    官方绿色简体中文版 153.8.0esr 及配套库
+  distribution/policies.json  企业离线策略：禁自动更新与遥测
 <BASE>/runtime/ime/
   IME_MARKER
   bin/       ibus-daemon, ibus, ibus-ui-gtk3, ibus-engine-rime, dbus-daemon
@@ -79,7 +87,7 @@ Rime 引擎包装脚本明确设置四个运行期路径：`NOVOSENSE_RIME_SHARE
 
 每个本机 Rime 用户目录首次启动时，只读复制 `~/.novosense-analog-agent/rime/*.custom.yaml`；不复制历史 LevelDB，不回写 NFS。此后保留本机用户目录，不覆盖已有定制。要重做导入，先关闭此会话，再备份并移走对应的本机 Rime 用户目录。`/tmp` 被系统清理或机器重启后，本机学习记录可能丢失；这里没有自动备份/恢复 NFS 数据库的机制。
 
-## 无系统输入法依赖验收
+## 无系统 Firefox 与输入法依赖验收
 
 完整构建底座后，在仓库内运行：
 
@@ -87,13 +95,14 @@ Rime 引擎包装脚本明确设置四个运行期路径：`NOVOSENSE_RIME_SHARE
 bash scripts/verify-portable-ime.sh --base /var/tmp/novosense-analog-agent-base
 ```
 
-验收机需要 `bwrap`、`Xvfb`、Firefox，以及普通系统基础工具；这些仅用于自动验收，不是生产机新增的输入法依赖。按键优先用 `xdotool`，其次使用已有 Python 3 的 `ctypes` 调 X11/XTest，无需安装 python-xlib 或 pip 包。缺少两种按键能力时明确打印 `SKIP`，只运行最小验证，不能算真实中文按键通过。沙箱权限不足时直接失败，不回退成依赖系统 IBus 的测试。
+验收机需要 `bwrap`、`Xvfb` 及普通系统基础工具，并使用底座内置的 Firefox；不要求系统安装 Firefox。这些验收工具仅用于自动验收，不是生产机新增依赖。按键优先用 `xdotool`，其次使用已有 Python 3 的 `ctypes` 调 X11/XTest，无需安装 python-xlib 或 pip 包。缺少两种按键能力时明确打印 `SKIP`，只运行最小验证，不能算真实中文按键通过。沙箱权限不足时直接失败，不回退成依赖系统 IBus 的测试。
 
 脚本会完成以下检查：
 
 - 用 bwrap 将整个系统与底座只读挂载，将底座搬到 `/tmp/novosense ime base`，验证配置不依赖构建时绝对路径。
-- 用空只读目录/文件遮蔽 `/usr/share/ibus`、系统 GTK `im-ibus.so`、`/usr/lib64/libibus-1.0.so.5`、`/usr/local/lib64`、`/usr/local/share/rime-data`、`/opt/rime-build`；隔离网络、PID、IPC 和 `/tmp`，不改宿主文件。
+- 用空只读目录/文件遮蔽 `/usr/share/ibus`、系统 GTK `im-ibus.so`、`/usr/lib64/libibus-1.0.so.5`、`/usr/local/lib64`、`/usr/local/share/rime-data`、`/opt/rime-build`，同时用空文件遮蔽 `/usr/bin/firefox`（若有 `/usr/bin/firefox-esr` 也一起遮蔽）、用空目录遮蔽 `/usr/lib64/firefox`；隔离网络、PID、IPC 和 `/tmp`，不改宿主文件。
 - 新建 HOME、空白 Firefox profile 和独立 Xvfb，在本地 HTML 输入框上启动底座的 `bin/novosense-firefox`。
+- 用 `readlink -f /proc/<FIREFOX_PID>/exe` 检查 Firefox 主进程本体，必须位于搬迁后的 `/tmp/novosense ime base/runtime/firefox/` 下，证明浏览器来自只读底座。
 - 私有 `ibus list-engine --name-only` 必须仅有 `rime`。
 - 从 Firefox 主进程及其子进程的 `/proc/<PID>/maps` 检查 `im-ibus.so` 与 libibus：两者必须实际加载，所有匹配路径必须来自搬迁后的便携底座，不能混用系统 libibus。
 - 有按键能力时输入 `nihao` + `1`、左 Shift + `abc`、`Ctrl+Alt+Space` + `nihao` + `1`，读取页面标题中的实时输入值，要求依次出现 `你好`、`你好abc`、`你好abc你好`。切换键必须由交付的 Rime 配置支持；未生效会明确失败。
@@ -103,7 +112,7 @@ bash scripts/verify-portable-ime.sh --base /var/tmp/novosense-analog-agent-base
 
 ## 排错与桌面旧方案
 
-先运行 `--dry-run` 确认 `MODE=portable` 和 `IME_DIR`；启动失败查看提示中的 `ibus.log`、`dbus.log` 和 `log/`。会话运行目录中的 `run-rime.sh`、`run-panel.sh` 及 `components/rime.xml` 可用于检查实际路径。
+先运行 `--dry-run` 确认 `FIREFOX_SOURCE=bundled`、`FIREFOX_BIN`、`MODE=portable` 和 `IME_DIR`；启动失败查看提示中的 `ibus.log`、`dbus.log` 和 `log/`。会话运行目录中的 `run-rime.sh`、`run-panel.sh` 及 `components/rime.xml` 可用于检查实际路径。
 
 发现旧会话仍活跃时不会强行抢锁或替换 IBus。应先关闭对应专用 Firefox；若曾用 SIGKILL 杀死启动器，先确认并退出对应 PID 的残留私有服务，再重启，不要删除其他会话的 LevelDB `LOCK`。
 

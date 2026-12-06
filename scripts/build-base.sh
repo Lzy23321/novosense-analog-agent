@@ -11,30 +11,39 @@ dsh_version=0.2.3-alpha.3
 pnpm_version=11.16.0
 sidebar_version=0.34.0-alpha.3
 market_version=1.86.0
+firefox_version=153.8.0esr
+firefox_lang=zh-CN
 offline=false
 build_ime=true
+build_firefox=true
 
 die() { printf 'build-base: %s\n' "$*" >&2; exit 1; }
 log() { printf 'build-base: %s\n' "$*" >&2; }
 
 while (( $# )); do
   case "$1" in
-    --output|--cache|--node-version|--dsh-version)
+    --output|--cache|--node-version|--dsh-version|--firefox-version|--firefox-lang)
       [[ -n ${2:-} && $2 != --* ]] || die "$1 requires a value"
       case "$1" in
         --output) output=$2 ;;
         --cache) cache=$2 ;;
         --node-version) node_version=${2#v} ;;
         --dsh-version) dsh_version=$2 ;;
+        --firefox-version) firefox_version=$2 ;;
+        --firefox-lang) firefox_lang=$2 ;;
       esac
       shift 2
       ;;
     --offline) offline=true; shift ;;
     --skip-ime) build_ime=false; shift ;;
+    --skip-firefox) build_firefox=false; shift ;;
     -h|--help)
       printf '%s\n' 'Usage: build-base.sh [--output DIR] [--cache DIR] [--offline]' \
         '                     [--node-version VER] [--dsh-version VER] [--skip-ime]' \
-        'Offline builds require the Node archive and populated npm and pnpm caches.'
+        '                     [--firefox-version VER] [--firefox-lang LANG] [--skip-firefox]' \
+        'Firefox defaults to 153.8.0esr (zh-CN).' \
+        'Offline builds require the Node archive, populated npm and pnpm caches,' \
+        'and the Firefox archive and SHA-256 checksum unless --skip-firefox is set.'
       exit 0
       ;;
     *) die "unknown argument: $1" ;;
@@ -44,6 +53,9 @@ done
 [[ $node_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid Node version: $node_version"
 [[ $dsh_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] ||
   die "invalid DSH version: $dsh_version"
+[[ $firefox_version =~ ^[0-9]+(\.[0-9]+)+([a-z][a-z0-9]*)?$ ]] ||
+  die "invalid Firefox version: $firefox_version"
+[[ $firefox_lang =~ ^[A-Za-z]+(-[A-Za-z0-9]+)*$ ]] || die "invalid Firefox language: $firefox_lang"
 [[ $(uname -m) == x86_64 ]] || die 'the bundled Node archive requires x86_64'
 
 # Protect the checkout and its upstream sources even if an argument uses an alias.
@@ -111,6 +123,105 @@ if [[ $build_ime == true ]]; then
   ime_status=enabled
 fi
 
+check_tree() {
+  local root=$1 forbidden link target resolved
+  forbidden=$(find "$root" \( -name .git -o -name upstream -o -name .ssh \
+    -o -name .credentials.yaml -o -name .credentials.yml -o -name '*.key' \
+    -o -name '*.p12' -o -name '*.pfx' -o -name id_rsa -o -name id_ed25519 -o -name id_ecdsa \
+    -o \( ! -type f ! -type d ! -type l \) \) -print -quit)
+  [[ -z $forbidden ]] || die "file is not allowed in the base: $forbidden"
+  while IFS= read -r -d '' link; do
+    target=$(readlink -- "$link")
+    [[ $target != /* ]] && resolved=$(realpath -e -- "$link") && [[ $resolved == "$root/"* ]] ||
+      die "link is not relocatable: $link -> $target"
+  done < <(find "$root" -type l -print0)
+}
+
+firefox_sha256() {
+  LC_ALL=C awk -v path="$1" '
+    NF == 2 && $2 == path && length($1) == 64 && $1 ~ /^[[:xdigit:]]+$/ { hash = $1; matches++ }
+    END { if (matches != 1) exit 1; print hash }
+  ' "$2"
+}
+
+curl_flags=(--fail --silent --show-error --location --connect-timeout 15 --max-time 180 --retry 2)
+firefox_path=runtime/firefox
+if [[ $build_firefox == true ]]; then
+  firefox_archive_name="firefox-$firefox_version.tar.xz"
+  firefox_archive="$cache/$firefox_archive_name"
+  firefox_checksum_file="$firefox_archive.sha256"
+  firefox_release_path="linux-x86_64/$firefox_lang/$firefox_archive_name"
+
+  # The cache filename is shared by all locales for a release.
+  exec {firefox_cache_lock}<"$cache"
+  flock -x -w 600 "$firefox_cache_lock" || die "timed out waiting for the Firefox cache: $cache"
+  firefox_source_dir=$cache
+  firefox_checksum=
+  if [[ -f $firefox_archive && -f $firefox_checksum_file ]]; then
+    checksum_header=$(head -n 1 -- "$firefox_checksum_file") ||
+      die "invalid Firefox checksum file: $firefox_checksum_file"
+    # The existing untagged cache was seeded with the default locale.
+    cached_lang=zh-CN
+    if [[ $checksum_header == '# locale: '* ]]; then
+      cached_lang=${checksum_header#'# locale: '}
+    fi
+    if [[ $cached_lang == "$firefox_lang" ]]; then
+      firefox_checksum=$(firefox_sha256 "$firefox_archive_name" "$firefox_checksum_file") ||
+        die "invalid Firefox checksum file: $firefox_checksum_file"
+    fi
+  fi
+
+  if [[ -z $firefox_checksum ]]; then
+    [[ $offline == false ]] ||
+      die "Firefox $firefox_version ($firefox_lang) requires a matching archive and checksum in $cache"
+    log "downloading Firefox $firefox_version ($firefox_lang)"
+    download=$(mktemp -d -- "$cache/.firefox-download.XXXXXX")
+    firefox_source_dir=$download
+    curl -q "${curl_flags[@]}" \
+      "https://archive.mozilla.org/pub/firefox/releases/$firefox_version/SHA256SUMS" -o "$download/SHA256SUMS"
+    firefox_checksum=$(firefox_sha256 "$firefox_release_path" "$download/SHA256SUMS") ||
+      die "missing or invalid Mozilla checksum for $firefox_release_path"
+    curl -q "${curl_flags[@]}" \
+      "https://download-installer.cdn.mozilla.net/pub/firefox/releases/$firefox_version/$firefox_release_path" \
+      -o "$download/$firefox_archive_name"
+  fi
+
+  (cd -- "$firefox_source_dir" &&
+    printf '%s  %s\n' "$firefox_checksum" "$firefox_archive_name" | sha256sum --check --strict -)
+  if [[ -n $download ]]; then
+    printf '# locale: %s\n%s  %s\n' "$firefox_lang" "$firefox_checksum" "$firefox_archive_name" \
+      > "$download/$firefox_archive_name.sha256"
+    rm -f -- "$firefox_checksum_file"
+    mv -fT -- "$download/$firefox_archive_name" "$firefox_archive"
+    mv -fT -- "$download/$firefox_archive_name.sha256" "$firefox_checksum_file"
+    rm -r -- "$download"
+    download=
+  fi
+
+  firefox_dir="$dist/$firefox_path"
+  mkdir -p -- "$firefox_dir"
+  tar -xJf "$firefox_archive" --strip-components=1 --no-same-owner -C "$firefox_dir"
+  exec {firefox_cache_lock}<&-
+  check_tree "$firefox_dir"
+  [[ -f $firefox_dir/firefox && -x $firefox_dir/firefox ]] || die 'Firefox executable missing from archive'
+  mkdir -p -- "$firefox_dir/distribution"
+  cat > "$firefox_dir/distribution/policies.json" <<'POLICIES'
+{
+  "policies": {
+    "DisableAppUpdate": true,
+    "DisableTelemetry": true,
+    "DisablePocket": true,
+    "DisableFirefoxStudies": true,
+    "DontCheckDefaultBrowser": true,
+    "OverrideFirstRunPage": "",
+    "OverridePostUpdatePage": ""
+  }
+}
+POLICIES
+  actual_firefox=$(timeout 30s "$firefox_dir/firefox" --version) || die 'Firefox --version failed'
+  [[ $actual_firefox == *"$firefox_version"* ]] || die "unexpected Firefox version: $actual_firefox"
+fi
+
 archive_name="node-v$node_version-linux-x64.tar.xz"
 archive="$cache/$archive_name"
 node_url="https://nodejs.org/dist/v$node_version"
@@ -118,7 +229,6 @@ if [[ ! -f $archive ]]; then
   [[ $offline == false ]] || die "Node archive missing from cache: $archive"
   log "downloading Node $node_version"
   download=$(mktemp -d -- "$cache/.node-download.XXXXXX")
-  curl_flags=(--fail --silent --show-error --location --connect-timeout 15 --max-time 180 --retry 2)
   curl -q "${curl_flags[@]}" "$node_url/$archive_name" -o "$download/$archive_name"
   curl -q "${curl_flags[@]}" "$node_url/SHASUMS256.txt" -o "$download/SHASUMS256.txt"
   awk -v name="$archive_name" '$2 == name { print }' "$download/SHASUMS256.txt" > "$download/$archive_name.sha256"
@@ -187,20 +297,6 @@ actual_pnpm=$(timeout 30s "$dist/runtime/pnpm/bin/pnpm" --version)
 actual_dsh=$(timeout 30s "$dsh_bin" --version)
 [[ $actual_dsh == "$dsh_version" || $actual_dsh == "dsh $dsh_version" ]] ||
   die "unexpected DSH version: $actual_dsh"
-
-check_tree() {
-  local root=$1 forbidden link target resolved
-  forbidden=$(find "$root" \( -name .git -o -name upstream -o -name .ssh \
-    -o -name .credentials.yaml -o -name .credentials.yml -o -name '*.key' \
-    -o -name '*.p12' -o -name '*.pfx' -o -name id_rsa -o -name id_ed25519 -o -name id_ecdsa \
-    -o \( ! -type f ! -type d ! -type l \) \) -print -quit)
-  [[ -z $forbidden ]] || die "file is not allowed in the base: $forbidden"
-  while IFS= read -r -d '' link; do
-    target=$(readlink -- "$link")
-    [[ $target != /* ]] && resolved=$(realpath -e -- "$link") && [[ $resolved == "$root/"* ]] ||
-      die "link is not relocatable: $link -> $target"
-  done < <(find "$root" -type l -print0)
-}
 
 check_private_keys() {
   local status
@@ -385,6 +481,9 @@ built_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
   if [[ $build_ime == true ]]; then
     printf 'ime_marker=%s/IME_MARKER\n' "$ime_path"
   fi
+  if [[ $build_firefox == true ]]; then
+    printf 'firefox=%s\nfirefox_lang=%s\nfirefox_path=%s\n' "$firefox_version" "$firefox_lang" "$firefox_path"
+  fi
 } > "$dist/manifest/BASE_MARKER"
 sidebar_hash=$(sha256sum < "$tarballs/$sidebar_tar")
 market_hash=$(sha256sum < "$tarballs/$market_tar")
@@ -404,6 +503,9 @@ plugins:
     sha256: "${market_hash%% *}"
 EOF
 {
+  if [[ $build_firefox == true ]]; then
+    printf 'firefox: "%s"\nfirefoxLang: "%s"\nfirefoxPath: "%s"\n' "$firefox_version" "$firefox_lang" "$firefox_path"
+  fi
   printf 'ime:\n  enabled: %s\n' "$build_ime"
   if [[ $build_ime == true ]]; then
     printf '  path: "%s"\n' "$ime_path"

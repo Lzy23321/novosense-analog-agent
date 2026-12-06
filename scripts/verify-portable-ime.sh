@@ -1,5 +1,5 @@
 #!/bin/bash
-# 无系统输入法包验收：只读搬迁底座、独立 HOME/DISPLAY、真实 Firefox。
+# 无系统 Firefox / 输入法包验收：只读搬迁底座、独立 HOME/DISPLAY、真实 Firefox。
 set -euo pipefail
 unset LD_LIBRARY_PATH LD_PRELOAD IBUS_ADDRESS IBUS_USE_PORTAL
 umask 077
@@ -11,14 +11,14 @@ while (($#)); do
   case $1 in
     --base) (($# >= 2)) || fail '--base 需要目录'; BASE_DIR=$2; shift 2 ;;
     --inside) INSIDE=1; shift ;;
-    -h|--help) printf '用法：verify-portable-ime.sh [--base DIR]\n需要 bwrap、Xvfb 和 Firefox；按键优先用 xdotool，其次 Python ctypes + XTest。\n'; exit 0 ;;
+    -h|--help) printf '用法：verify-portable-ime.sh [--base DIR]\n需要 bwrap、Xvfb 及内置 Firefox / 输入法的底座；按键优先用 xdotool，其次 Python ctypes + XTest。\n'; exit 0 ;;
     *) fail "未知参数：$1" ;;
   esac
 done
 if ((!INSIDE)); then
   for tool in bwrap Xvfb; do command -v "$tool" >/dev/null || fail "缺少验收工具 $tool（生产使用无需此工具）"; done
   BASE_DIR=$(readlink -f -- "$BASE_DIR")
-  [[ -f $BASE_DIR/runtime/ime/IME_MARKER && -x $BASE_DIR/bin/novosense-firefox ]] || fail "请先构建含 runtime/ime 的底座：$BASE_DIR"
+  [[ -f $BASE_DIR/runtime/ime/IME_MARKER && -x $BASE_DIR/runtime/firefox/firefox && -x $BASE_DIR/bin/novosense-firefox ]] || fail "请先构建含 runtime/firefox 和 runtime/ime 的底座：$BASE_DIR"
   WORK=$(mktemp -d /var/tmp/novosense-ime-verify.XXXXXXXX)
   trap 'rm -rf -- "$WORK"' EXIT
   mkdir "$WORK/empty"
@@ -27,27 +27,28 @@ if ((!INSIDE)); then
   cp -- "$(readlink -f -- "$0")" "$WORK/verify.sh"
   SANDBOX_BASE='/tmp/novosense ime base'
   MASKS=()
-  for dir in /usr/share/ibus /usr/local/lib64 /usr/local/share/rime-data /opt/rime-build; do
+  for dir in /usr/share/ibus /usr/local/lib64 /usr/local/share/rime-data /opt/rime-build /usr/lib64/firefox; do
     MASKS+=(--ro-bind "$WORK/empty" "$dir")
   done
-  for file in /usr/lib64/gtk-3.0/3.0.0/immodules/im-ibus.so /usr/lib64/libibus-1.0.so.5; do
+  for file in /usr/bin/firefox /usr/bin/firefox-esr /usr/lib64/gtk-3.0/3.0.0/immodules/im-ibus.so /usr/lib64/libibus-1.0.so.5; do
     if [[ -e $file ]]; then
       real_file=$(readlink -f -- "$file")
       MASKS+=(--ro-bind "$WORK/empty-file" "$real_file")
     fi
   done
-  printf '验收底座：%s\n只读搬迁路径：%s\n系统 IBus/Rime 路径已用空目录和文件遮蔽。\n' "$BASE_DIR" "$SANDBOX_BASE"
+  printf '验收底座：%s\n只读搬迁路径：%s\n系统 Firefox 及 IBus/Rime 路径已用空目录和文件遮蔽。\n' "$BASE_DIR" "$SANDBOX_BASE"
   bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc --unshare-net \
     --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
     --ro-bind "$WORK" /tmp/verification --ro-bind "$BASE_DIR" "$SANDBOX_BASE" \
     "${MASKS[@]}" --setenv HOME /tmp/novosense-ime-home \
     --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv IBUS_ADDRESS_FILE \
     --unsetenv GTK_IM_MODULE_FILE --unsetenv NOVOSENSE_IME_DIR \
-    --unsetenv NOVOSENSE_FIREFOX_PROFILE --unsetenv XAUTHORITY \
+    --unsetenv NOVOSENSE_FIREFOX_BIN --unsetenv NOVOSENSE_FIREFOX_PROFILE --unsetenv XAUTHORITY \
     --chdir /tmp /bin/bash /tmp/verification/verify.sh --inside --base "$SANDBOX_BASE"
   exit 0
 fi
-[[ $HOME == /tmp/novosense-ime-home && $BASE_DIR == '/tmp/novosense ime base' ]] || fail '内部验收只能在私有沙箱运行'
+SANDBOX_BASE='/tmp/novosense ime base'
+[[ $HOME == /tmp/novosense-ime-home && $BASE_DIR == "$SANDBOX_BASE" ]] || fail '内部验收只能在私有沙箱运行'
 mkdir -p "$HOME" /tmp/ime-verification
 TEST_DIR=/tmp/ime-verification
 XVFB_PID= LAUNCH_PID=
@@ -123,6 +124,16 @@ done
 read -r FIREFOX_PID < "$IME_RUN_DIR/lock/firefox.pid"
 read -r IBUS_PID < "$IME_RUN_DIR/lock/ibus.pid"
 read -r DBUS_PID < "$IME_RUN_DIR/lock/dbus.pid"
+# PID 文件可能先于 env/exec 切换写入，等主进程完成 exec 后再核查本体。
+FIREFOX_EXE=
+for attempt in $(seq 1 100); do
+  FIREFOX_EXE=$(readlink -f -- "/proc/$FIREFOX_PID/exe" || true)
+  [[ $FIREFOX_EXE != "$SANDBOX_BASE/runtime/firefox/"* ]] || break
+  kill -0 "$FIREFOX_PID" 2>/dev/null || fail 'Firefox 在浏览器本体核查前退出'
+  sleep 0.1
+done
+[[ $FIREFOX_EXE == "$SANDBOX_BASE/runtime/firefox/"* ]] || fail "Firefox 本体未来自搬迁后的便携底座：${FIREFOX_EXE:-<unknown>}"
+pass "Firefox 主进程本体来自只读搬迁底座：$FIREFOX_EXE"
 private_ibus() {
   env LD_LIBRARY_PATH="$IME_DIR/lib64" IBUS_ADDRESS_FILE="$IME_RUN_DIR/bus" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=$IME_RUN_DIR/dbus.sock" timeout 3 "$IME_DIR/bin/ibus" "$@"

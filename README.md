@@ -37,13 +37,13 @@
 
 详细里程碑规划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-### 1. 构建与部署只读共享底座（开发者 / 发布者执行，零 `sudo`）
+### 1. 构建与部署只读共享底座（开发者 / 管理员执行，零 `sudo`）
 
 ```bash
 # 环境体检
 ./scripts/check-env.sh
 
-# 构建自包含底座（含独立 Node 26.13.1、pnpm、DSH 0.2.3、离线侧栏与插件商城 .tgz）
+# 构建自包含底座（含独立 Node 26.13.1、pnpm、DSH 0.2.3、绿色中文版 Firefox 153.8.0esr、便携 IBus/Rime、离线插件 .tgz）
 ./scripts/build-base.sh
 
 # 部署到任意共享目录并锁定只读（本机验收默认 /var/tmp/novosense-analog-agent-base）
@@ -52,7 +52,7 @@
 
 > 拷到公司内网服务器时，普通账号直接把底座目录复制到任意团队共享目录，用 `chmod -R a+rX`（可选 `a-w`）开放只读权限即可，无需管理员或 `sudo`。
 
-### 2. 同事日常使用（零 `sudo`，开箱即用）
+### 2. 用户日常使用（零 `sudo`，开箱即用）
 
 ```bash
 BASE=/var/tmp/novosense-analog-agent-base
@@ -64,7 +64,7 @@ BASE=/var/tmp/novosense-analog-agent-base
 cd /path/to/your/project/user_dir
 "$BASE/bin/novosense-dsh" start
 
-# 用底座自带中文输入法（便携 IBus + Rime，零公司依赖）直接打开 Firefox 访问 DSH
+# 用底座自带绿色中文 Firefox + 便携 IBus/Rime 雾凇拼音访问 DSH
 "$BASE/bin/novosense-firefox" --dsh &
 
 # 查看带令牌的登录地址 / 状态 / 日志 / 停止
@@ -74,8 +74,15 @@ cd /path/to/your/project/user_dir
 "$BASE/bin/novosense-dsh" stop
 ```
 
-### 3. 多同事验收脚本
+共享底座自带官方绿色简体中文版 **Firefox 153.8.0esr**（`runtime/firefox/`，企业离线策略禁自动更新与遥测），以及自包含的 **IBus + Rime 雾凇拼音**（`runtime/ime/`）。用户无需安装系统 Firefox 或中文输入法；系统仍需 X11 桌面及 GTK 等基础库。默认优先使用底座浏览器，`--firefox BIN` / `NOVOSENSE_FIREFOX_BIN` 可显式指定，`--system-firefox` 可跳过底座浏览器；`--dry-run` 会打印 `FIREFOX_SOURCE`。详见 [Firefox 与中文输入法说明](docs/engineering/firefox-ime.md)。
+
+### 3. 多用户与裸机沙箱验收
 
 ```bash
 ./scripts/accept-colleagues.sh --base /var/tmp/novosense-analog-agent-base --mode single-user
+
+# 遮蔽系统 Firefox 和 IBus/Rime，验证只读底座独立运行、中文输入与退出清理
+./scripts/verify-portable-ime.sh --base /var/tmp/novosense-analog-agent-base
 ```
+
+裸机验收会同时遮蔽系统 Firefox（`/usr/bin/firefox`、`/usr/lib64/firefox`）与系统输入法，检查运行中 Firefox 本体及输入法库均来自搬迁后的只读底座，并验证实际输入 `你好abc你好` 和退出清理。
