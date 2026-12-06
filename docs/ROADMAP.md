@@ -1,131 +1,127 @@
 # Novosense Analog Agent — 项目里程碑与推进路线图
 
-> 本文档记录本项目从底座搭建到公司内网落地的分阶段目标、交付物与验收标准，作为后续迭代推进的统一对照清单。
+> 本文档记录本项目从底座搭建到公司内网落地的分阶段目标、交付物与验收标准，作为后续跨会话持续推进的唯一路线图真相。
 
 ## 一、项目愿景与核心场景
 
 面向纳芯微模拟电路工程师打造公司内网可落地的 **Agent 工作台**（基于 DeepSeek Harness），服务最核心的模拟电路日常闭环：
 
 ```text
-画/改原理图 → 导出网表 → 跑仿真（Spectre/Virtuoso）→ 分析波形与指标 → 给出修改建议
+工作区绑定 cds.lib（识别设计库/PDK）→ 画/改原理图 → 导出网表 → 跑仿真（Spectre/Virtuoso）→ 分析波形与指标 → 给出修改建议
 ```
 
 ### 公司内网落地关键特征（设计时必须兜底）
-1. **环境约束**：Rocky Linux 8.9（`glibc 2.28`）、无外网、无 npm 源、无 Git、无 `sudo`、NFS 家目录、Firefox ESR 140、多同事共享只读底座。
+1. **环境约束**：Rocky Linux 8.9（`glibc 2.28`）、无外网、无 npm 源、无 Git、无 `sudo`、NFS 家目录、Firefox ESR（底座已内置绿色中文版 `153.8.0esr` + 便携 IBus/Rime 雾凇拼音）、多用户共享只读底座。
 2. **多项目 + 多用户目录结构**：公司 EDA 工程按 `总目录 / 产品线（如隔离驱动、信号链）/ 项目代号 / 工程师个人目录` 组织，工程师在各自项目工作目录下独立维护 `cds.lib` 与 PDK 引用；公共 PDK 根目录为统一路径（待上机后填入配置模板）。
 3. **内网大模型接入**：模型请求经公司内网 **HTTP/HTTPS 中转网关** 提供（涵盖 Claude、DeepSeek、GPT 等多模型），所有地址、协议与密钥均外置配置，不写死在代码中。
 
 ---
 
-## 二、五大里程碑总览
+## 二、六大里程碑总览
 
 | 里程碑 | 名称 | 核心目标 | 当前状态 |
 |---|---|---|---|
-| **M1** | 底座与多同事隔离脚手架 | 跑通 DSH + `DSH-better-sidebar` + `dshmarket`，完成共享只读底座、个人配置隔离与双同事并发验收 | ✅ 已完成（本机与双同事验收通过） |
-| **M2** | Analog Canvas 内网适配与 DSH 集成 | 落地 Canvas 最小补丁与自研 Cordis 插件，实现侧栏内打开/管理本地原理图工程与令牌隔离 | ⏳ 待开始 |
-| **M3** | Virtuoso / Spectre 联动与电路闭环 | 对接 `virtuoso-bridge-lite`，实现网表回读、仿真触发、波形/结果分析与“拓扑/电气双轨验收” | ⏳ 待开始 |
-| **M4** | 全离线自包含打包与多同事全量验收 | 产出无外网/无 `sudo` 离线交付包，完成 `colleague1`/`colleague2` 全流程并发与浏览器 UI/UX 验收 | ⏳ 待开始 |
-| **M5** | 文档收口与公司内网实机灰度 | 完善管理员与工程师手册，补齐公司服务器实机基线信息并灰度上线 | ⏳ 待开始 |
+| **M1** | 底座与多用户隔离脚手架 | 跑通零 `sudo` 只读底座：Node 26 + DSH + 侧栏 + 离线商城 + 绿色中文 Firefox + 便携雾凇拼音 + 双用户并发验收 | ✅ 已完成（已推送 `origin/main`） |
+| **M2** | 设计库侧边栏（CLV）与工作区 `cds.lib` 绑定插件 | 工作区可选自动扫描绑定区内 `cds.lib`，右侧 `DSH-better-sidebar` 提供 Library Manager 风格浏览、聊天框快捷搜索引用与复制路径 | 🚧 下一阶段优先实施 |
+| **M3** | Analog Canvas 内网适配与 DSH 深度集成 | 落地 Canvas 最小补丁与自研 Cordis 插件，实现侧栏内打开/管理本地原理图工程与令牌隔离 | ⏳ 待开始 |
+| **M4** | Virtuoso / Spectre 联动与模拟电路闭环 | 对接 `virtuoso-bridge-lite`，实现网表回读、仿真触发、波形/结果分析与“拓扑/电气双轨验收” | ⏳ 待开始 |
+| **M5** | 全离线自包含打包与多用户全量验收 | 产出无外网/无 `sudo` 完整离线交付包，完成多账号并发、断网安装与浏览器 UI/UX 全量验收 | ⏳ 待开始 |
+| **M6** | 文档收口与公司内网实机灰度 | 完善管理员与工程师上手手册，补齐公司 Rocky 8.9 服务器实机基线参数并灰度上线 | ⏳ 待开始 |
 
 ---
 
 ## 三、各里程碑详细拆解
 
-### 里程碑 1（M1）：底座与多同事隔离脚手架（当前重点）
+### 里程碑 1（M1）：底座与多用户隔离脚手架（✅ 已完成）
 
-**目标**：让 DeepSeek Harness + 增强侧边栏（`DSH-better-sidebar`）+ 插件商城（`dshmarket`）在本机稳稳跑起来，并具备“共享只读底座 + 个人独立配置 + 按 UID 分端口 + 离线友好”的公司内网雏形。
-
-**交付物**：
-- [x] `config/` 配置文件模板（共享站点配置模板 + 个人默认配置模板 + 内网模型接入模板 + EDA/项目路径模板）
-- [x] `scripts/` 统一运维脚本：
-  - 环境体检脚本（检查 Node、pnpm、glibc、Cadence `LD_LIBRARY_PATH` 隔离、目录权限）
-  - 共享只读底座构建/准备脚本（含 DSH 运行时 + 预装 `dsh-better-sidebar`、`dshmarket` 离线包）
-  - 同事一键初始化脚本（生成个人 `$DSH_HOME`、自动分配端口、零 `sudo`）
-  - 一键启动 / 停止 / 状态检查脚本（带 NFS 轮询与 `/tmp` 临时态隔离、关闭遥测）
-- [x] 内网 HTTP 中转网关多协议模板就绪（个人密钥在 DSH「设置 → 模型」中填入即用）
-
-**验收标准**：
-1. `mortal` 一键启动后，浏览器可正常打开 DSH Web UI，`DSH-better-sidebar` 边栏与 `dshmarket` 插件商城均正常加载可用。
-2. 切换至无 `sudo` 的 `colleague1` 和 `colleague2`：
-   - 两个账号均无需修改共享只读目录即可完成个人初始化；
-   - 双人同时启动服务，端口自动隔离无冲突，配置、会话与插件状态互不干扰；
-   - 停止并重启后，无僵尸进程、无残留锁文件，状态完整恢复。
+**已交付并通过验收**：
+- [x] `config/` 7 份零密钥配置模板（站点、个人、内网 HTTP 网关多协议、多项目工作区、凭证说明、离线商城策略 `userCatalogs: false`、版本锁）
+- [x] `scripts/` 零 `sudo` 完整脚本链（`check-env.sh`、`build-ime-runtime.sh`、`build-base.sh`、`deploy-base.sh`、`novosense-dsh`、`novosense-firefox`、`accept-colleagues.sh`、`verify-portable-ime.sh`）
+- [x] 默认中文界面（`locale: zh`）与网页内置目录选择器（`directory-picker-browse`）
+- [x] 共享只读底座内置独立 Node `26.13.1` + `pnpm 11.16.0` + DSH `0.2.3-alpha.3` + 离线侧栏/商城 `.tgz` + 便携 IBus/Rime 雾凇拼音 + 绿色中文版 `Firefox 153.8.0esr`
+- [x] `colleague1` / `colleague2` 双用户并发隔离实测与 `bwrap` 全屏蔽裸机沙箱（连系统 Firefox 与系统输入法全屏蔽）验证通过
 
 ---
 
-### 里程碑 2（M2）：Analog Canvas 内网适配与 DSH 深度集成
+### 里程碑 2（M2）：设计库侧边栏（CLV）与工作区 `cds.lib` 绑定插件（🚧 下一步优先）
+
+**目标**：打造模拟电路 Agent 的最核心地基能力——在 `plugins/novosense-design-library/` 开发独立自包含 Cordis 插件，服务工程师在 Virtuoso 项目中快速浏览/搜索 Library-Cell-View（CLV）、一键引用到对话上下文并复制绝对路径。
+
+**已对齐的关键设计原则（结合旧版 `dsh-design-library` 复盘改进）**：
+1. **工作区可选绑定（仅 2 种清晰状态，不做外部 `cds.lib` 绑定）**：
+   - **普通工作区**：不绑定 `cds.lib`，纯代码/文档项目零打扰；
+   - **绑定区内 `cds.lib` 的模拟工作区**：选定工作区文件夹后自动浅层扫描该目录（遇到 `.oalib`/`cdsinfo.tag` 自动剪枝），列出找到的 `cds.lib` 供用户勾选绑定；绑定关系按稳定的 `workspaceId` 存入插件自有 `ctx.storageDomain`（个人 `$DSH_HOME/storages/`），绝不写工作区源码或 `cordis.patch.yml`。
+2. **挂载到 `DSH-better-sidebar` + 聊天框快捷搜索引用**：
+   - 右侧面板通过 `ctx.betterSidebar.registerTab({ id: 'novosense:library-manager', ... })` 注册，支持浏览展开、保留滚动位置、单击选中、点 `＋` 引用、View 行一键复制绝对路径；
+   - 聊天框旁通过官方 Slot（`conversation.composer.dock` 或 `conversation.input.left`）提供「引用电路」按钮 + React `createPortal` 快捷搜索浮层（展示前 8 条并支持“在设计库中查看”一键跳右栏），并接入 `@` 触发器与统一结构化引用 `{ workspaceId, cdsLib, library, cell, view }`。
+3. **公司大 PDK + NFS 防卡死**：
+   - 首屏仅解析 `cds.lib` 秒级列出 Library；展开时按层分页读 Cell/View；
+   - 跨库搜索走**独立扫描隔离 + 本机 `/tmp/novosense-analog-agent-$USER/` 轻量索引缓存**，带文件数/超时上限，绝不阻塞 DSH 主进程。
+4. **完整 Cadence `cds.lib` 语义与合理库分类**：
+   - 支持 `INCLUDE`、`SOFTINCLUDE`、`DEFINE`、`SOFTDEFINE`、`UNDEFINE`、注释、续行、软链接真实路径解析（对照 `cdsLibDebug` 抽样核对）；
+   - 按工作区读取配置的 EDA/PDK 环境变量快照展开 `$VAR`（纯静态解析，不执行 shell）；
+   - 按**定义来源 + 路径归属**区分「设计库 / 参考库」（不再单靠 `W_OK` 权限误判），并支持置顶常用库。
+5. **一处逻辑两方复用 + 离线商城标准打包**：
+   - 同一 Host Service `clvCatalog` 同时服务前端 Fetch 路由与 Agent 只读工具 `virtuoso_design_library`；
+   - 严格遵守 `frontend.md`（不导 DSH 内部 UI 包、不用 iframe、`ctx.effect()` 统一注入前缀样式、人话报错、剪贴板降级、完整中英文 `locale/*.json`、兼容明暗主题与 390px 窄屏）；
+   - `"engines": { "dsh": "^0.2.3-alpha.3" }`、无安装期脚本、接入 `build-base.sh` 直接上架公司只读离线商城。
+
+**验收标准**：
+1. 选定含 `cds.lib` 的工作区（如本机 `Workspace_IC261/virtuoso_workspace`）可自动扫出并勾选绑定，普通无 `cds.lib` 目录可作为普通工作区正常使用。
+2. 右侧 `DSH-better-sidebar`「设计库」面板、聊天框「引用电路」浮层与 `@` 触发器均可搜索、引用 CLV 并复制路径；点击引用芯片可回跳右栏定位。
+3. Agent 工具 `virtuoso_design_library` 与前端读取同一份隔离索引，跨工作区不串库。
+4. 通过 `colleague1` / `colleague2` 多用户隔离与真实 Firefox 明暗主题/窄屏验收。
+
+---
+
+### 里程碑 3（M3）：Analog Canvas 内网适配与 DSH 深度集成
 
 **目标**：把 `analog-canvas`（0.9.2）适配到公司内网环境，并以独立 Cordis 插件接入 DSH 与 `DSH-better-sidebar`。
 
 **交付物**：
 - [ ] `patches/` 下的 Analog Canvas 最小化补丁（本地工程保存、本机 Agent 配对、去除外网依赖、匹配 `glibc 2.28` 的 `workerd` 启动封装）
-- [ ] `plugins/` 下的自研插件（如 `novosense-analog-canvas`）：
-  - Host Service 统一管理本地工程、会话与每用户独立令牌（一处逻辑，前端与 Agent 共用）
-  - 前端 React 面板挂入 `DSH-better-sidebar`（严禁导 DSH 内部包、严禁第三方 UI 库、兼容明暗主题与 Firefox ESR 140）
+- [ ] `plugins/` 下的自研插件（如 `novosense-analog-canvas`）：Host Service 统一管理本地工程、会话与每用户独立令牌；前端 React 面板挂入 `DSH-better-sidebar`
 - [ ] 单元测试与真实引擎（`edit-engine`）回归验证
 
-**验收标准**：
-1. 在 DSH 侧栏中可新建/打开/编辑/保存本地 `.icproj.json` 原理图工程。
-2. 前端按钮与 Agent 工具均能操作同一工程，且不破坏物理连通与显示几何的边界。
-3. `colleague1` 与 `colleague2` 并发使用 Canvas，每用户本地 API 令牌与工程完全隔离。
-
 ---
 
-### 里程碑 3（M3）：Virtuoso / Spectre 联动与模拟电路 Agent 闭环
+### 里程碑 4（M4）：Virtuoso / Spectre 联动与模拟电路 Agent 闭环
 
-**目标**：打通“画/改电路 → 导网表 → 跑仿真 → 看波形/数据 → 给优化建议”的端到端模拟电路工作流。
+**目标**：打通“选定设计库 CLV → 画/改电路 → 导网表 → 跑仿真 → 看波形/数据 → 给优化建议”的端到端模拟电路工作流。
 
 **交付物**：
-- [ ] `plugins/` 下的 EDA 联动插件（对接 `/opt/virtuoso-bridge-lite`，不改动 `/eda` 与 Bridge 本体，支持多项目/多用户工作目录动态切换 `cds.lib` 与 PDK）
+- [ ] `plugins/` 下的 EDA 联动插件（对接 `/opt/virtuoso-bridge-lite`，不改动 `/eda` 与 Bridge 本体，支持多项目/多用户工作区动态切换 `cds.lib` 与 PDK）
 - [ ] 确定性 Agent Tool / MCP / Skill（带严格参数校验、超时控制、子进程清理；高风险/写库/放宽权限操作保留人工审批）
-- [ ] 波形/仿真结果解析与摘要能力（供 Agent 基于真实电气数据给出修改建议）
-
-**验收标准**：
-1. 支持指定任意“产品线 / 项目代号 / 个人工作目录”作为上下文启动仿真与网表操作（不写死单一 PDK 路径）。
-2. 跑通至少 1 条完整基础模拟单元闭环（原理图/网表 → Spectre 仿真 → 结果提取 → Agent 提出可验证改进建议）。
-3. 验收报告严格区分 **拓扑展示验证** 与 **电气网表/仿真验证**。
+- [ ] 波形/仿真结果解析与摘要能力，严格区分 **拓扑展示验证** 与 **电气网表/仿真验证**
 
 ---
 
-### 里程碑 4（M4）：全离线自包含打包与多同事全量验收
+### 里程碑 5（M5）：全离线自包含打包与多用户全量验收
 
-**目标**：形成可直接拷入公司内网服务器落地的完整离线交付物，并通过全套隔离与界面验收。
+**目标**：形成可直接拷入公司内网服务器落地的完整离线交付包，并通过全套隔离与界面验收。
 
 **交付物**：
-- [ ] `scripts/` 离线打包与校验脚本（所有自研及第三方插件含依赖打包为 `.tgz`，支持 `offline=true` 校验；Python 离线 wheel；前端静态资源与 `workerd` 固化）
-- [ ] 多同事隔离验收报告（`colleague1` / `colleague2` 干净初始化 + 双人并发 + 重启清理）
-- [ ] 真实浏览器 UI/UX 审查记录（明暗主题、390px 窄屏、Firefox ESR 140 兼容）
-
-**验收标准**：
-1. 模拟断网（无外网、无 npm、无 Git、无 `sudo`）环境下，普通用户仅靠离线包即可完成安装与运行。
-2. 所有自动化检查（类型检查、Lint、单测、打包白名单）与人工验收项 100% 通过。
+- [ ] 完整离线构建与校验脚本（所有自研及第三方插件含依赖打包为 `.tgz`，Python 离线 wheel，绿色 Firefox、便携输入法、`workerd` 全部固化）
+- [ ] 多用户隔离验收报告与真实浏览器 UI/UX 审查记录（明暗主题、390px 窄屏、Firefox ESR 兼容）
 
 ---
 
-### 里程碑 5（M5）：文档收口与公司内网实机灰度
+### 里程碑 6（M6）：文档收口与公司内网实机灰度
 
-**目标**：交付给团队和公司 IT/CAD 管理员，完成实机验证与日常推广。
+**目标**：交付给团队和公司管理员，完成实机验证与日常推广。
 
 **交付物**：
-- [ ] 管理员离线部署与升级手册（含只读共享底座权限设置、端口段规划、内网模型网关对接）
-- [ ] 模拟电路工程师 5 分钟上手指南（含如何在不同项目目录下切换工作区与 `cds.lib`）
-- [ ] 回填 `docs/engineering/server-baseline.md` 中的公司服务器实机参数（内核/GCC、内网模型接口规范、PDK 统一路径、Virtuoso 启动环境）
-
-**验收标准**：
-1. 在公司 Rocky Linux 8.9 生产服务器实机跑通单人与多人并发。
-2. 至少 2 位模拟电路同事按上手指南独立完成一次真实日常电路分析任务。
+- [ ] 管理员离线部署与升级手册（只读共享底座权限设置、端口段规划、内网模型网关对接）
+- [ ] 模拟电路工程师 5 分钟上手指南（如何在不同项目目录下切换工作区与绑定 `cds.lib`）
+- [ ] 回填 `docs/engineering/server-baseline.md` 中的公司服务器实机参数并完成至少 2 位模拟工程师实机试用
 
 ---
 
 ## 四、已拍板的关键架构决策（持续更新）
 
-- **零 `sudo`、任意目录可拷贝的共享底座**：底座脚本全部采用相对路径自定位（绝不写死 `/opt`），全程无需 `sudo`；在公司由普通账号拷到任意有权限的公共/团队目录并通过 `chmod -R a+rX`（及可选 `a-w`）开放给同事只读共享；本机 WSL 验收默认部署到 `/var/tmp/novosense-analog-agent-base`。
-- **共享底座自带运行时**：底座内置独立 Node（对齐公司基线 26.13.1）与 `pnpm`，不依赖开发者的 `~/.nvm`。
-- **开箱即用插件预装**：同事首次执行 `novosense-dsh init` 时，自动从底座本地 `.tgz` 缓存预装并默认启用 `DSH-better-sidebar` 与 `dshmarket`（后续可在 DSH 界面自由开关或加装离线 `.tgz`）。
-- **配置与密钥分层**：公共 HTTP 内网中转网关地址、协议及模型列表模板放共享站点配置；每位同事的 API Key 仅存各自私有的 `$DSH_HOME/.credentials.yaml`。
-- **后台常驻服务体验**：`novosense-dsh start` 默认后台常驻（关闭 SSH/VNC 终端不断服），PID/锁/日志放本机 `/tmp/novosense-analog-agent-$USER/`（避开 NFS 锁），提供 `init / start / stop / restart / status / logs` 及 `--foreground` 调试模式。
-- **DSH 与插件产物策略**：DSH 本体采用官方 `@deepseek-ai/dsh@0.2.3-alpha.3` 运行时包（不魔改核心）；`DSH-better-sidebar` 与 `dshmarket` 从 `upstream/` 打成本地自包含 `.tgz` 离线包安装。
-- **内网模型通道**：走公司内网 HTTP/HTTPS 中转网关，直接复用 DSH 原生自定义模型 API（按 OpenAI / Anthropic / DeepSeek 协议配置），密钥仅存各用户 `$DSH_HOME/.credentials.yaml`。
-- **端口分配策略**：按 `30000 + (UID % 20000)` 确定性分配并支持冲突自动顺延，支持个人配置覆写；仅监听 `127.0.0.1`，默认 `--no-open`。
-- **插件商城与遥测**：`dshmarket` 走离线友好模式（本地快照/内网源，断网不卡死），默认关闭 DSH 遥测（`DSH_TELEMETRY_MODE=DISABLED`）。
-- **多项目工作区模式**：每位模拟工程师仅运行一个个人 DSH 实例，通过 DSH 多工作区切换不同产品线/项目代号目录，每个工作区独立维护各自的 `cds.lib` 与 PDK 配置。
+- **零 `sudo`、任意目录可拷贝的共享底座**：底座脚本全部采用相对路径自定位（绝不写死 `/opt`），全程无需 `sudo`；在公司由普通账号拷到任意有权限的公共/团队目录并通过 `chmod -R a+rX`（及可选 `a-w`）开放只读共享；本机 WSL 验收默认部署到 `/var/tmp/novosense-analog-agent-base`。
+- **一站式内置运行时**：底座内置独立 Node `26.13.1` + `pnpm 11.16.0` + DSH `0.2.3-alpha.3` + 离线插件 `.tgz` + 自包含便携 IBus/Rime 雾凇拼音（`runtime/ime/`，仅服务 Firefox、零干扰 Cadence）+ 官方绿色中文版 `Firefox 153.8.0esr`（`runtime/firefox/`，含企业策略禁自动更新与遥测）。
+- **插件商城管控模式**：保持 `publicCatalog: false`、`userCatalogs: false`，公司商城「发现」页仅展示管理员审核发布的只读离线插件；个人本地开发的插件通过 DSH 原生添加入口在各自环境试用。
+- **内网模型通道与密钥分层**：走公司内网 HTTP/HTTPS 中转网关，复用 DSH 原生自定义模型 API；公共网关与模型清单放站点配置，个人 API Key 仅存各自私有的 `$DSH_HOME/.credentials.yaml`。
+- **端口、NFS 与后台常驻**：默认端口 `30000 + (UID % 20000)` 并支持冲突顺延，仅绑 `127.0.0.1`、`--no-open`、关闭遥测；PID/锁/日志/活跃 Rime LevelDB 与 CLV 搜索索引均放本机 `/tmp/novosense-analog-agent-$USER/`（`0700`）避开 NFS 锁。
+- **多项目工作区模式**：每位工程师运行一个个人 DSH 实例，通过多工作区切换不同产品线/项目目录；工作区可按需扫描并绑定目录内的 `cds.lib`（普通工作区不强制绑定，也不提供外部 `cds.lib` 绑定）。
