@@ -422,7 +422,7 @@ const entries = [
   ['dshmarket', 'dsh-market', 'https://github.com/dsh-market/dsh-market',
     { zh: '插件市场', en: 'Plugin market' }],
   ['novosense-design-library', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent',
-    { zh: 'Virtuoso 设计库侧栏与 CLV 快捷引用', en: 'Virtuoso design library sidebar and CLV citation' }],
+    { zh: 'Virtuoso 设计库侧栏与电路快捷引用', en: 'Virtuoso design library sidebar and circuit citation' }],
 ];
 const plugins = entries.map(([name, owner, url, description], index) => {
   const tarball = tarballs[index];
