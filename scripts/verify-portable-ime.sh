@@ -142,6 +142,18 @@ ENGINES=$(private_ibus list-engine --name-only | sed '/^[[:space:]]*$/d' | sort 
 [[ $ENGINES == rime ]] || fail "私有 IBus 注册了额外引擎：$ENGINES"
 [[ $(private_ibus engine) == rime ]] || fail '默认引擎不是 rime'
 pass '只读底座搬迁到含空格路径后，私有 IBus 仅注册 rime'
+PANEL_ALIVE=0
+for proc in /proc/[0-9]*/environ; do
+  [[ -r $proc ]] || continue
+  if grep -zFxq "NOVOSENSE_IME_SESSION=$IME_RUN_DIR" "$proc" 2>/dev/null; then
+    pid=${proc#/proc/}; pid=${pid%%/*}
+    if [[ $(readlink -f -- "/proc/$pid/exe" 2>/dev/null || true) == "$IME_DIR/bin/ibus-ui-gtk3" ]]; then
+      PANEL_ALIVE=1; break
+    fi
+  fi
+done
+((PANEL_ALIVE)) || fail "候选选字框进程 ibus-ui-gtk3 未存活，请查看 $IME_RUN_DIR/panel.log"
+pass '候选选字框进程 ibus-ui-gtk3 运行正常'
 # Python ctypes 是 xdotool 缺席时的 X11/XTest 后备，不需要 python-xlib 或 pip。
 PYTHON=$(command -v python3.11 || command -v python3 || true)
 if [[ -n $PYTHON ]]; then

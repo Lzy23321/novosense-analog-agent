@@ -1,4 +1,3 @@
 - insert:
     - id: novosense-design-library
       name: novosense-design-library
-      disabled: !!js "[...ctx.loader.entries()].some((e) => e.options.name === 'novosense-design-library' && e.options.id !== 'novosense-design-library' && !e.disabled)"

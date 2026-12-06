@@ -307,13 +307,14 @@ import sys
 
 path = Path(sys.argv[1])
 settings = path.read_text(encoding="utf-8")
-settings, shifts = re.subn(r"(?m)^    Shift_L: [^\s#]+", "    Shift_L: commit_code", settings)
+settings, shifts_l = re.subn(r"(?m)^    Shift_L: [^\s#]+", "    Shift_L: commit_code", settings)
+settings, shifts_r = re.subn(r"(?m)^    Shift_R: [^\s#]+", "    Shift_R: commit_code", settings)
 settings, binders = re.subn(
     r"(?m)^key_binder:\n(?:  [^\n]*\n|\n)*?^  bindings:\n",
     lambda match: match[0] + "    - { when: always, accept: Control+Alt+space, toggle: ascii_mode }\n",
     settings,
 )
-if shifts != 1 or binders != 1:
+if shifts_l != 1 or shifts_r != 1 or binders != 1:
     sys.exit("could not configure the Rime Ice keyboard shortcuts")
 path.write_text(settings, encoding="utf-8")
 RIME_CONFIG
@@ -332,6 +333,8 @@ for data in default.yaml rime_ice.schema.yaml rime_ice.table.bin rime_ice.prism.
 done
 grep -Eq '^[[:space:]]+Shift_L: commit_code$' "$rime_data/build/default.yaml" ||
   die 'prebuilt Rime data lacks the Shift_L shortcut'
+grep -Eq '^[[:space:]]+Shift_R: commit_code$' "$rime_data/build/default.yaml" ||
+  die 'prebuilt Rime data lacks the Shift_R shortcut'
 for config in default.yaml rime_ice.schema.yaml; do
   grep -Eq 'accept: "?Control\+Alt\+space"?, toggle: ascii_mode[,}]' "$rime_data/build/$config" ||
     die "prebuilt Rime config lacks the Control+Alt+space shortcut: $config"

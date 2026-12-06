@@ -114,7 +114,7 @@ if [[ $MODE == portable ]]; then
     "IBUS_ADDRESS_FILE=$IME_RUN_DIR/bus" "IBUS_COMPONENT_PATH=$IME_RUN_DIR/components"
     "IBUS_KEYMAP_PATH=$IME_DIR/share/ibus/keymaps" "GSETTINGS_SCHEMA_DIR=$IME_DIR/share/glib-2.0/schemas"
     'GSETTINGS_BACKEND=memory' "XDG_CONFIG_HOME=$IME_RUN_DIR/xdg-config" "XDG_CACHE_HOME=$IME_RUN_DIR/xdg-cache"
-    "XDG_DATA_DIRS=$IME_DIR/share" "LD_LIBRARY_PATH=$IME_DIR/lib64")
+    "XDG_DATA_DIRS=$IME_DIR/share:/usr/local/share:/usr/share" "LD_LIBRARY_PATH=$IME_DIR/lib64")
   RIME_ENV=("NOVOSENSE_RIME_SHARED_DATA_DIR=$IME_DIR/share/rime-data" "NOVOSENSE_RIME_USER_DATA_DIR=$RIME_USER_DIR"
     "NOVOSENSE_RIME_ICON_DIR=$IME_DIR/share/ibus-rime/icons" "NOVOSENSE_RIME_LOG_DIR=$IME_RUN_DIR/log")
   DBUS_CMD=("$IME_DIR/bin/dbus-daemon" "--config-file=$IME_RUN_DIR/session.conf" --nofork --print-address=1)
@@ -173,6 +173,22 @@ glib_string() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"
 write_im_cache() {
   { glib_string "$1"; printf '\n"ibus" "IBus (Intelligent Input Bus)" "ibus" "" "ja:ko:zh:*"\n'; } > "$IM_CACHE_FILE"
 }
+check_x11_display() {
+  local display_val=${DISPLAY:-} py
+  if [[ -z $display_val ]]; then
+    fail "未检测到图形桌面（DISPLAY 为空）。请在远程桌面/VNC 终端运行，或先执行 novosense-dsh url 复制登录链接在已有浏览器打开。"
+  fi
+  py=$(command -v python3.11 || command -v python3 || true)
+  [[ -n $py ]] || return 0
+  if ! "$py" -c 'import ctypes, sys; x = ctypes.CDLL("libX11.so.6"); x.XOpenDisplay.restype = ctypes.c_void_p; d = x.XOpenDisplay(None); sys.exit(0 if d else 1)' 2>/dev/null; then
+    printf '错误：当前账号（%s）无权访问图形桌面 DISPLAY=%s（常见于在其他账号的远程桌面里 su 切换测试）。\n' "$USER_KEY" "$display_val" >&2
+    printf '解决方式（任选其一）：\n' >&2
+    printf '  1. 最省事：运行 %s url，把登录链接复制到你当前已有浏览器的新标签页打开；\n' "${BASE_DIR}/bin/novosense-dsh" >&2
+    printf '  2. 如需本账号直接弹窗口：请回到原桌面主人终端临时执行 xhost +SI:localuser:%s 后再重试。\n' "$USER_KEY" >&2
+    exit 3
+  fi
+}
+check_x11_display
 if [[ $MODE == system ]]; then exec env "${FF_ENV[@]}" "${FF_CMD[@]}"; fi
 secure_dir "$RUN_ROOT"; secure_dir "$RUN_ROOT/ime"; secure_dir "$IME_RUN_DIR"
 if [[ $MODE == legacy-ime-dir ]]; then
@@ -285,7 +301,7 @@ render_template "$IME_DIR/share/dbus/session.conf.template" "$IME_RUN_DIR/sessio
   printf '#!/bin/bash\nexec env'; printf ' %q' "${DAEMON_ENV[@]}" "${RIME_ENV[@]}" "$IME_DIR/bin/ibus-engine-rime"; printf ' "$@"\n'
 } > "$IME_RUN_DIR/run-rime.sh"
 {
-  printf '#!/bin/bash\nexec env'; printf ' %q' "${DAEMON_ENV[@]}" "$IME_DIR/bin/ibus-ui-gtk3"; printf ' "$@"\n'
+  printf '#!/bin/bash\nexec env'; printf ' %q' "${DAEMON_ENV[@]}" "$IME_DIR/bin/ibus-ui-gtk3"; printf ' "$@" >%q 2>&1\n' "$IME_RUN_DIR/panel.log"
 } > "$IME_RUN_DIR/run-panel.sh"
 chmod 0700 -- "$IME_RUN_DIR/run-rime.sh" "$IME_RUN_DIR/run-panel.sh"
 render_template "$IME_DIR/share/ibus/component/rime.xml.template" "$IME_RUN_DIR/components/rime.xml" __ENGINE_EXEC__ "$(xml_escape "$(glib_string "$IME_RUN_DIR/run-rime.sh")")"
@@ -311,13 +327,19 @@ deadline=$((SECONDS+15)); READY=0
 while ((SECONDS < deadline)); do
   kill -0 "$IBUS_PID" 2>/dev/null || fail "私有 IBus 退出，请查看 $IME_RUN_DIR/ibus.log"
   private_ibus engine rime >/dev/null 2>&1 || true
-  if [[ $(private_ibus engine 2>/dev/null || true) == rime ]] && {
+  panel_alive=0
+  for p in $(session_pids); do
+    if [[ $(readlink -f -- "/proc/$p/exe" 2>/dev/null || true) == "$IME_DIR/bin/ibus-ui-gtk3" ]]; then
+      panel_alive=1; break
+    fi
+  done
+  if ((panel_alive)) && [[ $(private_ibus engine 2>/dev/null || true) == rime ]] && {
     [[ -s $RIME_USER_DIR/build/rime_ice.schema.yaml ]] ||
     { [[ -s $RIME_USER_DIR/build/ibus_rime.yaml && -s $RIME_USER_DIR/installation.yaml ]] && [[ -s $IME_DIR/share/rime-data/build/rime_ice.schema.yaml ]]; }
   }; then READY=1; break; fi
   sleep 0.1
 done
-((READY)) || fail "15 秒内 Rime 未就绪（引擎及雾凇词库部署），请查看 $IME_RUN_DIR/ibus.log 和 $IME_RUN_DIR/log"
+((READY)) || fail "15 秒内便携输入法未就绪（Rime 引擎或候选窗 ibus-ui-gtk3），请查看 $IME_RUN_DIR/ibus.log、$IME_RUN_DIR/panel.log 和 $IME_RUN_DIR/log"
 printf '便携输入法就绪：%s；关闭此 Firefox 后自动释放会话。\n' "$IME_RUN_DIR" >&2
 env "${FF_ENV[@]}" "${FF_CMD[@]}" 9>&- &
 FF_PID=$!; printf '%s\n' "$FF_PID" > "$IME_RUN_DIR/lock/firefox.pid"

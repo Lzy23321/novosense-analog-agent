@@ -9,6 +9,7 @@ die() { local code=$1; shift; printf '错误：%s\n' "$*" >&2; exit "$code"; }
 usage() {
   cat <<'HELP'
 用法：novosense-dsh [--base DIR] <命令> [选项]
+  open [--port PORT] [--workspace DIR]     一键启动 DSH 并用内置绿色中文 Firefox 打开（推荐）
   init [--reinit-plugins]                 初始化个人配置和离线插件
   start|restart [--foreground] [--port PORT] [--workspace DIR]
   stop                                   停止个人服务
@@ -37,15 +38,16 @@ while (($#)); do
     --json) JSON=1; shift ;;
     -f|--follow) FOLLOW=1; shift ;;
     -h|--help|help) usage; exit 0 ;;
-    init|start|stop|restart|status|url|logs)
+    open|init|start|stop|restart|status|url|logs)
       [[ -z $COMMAND ]] || die 2 '只能指定一个子命令'
       COMMAND=$1; shift ;;
     *) die 2 "未知参数：$1（使用 --help 查看用法）" ;;
   esac
 done
 [[ -n $COMMAND ]] || { usage; exit 2; }
-[[ $COMMAND == start || $COMMAND == restart ]] ||
-  { [[ -z $PORT_ARG && -z $WORKSPACE_ARG && $FOREGROUND == 0 ]] || die 2 '启动选项仅用于 start/restart'; }
+[[ $COMMAND == start || $COMMAND == restart || $COMMAND == open ]] ||
+  { [[ -z $PORT_ARG && -z $WORKSPACE_ARG && $FOREGROUND == 0 ]] || die 2 '启动选项仅用于 open/start/restart'; }
+[[ $COMMAND != open || $FOREGROUND == 0 ]] || die 2 'open 命令不支持 --foreground'
 [[ $COMMAND == init || $COMMAND == start || $COMMAND == restart || $REINIT == 0 ]] || die 2 '--reinit-plugins 用于初始化或启动'
 [[ $COMMAND == status || $JSON == 0 ]] || die 2 '--json 仅用于 status'
 [[ $COMMAND == logs || ( $FOLLOW == 0 && $LINES == 80 ) ]] || die 2 '日志选项仅用于 logs'
@@ -259,13 +261,54 @@ JS
   then rm -f -- "$temporary"; die 5 '市场策略模板无效'; fi
   mv -f -- "$temporary" "$DSH_MARKET_POLICY"
 }
-plugins_installed() {
-  "$NODE" - "$DSH_HOME/profiles/web/package.json" <<'JS'
+base_plugins_json() {
+  "$NODE" - "$BASE_DIR" <<'JS'
 const fs = require('node:fs');
+const path = require('node:path');
+const base = process.argv[2];
+const lockPath = path.join(base, 'manifest', 'versions.lock.yaml');
+const found = [];
+if (fs.existsSync(lockPath)) {
+  const lines = fs.readFileSync(lockPath, 'utf8').split(/\r?\n/);
+  let inPlugins = false, cur = null;
+  for (const line of lines) {
+    if (/^plugins:\s*$/.test(line)) { inPlugins = true; continue; }
+    if (inPlugins && /^\S/.test(line)) { inPlugins = false; cur = null; continue; }
+    if (!inPlugins) continue;
+    const mName = /^  ([A-Za-z0-9@._/-]+):\s*$/.exec(line);
+    if (mName) { cur = { name: mName[1], version: '', tarball: '' }; found.push(cur); continue; }
+    if (!cur) continue;
+    const mVer = /^    version:\s*"?([^"\s]+)"?\s*$/.exec(line);
+    if (mVer) { cur.version = mVer[1]; continue; }
+    const mTar = /^    tarball:\s*"?([^"\s]+)"?\s*$/.exec(line);
+    if (mTar) { cur.tarball = mTar[1]; continue; }
+  }
+}
+const items = found.filter(x => x.name && x.version && x.tarball).map(x => ({
+  name: x.name, version: x.version, tarball: path.join(base, x.tarball),
+}));
+if (items.length === 0) process.exit(1);
+process.stdout.write(JSON.stringify(items));
+JS
+}
+plugins_installed() {
+  local spec
+  spec=$(base_plugins_json 2>/dev/null) || return 1
+  "$NODE" - "$DSH_HOME/profiles/web" "$spec" <<'JS'
+const fs = require('node:fs');
+const path = require('node:path');
+const [profileDir, raw] = process.argv.slice(2);
 try {
-  const p = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-  const deps = { ...p.dependencies, ...p.devDependencies };
-  process.exitCode = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library'].every(k => Boolean(deps[k])) ? 0 : 1;
+  const expected = JSON.parse(raw);
+  const pkg = JSON.parse(fs.readFileSync(path.join(profileDir, 'package.json'), 'utf8'));
+  const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+  const ok = expected.every(({ name, version }) => {
+    if (!deps[name]) return false;
+    const modPkg = path.join(profileDir, 'node_modules', name, 'package.json');
+    if (!fs.existsSync(modPkg)) return false;
+    return JSON.parse(fs.readFileSync(modPkg, 'utf8')).version === version;
+  });
+  process.exitCode = ok ? 0 : 1;
 } catch { process.exitCode = 1; }
 JS
 }
@@ -336,12 +379,20 @@ init_user() {
   secure_dir "$PNPM_CONFIG_STORE_DIR"
   secure_dir "$PNPM_CONFIG_CACHE_DIR"
   if ((REINIT)) || ! plugins_installed; then
-    local sidebar="$BASE_DIR/plugins-offline/tarballs/dsh-better-sidebar-0.34.0-alpha.3.tgz"
-    local market="$BASE_DIR/plugins-offline/tarballs/dshmarket-1.86.0.tgz"
-    local design_lib="$BASE_DIR/plugins-offline/tarballs/novosense-design-library-0.1.0.tgz"
-    [[ -r $sidebar && -r $market && -r $design_lib ]] || die 3 '缺少离线插件 tgz 包'
-    printf '正在从本地离线包装入侧栏、插件商城与设计库插件……\n'
-    (cd -- "$DSH_HOME" && timeout 180s "$DSH_BIN" plugin --profile web add --offline --ignore-scripts "$sidebar" "$market" "$design_lib") ||
+    local spec
+    spec=$(base_plugins_json 2>/dev/null) || die 3 '缺少或无法解析底座插件清单 manifest/versions.lock.yaml'
+    local -a tarballs=()
+    mapfile -t tarballs < <("$NODE" - "$spec" <<'JS'
+for (const item of JSON.parse(process.argv[2])) console.log(item.tarball);
+JS
+    )
+    ((${#tarballs[@]} > 0)) || die 3 '底座插件清单为空'
+    local tb
+    for tb in "${tarballs[@]}"; do
+      [[ -r $tb ]] || die 3 "缺少离线插件包：$tb"
+    done
+    printf '正在从本地离线包自动同步侧栏、插件商城与设计库插件……\n'
+    (cd -- "$DSH_HOME" && timeout 180s "$DSH_BIN" plugin --profile web add --offline --ignore-scripts "${tarballs[@]}") ||
       die 5 '离线插件安装失败'
   fi
   ensure_default_locale
@@ -409,9 +460,11 @@ record_process() {
   printf '%s\n' "$pid" > "$PID_FILE"
 }
 show_address() {
-  printf 'DSH 已就绪：http://127.0.0.1:%s/\n端口：%s\n' "$PORT" "$PORT"
-  printf '远程访问：ssh -L %s:127.0.0.1:%s %s@%s\n' "$PORT" "$PORT" "$USER_KEY" "$(hostname)"
-  printf '登录地址带有令牌，请在本用户终端运行 novosense-dsh url 查看。\n'
+  printf 'DSH 已就绪（端口 %s，仅监听本机 127.0.0.1）。\n' "$PORT"
+  printf '推荐打开方式（内置绿色中文 Firefox + 便携雾凇拼音）：\n'
+  printf '  %s/bin/novosense-dsh open\n' "$BASE_DIR"
+  printf '提示：请勿直接右键终端链接打开，否则系统会调起无便携输入法的旧浏览器。\n'
+  printf '如需远程转发或手动复制令牌链接：ssh -L %s:127.0.0.1:%s %s@%s  |  novosense-dsh url\n' "$PORT" "$PORT" "$USER_KEY" "$(hostname)"
   printf '日志：%s（仅本用户可读）\n' "$LOG_FILE"
 }
 stop_user() {
@@ -450,7 +503,7 @@ start_user() {
     return 0
   fi
   clear_state
-  if [[ ! -f $DSH_HOME/profiles/web/package.json ]] || ((REINIT)); then init_user; fi
+  if [[ ! -f $DSH_HOME/profiles/web/package.json ]] || ((REINIT)) || ! plugins_installed; then init_user; fi
   load_config
   generate_policy
   WORKSPACE=${WORKSPACE_ARG:-${NOVOSENSE_DEFAULT_WORKSPACE:-${USER_WORKSPACE:-${SITE_WORKSPACE:-$PWD}}}}
@@ -535,7 +588,17 @@ status_user() {
   fi
   return "$rc"
 }
+open_user() {
+  lock_acquire
+  start_user
+  lock_release
+  local ff_cli="$BASE_DIR/bin/novosense-firefox"
+  [[ -x $ff_cli ]] || ff_cli="$SELF_DIR/novosense-firefox"
+  [[ -x $ff_cli ]] || die 3 "未找到内置浏览器启动器：$ff_cli"
+  exec "$ff_cli" --base "$BASE_DIR" --dsh
+}
 case $COMMAND in
+  open) open_user ;;
   init) lock_acquire; init_user ;;
   start) lock_acquire; start_user ;;
   stop) lock_acquire; stop_user ;;
