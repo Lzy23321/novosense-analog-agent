@@ -314,8 +314,10 @@ try {
   const expected = JSON.parse(raw);
   const pkg = JSON.parse(fs.readFileSync(path.join(profileDir, 'package.json'), 'utf8'));
   const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-  const ok = expected.every(({ name, version }) => {
+  const ok = expected.every(({ name, version, tarball }) => {
     if (!deps[name] || !pkg.dsh?.profile?.bundles?.includes(name)) return false;
+    // pnpm records local archives relative to the profile, including their content hash.
+    if (!deps[name].startsWith('file:') || path.resolve(profileDir, deps[name].slice(5)) !== tarball) return false;
     const modPkg = path.join(profileDir, 'node_modules', name, 'package.json');
     if (!fs.existsSync(modPkg)) return false;
     return JSON.parse(fs.readFileSync(modPkg, 'utf8')).version === version;

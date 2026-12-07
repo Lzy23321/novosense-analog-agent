@@ -345,6 +345,7 @@ build_plugin() (
   else
     bounded npm ci --ignore-scripts "${offline_args[@]}"
     bounded npm run build
+    node "$repo/patches/dsh-branding/patch-dshmarket-branding.mjs" "$dir"
     [[ -f lib/index.js && -f client/client.js ]] || die "$name build output missing"
   fi
 
@@ -364,6 +365,18 @@ if (pkg.name !== name || pkg.version !== version) {
   throw new Error('Unexpected plugin version: ' + pkg.name + '@' + pkg.version);
 }
 for (const script of lifecycle.split(' ')) delete pkg.scripts?.[script];
+const descriptions = {
+  'dsh-better-sidebar': '右侧增强工作栏，集成文件树、代码预览、变更对比与侧栏扩展。',
+  dshmarket: '纳芯智研离线插件市场，集中浏览与管理公司审核发布的离线插件。',
+};
+if (Object.hasOwn(descriptions, name)) {
+  delete pkg.peerDependencies;
+  delete pkg.peerDependenciesMeta;
+  pkg.description = descriptions[name];
+  const locale = JSON.parse(fs.readFileSync('locale/zh.json', 'utf8'));
+  locale.meta.description = pkg.description;
+  fs.writeFileSync('locale/zh.json', JSON.stringify(locale, null, 2) + '\n');
+}
 if (name === 'dshmarket') {
   pkg.engines = { ...pkg.engines, dsh: '^0.2.3-alpha.3' };
   const undici = JSON.parse(fs.readFileSync('node_modules/undici/package.json', 'utf8'));
@@ -433,46 +446,48 @@ for name in "${names[@]}"; do
   # pnpm keys local dependencies by path. A rebuilt patch can keep the upstream
   # version, so give different contents different paths across deployments.
   digest=$(sha256sum < "$archive")
-  revision_dir="$tarballs/${digest%% *}"
-  mkdir -p -- "$revision_dir"
-  mv -- "$archive" "$revision_dir/"
-  archives+=("$revision_dir/${archive##*/}")
+  revision="${archive%.tgz}-${digest:0:12}.tgz"
+  mv -- "$archive" "$revision"
+  archives+=("$revision")
 done
 
 node - "$offline_dir" "${archives[@]#"$offline_dir/"}" <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const [dir, ...tarballs] = process.argv.slice(2);
 const updated = new Date().toISOString().slice(0, 10);
 const entries = [
   ['dsh-better-sidebar', 'omdsh-dev', 'https://github.com/omdsh-dev/DSH-better-sidebar',
-    { zh: '增强侧栏', en: 'Enhanced sidebar' }],
-  ['dshmarket', 'dsh-market', 'https://github.com/dsh-market/dsh-market',
-    { zh: '插件市场', en: 'Plugin market' }],
-  ['novosense-design-library', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent',
-    { zh: 'Virtuoso 设计库侧栏与电路快捷引用', en: 'Virtuoso design library sidebar and circuit citation' }],
-  ['novosense-brand', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent',
-    { zh: 'NovaLab 品牌', en: 'NovaLab branding' }],
-  ['novosense-account-admin', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent',
-    { zh: '账号绑定与公司用量', en: 'Accounts and company usage' }],
+    'Enhanced sidebar'],
+  ['dshmarket', '插件市场社区', 'https://github.com/dsh-market/dsh-market',
+    'Plugin market'],
+  ['novosense-design-library', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-design-library',
+    'Virtuoso design library sidebar and circuit citation'],
+  ['novosense-brand', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-brand',
+    'NovaLab branding'],
+  ['novosense-account-admin', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-account-admin',
+    'Accounts and company usage'],
   ['dsh-context', 'bowenliang123', 'https://github.com/bowenliang123/dsh-context',
-    { zh: '速石余额与上下文统计', en: 'Balance and context usage' }],
+    'Balance and context usage'],
 ];
-const plugins = entries.map(([name, owner, url, description], index) => {
+const plugins = entries.map(([name, owner, url, en], index) => {
   const tarball = tarballs[index];
-  const version = path.basename(tarball).slice(name.length + 1, -4);
+  const manifest = JSON.parse(execFileSync('tar', ['-xzOf', path.join(dir, tarball), 'package/package.json']));
+  const { version, description: zh } = manifest;
+  if (manifest.name !== name || !zh) throw new Error('Invalid offline manifest: ' + tarball);
   return {
-    name, owner, url, category: 'tools', description, npm: name, install: name,
+    name, owner, url, category: 'tools', description: { zh, en }, npm: name, install: name,
     added: updated, version, tarball: './' + tarball,
   };
 });
 const catalog = {
-  updated, count: plugins.length, label: { zh: '纳芯微离线插件', en: 'Novosense offline plugins' },
+  updated, count: plugins.length, label: { zh: '纳芯智研离线插件库', en: 'Novosense offline plugins' },
   categories: { tools: { zh: '工具', en: 'Tools' } }, plugins,
 };
 fs.writeFileSync(path.join(dir, 'plugins.json'), JSON.stringify(catalog, null, 2) + '\n');
 NODE
-(cd -- "$offline_dir" && sha256sum -- plugins.json tarballs/*/*.tgz > SHA256SUMS)
+(cd -- "$offline_dir" && sha256sum -- plugins.json tarballs/*.tgz > SHA256SUMS)
 
 log 'testing offline plugin installation with an empty home, store and package cache'
 mkdir -- "$work/smoke-home"
@@ -483,7 +498,10 @@ env -i PATH="$PATH" HOME="$work/smoke-home" DSH_HOME="$work/smoke-home/dsh" \
   HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 NO_PROXY= \
   http_proxy=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 no_proxy= \
   timeout --kill-after=10s 3m "$dsh_bin" plugin --profile web add --offline --ignore-scripts \
-    "${archives[@]}"
+    "${archives[@]}" 2>&1 | tee "$work/smoke-install.log"
+if grep -Fq 'Issues with peer dependencies found' "$work/smoke-install.log"; then
+  die 'Offline plugin install reported unresolved peer dependencies'
+fi
 profile="$work/smoke-home/dsh/profiles/web"
 node - "$profile" "$offline_dir/plugins.json" <<'NODE'
 const fs = require('node:fs');

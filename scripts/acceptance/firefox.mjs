@@ -1,7 +1,7 @@
 // Run inside the acceptance worker, with its fresh HOME, mock and authenticated DSH.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { once } from 'node:events'
 import { join } from 'node:path'
 import { userInfo } from 'node:os'
@@ -130,6 +130,25 @@ try {
   await visibleText('探寻未见之微')
   assert.equal(await evaluate('document.body.innerText.includes("探索未至之境") || document.body.innerText.includes("预览版")'), false)
   await screenshot('home-light')
+  const { plugins } = JSON.parse(await readFile(join(base, 'plugins-offline/plugins.json'), 'utf8'))
+  assert.equal(plugins.length, 6)
+  for (const { description } of plugins) assert.match(description.zh, /\p{Script=Han}/u)
+  await button('插件市场')
+  await visibleText('发现适用于 纳芯智研 · NovaLab 的离线插件')
+  await click('button,[role="tab"]', '发现')
+  await visibleText('全部 (6)')
+  const discoverPlugins = plugins.filter(p => p.name !== 'dshmarket')
+  await until('发现页的离线插件卡片', async () => {
+    const body = await evaluate('document.body.innerText')
+    return discoverPlugins.every(({ name, description }) => body.includes(name) && body.includes(description.zh))
+  })
+  assert.doesNotMatch(await evaluate('document.body.innerText'), /没能加载|没有可用的插件|DeepSeek Harness|dsh-market|v1\.86\.0/)
+  await screenshot('market-light')
+  await button('插件')
+  for (const { description } of plugins) await visibleText(description.zh)
+  await screenshot('plugins-light')
+  await call('browsingContext.navigate', { context, url: login, wait: 'complete' })
+  await visibleText('探寻未见之微')
   if (!await evaluate(`!!document.querySelector('button[aria-label="引用电路"]')`)) {
     await click('button[aria-label="选择工作区"]')
     await button(project)
@@ -184,7 +203,7 @@ try {
   await button('稍后配置')
   assert.deepEqual(errors, [], 'Firefox 控制台错误')
   assert.deepEqual([...external], [], '页面尝试外联')
-  console.log('PASS：' + release + ' 品牌与双主题、首次绑定、刷新、换绑弹窗、侧栏设计库和全公司用量；390px 无横向溢出，控制台错误 0，页面外联 0')
+  console.log('PASS：' + release + ' 品牌与双主题、首次绑定、刷新、换绑弹窗、侧栏设计库、六张离线市场卡片与已装插件中文说明、全公司用量；390px 无横向溢出，控制台错误 0，页面外联 0')
   await call('session.end', {})
 } finally {
   socket?.close()

@@ -1,7 +1,7 @@
 {
   "name": "novosense-brand",
   "version": "0.1.0",
-  "description": "NovaLab branding by NOVOSENSE Advanced Lab",
+  "description": "纳芯智研 NovaLab 品牌标识与主题外观。",
   "type": "module",
   "engines": { "dsh": "^0.2.3-alpha.3", "node": ">=20" },
   "dsh": {

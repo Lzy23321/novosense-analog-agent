@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "纳芯智研账号与用量",
-    "description": "绑定个人 API Key，查看全公司用量",
+    "description": "绑定个人速石 API Key，并支持管理员查看全公司用量总览。",
     "detail": "docs/DETAIL.md"
   },
   "brand": "NovaLab · 纳芯智研",

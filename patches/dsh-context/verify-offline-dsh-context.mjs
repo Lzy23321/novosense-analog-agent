@@ -172,6 +172,11 @@ async function main() {
     const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
     assert.equal(pkg.name, 'dsh-context');
     assert.equal(pkg.version, '0.90.1');
+    assert.equal(pkg.peerDependencies, undefined);
+    assert.equal(pkg.peerDependenciesMeta, undefined);
+    const zh = JSON.parse(fs.readFileSync(path.join(pkgDir, 'locale/zh.json'), 'utf8'));
+    assert.equal(zh.meta.title, '上下文洞察');
+    assert.equal(zh.meta.description, pkg.description);
     for (const hook of LIFECYCLE_SCRIPTS) {
       assert.equal(Object.hasOwn(pkg.scripts ?? {}, hook), false, `Lifecycle script must be absent: ${hook}`);
     }

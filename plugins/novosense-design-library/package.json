@@ -1,7 +1,7 @@
 {
   "name": "novosense-design-library",
   "version": "0.1.0",
-  "description": "Read-only Virtuoso design library catalog for DeepSeek Harness workspaces.",
+  "description": "浏览 Virtuoso 设计库、Cell 和 View，并在对话中快捷引用电路。",
   "type": "module",
   "engines": {
     "dsh": "^0.2.3-alpha.3",

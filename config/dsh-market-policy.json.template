@@ -1,5 +1,5 @@
 {
-  "catalogs": [{"id":"novosense-offline","label":{"zh":"纳芯微离线插件库","en":"Novosense Offline Plugins"},"file":"__OFFLINE_PLUGINS_DIR__"}],
+  "catalogs": [{"id":"novosense-offline","label":{"zh":"纳芯智研离线插件库","en":"Novosense Offline Plugins"},"file":"__OFFLINE_PLUGINS_DIR__"}],
   "publicCatalog": false,
   "userCatalogs": false,
   "telemetry": false,

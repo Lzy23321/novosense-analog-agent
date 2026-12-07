@@ -4,7 +4,7 @@
  *
  * Produces a self-contained offline .tgz ready for `dsh plugin --profile web add --offline --ignore-scripts`:
  *   1. Bundles locked `zod` from the base DSH runtime (`bundledDependencies: ["zod"]`).
- *   2. Removes all lifecycle scripts (especially `prepare`) and `@deepseek-ai/cordis` peerDep; verifies `engines.dsh`.
+ *   2. Removes all lifecycle scripts (especially `prepare`) and host-provided peer dependencies; verifies `engines.dsh`.
  *   3. Eliminates all external network requests (models.dev, npmjs/npmmirror, github/gh-proxy recoms,
  *      cdn.simpleicons.org, api.deepseek.com, platform.deepseek.com).
  *   4. Integrates internal fastHub real-time balance (`GET <fastHubUrl>/api/v1/balances/current` via
@@ -225,11 +225,18 @@ function patchPackageJson(pkgDir, baseDshDir) {
     throw new Error('Expected upstream package.json to contain lifecycle script "prepare"');
   }
 
-  // 3. Remove @deepseek-ai/cordis peerDependency and confirm no cordis dependency remains
+  // 3. Remove host-provided peers and confirm no cordis dependency remains
   if (!pkg.peerDependencies || !Object.hasOwn(pkg.peerDependencies, '@deepseek-ai/cordis')) {
     throw new Error('Expected upstream package.json to declare peerDependencies["@deepseek-ai/cordis"]');
   }
-  delete pkg.peerDependencies['@deepseek-ai/cordis'];
+  delete pkg.peerDependencies;
+  delete pkg.peerDependenciesMeta;
+  pkg.description = '上下文洞察与 Token 用量统计面板，集成速石实时余额与更换 Key 入口。';
+  const localeFile = path.join(pkgDir, 'locale', 'zh.json');
+  const locale = JSON.parse(fs.readFileSync(localeFile, 'utf8'));
+  locale.meta.title = '上下文洞察';
+  locale.meta.description = pkg.description;
+  fs.writeFileSync(localeFile, JSON.stringify(locale, null, 2) + '\n');
   for (const field of ['dependencies', 'peerDependencies', 'optionalDependencies']) {
     const deps = pkg[field];
     if (!deps) continue;

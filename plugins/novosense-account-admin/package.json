@@ -1,7 +1,7 @@
 {
   "name": "novosense-account-admin",
   "version": "0.1.0",
-  "description": "NovaLab account binding and company usage overview",
+  "description": "绑定个人速石 API Key，并支持管理员查看全公司用量总览。",
   "author": "NOVOSENSE Advanced Lab",
   "type": "module",
   "engines": {

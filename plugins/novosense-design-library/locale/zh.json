@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Novosense 设计库",
-    "description": "浏览 Virtuoso 的库、Cell 和 View，并在对话中引用电路。",
+    "description": "浏览 Virtuoso 设计库、Cell 和 View，并在对话中快捷引用电路。",
     "detail": "docs/DETAIL.md"
   },
   "tabTitle": "设计库",
