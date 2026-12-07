@@ -1,39 +1,137 @@
 # 公司内网服务器环境基线与多同事验收规范
 
-> 记录公司生产服务器的已知版本基线、部署红线与本地模拟同事验收流程。所有开发与打包默认以“公司服务器基线”为最低兼容底线。
+> 记录公司生产服务器的实测环境基线、速石（fastHub）内网网关契约、EDA/PDK 目录规范、部署红线与本地模拟同事验收流程。所有开发、配置模板与打包均以“公司生产服务器基线”为最低兼容底线。
+>
+> **实机基线来源**：2026-12-03 交接资料 + **2026-12-07 生产服务器 `shns186`（普通无 `sudo` 账号 `ns503`）只读实测调研**（所有密钥、账户 ID 与余额数值已脱敏）。
 
-## 1. 公司内网服务器 vs 本机 WSL 开发机对照表
+## 1. 公司内网生产服务器（`shns186`） vs 本机 WSL 开发机对照表
 
-来源：2026-12-03 公司交接资料（`HANDOFF.md` 及对照记录）。
-
-| 类别 | 项目 | 公司内网服务器基线 | 本机 WSL（Rocky 8.10） | 开发兼容要点 |
+| 类别 | 项目 | 公司内网生产服务器基线（实测） | 本机 WSL（Rocky 8.10） | 开发兼容要点 |
 |---|---|---|---|---|
-| 操作系统 | Linux 发行版 | Rocky Linux **8.9**（`x86_64`） | Rocky Linux 8.10（`x86_64`） | 同属 RHEL 8 系 |
-| 底层库 | `glibc` | **2.28** | 2.28 | 所有原生二进制与 `workerd` 必须兼容 glibc 2.28 |
-| 底层库 | 内核 / GCC / `libstdc++` | *未记录（待上机补充）* | GCC 8.5.0 | 尽量不依赖高版本 `libstdc++` 符号 |
-| 运行时 | DSH 用 Node.js | **26.13.1** | 24.19.0（`~/.nvm` 按需加载） | 仅使用稳定标准 JS/Node API |
-| 运行时 | Canvas 配套栈 | Node **24.22.3** / pnpm **11.16.0** / Vite **8.2.1** / Wrangler **4.131.1** / workerd **1.20260911.1** | Node 24.19.0 | Canvas 必须通过 `start.sh` 加载匹配 `workerd` 和 glibc，否则 `/api/agent/sessions` 超时 |
-| 运行时 | Python / npm | *未记录* | Python 3.11.13 / npm 11.17.0 | Python 虚拟环境用 `python3.11`；交付需打包离线 wheel |
+| 操作系统 | Linux 发行版 / 内核 | Rocky Linux **8.9** (Green Obsidian) / `4.18.0-513.5.1.el8_9.x86_64` | Rocky Linux 8.10（`x86_64`） | 同属 RHEL 8 系 |
+| 底层库与硬件 | `glibc` / GCC / 配置 | `glibc 2.28` / `GCC 8.5.0` / 12 核 63 GB 内存 | `glibc 2.28` / `GCC 8.5.0` | 所有原生二进制与 `workerd` 必须兼容 `glibc 2.28`，不依赖高版本 `libstdc++` |
+| 运行时 | DSH 用 Node.js | **26.13.1**（由只读底座内置） | 24.19.0（`~/.nvm` 按需加载） | 仅使用稳定标准 JS/Node API，零依赖系统全局 Node |
+| 运行时 | Canvas 配套栈 | Node **24.22.3** / pnpm **11.16.0** / Vite **8.2.1** / Wrangler **4.131.1** / workerd **1.20260911.1** | Node 24.19.0 | Canvas 必须通过 `start.sh` 加载匹配 `workerd` 和 `glibc 2.28` |
+| 运行时 | 系统 Python 3 | **3.6.8**（系统自带，版本很老） | Python 3.11.13 / npm 11.17.0 | 严禁依赖系统 Python 3.6；Python 工具须自带独立运行环境与离线 wheel |
 | 权限与网络 | 外网 / npm 源 / Git / `sudo` | **全部无** | 有外网、有 Git | 交付物必须自包含离线包，普通用户可装可用 |
-| 客户端 | 浏览器 | **Firefox ESR 140**（DSH 门槛 ≥125） | — | 前端需完全兼容 Firefox ESR 140 |
+| 客户端 | 浏览器 | 系统旧版 / **Firefox ESR 140**（底座内置绿色中文版 `153.8.0esr` + 便携雾凇拼音） | — | 前端需完全兼容 Firefox ESR 140 与底座内置 `153.8.0esr` |
 | DSH 生态 | DSH / Cordis / Schemastery | **0.2.3-alpha.3** / 4.2.0-alpha.2 / 3.20.0-alpha.2 | `upstream/` 0.2.3-alpha.3 | `engines.dsh` 写 `^0.2.3-alpha.3` |
-| 插件 | `dshmarket` | **1.85.2** | `upstream/` 1.86.0 | 旧版曾遇 `undici ^7.30.2` 需 `7.29.0` 离线打包降级 |
-| 插件 | `DSH-better-sidebar` | **0.34.0-alpha.2**（可选） | `upstream/` 0.34.0-alpha.3 | 完整版，作为主侧栏扩展载体 |
+| 插件 | `dshmarket` / `DSH-better-sidebar` | `dshmarket 1.85.2` / `DSH-better-sidebar 0.34.0-alpha.2` | `upstream/` `1.86.0` / `0.34.0-alpha.3` | 遵循离线打包与 `dshmarket` 规范，侧栏作为统一扩展载体 |
 | 画布 | `analog-canvas` | **0.9.2**（提交 `edfcf1f`，MCP `0.17.135`，`overlayVersion: 3`） | `upstream/` 0.9.2 | 本地工程 API 需每用户独立令牌 |
-| 文件与网络 | 家目录 / 监听 / 端口 | **NFS 家目录**；监听 `127.0.0.1`；按 UID 分端口 | ext4 本地盘 | NFS 上 `inotify` 不可靠须轮询兜底；禁写死 3080 |
-| EDA | Virtuoso / IC / Spectre / PDK / Bridge | *公司侧未记录（待补充）* | IC26.1 / Spectre 26.1 / `virtuoso-bridge-lite` v1.0.0+ | 路径、端口（如 Bridge 65476）、PDK 映射全部外置配置 |
-| 模型接入 | 公司内网大模型 API | *地址/鉴权/限额未记录* | — | 放个人/站点配置，严禁写死在代码中 |
+| 文件系统 | 家目录 / `/apps` / 临时目录 | `/home`（`/nashome/<user>` 指向 `/home/<user>`）为 **NFS v3**（`192.168.5.241:/nfs01/home`，130 TB）；`/apps` 为 **NFS v3**（`192.168.5.241:/nfs03/apps`）；`/tmp`、`/var/tmp` 为**本地 xfs**（86 GB，`1777`） | ext4 本地盘 | NFS 上 `inotify` 不可靠须轮询兜底；锁、PID、Socket 与高频缓存必须放本地 `/tmp/novosense-analog-agent-$USER/` |
+| 端口与监听 | 监听地址 / 端口段 / 防火墙 | 仅绑 `127.0.0.1`；系统临时端口为 **`32768–60999`**；`firewalld` 未运行（存在 `/etc/sysconfig/nftables.conf`，本机回环现有服务未见拦截） | ext4 本地盘 | **避开 `32768–60999` 系统临时端口段！** 采用 `10000–32767` 按用户号派生：DSH **`16000 + 用户号末四位`**，Analog Canvas **`20000 + 用户号末四位`** |
+| 团队只读底座 | 公共只读目录候选 | `/apps/ai_studio/`（属主 `root`，全员只读，已有 `agents/skills/mcp/tools/knowledgeBase/memory`）；现行临时做法放 `/nashome/ns503/...` 设全员可读 | `/var/tmp/novosense-analog-agent-base` | 建议向管理员申请组可写目录 `/apps/ai_studio/dsh/`（组 `analog`，权限 `2775`） |
+| 账号命名 | Linux 用户名格式 | **`ns` + 数字**（如 `ns503`、`ns502`、`ns342`），账号描述字段为姓名拼音 | `mortal` / `colleague1` / `colleague2` | 严禁读取或公开 `/home/.cshrc/nsname.list` 等含员工个人信息的文件 |
+| 模型接入 | 内网中转网关与额度平台 | **速石 fastHub**：`http://192.168.6.44:8080`（纯 HTTP，无 HTTPS） | — | 见第 2 节详表；地址与密钥一律外置配置，零硬编码 |
+| EDA | Virtuoso / Spectre / PDK | `/apps/Cadence/`（Virtuoso `ic51..ic261`，Spectre `191..261` 默认 `201`）；PDK 根 `/home/libman/pdk/` | IC261 / Spectre 26.1 / `virtuoso-bridge-lite` v1.0.0+ | 见第 3 节详表；环境由 Environment Modules + `madd` 管理 |
 
-## 2. 六条公司落地硬约束
+---
+
+## 2. 公司内网大模型网关：速石（fastHub）实测契约
+
+- **产品与入口**：速石 `fastHub`（前端 `nginx`，响应头带追踪标识 `Fh-Ray`，Chat 接口另带 `X-Request-Id`）。
+- **服务地址**：`http://192.168.6.44:8080`（**纯 HTTP**，HTTPS 不通，无自签名证书问题）。
+- **门户网页**：`http://192.168.6.44:8080/`（自动跳转 `/en/`，含 `/balance`、`/balance-transactions`、`/usage`、`/dashboard` 等页面，需门户登录）。
+
+### 2.1 协议端点与 DSH `baseURL` 写法
+
+| 协议 | 网关路径 | DSH 配置 `baseURL` | 实测状态 |
+|---|---|---|---|
+| OpenAI Chat Completions | `/v1/chat/completions` | `http://192.168.6.44:8080/v1` | ✅ 已实测通过 |
+| OpenAI Responses | `/v1/responses` | `http://192.168.6.44:8080/v1` | ✅ 已实测通过 |
+| Anthropic Messages | `/v1/messages` | `http://192.168.6.44:8080`（**不带 `/v1`**） | ✅ 已实测通过 |
+| Google Gemini 原生（`/v1beta/...`） | 无 | — | ❌ **不支持**（307 跳转网页）；Gemini 模型须通过 OpenAI 或 Anthropic 协议由网关转译调用 |
+| 其他能力 | `/v1/embeddings`、`/v1/rerank`、`/v1/images`、`/v1/videos` | — | 门户脚本可见，未测 |
+
+- `/v1/models` 返回每个模型均带 `contracts`（`anthropic_messages` / `openai_chat_completions` / `openai_responses`）与 `translated_contracts`，任意对话模型均可走以上三种协议之一。
+
+### 2.2 鉴权、模型清单、用量字段与限流报错
+
+- **单 Key 多协议复用**：**一把个人 API Key 通吃全部三种协议与只读余额接口**，格式为 `sk-fh-oat-<REDACTED>`（`Authorization: Bearer <KEY>` 与 `X-Api-Key: <KEY>` 均实测通过）。
+- **可用模型清单**（来自 `GET /v1/models` 与公开目录 `GET /api/v1/public/models`，亦支持不带前缀的别名）：
+  - `deepseek/deepseek-v4-pro`（`tencent-tokenhub`，上下文 `1,048,576`）
+  - `deepseek/deepseek-v4.1-flash`（`volcengine-ark`，上下文 `1,048,576`）
+  - `anthropic/claude-opus-5`（`aws-bedrock-runtime`，上下文 `1,000,000`）
+  - `openai/gpt-6-sol`（`azure`，支持 WebSocket，上下文 `1,050,000`）
+  - `google/gemini-4-argon`、`google/gemini-4-carbon`、`google/gemini-4-neon`（`github_copilot`，上下文 `1,048,576`）
+  - `qwen/qwen3-embedding-8b`（向量模型，不可用于对话）
+- **允许请求头约束（重要）**：网关允许的请求头仅有 `Origin, Content-Type, Authorization, X-Api-Key, Accept, X-Requested-With`，**不支持自定义 `X-User-Id` 等扩展头**（请勿向网关盲目注入自定义头）；请求体 `user` 字段可通过（网关是否记录待确认）。
+- **标准 `usage` 与缓存命中明细（全部支持）**：
+  - Chat：`prompt_tokens`、`completion_tokens`、`total_tokens`、`prompt_tokens_details.cached_tokens`、`completion_tokens_details.reasoning_tokens`
+  - Messages：`input_tokens`、`output_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens`、`cache_creation.{ephemeral_5m,ephemeral_1h}_input_tokens`、`output_tokens_details.thinking_tokens`
+  - Responses：`input_tokens`、`input_tokens_details.{cached_tokens,cache_write_tokens}`、`output_tokens_details.reasoning_tokens` 及 `attribution` 明细
+- **探测与报错格式**：
+  - 连通探测：`GET /v1/models`（需鉴权，返回 `200`）
+  - 缺头 / 无效 Key：`401`（`{"error":{"message":"...","type":"authentication"}}`）
+  - 模型/路径不存在：`404`（`not_found_error` / `invalid_path`）
+  - Gemini 思考档位不支持 `max`：`400`（`invalid_reasoning_effort`）
+  - 限流响应头：`X-Ratelimit-Limit-Requests: 1860`、`X-Ratelimit-Limit-Tokens: 10000000` 及对应 `-Remaining-*`。
+
+### 2.3 速石只读余额 API（实测可用）
+
+- **接口**：`GET http://192.168.6.44:8080/api/v1/balances/current`（头带 `Authorization: Bearer <KEY>` 或 `X-Api-Key: <KEY>`）
+- **核心返回字段**：
+  - `balance`、`available_credits`（单位：点数）
+  - `credit_rate`: `10000`（点数 ÷ `credit_rate` = 人民币元）
+  - `currency` / `symbol` / `display_mode`（`CNY` / `¥` / `currency`）
+  - `held`、`credit_limit`、`credit_cap`（`-1` 表示不封顶）
+  - `subscription_type`（`on_demand`）、`status`（`active`）、`refill_*`、`next_credit_expiry_at`
+  - `tenant_id`、`billing_account_id`（实测随调用实时扣减余额）
+- **权限边界**：个人 API Key **只能调用只读余额接口**；`/api/v1/usage` 和 `/api/v1/balance-transactions` 用 API Key 返回 `401`（需要门户登录会话令牌）。
+
+---
+
+## 3. 公司 EDA / PDK 目录与环境规范
+
+- **公共只读 PDK 根目录**：`/home/libman/pdk/`（属主 `cad01:analog`，权限 `drwxr-xr-x` 全员只读），按代工厂分子目录（`TSMC`、`SMIC`、`GSMC`、`CSMC`、`XFAB`、`TowerJazz`、`umc`、`dongbu_hitek`、`novosns`、`commonpdk` 等）；另开发目录 `/home/pdk_dev/`（`cad01:cad`）。
+- **多产品线项目目录规范**：
+  ```text
+  /home/project/<产品线>/<PROJ>/          # 产品线示例：sensor, power, signal_chain, iso_driver, iso_interface, iso_motor...
+  ├── env/  project.cshrc  project.cdsinit  project.cdsenv  project.lib
+  ├── pdk/  doc/  dig/  ref_design/  verification/  tapeout/
+  └── user/<USER>/                        # 工程师个人目录（<USER> 为 nsXXX）
+      ├── cds.lib
+      └── soslibs/<PROJ>_sch/             # ClioSoft SOS 管理的设计库
+  ```
+- **个人 `user/<USER>/cds.lib` 标准写法**：
+  ```text
+  INCLUDE ${CDSHOME}/share/cdssetup/cds.lib
+  INCLUDE ${XLM_HOME}/tools/affirma_ams/etc/connect_lib/cds.lib
+  SOFTINCLUDE ./project.lib               # 指向 /home/libman/pdk/<代工厂>/...
+  INCLUDE ./project_sos.lib
+  ```
+- **Cadence 工具与环境初始化**：
+  - 由 **Environment Modules** 管理（模块路径 `/home/.modules/cadence_modules`），通过 `madd` 别名加载（定义于 `/home/project/cad_data/utility/shell/madd.csh`）；
+  - 模拟环境初始化脚本：`/home/.cshrc/analog.cshrc`（加载 `sge spectre xcelium virtuoso qrc aether alpsae iwave calibre matlab sos`）；公共别名在 `/home/.cshrc.alias`；
+  - 安装目录 `/apps/Cadence/`（如 `IC251`、`IC618.320`、`SPECTRE231`、`SPECTRE251`、`QUANTUS*`、`XCELIUM*`），License 目录 `/apps/license/`；
+  - 可选版本：Virtuoso `ic51 / ic614 / ic615 / ic617 / ic618 / ic618.320 / ic231 / ic251 / ic261`；Spectre `191 / 201 / 211 / 231 / 251 / 261 / mmsim131 / mmsim151`（默认 `201`）。
+
+---
+
+## 4. 六条公司落地硬约束
 
 1. **只读共享底座 + 个人独立目录**：公共软件/Canvas 底座安装后设为只读，每个同事的配置、工程、会话、日志、Token 只写各自家目录。
-2. **端口按用户隔离**：DSH 默认 `3080`、Virtuoso Bridge 默认 `65476` 等均不可写死，必须提供按 UID 派生或配置文件指定端口的机制。
-3. **NFS 家目录适配**：文件监控必须支持轮询兜底；锁文件、Socket 与高频缓存支持放到本机临时目录（如 `/tmp/novosense-analog-agent-$USER/`）。
-4. **鉴权边界清晰**：本机服务默认仅监听 `127.0.0.1`；Canvas 宿主接口要求 DSH 登录态，本地工程接口校验每用户独立令牌。
-5. **离线自包含**：插件以含运行依赖的 `.tgz` 交付并支持 `offline=true` 验证；不依赖外网 CDN、在线图标或实时云端注册表。
+2. **端口按用户隔离且避开系统临时端口段**：系统临时端口为 `32768–60999`，DSH 与配套服务必须落在 **`10000–32767`** 并按用户号派生（DSH 默认 **`16000 + 用户号末四位`**，Analog Canvas 默认 **`20000 + 用户号末四位`**，同时支持配置覆盖与冲突顺延），严禁写死 `3080` 或 `65476`。
+3. **NFS v3 家目录适配**：`/home` 与 `/apps` 均为 NFS v3，文件监控必须支持轮询兜底；锁文件、PID、Socket 与高频缓存必须放到本机 xfs 临时目录（`/tmp/novosense-analog-agent-$USER/`，`0700`），严禁在 NFS 家目录使用 SQLite WAL。
+4. **鉴权边界清晰**：本机服务默认仅监听 `127.0.0.1`；个人模型密钥统一存各自 `$DSH_HOME/.credentials.yaml`（`0600`），零明文进命令行参数、日志或 Git；Canvas 本地工程接口校验每用户独立令牌。
+5. **离线自包含**：插件以含运行依赖的 `.tgz` 交付并支持 `--offline --ignore-scripts` 验证；绝不依赖外网 CDN、在线图标、外网价格表或系统自带的旧版 Python 3.6。
 6. **开发机 Cadence 环境变量隔离**：在 Rocky 8.10 WSL 中运行非 EDA 的网络/Node/curl 命令时，隔离 Cadence 注入的 `LD_LIBRARY_PATH`（避免命中旧版 `libcurl`）。
 
-## 3. 多同事模拟验收流程（本机 Rocky 8.10）
+---
+
+## 5. 待向公司管理员 / 速石确认的 7 项遗留事项
+
+1. fastHub 的 `billing_account_id` 计费账户是“每人一户”还是“部门共用”？Linux 账号 `nsXXX` 与公司工号、域账号如何对应？
+2. 限流统计窗口、触发 `429` 时的具体报错 JSON 格式，以及各模型单次请求的输出长度上限（`max_tokens`）。
+3. 网关是否会记录请求体里的 `user` 字段，或是否有约定的员工审计字段？
+4. 速石门户是否已接入公司 LDAP / OIDC 单点登录？是否开放部门/管理员视角的全员用量只读汇总接口？
+5. 申请团队可写、全员只读的共享发布目录（建议 `/apps/ai_studio/dsh/`，组 `analog`，权限 `2775`）。
+6. `/etc/sysconfig/nftables.conf` 规则是否对本机回环 `127.0.0.1` 端口存在限制。
+7. 生产机模拟团队默认 Virtuoso 版本以 `ic251` 还是 `ic618` 为准（需 `module avail` 实机确认）。
+
+---
+
+## 6. 多同事模拟验收流程（本机 Rocky 8.10）
 
 本机已创建两个无 `sudo` 权限的普通测试账号：
 - `colleague1`（家目录 `/home/colleague1`）
@@ -43,3 +141,9 @@
 1. **干净账号初始化**：以 `colleague1` 执行同事安装/初始化流程，确认不需 `sudo`、不写公共目录、启动正常。
 2. **双人并发运行**：同时以 `colleague1` 和 `colleague2` 启动服务，确认端口无冲突、界面均可访问、各自工程与令牌互相隔离。
 3. **重启与清理**：停止服务并重新启动，确认无残留锁文件、无僵尸进程、状态完整恢复。
+
+双账号验收使用 `scripts/accept-colleagues.sh --firefox`。测试为两名员工建立独立 HOME，启动回环 mock fastHub，并给测试管理员授予共享遥测快照的读取权限。验收环境可在独立网络命名空间中仅启用回环网卡。浏览器使用共享底座中的 Firefox 和临时 profile，执行绑定、刷新、换绑、设计库及总览操作。
+
+启动器先读取进程环境，再按个人 `user.env`、底座 `config/site.env` 的顺序取值。端口可用 `--port` 覆盖 `NOVOSENSE_PORT`，老配置 `NOVOSENSE_DSH_PORT` 仍可使用。非 `ns` 账号使用 `NOVOSENSE_PORT_BASE + UID % NOVOSENSE_PORT_SPAN`，两项默认值分别为 `16000` 和 `10000`。`ns` 加纯数字的账号使用 `16000 + 数字末四位`。遇到占用时，后续候选端口均低于 `32768`。
+
+站点配置可设置 `NOVOSENSE_FASTHUB_URL`、`NOVOSENSE_ADMIN_USERS`、`NOVOSENSE_TELEMETRY_DIR`。生产站点应按管理员身份配置共享目录的操作系统读取权限，普通员工仅需向目录发布自己的快照。模型声明可通过 `NOVOSENSE_SITE_MODELS_PATCH` 指向站点配置好的模型模板。

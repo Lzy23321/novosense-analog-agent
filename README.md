@@ -15,7 +15,7 @@
 | `docs/ROADMAP.md` | 两阶段（Phase 1 M1～M7 + Phase 2 M8～M10）技术路线图与架构决策 | 是 |
 | `docs/PROJECT_PROGRESS.md` | 面向公司内部（管理层/IT/团队）的开发进度报告 | 是 |
 | `.agents/skills/` | 项目级 AI 技能（含需求边界访谈 `grill-me` / `grilling`） | 是 |
-| `plugins/` | 自研 DSH 插件（已交付 `novosense-design-library`，后续含 Virtuoso 联动与 Analog Canvas 集成） | 是 |
+| `plugins/` | 自研 DSH 插件（含设计库、NovaLab 品牌和账号管理，后续含 Virtuoso 联动与 Analog Canvas 集成） | 是 |
 | `patches/` | 对开源软件做的最小化改动与离线适配脚本 | 是 |
 | `scripts/` | 一键环境准备、构建、启动与多用户验收脚本 | 是 |
 | `config/` | 服务器与个人配置模板（内网 API、PDK/EDA 路径、端口等） | 是 |
@@ -35,7 +35,7 @@
 - `colleague1`（普通用户，无 `sudo`）
 - `colleague2`（普通用户，无 `sudo`）
 
-## 快速上手（零 `sudo` 共享只读底座，已覆盖 M1 + M2）
+## 快速上手（零 `sudo` 共享只读底座，M1–M3）
 
 详细里程碑规划见 [docs/ROADMAP.md](docs/ROADMAP.md)，内部进度汇报见 [docs/PROJECT_PROGRESS.md](docs/PROJECT_PROGRESS.md)。
 
@@ -62,6 +62,9 @@ BASE=/var/tmp/novosense-analog-agent-base
 # 一键启动（任意目录均可执行：自动同步标配离线插件、拉起个人 DSH，并用内置绿色中文 Firefox + 雾凇拼音打开）
 "$BASE/bin/novosense-dsh" open
 
+# 手动同步六个标配离线插件
+"$BASE/bin/novosense-dsh" sync-plugins
+
 # 其他常用运维命令（后台启动 / 重启 / 停止 / 状态 / 登录地址 / 日志）
 "$BASE/bin/novosense-dsh" start
 "$BASE/bin/novosense-dsh" restart
@@ -73,9 +76,15 @@ BASE=/var/tmp/novosense-analog-agent-base
 
 共享底座自带官方绿色简体中文版 **Firefox 153.8.0esr**（`runtime/firefox/`，企业离线策略禁自动更新与遥测），以及自包含的 **IBus + Rime 雾凇拼音**（`runtime/ime/`）。用户无需安装系统 Firefox 或中文输入法；系统仍需 X11 桌面及 GTK 等基础库。默认优先使用底座浏览器，`--firefox BIN` / `NOVOSENSE_FIREFOX_BIN` 可显式指定，`--system-firefox` 可跳过底座浏览器；`--dry-run` 会打印 `FIREFOX_SOURCE`。详见 [Firefox 与中文输入法说明](docs/engineering/firefox-ime.md)。
 
+默认启用增强侧栏、插件市场、设计库、NovaLab 品牌、账号管理和上下文洞察。普通账号的首选端口为 `16000 + UID % 10000`，例如 `colleague1` 使用 `17001`。`ns503` 等生产账号按末四位分配，使用 `16503`。可用 `--port` 临时指定端口。
+
 ### 3. 多用户与裸机沙箱验收
 
 ```bash
+# 由可切换测试账号的操作者执行，登录、插件安装与浏览器均以普通员工身份运行
+./scripts/accept-colleagues.sh --firefox
+
+# 单账号自测
 ./scripts/accept-colleagues.sh --base /var/tmp/novosense-analog-agent-base --mode single-user
 
 # 遮蔽系统 Firefox 和 IBus/Rime，验证只读底座独立运行、中文输入与退出清理
