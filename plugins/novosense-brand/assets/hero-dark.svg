@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48" role="img" aria-label="NovaLab">
+  <rect x="1" y="1" width="46" height="46" rx="11" fill="#153955"/>
+  <rect x="4" y="4" width="40" height="40" rx="8" fill="#102C4E"/>
+  <g transform="translate(8 14.3) scale(0.059701)" fill="#FFFFFF">
+    <path d="M0 307 175 15 348 307h-61l-86-144-87 144Z"/>
+    <path d="M188 0h61l86 144L422 0h114L361 292Z"/>
+  </g>
+</svg>

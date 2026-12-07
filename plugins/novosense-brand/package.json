@@ -1,0 +1,38 @@
+{
+  "name": "novosense-brand",
+  "version": "0.1.0",
+  "description": "NovaLab branding by NOVOSENSE Advanced Lab",
+  "type": "module",
+  "engines": { "dsh": "^0.2.3-alpha.3", "node": ">=20" },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-ui-slots", "@deepseek-ai/dsh-client-ui-theme"]
+    }
+  },
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": ["lib/index.js", "lib/client.js", "icon.svg", "cordis.patch.yml", "locale/en.json", "locale/zh.json", "docs/DETAIL.md", "README.md"],
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "@types/react": "18.3.32",
+    "react": "18.3.1",
+    "tsdown": "0.22.14",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  }
+}

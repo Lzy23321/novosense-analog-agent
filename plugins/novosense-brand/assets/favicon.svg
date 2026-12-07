@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" role="img" aria-label="NovaLab">
+  <rect x="0" y="0" width="32" height="32" rx="7" fill="#0459C1"/>
+  <g transform="translate(3 8.55) scale(0.048507)" fill="#FFFFFF">
+    <path d="M0 307 175 15 348 307h-61l-86-144-87 144Z"/>
+    <path d="M188 0h61l86 144L422 0h114L361 292Z"/>
+  </g>
+</svg>
