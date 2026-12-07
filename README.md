@@ -12,8 +12,10 @@
 | `docs/engineering/frontend.md` | 完整前端、视觉、响应式与 UI/UX 评审规范 | 是 |
 | `docs/engineering/backend-and-plugins.md` | 完整后端、Cordis 插件、创造模式、工具与市场规范 | 是 |
 | `docs/engineering/server-baseline.md` | 公司内网服务器版本基线与多同事验收规范 | 是 |
+| `docs/ROADMAP.md` | 六大里程碑技术路线图与已拍板架构决策 | 是 |
+| `docs/PROJECT_PROGRESS.md` | 面向公司内部（管理层/IT/团队）的开发进度报告 | 是 |
 | `.agents/skills/` | 项目级 AI 技能（含需求边界访谈 `grill-me` / `grilling`） | 是 |
-| `plugins/` | 我们自己开发的 DSH 插件（如 Analog Canvas 集成、Virtuoso 联动等） | 是 |
+| `plugins/` | 自研 DSH 插件（已交付 `novosense-design-library`，后续含 Virtuoso 联动与 Analog Canvas 集成） | 是 |
 | `patches/` | 对开源软件做的最小化改动与离线适配脚本 | 是 |
 | `scripts/` | 一键环境准备、构建、启动与多用户验收脚本 | 是 |
 | `config/` | 服务器与个人配置模板（内网 API、PDK/EDA 路径、端口等） | 是 |
@@ -33,9 +35,9 @@
 - `colleague1`（普通用户，无 `sudo`）
 - `colleague2`（普通用户，无 `sudo`）
 
-## 里程碑 1 快速上手（零 `sudo` 共享只读底座）
+## 快速上手（零 `sudo` 共享只读底座，已覆盖 M1 + M2）
 
-详细里程碑规划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+详细里程碑规划见 [docs/ROADMAP.md](docs/ROADMAP.md)，内部进度汇报见 [docs/PROJECT_PROGRESS.md](docs/PROJECT_PROGRESS.md)。
 
 ### 1. 构建与部署只读共享底座（开发者 / 管理员执行，零 `sudo`）
 
@@ -57,21 +59,16 @@
 ```bash
 BASE=/var/tmp/novosense-analog-agent-base
 
-# 首次离线初始化（自动装好并启用增强侧边栏与离线插件商城）
-"$BASE/bin/novosense-dsh" init
+# 一键启动（任意目录均可执行：自动同步标配离线插件、拉起个人 DSH，并用内置绿色中文 Firefox + 雾凇拼音打开）
+"$BASE/bin/novosense-dsh" open
 
-# 进入自己的项目工作目录后后台启动（自动按 UID 分配独立端口，关闭终端不断服）
-cd /path/to/your/project/user_dir
+# 其他常用运维命令（后台启动 / 重启 / 停止 / 状态 / 登录地址 / 日志）
 "$BASE/bin/novosense-dsh" start
-
-# 用底座自带绿色中文 Firefox + 便携 IBus/Rime 雾凇拼音访问 DSH
-"$BASE/bin/novosense-firefox" --dsh &
-
-# 查看带令牌的登录地址 / 状态 / 日志 / 停止
-"$BASE/bin/novosense-dsh" url
-"$BASE/bin/novosense-dsh" status
-"$BASE/bin/novosense-dsh" logs
+"$BASE/bin/novosense-dsh" restart
 "$BASE/bin/novosense-dsh" stop
+"$BASE/bin/novosense-dsh" status
+"$BASE/bin/novosense-dsh" url
+"$BASE/bin/novosense-dsh" logs
 ```
 
 共享底座自带官方绿色简体中文版 **Firefox 153.8.0esr**（`runtime/firefox/`，企业离线策略禁自动更新与遥测），以及自包含的 **IBus + Rime 雾凇拼音**（`runtime/ime/`）。用户无需安装系统 Firefox 或中文输入法；系统仍需 X11 桌面及 GTK 等基础库。默认优先使用底座浏览器，`--firefox BIN` / `NOVOSENSE_FIREFOX_BIN` 可显式指定，`--system-firefox` 可跳过底座浏览器；`--dry-run` 会打印 `FIREFOX_SOURCE`。详见 [Firefox 与中文输入法说明](docs/engineering/firefox-ime.md)。
