@@ -12,7 +12,7 @@
 | `docs/engineering/frontend.md` | 完整前端、视觉、响应式与 UI/UX 评审规范 | 是 |
 | `docs/engineering/backend-and-plugins.md` | 完整后端、Cordis 插件、创造模式、工具与市场规范 | 是 |
 | `docs/engineering/server-baseline.md` | 公司内网服务器版本基线与多同事验收规范 | 是 |
-| `docs/ROADMAP.md` | 六大里程碑技术路线图与已拍板架构决策 | 是 |
+| `docs/ROADMAP.md` | 两阶段（Phase 1 M1～M7 + Phase 2 M8～M10）技术路线图与架构决策 | 是 |
 | `docs/PROJECT_PROGRESS.md` | 面向公司内部（管理层/IT/团队）的开发进度报告 | 是 |
 | `.agents/skills/` | 项目级 AI 技能（含需求边界访谈 `grill-me` / `grilling`） | 是 |
 | `plugins/` | 自研 DSH 插件（已交付 `novosense-design-library`，后续含 Virtuoso 联动与 Analog Canvas 集成） | 是 |
