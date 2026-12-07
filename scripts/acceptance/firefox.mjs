@@ -127,6 +127,8 @@ try {
   const art = await evaluate('[...document.images].filter(i=>i.offsetWidth && i.complete && i.naturalWidth && i.src.startsWith("data:image/svg")).map(i=>decodeURIComponent(i.src))')
   for (const box of ['0 0 24 24', '0 0 92 24', '0 0 48 48']) assert.ok(art.some(svg => svg.includes('viewBox="' + box + '"') && svg.includes('NovaLab')), box)
   if (await evaluate('[...document.querySelectorAll("button")].some(b => b.innerText === "继续")')) await button('继续')
+  await visibleText('探寻未见之微')
+  assert.equal(await evaluate('document.body.innerText.includes("探索未至之境") || document.body.innerText.includes("预览版")'), false)
   await screenshot('home-light')
   if (!await evaluate(`!!document.querySelector('button[aria-label="引用电路"]')`)) {
     await click('button[aria-label="选择工作区"]')

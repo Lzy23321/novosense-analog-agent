@@ -84,6 +84,15 @@ const changes = [
     return replaceOnce(s, 'authenticationTitle: "Connect to this Host"', 'authenticationTitle: "Connect to NovaLab"')
   }],
   ['dsh-client-ui-chat', 'lib/client.js', s => replaceOnce(s, originalTail, RunningWhaleTail.toString())],
+  ['dsh-client-ui-conversation', 'lib/client.js', s => {
+    s = replaceOnce(s, '"hero.headline":`探索未至之境`', '"hero.headline":`探寻未见之微`')
+    s = replaceOnce(s, '"hero.headline":`Into the Unknown`', '"hero.headline":`Explore the Unseen`')
+    return replaceOnce(
+      s,
+      'headline===void 0&&(0,react_jsx_runtime.jsx)(`span`,{className:HeroShell_module_css_default.previewBadge,children:t(`hero.preview`)})',
+      'false&&(0,react_jsx_runtime.jsx)(`span`,{className:HeroShell_module_css_default.previewBadge,children:t(`hero.preview`)})',
+    )
+  }],
 ]
 
 function checkSyntax(file) {
