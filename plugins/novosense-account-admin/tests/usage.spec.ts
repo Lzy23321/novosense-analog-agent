@@ -1,0 +1,84 @@
+import { describe, it, expect, vi } from 'vitest'
+import { mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { emptyUsage, fold, initial, projection, sumUsage, UsageSource, type JournalEvent } from '../src/host/usage'
+import { readMembers, overview, writeSnapshot } from '../src/host/telemetry'
+import { companyCsv } from '../src/client/Overview'
+import type { Snapshot } from '../src/types'
+
+const now = Date.parse('2026-12-01T03:00:00Z')
+const event = (type: string, seq: number, data: JournalEvent['data'] = {}): JournalEvent => ({ type, seq, time: now + seq * 60000, data })
+const series = [
+  event('request/context',0,{model:'deepseek/v4'}), event('turn/start',1),
+  event('assistant/attempt',2,{turn:1,step:1,stream:[{type:'chunk',chunk:{type:'usage',usage:{inputTokens:9,outputTokens:4}}}]}),
+  event('llm/retry-started',3), event('assistant/message',4,{turn:1,step:1,usage:{inputTokens:8,outputTokens:3}}),
+  event('assistant/message',5,{turn:1,step:1,usage:{inputTokens:7,outputTokens:2,cacheReadTokens:3,cacheWriteTokens:1}}),
+  event('turn/end',6),
+]
+function row(id: string): Snapshot {
+  return { userId:id,displayName:id,uid:process.getuid!(),bound:true,keyTail:'8123',sessionsCount:1,
+    ...series.reduce(fold,initial()).usage }
+}
+describe('session projections', () => {
+  it('counts a retried attempt, replaces a revised settlement, and sums active turn intervals', () => {
+    const state = series.reduce(fold,initial())
+    expect(state.usage).toEqual({totalInputTokens:20,totalOutputTokens:6,cacheReadTokens:3,cacheWriteTokens:1,
+      activeMinutes:5, lastActiveAt:new Date(now + 360000).toISOString(),models:{'deepseek/v4':26},daily:{'2026-12-01':26}})
+    expect(projection.stateSchema.parse(state)).toEqual(state)
+    expect(fold(state,event('tool/result',7))).toBe(state)
+    expect(series.reduce(fold,initial(7)).usage).toEqual(emptyUsage())
+    expect(sumUsage([state.usage,emptyUsage()]).sessionsCount).toBe(1)
+  })
+  it('leases historical sessions once, excludes inherited events and refreshes only the changed session', async () => {
+    const dispose = vi.fn()
+    const query = { listSessions:vi.fn(async () => [{header:{id:'cold'}},{header:{id:'live'}}]),
+      observeSession: vi.fn(async () => ({inheritedEventCount:3, events: series, [Symbol.dispose]:dispose})) }
+    const source = new UsageSource(query, id => id === 'live' ? series.reduce(fold,initial()).usage : undefined)
+    const signal = new AbortController().signal
+    const a = await source.read(signal)
+    expect(a.sessionsCount).toBe(2)
+    expect(dispose).toHaveBeenCalledTimes(1)
+    source.mark('live')
+    expect(await source.read(signal)).toEqual(a)
+    expect(query.observeSession).toHaveBeenCalledTimes(1)
+    expect(query.listSessions).toHaveBeenCalledTimes(1)
+  })
+})
+describe('atomic publication and company aggregation', () => {
+  it('publishes complete files concurrently and removes temp files after success or failure', async () => {
+    const dir = await mkdtemp(join(process.cwd(),'.acceptance-'))
+    try {
+      const r = row('one')
+      await writeSnapshot(dir,r)
+      const writes = Array.from({length:12},(_,n) => writeSnapshot(dir,{...r,sessionsCount:n}))
+      const reads = Array.from({length:12},async () => JSON.parse(await readFile(join(dir,'one.json'),'utf8')))
+      await Promise.all([...writes,...reads])
+      expect(await readdir(dir)).toEqual(['one.json'])
+      expect((await stat(join(dir,'one.json'))).mode & 0o777).toBe(0o640)
+      await expect(writeSnapshot(dir,{...r,userId:'../one'})).rejects.toThrow()
+      await expect(writeSnapshot(dir,{...r,displayName:'x'.repeat(2**22)})).rejects.toThrow()
+      expect(await readdir(dir)).toEqual(['one.json'])
+    } finally { await rm(dir,{recursive:true,force:true}) }
+  })
+  it('validates file owners and names, ignores symlinks, whitelists fields, isolates month and escapes CSV', async () => {
+    const dir = await mkdtemp(join(process.cwd(),'.acceptance-'))
+    const own = row('one')
+    try {
+      const two = {...row('two'), bound:false, displayName:'=cmd,"x"', daily:{'2026-11-30':16,'2026-12-01':10}, unexpected:'private'}
+      await writeFile(join(dir,'two.json'),JSON.stringify(two))
+      await writeFile(join(dir,'impostor.json'),JSON.stringify({...two,userId:'impostor'}))
+      await writeFile(join(dir,'broken.json'),'[')
+      await symlink(join(dir,'two.json'),join(dir,'link.json'))
+      const warn = vi.fn()
+      const list = await readMembers(dir,own,warn,async id => id === 'impostor' ? -1 : own.uid)
+      expect(warn).toHaveBeenCalledTimes(2)
+      const result = overview(list,now)
+      expect(result.kpis).toEqual({boundMembers:1,monthTokens:36,activeMinutes:10,averageCacheHitRate:.15})
+      expect(result.members.map(m => m.userId)).toEqual(['one','two'])
+      expect(result.members[1].keyTail).toBe('')
+      expect(result.members[1]).not.toHaveProperty('unexpected')
+      expect(companyCsv(result.members,k => k,'en')).toContain('"\'=cmd,""x"""')
+      expect(await readMembers('',own,warn)).toEqual([own])
+    } finally { await rm(dir,{recursive:true,force:true}) }
+  })
+})
