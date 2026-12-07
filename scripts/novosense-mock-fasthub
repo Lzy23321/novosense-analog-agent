@@ -1,0 +1,3286 @@
+#!/bin/sh
+':' //; unset LD_LIBRARY_PATH LD_PRELOAD; _b="${NOVOSENSE_BASE_DIR:-/var/tmp/novosense-analog-agent-base}"; _n="$_b/runtime/node/bin/node"; [ -x "$_n" ] || _n=/var/tmp/novosense-analog-agent-base/runtime/node/bin/node; [ -x "$_n" ] || _n=$(command -v node 2>/dev/null || true); [ -x "$_n" ] || { for _d in "$HOME"/.nvm/versions/node/*/bin/node; do [ -x "$_d" ] && _n=$_d; done; }; [ -x "$_n" ] || { echo "错误：未找到可用的 Node.js（请先构建底座或加载 nvm）" >&2; exit 127; }; exec "$_n" "$0" "$@"
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+const CREDIT_RATE = 10000;
+const TENANT_ID = 'novosense-local';
+const MAX_LOGS = 500;
+const RATE_LIMIT_REQUESTS = 1860;
+const RATE_LIMIT_TOKENS = 10000000;
+const DEFAULT_HOST = '127.0.0.1';
+const DEFAULT_PORT = 18080;
+const DEFAULT_INITIAL_CREDITS = Math.round(248.6 * CREDIT_RATE);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+const ADMIN_CSRF_HEADER = 'novosense-mock-fasthub';
+
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" role="img" aria-label="NovaLab">
+  <g transform="translate(0.6 5.46) scale(0.042537)" fill="#0459C1">
+    <path d="M0 307 175 15 348 307h-61l-86-144-87 144Z"/>
+    <path d="M188 0h61l86 144L422 0h114L361 292Z"/>
+  </g>
+</svg>
+`;
+
+const BUILTIN_MODELS = [
+  {
+    id: 'deepseek/deepseek-v4-pro',
+    ownedBy: 'tencent-tokenhub',
+    contextWindow: 1048576,
+    maxTokens: 16384,
+    contracts: ['openai_chat_completions', 'openai_responses', 'anthropic_messages'],
+    inputPricePerMillion: 4.0,
+    cachedInputPricePerMillion: 0.4,
+    outputPricePerMillion: 16.0,
+    builtin: true,
+  },
+  {
+    id: 'deepseek/deepseek-v4.1-flash',
+    ownedBy: 'volcengine-ark',
+    contextWindow: 1048576,
+    maxTokens: 16384,
+    contracts: ['openai_chat_completions', 'openai_responses', 'anthropic_messages'],
+    inputPricePerMillion: 1.0,
+    cachedInputPricePerMillion: 0.1,
+    outputPricePerMillion: 4.0,
+    builtin: true,
+  },
+  {
+    id: 'anthropic/claude-opus-5',
+    ownedBy: 'aws-bedrock-runtime',
+    contextWindow: 1000000,
+    maxTokens: 16384,
+    contracts: ['anthropic_messages', 'openai_chat_completions', 'openai_responses'],
+    inputPricePerMillion: 36.0,
+    cachedInputPricePerMillion: 3.6,
+    outputPricePerMillion: 180.0,
+    builtin: true,
+  },
+  {
+    id: 'openai/gpt-6-sol',
+    ownedBy: 'azure',
+    contextWindow: 1050000,
+    maxTokens: 16384,
+    contracts: ['openai_responses', 'openai_chat_completions', 'anthropic_messages'],
+    inputPricePerMillion: 20.0,
+    cachedInputPricePerMillion: 2.0,
+    outputPricePerMillion: 80.0,
+    builtin: true,
+  },
+  {
+    id: 'google/gemini-4-neon',
+    ownedBy: 'github_copilot',
+    contextWindow: 1048576,
+    maxTokens: 16384,
+    contracts: ['openai_chat_completions', 'openai_responses', 'anthropic_messages'],
+    inputPricePerMillion: 10.0,
+    cachedInputPricePerMillion: 1.0,
+    outputPricePerMillion: 40.0,
+    builtin: true,
+  },
+  {
+    id: 'google/gemini-4-carbon',
+    ownedBy: 'github_copilot',
+    contextWindow: 1048576,
+    maxTokens: 16384,
+    contracts: ['openai_chat_completions', 'openai_responses', 'anthropic_messages'],
+    inputPricePerMillion: 8.0,
+    cachedInputPricePerMillion: 0.8,
+    outputPricePerMillion: 32.0,
+    builtin: true,
+  },
+  {
+    id: 'google/gemini-4-argon',
+    ownedBy: 'github_copilot',
+    contextWindow: 1048576,
+    maxTokens: 16384,
+    contracts: ['openai_chat_completions', 'openai_responses', 'anthropic_messages'],
+    inputPricePerMillion: 6.0,
+    cachedInputPricePerMillion: 0.6,
+    outputPricePerMillion: 24.0,
+    builtin: true,
+  },
+];
+
+const PRESET_USERS = ['mortal', 'colleague1', 'colleague2', 'ns503'];
+
+function printHelp() {
+  process.stdout.write(
+    [
+      '用法：novosense-mock-fasthub [选项]',
+      '',
+      '选项：',
+      `  --host <host>          监听地址，仅允许本机回环（默认 ${DEFAULT_HOST}）`,
+      `  --port <port>          监听端口（默认 ${DEFAULT_PORT}，0 为随机端口）`,
+      '  --state-dir <dir>      状态目录（默认 ~/.novosense-analog-agent/mock-fasthub）',
+      '  --write-dev-config     生成本地开发模型补丁 dev-models.patch.yml 并打印 DSH 联调命令',
+      '  -h, --help             显示帮助信息',
+      '',
+    ].join('\n'),
+  );
+}
+
+function parseCliArgs(argv) {
+  const opts = {
+    host: DEFAULT_HOST,
+    port: DEFAULT_PORT,
+    stateDir: path.join(os.homedir(), '.novosense-analog-agent', 'mock-fasthub'),
+    writeDevConfig: false,
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '-h' || arg === '--help') {
+      opts.help = true;
+    } else if (arg === '--write-dev-config') {
+      opts.writeDevConfig = true;
+    } else if (arg === '--host' || arg === '--port' || arg === '--state-dir') {
+      const val = argv[i + 1];
+      if (val === undefined || val.startsWith('-')) {
+        throw new Error(`参数 ${arg} 缺少取值`);
+      }
+      i += 1;
+      if (arg === '--host') opts.host = val.trim();
+      if (arg === '--port') {
+        if (!/^\d+$/.test(val)) throw new Error(`端口无效：${val}`);
+        const num = Number(val);
+        if (!Number.isInteger(num) || num < 0 || num > 65535) {
+          throw new Error(`端口超出范围（0-65535）：${val}`);
+        }
+        opts.port = num;
+      }
+      if (arg === '--state-dir') opts.stateDir = path.resolve(val);
+    } else {
+      throw new Error(`未知参数：${arg}（使用 --help 查看用法）`);
+    }
+  }
+  if (!LOOPBACK_HOSTS.has(opts.host)) {
+    throw new Error(`出于安全限制，仅允许监听本机回环地址（127.0.0.1 / localhost / ::1），收到：${opts.host}`);
+  }
+  return opts;
+}
+
+function ensureSecureDir(dirPath) {
+  if (fs.existsSync(dirPath)) {
+    const stat = fs.lstatSync(dirPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`状态目录不能是符号链接或普通文件：${dirPath}`);
+    }
+  } else {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  }
+  fs.chmodSync(dirPath, 0o700);
+}
+
+function makeEmployeeKey(username) {
+  const safe = username.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'user';
+  return `sk-fh-oat-${safe}-${crypto.randomBytes(10).toString('hex')}`;
+}
+
+function makeAccount(username, displayName = username, balanceCny = 248.6) {
+  const now = new Date().toISOString();
+  return {
+    id: username,
+    username,
+    displayName: displayName || username,
+    apiKey: makeEmployeeKey(username),
+    billingAccountId: `ba-novosense-${username}`,
+    credits: Math.max(0, Math.round(Number(balanceCny) * CREDIT_RATE)),
+    enabled: true,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function createInitialState() {
+  return {
+    version: 1,
+    accounts: PRESET_USERS.map((u) => makeAccount(u, u, DEFAULT_INITIAL_CREDITS / CREDIT_RATE)),
+    models: BUILTIN_MODELS.map((m) => ({ ...m, contracts: [...m.contracts] })),
+    upstream: {
+      mode: 'mock',
+      protocol: 'openai-completions',
+      baseUrl: '',
+      apiKey: '',
+      defaultModel: '',
+      modelMap: {},
+      priceMultiplier: 1.0,
+      timeoutMs: 120000,
+    },
+    logs: [],
+  };
+}
+
+function normalizeState(raw) {
+  const initial = createInitialState();
+  if (!raw || typeof raw !== 'object') return initial;
+  const accounts = Array.isArray(raw.accounts) && raw.accounts.length > 0
+    ? raw.accounts
+        .filter((a) => a && typeof a === 'object' && typeof a.id === 'string' && typeof a.apiKey === 'string')
+        .map((a) => ({
+          id: String(a.id),
+          username: String(a.username || a.id),
+          displayName: String(a.displayName || a.username || a.id),
+          apiKey: String(a.apiKey),
+          billingAccountId: String(a.billingAccountId || `ba-novosense-${a.id}`),
+          credits: Number.isFinite(Number(a.credits)) ? Math.max(0, Math.round(Number(a.credits))) : DEFAULT_INITIAL_CREDITS,
+          enabled: a.enabled !== false,
+          createdAt: String(a.createdAt || new Date().toISOString()),
+          updatedAt: String(a.updatedAt || new Date().toISOString()),
+        }))
+    : initial.accounts;
+
+  const modelById = new Map(initial.models.map((m) => [m.id, m]));
+  if (Array.isArray(raw.models)) {
+    for (const m of raw.models) {
+      if (!m || typeof m !== 'object' || typeof m.id !== 'string' || !m.id.trim()) continue;
+      const id = m.id.trim();
+      const existing = modelById.get(id);
+      modelById.set(id, {
+        id,
+        ownedBy: String(m.ownedBy || existing?.ownedBy || 'custom'),
+        contextWindow: Number.isFinite(Number(m.contextWindow)) && Number(m.contextWindow) > 0
+          ? Math.round(Number(m.contextWindow))
+          : (existing?.contextWindow || 128000),
+        maxTokens: Number.isFinite(Number(m.maxTokens)) && Number(m.maxTokens) > 0
+          ? Math.round(Number(m.maxTokens))
+          : (existing?.maxTokens || 16384),
+        contracts: Array.isArray(m.contracts) && m.contracts.length > 0
+          ? m.contracts.map(String)
+          : (existing?.contracts || ['openai_chat_completions', 'openai_responses', 'anthropic_messages']),
+        inputPricePerMillion: Number.isFinite(Number(m.inputPricePerMillion)) && Number(m.inputPricePerMillion) >= 0
+          ? Number(m.inputPricePerMillion)
+          : (existing?.inputPricePerMillion ?? 4.0),
+        cachedInputPricePerMillion: Number.isFinite(Number(m.cachedInputPricePerMillion)) && Number(m.cachedInputPricePerMillion) >= 0
+          ? Number(m.cachedInputPricePerMillion)
+          : (existing?.cachedInputPricePerMillion ?? 0.4),
+        outputPricePerMillion: Number.isFinite(Number(m.outputPricePerMillion)) && Number(m.outputPricePerMillion) >= 0
+          ? Number(m.outputPricePerMillion)
+          : (existing?.outputPricePerMillion ?? 16.0),
+        builtin: Boolean(existing?.builtin),
+      });
+    }
+  }
+
+  const up = raw.upstream && typeof raw.upstream === 'object' ? raw.upstream : {};
+  const validProtocols = new Set(['openai-completions', 'openai-responses', 'anthropic-messages']);
+  const upstream = {
+    mode: up.mode === 'proxy' ? 'proxy' : 'mock',
+    protocol: validProtocols.has(up.protocol) ? up.protocol : 'openai-completions',
+    baseUrl: typeof up.baseUrl === 'string' ? up.baseUrl.trim() : '',
+    apiKey: typeof up.apiKey === 'string' ? up.apiKey.trim() : '',
+    defaultModel: typeof up.defaultModel === 'string' ? up.defaultModel.trim() : '',
+    modelMap: up.modelMap && typeof up.modelMap === 'object' && !Array.isArray(up.modelMap)
+      ? Object.fromEntries(
+          Object.entries(up.modelMap)
+            .filter(([k, v]) => typeof k === 'string' && typeof v === 'string' && k.trim() && v.trim())
+            .map(([k, v]) => [k.trim(), v.trim()]),
+        )
+      : {},
+    priceMultiplier: Number.isFinite(Number(up.priceMultiplier)) && Number(up.priceMultiplier) > 0
+      ? Number(up.priceMultiplier)
+      : 1.0,
+    timeoutMs: Number.isFinite(Number(up.timeoutMs)) && Number(up.timeoutMs) >= 1000
+      ? Math.min(600000, Math.round(Number(up.timeoutMs)))
+      : 120000,
+  };
+
+  const logs = Array.isArray(raw.logs) ? raw.logs.slice(0, MAX_LOGS) : [];
+  return {
+    version: 1,
+    accounts,
+    models: Array.from(modelById.values()),
+    upstream,
+    logs,
+  };
+}
+
+class StateStore {
+  constructor(stateDir) {
+    this.stateDir = stateDir;
+    this.stateFile = path.join(stateDir, 'state.json');
+    ensureSecureDir(stateDir);
+    if (fs.existsSync(this.stateFile)) {
+      const st = fs.lstatSync(this.stateFile);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`状态文件不能是符号链接或目录：${this.stateFile}`);
+      }
+      fs.chmodSync(this.stateFile, 0o600);
+      try {
+        const parsed = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+        this.state = normalizeState(parsed);
+      } catch {
+        this.state = createInitialState();
+        this.save();
+      }
+    } else {
+      this.state = createInitialState();
+      this.save();
+    }
+  }
+
+  save() {
+    ensureSecureDir(this.stateDir);
+    const tmp = path.join(this.stateDir, `.state.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+    const payload = JSON.stringify(this.state, null, 2) + '\n';
+    fs.writeFileSync(tmp, payload, { mode: 0o600, encoding: 'utf8' });
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, this.stateFile);
+    fs.chmodSync(this.stateFile, 0o600);
+  }
+
+  findAccountByKey(key) {
+    if (!key) return null;
+    for (const acc of this.state.accounts) {
+      if (acc.apiKey === key) return acc;
+    }
+    return null;
+  }
+
+  findModel(modelId) {
+    if (!modelId || typeof modelId !== 'string') return null;
+    const trimmed = modelId.trim();
+    const exact = this.state.models.find((m) => m.id === trimmed);
+    if (exact) return exact;
+    const unprefixed = this.state.models.find((m) => {
+      const idx = m.id.indexOf('/');
+      return idx >= 0 && m.id.slice(idx + 1) === trimmed;
+    });
+    return unprefixed || null;
+  }
+
+  appendLog(entry) {
+    this.state.logs.unshift(entry);
+    if (this.state.logs.length > MAX_LOGS) {
+      this.state.logs.length = MAX_LOGS;
+    }
+  }
+}
+
+function maskKeyTail(secret) {
+  if (!secret || typeof secret !== 'string') return '';
+  if (secret.length < 8) return '••••';
+  return secret.slice(-4);
+}
+
+function sanitizeSecretText(text, secret) {
+  if (!text) return '';
+  let out = String(text);
+  if (secret && secret.length >= 4) {
+    out = out.split(secret).join('[REDACTED]');
+  }
+  return out;
+}
+
+function buildDevModelsPatchYaml(baseOrigin, models) {
+  const origin = baseOrigin.replace(/\/+$/, '');
+  const chatModels = [];
+  const respModels = [];
+  const anthModels = [];
+  for (const m of models) {
+    if (m.id.startsWith('openai/')) {
+      respModels.push(m);
+    } else if (m.id.startsWith('anthropic/')) {
+      anthModels.push(m);
+    } else {
+      chatModels.push(m);
+    }
+  }
+  if (chatModels.length === 0) chatModels.push(BUILTIN_MODELS[0]);
+  if (respModels.length === 0) respModels.push(BUILTIN_MODELS[3]);
+  if (anthModels.length === 0) anthModels.push(BUILTIN_MODELS[2]);
+
+  const renderModels = (list) =>
+    list
+      .map(
+        (m) =>
+          `          - id: ${JSON.stringify(m.id)}\n` +
+          `            contextWindow: ${m.contextWindow}\n` +
+          `            maxTokens: ${m.maxTokens}`,
+      )
+      .join('\n');
+
+  return [
+    '# 本机模拟速石 fastHub 开发模型补丁（自动生成，零真实密钥）',
+    `# 目标网关：${origin}`,
+    '- insert:',
+    '    - id: llm-pi-ai-novosense-openai-chat',
+    "      name: '@deepseek-ai/dsh-llm-pi-ai/provider'",
+    '      config:',
+    '        provider: novosense-fasthub-chat',
+    '        displayName: NovaLab Local fastHub Chat',
+    '        api: openai-completions',
+    `        baseURL: ${origin}/v1`,
+    '        apiKeyEnv: NOVOSENSE_GATEWAY_KEY',
+    '        models:',
+    renderModels(chatModels),
+    '- insert:',
+    '    - id: llm-pi-ai-novosense-openai-responses',
+    "      name: '@deepseek-ai/dsh-llm-pi-ai/provider'",
+    '      config:',
+    '        provider: novosense-fasthub-responses',
+    '        displayName: NovaLab Local fastHub Responses',
+    '        api: openai-responses',
+    `        baseURL: ${origin}/v1`,
+    '        apiKeyEnv: NOVOSENSE_GATEWAY_KEY',
+    '        models:',
+    renderModels(respModels),
+    '- insert:',
+    '    - id: llm-pi-ai-novosense-anthropic',
+    "      name: '@deepseek-ai/dsh-llm-pi-ai/provider'",
+    '      config:',
+    '        provider: novosense-fasthub-anthropic',
+    '        displayName: NovaLab Local fastHub Anthropic',
+    '        api: anthropic-messages',
+    `        baseURL: ${origin}`,
+    '        apiKeyEnv: NOVOSENSE_GATEWAY_KEY',
+    '        models:',
+    renderModels(anthModels),
+    '',
+  ].join('\n');
+}
+
+function writeDevConfigFiles(stateDir, baseOrigin, models) {
+  ensureSecureDir(stateDir);
+  const patchPath = path.join(stateDir, 'dev-models.patch.yml');
+  const telemetryDir = path.join(stateDir, 'telemetry');
+  ensureSecureDir(telemetryDir);
+  const content = buildDevModelsPatchYaml(baseOrigin, models);
+  const tmp = path.join(stateDir, `.patch.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+  fs.writeFileSync(tmp, content, { mode: 0o600, encoding: 'utf8' });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, patchPath);
+  fs.chmodSync(patchPath, 0o600);
+  return { patchPath, telemetryDir };
+}
+
+function buildDshLaunchCommand(baseOrigin, stateDir) {
+  const user = os.userInfo().username || 'mortal';
+  const patchPath = path.join(stateDir, 'dev-models.patch.yml');
+  const telemetryDir = path.join(stateDir, 'telemetry');
+  const dshBin = fs.existsSync('/var/tmp/novosense-analog-agent-base/bin/novosense-dsh')
+    ? '/var/tmp/novosense-analog-agent-base/bin/novosense-dsh'
+    : './scripts/novosense-dsh';
+  return (
+    `NOVOSENSE_FASTHUB_URL=${JSON.stringify(baseOrigin)} ` +
+    `NOVOSENSE_SITE_MODELS_PATCH=${JSON.stringify(patchPath)} ` +
+    `NOVOSENSE_ADMIN_USERS=${JSON.stringify(user)} ` +
+    `NOVOSENSE_TELEMETRY_DIR=${JSON.stringify(telemetryDir)} ` +
+    `${dshBin} restart`
+  );
+}
+
+function makeGatewayHeaders(rateTracker) {
+  const reqId = `req_${crypto.randomBytes(12).toString('hex')}`;
+  const fhRay = `fh-${crypto.randomBytes(8).toString('hex')}`;
+  const remReq = Math.max(0, RATE_LIMIT_REQUESTS - rateTracker.recentRequests);
+  const remTok = Math.max(0, RATE_LIMIT_TOKENS - rateTracker.recentTokens);
+  return {
+    'Fh-Ray': fhRay,
+    'X-Request-Id': reqId,
+    'X-Ratelimit-Limit-Requests': String(RATE_LIMIT_REQUESTS),
+    'X-Ratelimit-Remaining-Requests': String(remReq),
+    'X-Ratelimit-Limit-Tokens': String(RATE_LIMIT_TOKENS),
+    'X-Ratelimit-Remaining-Tokens': String(remTok),
+    'Cache-Control': 'no-store',
+  };
+}
+
+function sendJson(res, status, data, extraHeaders = {}) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function extractApiKey(req) {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && auth.trim()) {
+    const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (m && m[1].trim()) return m[1].trim();
+  }
+  const xKey = req.headers['x-api-key'];
+  if (typeof xKey === 'string' && xKey.trim()) {
+    return xKey.trim();
+  }
+  return '';
+}
+
+async function readBodyBuffer(req, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      const err = new Error('Request body too large');
+      err.status = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function readJsonBody(req, maxBytes = 16 * 1024 * 1024) {
+  const buf = await readBodyBuffer(req, maxBytes);
+  if (buf.length === 0) return {};
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    const err = new Error('Invalid JSON body');
+    err.status = 400;
+    throw err;
+  }
+}
+
+function extractTextFromContent(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object') {
+          if (typeof part.text === 'string') return part.text;
+          if (typeof part.content === 'string') return part.content;
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+function extractPromptSummary(protocol, body) {
+  if (protocol === 'openai-completions') {
+    const msgs = Array.isArray(body.messages) ? body.messages : [];
+    const allText = msgs.map((m) => extractTextFromContent(m?.content)).join('\n');
+    const lastUser = [...msgs].reverse().find((m) => m?.role === 'user');
+    return {
+      allText,
+      lastUserText: extractTextFromContent(lastUser?.content) || '你好',
+    };
+  }
+  if (protocol === 'openai-responses') {
+    const instr = typeof body.instructions === 'string' ? body.instructions : '';
+    let inputText = '';
+    let lastUserText = '';
+    if (typeof body.input === 'string') {
+      inputText = body.input;
+      lastUserText = body.input;
+    } else if (Array.isArray(body.input)) {
+      const parts = body.input.map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') return extractTextFromContent(item.content ?? item.text);
+        return '';
+      });
+      inputText = parts.join('\n');
+      lastUserText = [...parts].reverse().find(Boolean) || '';
+    }
+    return {
+      allText: `${instr}\n${inputText}`.trim(),
+      lastUserText: lastUserText || '你好',
+    };
+  }
+  const sys = extractTextFromContent(body.system);
+  const msgs = Array.isArray(body.messages) ? body.messages : [];
+  const msgText = msgs.map((m) => extractTextFromContent(m?.content)).join('\n');
+  const lastUser = [...msgs].reverse().find((m) => m?.role === 'user');
+  return {
+    allText: `${sys}\n${msgText}`.trim(),
+    lastUserText: extractTextFromContent(lastUser?.content) || '你好',
+  };
+}
+
+function estimateTokens(text) {
+  if (!text) return 0;
+  return Math.max(1, Math.ceil(String(text).length / 3));
+}
+
+function buildMockReply(protocol, modelId, lastUserText) {
+  const snippet = String(lastUserText || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  return (
+    `[本地模拟 fastHub · ${modelId}] 已通过 ${protocol} 收到你的请求` +
+    (snippet ? `：「${snippet}」` : '') +
+    '。当前处于离线模拟模式，如需真实大模型推理，请在管理台切换为「真实上游转发」并填入上游接口与密钥。'
+  );
+}
+
+function buildMockUsage(allPromptText, replyText) {
+  const rawInput = Math.max(120, estimateTokens(allPromptText) + 96);
+  const cachedTokens = Math.min(Math.floor(rawInput * 0.5), rawInput - 24);
+  const uncachedInput = Math.max(16, rawInput - cachedTokens);
+  const cacheWriteTokens = Math.min(32, Math.floor(uncachedInput * 0.25));
+  const reasoningTokens = 28;
+  const outputTokens = Math.max(48, estimateTokens(replyText) + reasoningTokens);
+  return {
+    inputTokens: rawInput,
+    uncachedInputTokens: uncachedInput,
+    cachedTokens,
+    cacheWriteTokens,
+    outputTokens,
+    reasoningTokens,
+    totalTokens: rawInput + outputTokens,
+  };
+}
+
+function computeBilling(modelMeta, normalizedUsage, priceMultiplier) {
+  const inPrice = modelMeta?.inputPricePerMillion ?? 4.0;
+  const cachePrice = modelMeta?.cachedInputPricePerMillion ?? 0.4;
+  const outPrice = modelMeta?.outputPricePerMillion ?? 16.0;
+  const mult = Number.isFinite(priceMultiplier) && priceMultiplier > 0 ? priceMultiplier : 1.0;
+
+  const uncachedIn = Math.max(0, normalizedUsage.uncachedInputTokens ?? (normalizedUsage.inputTokens - normalizedUsage.cachedTokens));
+  const cachedIn = Math.max(0, normalizedUsage.cachedTokens || 0);
+  const cacheWrite = Math.max(0, normalizedUsage.cacheWriteTokens || 0);
+  const outTok = Math.max(0, normalizedUsage.outputTokens || 0);
+
+  const costCny =
+    ((uncachedIn * inPrice + cachedIn * cachePrice + cacheWrite * inPrice * 1.25 + outTok * outPrice) / 1_000_000) * mult;
+  const creditsDeducted = Math.max(1, Math.round(costCny * CREDIT_RATE));
+  return {
+    creditsDeducted,
+    costCny: creditsDeducted / CREDIT_RATE,
+  };
+}
+
+function normalizeUsageFromProtocol(protocol, rawUsage, fallbackPromptText = '', fallbackReplyText = '') {
+  if (!rawUsage || typeof rawUsage !== 'object') {
+    const estIn = Math.max(32, estimateTokens(fallbackPromptText));
+    const estOut = Math.max(16, estimateTokens(fallbackReplyText));
+    return {
+      inputTokens: estIn,
+      uncachedInputTokens: estIn,
+      cachedTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: estOut,
+      totalTokens: estIn + estOut,
+    };
+  }
+  if (protocol === 'anthropic-messages') {
+    const uncachedIn = Number(rawUsage.input_tokens) || 0;
+    const cachedIn = Number(rawUsage.cache_read_input_tokens) || 0;
+    const cacheWrite = Number(rawUsage.cache_creation_input_tokens) || 0;
+    const outTok = Number(rawUsage.output_tokens) || 0;
+    const totalIn = uncachedIn + cachedIn + cacheWrite;
+    return {
+      inputTokens: totalIn,
+      uncachedInputTokens: uncachedIn,
+      cachedTokens: cachedIn,
+      cacheWriteTokens: cacheWrite,
+      outputTokens: outTok,
+      totalTokens: totalIn + outTok,
+    };
+  }
+  if (protocol === 'openai-responses') {
+    const totalIn = Number(rawUsage.input_tokens) || 0;
+    const cachedIn = Number(rawUsage.input_tokens_details?.cached_tokens) || 0;
+    const cacheWrite = Number(rawUsage.input_tokens_details?.cache_write_tokens) || 0;
+    const outTok = Number(rawUsage.output_tokens) || 0;
+    return {
+      inputTokens: totalIn,
+      uncachedInputTokens: Math.max(0, totalIn - cachedIn),
+      cachedTokens: cachedIn,
+      cacheWriteTokens: cacheWrite,
+      outputTokens: outTok,
+      totalTokens: Number(rawUsage.total_tokens) || (totalIn + outTok),
+    };
+  }
+  const totalIn = Number(rawUsage.prompt_tokens ?? rawUsage.input_tokens) || 0;
+  const cachedIn = Number(
+    rawUsage.prompt_tokens_details?.cached_tokens ??
+    rawUsage.prompt_cache_hit_tokens ??
+    rawUsage.input_tokens_details?.cached_tokens ??
+    0,
+  ) || 0;
+  const outTok = Number(rawUsage.completion_tokens ?? rawUsage.output_tokens) || 0;
+  return {
+    inputTokens: totalIn,
+    uncachedInputTokens: Math.max(0, totalIn - cachedIn),
+    cachedTokens: Math.min(totalIn, cachedIn),
+    cacheWriteTokens: 0,
+    outputTokens: outTok,
+    totalTokens: Number(rawUsage.total_tokens) || (totalIn + outTok),
+  };
+}
+
+function splitChunks(text, size = 14) {
+  const parts = [];
+  for (let i = 0; i < text.length; i += size) {
+    parts.push(text.slice(i, i + size));
+  }
+  return parts.length > 0 ? parts : [''];
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function writeSseEvent(res, eventName, dataObj) {
+  if (eventName) res.write(`event: ${eventName}\n`);
+  res.write(`data: ${typeof dataObj === 'string' ? dataObj : JSON.stringify(dataObj)}\n\n`);
+}
+
+async function handleMockInference(protocol, body, modelId, res, gwHeaders) {
+  const { allText, lastUserText } = extractPromptSummary(protocol, body);
+  const replyText = buildMockReply(protocol, modelId, lastUserText);
+  const usage = buildMockUsage(allText, replyText);
+  const stream = Boolean(body.stream);
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  if (protocol === 'openai-completions') {
+    const id = `chatcmpl-${crypto.randomBytes(10).toString('hex')}`;
+    const usageObj = {
+      prompt_tokens: usage.inputTokens,
+      completion_tokens: usage.outputTokens,
+      total_tokens: usage.totalTokens,
+      prompt_tokens_details: { cached_tokens: usage.cachedTokens },
+      completion_tokens_details: { reasoning_tokens: usage.reasoningTokens },
+    };
+    if (!stream) {
+      sendJson(res, 200, {
+        id,
+        object: 'chat.completion',
+        created: nowSec,
+        model: modelId,
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: replyText },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: usageObj,
+      }, gwHeaders);
+      return usage;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Connection': 'keep-alive',
+      ...gwHeaders,
+    });
+    writeSseEvent(res, null, {
+      id,
+      object: 'chat.completion.chunk',
+      created: nowSec,
+      model: modelId,
+      choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
+    });
+    for (const piece of splitChunks(replyText)) {
+      writeSseEvent(res, null, {
+        id,
+        object: 'chat.completion.chunk',
+        created: nowSec,
+        model: modelId,
+        choices: [{ index: 0, delta: { content: piece }, finish_reason: null }],
+      });
+      await sleep(8);
+    }
+    writeSseEvent(res, null, {
+      id,
+      object: 'chat.completion.chunk',
+      created: nowSec,
+      model: modelId,
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    });
+    writeSseEvent(res, null, {
+      id,
+      object: 'chat.completion.chunk',
+      created: nowSec,
+      model: modelId,
+      choices: [],
+      usage: usageObj,
+    });
+    writeSseEvent(res, null, '[DONE]');
+    res.end();
+    return usage;
+  }
+
+  if (protocol === 'openai-responses') {
+    const respId = `resp_${crypto.randomBytes(10).toString('hex')}`;
+    const itemId = `msg_${crypto.randomBytes(10).toString('hex')}`;
+    const usageObj = {
+      input_tokens: usage.inputTokens,
+      output_tokens: usage.outputTokens,
+      total_tokens: usage.totalTokens,
+      input_tokens_details: {
+        cached_tokens: usage.cachedTokens,
+        cache_write_tokens: usage.cacheWriteTokens,
+      },
+      output_tokens_details: {
+        reasoning_tokens: usage.reasoningTokens,
+      },
+    };
+    const finalResp = {
+      id: respId,
+      object: 'response',
+      created_at: nowSec,
+      status: 'completed',
+      model: modelId,
+      output: [
+        {
+          id: itemId,
+          type: 'message',
+          status: 'completed',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: replyText, annotations: [] }],
+        },
+      ],
+      output_text: replyText,
+      usage: usageObj,
+    };
+    if (!stream) {
+      sendJson(res, 200, finalResp, gwHeaders);
+      return usage;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Connection': 'keep-alive',
+      ...gwHeaders,
+    });
+    writeSseEvent(res, 'response.created', {
+      type: 'response.created',
+      response: { id: respId, object: 'response', created_at: nowSec, status: 'in_progress', model: modelId, output: [] },
+    });
+    writeSseEvent(res, 'response.output_item.added', {
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { id: itemId, type: 'message', status: 'in_progress', role: 'assistant', content: [] },
+    });
+    writeSseEvent(res, 'response.content_part.added', {
+      type: 'response.content_part.added',
+      item_id: itemId,
+      output_index: 0,
+      content_index: 0,
+      part: { type: 'output_text', text: '', annotations: [] },
+    });
+    for (const piece of splitChunks(replyText)) {
+      writeSseEvent(res, 'response.output_text.delta', {
+        type: 'response.output_text.delta',
+        item_id: itemId,
+        output_index: 0,
+        content_index: 0,
+        delta: piece,
+      });
+      await sleep(8);
+    }
+    writeSseEvent(res, 'response.output_text.done', {
+      type: 'response.output_text.done',
+      item_id: itemId,
+      output_index: 0,
+      content_index: 0,
+      text: replyText,
+    });
+    writeSseEvent(res, 'response.content_part.done', {
+      type: 'response.content_part.done',
+      item_id: itemId,
+      output_index: 0,
+      content_index: 0,
+      part: { type: 'output_text', text: replyText, annotations: [] },
+    });
+    writeSseEvent(res, 'response.output_item.done', {
+      type: 'response.output_item.done',
+      output_index: 0,
+      item: finalResp.output[0],
+    });
+    writeSseEvent(res, 'response.completed', {
+      type: 'response.completed',
+      response: finalResp,
+    });
+    res.end();
+    return usage;
+  }
+
+  const msgId = `msg_${crypto.randomBytes(10).toString('hex')}`;
+  const usageObj = {
+    input_tokens: usage.uncachedInputTokens,
+    cache_read_input_tokens: usage.cachedTokens,
+    cache_creation_input_tokens: usage.cacheWriteTokens,
+    cache_creation: {
+      ephemeral_5m_input_tokens: usage.cacheWriteTokens,
+      ephemeral_1h_input_tokens: 0,
+    },
+    output_tokens: usage.outputTokens,
+    output_tokens_details: {
+      thinking_tokens: usage.reasoningTokens,
+    },
+  };
+  if (!stream) {
+    sendJson(res, 200, {
+      id: msgId,
+      type: 'message',
+      role: 'assistant',
+      model: modelId,
+      content: [{ type: 'text', text: replyText }],
+      stop_reason: 'end_turn',
+      stop_sequence: null,
+      usage: usageObj,
+    }, gwHeaders);
+    return usage;
+  }
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Connection': 'keep-alive',
+    ...gwHeaders,
+  });
+  writeSseEvent(res, 'message_start', {
+    type: 'message_start',
+    message: {
+      id: msgId,
+      type: 'message',
+      role: 'assistant',
+      model: modelId,
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: {
+        input_tokens: usage.uncachedInputTokens,
+        cache_read_input_tokens: usage.cachedTokens,
+        cache_creation_input_tokens: usage.cacheWriteTokens,
+        output_tokens: 0,
+      },
+    },
+  });
+  writeSseEvent(res, 'content_block_start', {
+    type: 'content_block_start',
+    index: 0,
+    content_block: { type: 'text', text: '' },
+  });
+  for (const piece of splitChunks(replyText)) {
+    writeSseEvent(res, 'content_block_delta', {
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'text_delta', text: piece },
+    });
+    await sleep(8);
+  }
+  writeSseEvent(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
+  writeSseEvent(res, 'message_delta', {
+    type: 'message_delta',
+    delta: { stop_reason: 'end_turn', stop_sequence: null },
+    usage: {
+      output_tokens: usage.outputTokens,
+      output_tokens_details: { thinking_tokens: usage.reasoningTokens },
+    },
+  });
+  writeSseEvent(res, 'message_stop', { type: 'message_stop' });
+  res.end();
+  return usage;
+}
+
+function buildUpstreamUrl(baseUrl, protocol) {
+  const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+  const u = new URL(clean);
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error('上游地址必须使用 http:// 或 https://');
+  }
+  const pathname = u.pathname.replace(/\/+$/, '');
+  if (protocol === 'openai-completions') {
+    if (pathname.endsWith('/chat/completions')) return clean;
+    if (pathname && pathname !== '/') return `${clean}/chat/completions`;
+    return `${clean}/v1/chat/completions`;
+  }
+  if (protocol === 'openai-responses') {
+    if (pathname.endsWith('/responses')) return clean;
+    if (pathname && pathname !== '/') return `${clean}/responses`;
+    return `${clean}/v1/responses`;
+  }
+  if (pathname.endsWith('/messages')) return clean;
+  if (/\/v\d+$/i.test(pathname)) return `${clean}/messages`;
+  return `${clean}/v1/messages`;
+}
+
+function buildUpstreamModelsUrl(baseUrl) {
+  const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+  const u = new URL(clean);
+  const pathname = u.pathname.replace(/\/+$/, '');
+  if (pathname.endsWith('/models')) return clean;
+  if (pathname.endsWith('/chat/completions')) return clean.replace(/\/chat\/completions$/, '/models');
+  if (pathname.endsWith('/responses')) return clean.replace(/\/responses$/, '/models');
+  if (pathname.endsWith('/messages')) return clean.replace(/\/messages$/, '/models');
+  if (pathname && pathname !== '/') return `${clean}/models`;
+  return `${clean}/v1/models`;
+}
+
+function buildUpstreamHeaders(protocol, apiKey, reqHeaders = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'Accept': 'application/json, text/event-stream',
+  };
+  if (protocol === 'anthropic-messages') {
+    headers['x-api-key'] = apiKey;
+    headers['anthropic-version'] = typeof reqHeaders['anthropic-version'] === 'string' && reqHeaders['anthropic-version']
+      ? reqHeaders['anthropic-version']
+      : '2023-06-01';
+  } else {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+  return headers;
+}
+
+function convertToOpenAIChatMessages(incomingProtocol, body) {
+  if (incomingProtocol === 'openai-completions') {
+    return Array.isArray(body.messages) ? body.messages : [];
+  }
+  const messages = [];
+  if (incomingProtocol === 'openai-responses') {
+    if (typeof body.instructions === 'string' && body.instructions.trim()) {
+      messages.push({ role: 'system', content: body.instructions });
+    }
+    if (typeof body.input === 'string') {
+      messages.push({ role: 'user', content: body.input });
+    } else if (Array.isArray(body.input)) {
+      for (const item of body.input) {
+        if (typeof item === 'string') {
+          messages.push({ role: 'user', content: item });
+        } else if (item && typeof item === 'object') {
+          const role = item.role === 'assistant' || item.role === 'system' || item.role === 'developer'
+            ? (item.role === 'developer' ? 'system' : item.role)
+            : 'user';
+          const text = extractTextFromContent(item.content ?? item.text);
+          if (text) messages.push({ role, content: text });
+        }
+      }
+    }
+    return messages.length ? messages : [{ role: 'user', content: '' }];
+  }
+  const sysText = extractTextFromContent(body.system);
+  if (sysText) messages.push({ role: 'system', content: sysText });
+  for (const m of Array.isArray(body.messages) ? body.messages : []) {
+    const role = m?.role === 'assistant' ? 'assistant' : 'user';
+    messages.push({ role, content: extractTextFromContent(m?.content) });
+  }
+  return messages.length ? messages : [{ role: 'user', content: '' }];
+}
+
+function convertToAnthropicPayload(incomingProtocol, body, mappedModel) {
+  const chatMsgs = convertToOpenAIChatMessages(incomingProtocol, body);
+  const sysParts = [];
+  const anthMsgs = [];
+  for (const m of chatMsgs) {
+    if (m.role === 'system' || m.role === 'developer') {
+      const t = extractTextFromContent(m.content);
+      if (t) sysParts.push(t);
+    } else {
+      const role = m.role === 'assistant' ? 'assistant' : 'user';
+      anthMsgs.push({ role, content: extractTextFromContent(m.content) || ' ' });
+    }
+  }
+  const out = {
+    model: mappedModel,
+    max_tokens: Number(body.max_tokens ?? body.max_output_tokens) || 4096,
+    messages: anthMsgs.length ? anthMsgs : [{ role: 'user', content: ' ' }],
+    stream: Boolean(body.stream),
+  };
+  if (sysParts.length) out.system = sysParts.join('\n\n');
+  if (typeof body.temperature === 'number') out.temperature = body.temperature;
+  return out;
+}
+
+function convertToResponsesPayload(incomingProtocol, body, mappedModel) {
+  const chatMsgs = convertToOpenAIChatMessages(incomingProtocol, body);
+  const sysParts = [];
+  const inputItems = [];
+  for (const m of chatMsgs) {
+    if (m.role === 'system' || m.role === 'developer') {
+      const t = extractTextFromContent(m.content);
+      if (t) sysParts.push(t);
+    } else {
+      inputItems.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: extractTextFromContent(m.content) });
+    }
+  }
+  const out = {
+    model: mappedModel,
+    input: inputItems.length ? inputItems : [{ role: 'user', content: '' }],
+    stream: Boolean(body.stream),
+  };
+  if (sysParts.length) out.instructions = sysParts.join('\n\n');
+  if (Number(body.max_tokens)) out.max_output_tokens = Number(body.max_tokens);
+  if (typeof body.temperature === 'number') out.temperature = body.temperature;
+  return out;
+}
+
+function extractTextFromUpstreamJson(upstreamProtocol, json) {
+  if (upstreamProtocol === 'openai-completions') {
+    return String(json?.choices?.[0]?.message?.content ?? '');
+  }
+  if (upstreamProtocol === 'openai-responses') {
+    if (typeof json?.output_text === 'string') return json.output_text;
+    const parts = [];
+    for (const item of Array.isArray(json?.output) ? json.output : []) {
+      for (const c of Array.isArray(item?.content) ? item.content : []) {
+        if (typeof c?.text === 'string') parts.push(c.text);
+      }
+    }
+    return parts.join('');
+  }
+  return (Array.isArray(json?.content) ? json.content : [])
+    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('');
+}
+
+function renderTranslatedNonStreamJson(incomingProtocol, requestedModel, text, normUsage) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (incomingProtocol === 'openai-completions') {
+    return {
+      id: `chatcmpl-${crypto.randomBytes(10).toString('hex')}`,
+      object: 'chat.completion',
+      created: nowSec,
+      model: requestedModel,
+      choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+      usage: {
+        prompt_tokens: normUsage.inputTokens,
+        completion_tokens: normUsage.outputTokens,
+        total_tokens: normUsage.totalTokens,
+        prompt_tokens_details: { cached_tokens: normUsage.cachedTokens },
+      },
+    };
+  }
+  if (incomingProtocol === 'openai-responses') {
+    const itemId = `msg_${crypto.randomBytes(10).toString('hex')}`;
+    return {
+      id: `resp_${crypto.randomBytes(10).toString('hex')}`,
+      object: 'response',
+      created_at: nowSec,
+      status: 'completed',
+      model: requestedModel,
+      output: [
+        {
+          id: itemId,
+          type: 'message',
+          status: 'completed',
+          role: 'assistant',
+          content: [{ type: 'output_text', text, annotations: [] }],
+        },
+      ],
+      output_text: text,
+      usage: {
+        input_tokens: normUsage.inputTokens,
+        output_tokens: normUsage.outputTokens,
+        total_tokens: normUsage.totalTokens,
+        input_tokens_details: {
+          cached_tokens: normUsage.cachedTokens,
+          cache_write_tokens: normUsage.cacheWriteTokens,
+        },
+      },
+    };
+  }
+  return {
+    id: `msg_${crypto.randomBytes(10).toString('hex')}`,
+    type: 'message',
+    role: 'assistant',
+    model: requestedModel,
+    content: [{ type: 'text', text }],
+    stop_reason: 'end_turn',
+    stop_sequence: null,
+    usage: {
+      input_tokens: normUsage.uncachedInputTokens,
+      cache_read_input_tokens: normUsage.cachedTokens,
+      cache_creation_input_tokens: normUsage.cacheWriteTokens,
+      output_tokens: normUsage.outputTokens,
+    },
+  };
+}
+
+function createUsageCollector(protocol) {
+  const merged = {};
+  let hasUsage = false;
+  let capturedText = '';
+  let lineBuffer = '';
+
+  const processDataLine = (payloadStr) => {
+    const trimmed = payloadStr.trim();
+    if (!trimmed || trimmed === '[DONE]') return null;
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+    let deltaText = '';
+    if (protocol === 'openai-completions') {
+      const content = obj?.choices?.[0]?.delta?.content;
+      if (typeof content === 'string') deltaText = content;
+      if (obj?.usage && typeof obj.usage === 'object') {
+        Object.assign(merged, obj.usage);
+        hasUsage = true;
+      }
+    } else if (protocol === 'openai-responses') {
+      if (obj?.type === 'response.output_text.delta' && typeof obj.delta === 'string') {
+        deltaText = obj.delta;
+      }
+      const u = obj?.response?.usage || obj?.usage;
+      if (u && typeof u === 'object') {
+        Object.assign(merged, u);
+        hasUsage = true;
+      }
+    } else {
+      if (obj?.type === 'content_block_delta' && obj?.delta?.type === 'text_delta' && typeof obj.delta.text === 'string') {
+        deltaText = obj.delta.text;
+      }
+      if (obj?.type === 'message_start' && obj?.message?.usage) {
+        Object.assign(merged, obj.message.usage);
+        hasUsage = true;
+      }
+      if (obj?.type === 'message_delta' && obj?.usage) {
+        Object.assign(merged, obj.usage);
+        hasUsage = true;
+      }
+    }
+    if (deltaText) capturedText += deltaText;
+    return deltaText;
+  };
+
+  return {
+    feed(textChunk, onDeltaText) {
+      lineBuffer += textChunk;
+      const lines = lineBuffer.split(/\r?\n/);
+      lineBuffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line.startsWith('data:')) {
+          const delta = processDataLine(line.slice(5));
+          if (delta && onDeltaText) onDeltaText(delta);
+        }
+      }
+    },
+    flush(onDeltaText) {
+      if (lineBuffer.startsWith('data:')) {
+        const delta = processDataLine(lineBuffer.slice(5));
+        if (delta && onDeltaText) onDeltaText(delta);
+      }
+      lineBuffer = '';
+    },
+    getResult(fallbackPromptText) {
+      return normalizeUsageFromProtocol(protocol, hasUsage ? merged : null, fallbackPromptText, capturedText);
+    },
+    getText() {
+      return capturedText;
+    },
+  };
+}
+
+async function handleProxyInference(incomingProtocol, body, requestedModel, upstream, reqHeaders, res, gwHeaders) {
+  const upstreamProtocol = upstream.protocol;
+  const mappedModel = upstream.modelMap[requestedModel] || upstream.defaultModel || requestedModel;
+  const targetUrl = buildUpstreamUrl(upstream.baseUrl, upstreamProtocol);
+  const wantStream = Boolean(body.stream);
+  const { allText } = extractPromptSummary(incomingProtocol, body);
+
+  let outgoingBody;
+  if (incomingProtocol === upstreamProtocol) {
+    outgoingBody = { ...body, model: mappedModel };
+    if (upstreamProtocol === 'openai-completions' && wantStream) {
+      outgoingBody.stream_options = { ...(body.stream_options || {}), include_usage: true };
+    }
+  } else if (upstreamProtocol === 'openai-completions') {
+    outgoingBody = {
+      model: mappedModel,
+      messages: convertToOpenAIChatMessages(incomingProtocol, body),
+      stream: wantStream,
+    };
+    if (Number(body.max_tokens ?? body.max_output_tokens)) {
+      outgoingBody.max_tokens = Number(body.max_tokens ?? body.max_output_tokens);
+    }
+    if (typeof body.temperature === 'number') outgoingBody.temperature = body.temperature;
+    if (wantStream) outgoingBody.stream_options = { include_usage: true };
+  } else if (upstreamProtocol === 'anthropic-messages') {
+    outgoingBody = convertToAnthropicPayload(incomingProtocol, body, mappedModel);
+  } else {
+    outgoingBody = convertToResponsesPayload(incomingProtocol, body, mappedModel);
+  }
+
+  let upstreamRes;
+  try {
+    upstreamRes = await fetch(targetUrl, {
+      method: 'POST',
+      headers: buildUpstreamHeaders(upstreamProtocol, upstream.apiKey, reqHeaders),
+      body: JSON.stringify(outgoingBody),
+      signal: AbortSignal.timeout(upstream.timeoutMs || 120000),
+    });
+  } catch (err) {
+    const safeMsg = sanitizeSecretText(err?.message || '上游连接失败', upstream.apiKey);
+    sendJson(res, 502, { error: { message: `上游请求失败：${safeMsg}`, type: 'upstream_error' } }, gwHeaders);
+    return { status: 502, usage: null, mappedModel, error: safeMsg };
+  }
+
+  const contentType = upstreamRes.headers.get('content-type') || 'application/json';
+  if (!upstreamRes.ok) {
+    const rawErr = sanitizeSecretText(await upstreamRes.text().catch(() => ''), upstream.apiKey);
+    res.writeHead(upstreamRes.status, {
+      'Content-Type': contentType.includes('json') ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8',
+      ...gwHeaders,
+    });
+    res.end(rawErr || JSON.stringify({ error: { message: `Upstream HTTP ${upstreamRes.status}`, type: 'upstream_error' } }));
+    return { status: upstreamRes.status, usage: null, mappedModel, error: `HTTP ${upstreamRes.status}` };
+  }
+
+  const isEventStream = wantStream && contentType.includes('text/event-stream');
+  if (!isEventStream) {
+    const rawText = sanitizeSecretText(await upstreamRes.text(), upstream.apiKey);
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      res.writeHead(200, { 'Content-Type': contentType, ...gwHeaders });
+      res.end(rawText);
+      return { status: 200, usage: normalizeUsageFromProtocol(upstreamProtocol, null, allText, rawText), mappedModel };
+    }
+    const replyText = extractTextFromUpstreamJson(upstreamProtocol, parsed);
+    const normUsage = normalizeUsageFromProtocol(upstreamProtocol, parsed?.usage, allText, replyText);
+    if (incomingProtocol === upstreamProtocol) {
+      sendJson(res, 200, parsed, gwHeaders);
+    } else {
+      sendJson(res, 200, renderTranslatedNonStreamJson(incomingProtocol, requestedModel, replyText, normUsage), gwHeaders);
+    }
+    return { status: 200, usage: normUsage, mappedModel };
+  }
+
+  const collector = createUsageCollector(upstreamProtocol);
+  const decoder = new TextDecoder('utf-8');
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Connection': 'keep-alive',
+    ...gwHeaders,
+  });
+
+  if (incomingProtocol === upstreamProtocol) {
+    const reader = upstreamRes.body.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const decoded = decoder.decode(value, { stream: true });
+        collector.feed(decoded);
+        if (upstream.apiKey && decoded.includes(upstream.apiKey)) {
+          res.write(sanitizeSecretText(decoded, upstream.apiKey));
+        } else {
+          res.write(Buffer.from(value));
+        }
+      }
+      const tail = decoder.decode();
+      if (tail) collector.feed(tail);
+      collector.flush();
+    } finally {
+      reader.releaseLock();
+    }
+    res.end();
+    return { status: 200, usage: collector.getResult(allText), mappedModel };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const streamId = crypto.randomBytes(10).toString('hex');
+  if (incomingProtocol === 'openai-completions') {
+    writeSseEvent(res, null, {
+      id: `chatcmpl-${streamId}`,
+      object: 'chat.completion.chunk',
+      created: nowSec,
+      model: requestedModel,
+      choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
+    });
+  } else if (incomingProtocol === 'openai-responses') {
+    writeSseEvent(res, 'response.created', {
+      type: 'response.created',
+      response: { id: `resp_${streamId}`, object: 'response', created_at: nowSec, status: 'in_progress', model: requestedModel, output: [] },
+    });
+    writeSseEvent(res, 'response.output_item.added', {
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { id: `msg_${streamId}`, type: 'message', status: 'in_progress', role: 'assistant', content: [] },
+    });
+    writeSseEvent(res, 'response.content_part.added', {
+      type: 'response.content_part.added',
+      item_id: `msg_${streamId}`,
+      output_index: 0,
+      content_index: 0,
+      part: { type: 'output_text', text: '', annotations: [] },
+    });
+  } else {
+    writeSseEvent(res, 'message_start', {
+      type: 'message_start',
+      message: {
+        id: `msg_${streamId}`,
+        type: 'message',
+        role: 'assistant',
+        model: requestedModel,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    });
+    writeSseEvent(res, 'content_block_start', {
+      type: 'content_block_start',
+      index: 0,
+      content_block: { type: 'text', text: '' },
+    });
+  }
+
+  const emitDelta = (deltaText) => {
+    const safeDelta = sanitizeSecretText(deltaText, upstream.apiKey);
+    if (incomingProtocol === 'openai-completions') {
+      writeSseEvent(res, null, {
+        id: `chatcmpl-${streamId}`,
+        object: 'chat.completion.chunk',
+        created: nowSec,
+        model: requestedModel,
+        choices: [{ index: 0, delta: { content: safeDelta }, finish_reason: null }],
+      });
+    } else if (incomingProtocol === 'openai-responses') {
+      writeSseEvent(res, 'response.output_text.delta', {
+        type: 'response.output_text.delta',
+        item_id: `msg_${streamId}`,
+        output_index: 0,
+        content_index: 0,
+        delta: safeDelta,
+      });
+    } else {
+      writeSseEvent(res, 'content_block_delta', {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: safeDelta },
+      });
+    }
+  };
+
+  const reader = upstreamRes.body.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      collector.feed(decoder.decode(value, { stream: true }), emitDelta);
+    }
+    const tail = decoder.decode();
+    if (tail) collector.feed(tail, emitDelta);
+    collector.flush(emitDelta);
+  } finally {
+    reader.releaseLock();
+  }
+
+  const normUsage = collector.getResult(allText);
+  const fullText = sanitizeSecretText(collector.getText(), upstream.apiKey);
+
+  if (incomingProtocol === 'openai-completions') {
+    writeSseEvent(res, null, {
+      id: `chatcmpl-${streamId}`,
+      object: 'chat.completion.chunk',
+      created: nowSec,
+      model: requestedModel,
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    });
+    writeSseEvent(res, null, {
+      id: `chatcmpl-${streamId}`,
+      object: 'chat.completion.chunk',
+      created: nowSec,
+      model: requestedModel,
+      choices: [],
+      usage: {
+        prompt_tokens: normUsage.inputTokens,
+        completion_tokens: normUsage.outputTokens,
+        total_tokens: normUsage.totalTokens,
+        prompt_tokens_details: { cached_tokens: normUsage.cachedTokens },
+      },
+    });
+    writeSseEvent(res, null, '[DONE]');
+  } else if (incomingProtocol === 'openai-responses') {
+    const finalResp = renderTranslatedNonStreamJson('openai-responses', requestedModel, fullText, normUsage);
+    finalResp.id = `resp_${streamId}`;
+    finalResp.output[0].id = `msg_${streamId}`;
+    writeSseEvent(res, 'response.output_text.done', {
+      type: 'response.output_text.done',
+      item_id: `msg_${streamId}`,
+      output_index: 0,
+      content_index: 0,
+      text: fullText,
+    });
+    writeSseEvent(res, 'response.content_part.done', {
+      type: 'response.content_part.done',
+      item_id: `msg_${streamId}`,
+      output_index: 0,
+      content_index: 0,
+      part: { type: 'output_text', text: fullText, annotations: [] },
+    });
+    writeSseEvent(res, 'response.output_item.done', {
+      type: 'response.output_item.done',
+      output_index: 0,
+      item: finalResp.output[0],
+    });
+    writeSseEvent(res, 'response.completed', { type: 'response.completed', response: finalResp });
+  } else {
+    writeSseEvent(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
+    writeSseEvent(res, 'message_delta', {
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn', stop_sequence: null },
+      usage: { output_tokens: normUsage.outputTokens },
+    });
+    writeSseEvent(res, 'message_stop', { type: 'message_stop' });
+  }
+  res.end();
+  return { status: 200, usage: normUsage, mappedModel };
+}
+
+async function testUpstreamConnection(upstreamInput, storedUpstream) {
+  const protocol = upstreamInput.protocol || storedUpstream.protocol;
+  const baseUrl = (upstreamInput.baseUrl ?? storedUpstream.baseUrl ?? '').trim();
+  const apiKey = (upstreamInput.apiKey && upstreamInput.apiKey.trim())
+    ? upstreamInput.apiKey.trim()
+    : storedUpstream.apiKey;
+  const defaultModel = (upstreamInput.defaultModel ?? storedUpstream.defaultModel ?? '').trim();
+
+  if (!baseUrl) {
+    return { ok: false, status: 400, latencyMs: 0, message: '请先填写上游 Base URL' };
+  }
+  if (!apiKey) {
+    return { ok: false, status: 400, latencyMs: 0, message: '请先填写或保存真实上游 API Key' };
+  }
+
+  const started = Date.now();
+  try {
+    if (protocol !== 'anthropic-messages') {
+      const modelsUrl = buildUpstreamModelsUrl(baseUrl);
+      const res = await fetch(modelsUrl, {
+        method: 'GET',
+        headers: buildUpstreamHeaders(protocol, apiKey),
+        signal: AbortSignal.timeout(15000),
+      });
+      const latencyMs = Date.now() - started;
+      if (res.ok) {
+        const json = await res.json().catch(() => ({}));
+        const list = Array.isArray(json?.data) ? json.data : [];
+        return {
+          ok: true,
+          status: res.status,
+          latencyMs,
+          modelsCount: list.length,
+          sampleModel: list[0]?.id || defaultModel || '',
+          message: list.length > 0 ? `连通成功，检测到 ${list.length} 个上游模型` : '连通成功',
+        };
+      }
+      if (res.status === 401 || res.status === 403) {
+        return { ok: false, status: res.status, latencyMs, message: `上游鉴权失败（HTTP ${res.status}）` };
+      }
+      if (res.status !== 404 && res.status !== 405) {
+        const errText = sanitizeSecretText((await res.text().catch(() => '')).slice(0, 160), apiKey);
+        return { ok: false, status: res.status, latencyMs, message: `上游返回 HTTP ${res.status}${errText ? '：' + errText : ''}` };
+      }
+    }
+
+    const probeUrl = buildUpstreamUrl(baseUrl, protocol);
+    const probeModel = defaultModel || (protocol === 'anthropic-messages' ? 'claude-sonnet-4-5' : 'deepseek-chat');
+    const probeBody = protocol === 'anthropic-messages'
+      ? { model: probeModel, max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] }
+      : protocol === 'openai-responses'
+        ? { model: probeModel, input: 'ping', max_output_tokens: 16 }
+        : { model: probeModel, max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] };
+    const res = await fetch(probeUrl, {
+      method: 'POST',
+      headers: buildUpstreamHeaders(protocol, apiKey),
+      body: JSON.stringify(probeBody),
+      signal: AbortSignal.timeout(20000),
+    });
+    const latencyMs = Date.now() - started;
+    if (res.ok) {
+      await res.body?.cancel();
+      return { ok: true, status: res.status, latencyMs, sampleModel: probeModel, message: `连通成功，模型 ${probeModel} 可用` };
+    }
+    const errText = sanitizeSecretText((await res.text().catch(() => '')).slice(0, 160), apiKey);
+    return {
+      ok: false,
+      status: res.status,
+      latencyMs,
+      message: `上游返回 HTTP ${res.status}${errText ? '：' + errText : ''}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      latencyMs: Date.now() - started,
+      message: `连接失败：${sanitizeSecretText(err?.message || '网络异常', apiKey)}`,
+    };
+  }
+}
+
+function isAllowedAdminOrigin(req, boundPort) {
+  const hostHeader = req.headers.host;
+  if (typeof hostHeader === 'string' && hostHeader.trim()) {
+    try {
+      const h = new URL(`http://${hostHeader.trim()}`);
+      if (!new Set(['127.0.0.1', 'localhost', '[::1]', '::1']).has(h.hostname)) return false;
+    } catch {
+      return false;
+    }
+  }
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (typeof fetchSite === 'string' && fetchSite === 'cross-site') return false;
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.trim()) {
+    try {
+      const u = new URL(origin);
+      const allowedHosts = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+      const port = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
+      if (!allowedHosts.has(u.hostname) || port !== boundPort) return false;
+    } catch {
+      return false;
+    }
+  }
+  const csrf = req.headers['x-requested-with'];
+  if (req.method !== 'GET' && req.method !== 'HEAD' && csrf !== ADMIN_CSRF_HEADER) {
+    return false;
+  }
+  return true;
+}
+
+function renderSanitizedUpstream(up) {
+  return {
+    mode: up.mode,
+    protocol: up.protocol,
+    baseUrl: up.baseUrl,
+    apiKeyConfigured: Boolean(up.apiKey),
+    apiKeyTail: maskKeyTail(up.apiKey),
+    defaultModel: up.defaultModel,
+    modelMap: up.modelMap,
+    priceMultiplier: up.priceMultiplier,
+    timeoutMs: up.timeoutMs,
+  };
+}
+
+function renderAdminState(store, serverInfo) {
+  const accounts = store.state.accounts.map((a) => ({
+    id: a.id,
+    username: a.username,
+    displayName: a.displayName,
+    apiKey: a.apiKey,
+    billingAccountId: a.billingAccountId,
+    credits: a.credits,
+    balanceCny: Number((a.credits / CREDIT_RATE).toFixed(4)),
+    enabled: a.enabled,
+    status: !a.enabled ? 'disabled' : a.credits > 0 ? 'active' : 'exhausted',
+    updatedAt: a.updatedAt,
+  }));
+  const logs = store.state.logs;
+  let totalInputTokens = 0;
+  let totalCachedTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCreditsSpent = 0;
+  for (const row of logs) {
+    totalInputTokens += Number(row.inputTokens) || 0;
+    totalCachedTokens += Number(row.cachedTokens) || 0;
+    totalOutputTokens += Number(row.outputTokens) || 0;
+    totalCreditsSpent += Number(row.creditsDeducted) || 0;
+  }
+  const totalCreditsRemaining = accounts.reduce((sum, a) => sum + a.credits, 0);
+  return {
+    accounts,
+    models: store.state.models,
+    upstream: renderSanitizedUpstream(store.state.upstream),
+    logs,
+    server: serverInfo,
+    summary: {
+      totalAccounts: accounts.length,
+      activeAccounts: accounts.filter((a) => a.enabled && a.credits > 0).length,
+      totalCalls: logs.length,
+      totalInputTokens,
+      totalCachedTokens,
+      totalOutputTokens,
+      totalTokens: totalInputTokens + totalOutputTokens,
+      totalCostCny: Number((totalCreditsSpent / CREDIT_RATE).toFixed(4)),
+      totalBalanceCny: Number((totalCreditsRemaining / CREDIT_RATE).toFixed(2)),
+    },
+  };
+}
+
+function renderPortalHtml() {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模拟速石 fastHub · 控制台</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+:root {
+  color-scheme: light dark;
+  --brand: #0459C1;
+  --brand-hover: #03499E;
+  --brand-soft: rgba(4, 89, 193, 0.10);
+  --bg: #F5F7FA;
+  --surface: #FFFFFF;
+  --surface-alt: #F8FAFC;
+  --border: #E2E8F0;
+  --text: #0F172A;
+  --text-muted: #64748B;
+  --ok: #0F766E;
+  --ok-bg: rgba(15, 118, 110, 0.10);
+  --warn: #B45309;
+  --warn-bg: rgba(180, 83, 9, 0.12);
+  --err: #B91C1C;
+  --err-bg: rgba(185, 28, 28, 0.10);
+  --radius: 12px;
+  --radius-sm: 8px;
+  --shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --brand: #529BFF;
+    --brand-hover: #73AEFF;
+    --brand-soft: rgba(82, 155, 255, 0.14);
+    --bg: #0B1120;
+    --surface: #111827;
+    --surface-alt: #162033;
+    --border: #243047;
+    --text: #F1F5F9;
+    --text-muted: #94A3B8;
+    --ok: #2DD4BF;
+    --ok-bg: rgba(45, 212, 191, 0.14);
+    --warn: #FBBF24;
+    --warn-bg: rgba(251, 191, 36, 0.14);
+    --err: #F87171;
+    --err-bg: rgba(248, 113, 113, 0.14);
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --brand: #529BFF;
+  --brand-hover: #73AEFF;
+  --brand-soft: rgba(82, 155, 255, 0.14);
+  --bg: #0B1120;
+  --surface: #111827;
+  --surface-alt: #162033;
+  --border: #243047;
+  --text: #F1F5F9;
+  --text-muted: #94A3B8;
+  --ok: #2DD4BF;
+  --ok-bg: rgba(45, 212, 191, 0.14);
+  --warn: #FBBF24;
+  --warn-bg: rgba(251, 191, 36, 0.14);
+  --err: #F87171;
+  --err-bg: rgba(248, 113, 113, 0.14);
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+.page {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 20px 16px 48px;
+}
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--brand-soft);
+  color: var(--brand);
+  flex-shrink: 0;
+}
+.brand-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.topbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+}
+.pill.proxy {
+  background: var(--ok-bg);
+  border-color: transparent;
+  color: var(--ok);
+}
+.pill.mock {
+  background: var(--brand-soft);
+  border-color: transparent;
+  color: var(--brand);
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.num {
+  font-variant-numeric: tabular-nums;
+}
+.kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.kpi {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+}
+.kpi-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+.kpi-value {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  margin-bottom: 18px;
+  overflow: hidden;
+}
+.card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+}
+.card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+.card-body {
+  padding: 16px 18px;
+}
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+button, input, select {
+  font: inherit;
+  color: inherit;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.btn:hover:not(:disabled) {
+  background: var(--surface-alt);
+  border-color: var(--text-muted);
+}
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.btn-primary {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #FFFFFF;
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--brand-hover);
+  border-color: var(--brand-hover);
+}
+.btn-danger {
+  color: var(--err);
+}
+.btn-danger:hover:not(:disabled) {
+  background: var(--err-bg);
+  border-color: var(--err);
+}
+.btn-sm {
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+input[type="text"], input[type="password"], input[type="number"], select {
+  height: 36px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  width: 100%;
+  min-width: 0;
+}
+input:focus, select:focus {
+  outline: 2px solid var(--brand);
+  outline-offset: -1px;
+  border-color: var(--brand);
+}
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+th, td {
+  text-align: left;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--surface-alt);
+  white-space: nowrap;
+}
+tbody tr:last-child td {
+  border-bottom: none;
+}
+.key-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+}
+.key-text {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  padding: 3px 8px;
+  border-radius: 6px;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.balance-amt {
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.balance-credits {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.badge-ok { background: var(--ok-bg); color: var(--ok); }
+.badge-warn { background: var(--warn-bg); color: var(--warn); }
+.badge-err { background: var(--err-bg); color: var(--err); }
+.badge-brand { background: var(--brand-soft); color: var(--brand); }
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 18px;
+  background: var(--surface-alt);
+  border-top: 1px solid var(--border);
+}
+.inline-form input {
+  height: 32px;
+  background: var(--surface);
+}
+.inline-form .field-user { width: 170px; flex: 1 1 130px; max-width: 220px; }
+.inline-form .field-bal { width: 120px; flex: 0 1 120px; }
+.seg {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  gap: 3px;
+}
+.seg button {
+  border: none;
+  background: transparent;
+  padding: 6px 14px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.seg button.active {
+  background: var(--brand);
+  color: #FFFFFF;
+}
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.field.full {
+  grid-column: 1 / -1;
+}
+.field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.key-input-row {
+  display: flex;
+  gap: 8px;
+}
+.key-input-row input { flex: 1; }
+.actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 16px;
+}
+.test-result {
+  font-size: 13px;
+  font-weight: 500;
+}
+.test-result.ok { color: var(--ok); }
+.test-result.err { color: var(--err); }
+.models-bar {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.models-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.models-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.model-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-family: var(--mono);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+.chip button {
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 14px;
+  line-height: 1;
+}
+.chip button:hover { color: var(--err); }
+.switch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+.empty {
+  text-align: center;
+  padding: 32px 16px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 50;
+  background: var(--text);
+  color: var(--bg);
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.toast.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+@media (max-width: 760px) {
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .form-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 640px) {
+  .page { padding: 14px 12px 40px; }
+  .card-head { padding: 12px 14px; }
+  .card-body { padding: 14px; }
+  .inline-form { padding: 12px 14px; }
+  table.responsive thead { display: none; }
+  table.responsive, table.responsive tbody, table.responsive tr, table.responsive td {
+    display: block;
+    width: 100%;
+  }
+  table.responsive tr {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  table.responsive td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 0;
+    border: none;
+  }
+  table.responsive td::before {
+    content: attr(data-label);
+    font-size: 12px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .key-text { max-width: 150px; }
+  .row-actions { justify-content: flex-end; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+          <g transform="translate(0.6 5.46) scale(0.042537)" fill="currentColor">
+            <path d="M0 307 175 15 348 307h-61l-86-144-87 144Z"/>
+            <path d="M188 0h61l86 144L422 0h114L361 292Z"/>
+          </g>
+        </svg>
+      </span>
+      <h1 class="brand-title">模拟速石 fastHub</h1>
+    </div>
+    <div class="topbar-right">
+      <span id="mode-pill" class="pill mock"><span class="dot"></span><span id="mode-pill-text">本地模拟回复</span></span>
+      <span id="addr-pill" class="pill mono">127.0.0.1</span>
+      <button type="button" id="btn-copy-dsh" class="btn btn-sm">复制联调命令</button>
+      <button type="button" id="btn-theme" class="btn btn-sm">切换主题</button>
+    </div>
+  </header>
+
+  <section class="kpis" aria-label="概览指标">
+    <div class="kpi">
+      <div class="kpi-label">可用员工账号</div>
+      <div class="kpi-value" id="kpi-accounts">-</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">累计调用次数</div>
+      <div class="kpi-value" id="kpi-calls">0</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">累计消耗 Token</div>
+      <div class="kpi-value" id="kpi-tokens">0</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">累计扣费金额</div>
+      <div class="kpi-value" id="kpi-cost">¥ 0.00</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2 class="card-title">员工 API Key 与余额</h2>
+      <div class="toolbar">
+        <span class="pill num" id="total-balance-pill">总余额 ¥ 0.00</span>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="responsive">
+        <thead>
+          <tr>
+            <th>员工账号</th>
+            <th>API Key</th>
+            <th>当前余额</th>
+            <th>状态</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="accounts-tbody"></tbody>
+      </table>
+    </div>
+    <form id="add-account-form" class="inline-form">
+      <input type="text" id="new-username" class="field-user" placeholder="新员工账号名" required maxlength="32" autocomplete="off">
+      <input type="number" id="new-balance" class="field-bal" placeholder="初始余额 ¥" value="248.60" min="0" step="0.01">
+      <button type="submit" class="btn btn-primary btn-sm">新增员工 Key</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2 class="card-title">真实上游大模型通道</h2>
+      <div class="seg" role="group" aria-label="运行模式">
+        <button type="button" id="mode-btn-mock" data-mode="mock" class="active">本地模拟回复</button>
+        <button type="button" id="mode-btn-proxy" data-mode="proxy">真实上游转发</button>
+      </div>
+    </div>
+    <div class="card-body">
+      <form id="upstream-form">
+        <div class="form-grid">
+          <div class="field">
+            <label for="up-protocol">上游协议</label>
+            <select id="up-protocol">
+              <option value="openai-completions">OpenAI Chat Completions</option>
+              <option value="openai-responses">OpenAI Responses</option>
+              <option value="anthropic-messages">Anthropic Messages</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="up-baseurl">上游 Base URL</label>
+            <input type="text" id="up-baseurl" placeholder="https://api.deepseek.com/v1" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="up-apikey">
+              <span>真实上游 API Key</span>
+              <span id="up-key-badge" class="badge badge-warn">未配置</span>
+            </label>
+            <div class="key-input-row">
+              <input type="password" id="up-apikey" placeholder="输入真实上游 API Key" autocomplete="new-password" spellcheck="false">
+              <button type="button" id="btn-clear-key" class="btn btn-danger" style="display:none">清除</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="up-model">默认上游模型 ID</label>
+            <input type="text" id="up-model" placeholder="deepseek-chat" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="up-multiplier">单价倍率</label>
+            <input type="number" id="up-multiplier" min="0.01" max="10000" step="0.1" value="1">
+          </div>
+        </div>
+        <div class="actions-bar">
+          <button type="submit" id="btn-save-up" class="btn btn-primary">保存配置</button>
+          <button type="button" id="btn-test-up" class="btn">测试上游连通</button>
+          <span id="up-test-result" class="test-result" role="status"></span>
+        </div>
+      </form>
+
+      <div class="models-bar">
+        <div class="models-head">
+          <span class="models-title">可用模型清单</span>
+          <form id="add-model-form" class="toolbar">
+            <input type="text" id="new-model-id" placeholder="自定义模型 ID" style="height:28px;width:190px;font-size:12px" autocomplete="off" spellcheck="false">
+            <button type="submit" class="btn btn-sm">添加模型</button>
+          </form>
+        </div>
+        <div id="model-chips" class="model-chips"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2 class="card-title">实时调用流水与全员扣费账单</h2>
+      <div class="toolbar">
+        <label class="switch-label">
+          <input type="checkbox" id="auto-refresh" checked>
+          <span>自动刷新</span>
+        </label>
+        <button type="button" id="btn-refresh" class="btn btn-sm">刷新</button>
+        <button type="button" id="btn-clear-logs" class="btn btn-sm btn-danger">清空流水</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="responsive">
+        <thead>
+          <tr>
+            <th>时间</th>
+            <th>员工账号</th>
+            <th>请求模型</th>
+            <th>模式</th>
+            <th>输入 / 缓存 / 输出 Token</th>
+            <th>扣费</th>
+            <th>状态</th>
+            <th>耗时</th>
+          </tr>
+        </thead>
+        <tbody id="logs-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script>
+(() => {
+  const CSRF = ${JSON.stringify(ADMIN_CSRF_HEADER)};
+  let appState = null;
+  let currentMode = 'mock';
+  let refreshTimer = null;
+  let toastTimer = null;
+  let dirtyUpstream = false;
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function showToast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
+  }
+
+  async function copyText(text, label) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        throw new Error('fallback');
+      }
+      showToast(label || '已复制');
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      showToast(label || '已复制');
+    }
+  }
+
+  async function api(path, method = 'GET', body) {
+    const headers = { 'X-Requested-With': CSRF };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const res = await fetch(path, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error?.message || ('请求失败 HTTP ' + res.status));
+    }
+    return data;
+  }
+
+  function formatTime(iso) {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '-';
+    const pad = (n) => String(n).padStart(2, '0');
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
+  function formatInt(n) {
+    return Number(n || 0).toLocaleString('zh-CN');
+  }
+
+  function setModeUi(mode) {
+    currentMode = mode === 'proxy' ? 'proxy' : 'mock';
+    $('mode-btn-mock').classList.toggle('active', currentMode === 'mock');
+    $('mode-btn-proxy').classList.toggle('active', currentMode === 'proxy');
+  }
+
+  function renderState(data, forceFormSync = false) {
+    appState = data;
+    const isProxy = data.upstream.mode === 'proxy';
+    const pill = $('mode-pill');
+    pill.className = 'pill ' + (isProxy ? 'proxy' : 'mock');
+    $('mode-pill-text').textContent = isProxy ? '真实上游转发' : '本地模拟回复';
+    $('addr-pill').textContent = data.server.host + ':' + data.server.port;
+
+    $('kpi-accounts').textContent = data.summary.activeAccounts + ' / ' + data.summary.totalAccounts;
+    $('kpi-calls').textContent = formatInt(data.summary.totalCalls);
+    $('kpi-tokens').textContent = formatInt(data.summary.totalTokens);
+    $('kpi-cost').textContent = '¥ ' + Number(data.summary.totalCostCny || 0).toFixed(4);
+    $('total-balance-pill').textContent = '总余额 ¥ ' + Number(data.summary.totalBalanceCny || 0).toFixed(2);
+
+    const accBody = $('accounts-tbody');
+    accBody.innerHTML = data.accounts.map((a) => {
+      const statusHtml = !a.enabled
+        ? '<span class="badge badge-err">已禁用</span>'
+        : a.credits > 0
+          ? '<span class="badge badge-ok">正常</span>'
+          : '<span class="badge badge-warn">余额不足</span>';
+      return '<tr>' +
+        '<td data-label="员工账号"><strong>' + esc(a.username) + '</strong></td>' +
+        '<td data-label="API Key"><div class="key-cell">' +
+          '<span class="key-text" title="' + esc(a.apiKey) + '">' + esc(a.apiKey) + '</span>' +
+          '<button type="button" class="btn btn-sm" data-act="copy" data-key="' + esc(a.apiKey) + '">复制</button>' +
+        '</div></td>' +
+        '<td data-label="当前余额"><div class="balance-amt">¥ ' + (a.credits / 10000).toFixed(2) + '</div>' +
+          '<div class="balance-credits">' + formatInt(a.credits) + ' 点</div></td>' +
+        '<td data-label="状态">' + statusHtml + '</td>' +
+        '<td data-label="操作"><div class="row-actions">' +
+          '<button type="button" class="btn btn-sm" data-act="recharge" data-id="' + esc(a.id) + '">+¥100</button>' +
+          '<button type="button" class="btn btn-sm" data-act="zero" data-id="' + esc(a.id) + '">清零</button>' +
+          '<button type="button" class="btn btn-sm ' + (a.enabled ? 'btn-danger' : '') + '" data-act="toggle" data-id="' + esc(a.id) + '">' +
+            (a.enabled ? '禁用' : '启用') +
+          '</button>' +
+        '</div></td>' +
+      '</tr>';
+    }).join('');
+
+    if (forceFormSync || !dirtyUpstream) {
+      setModeUi(data.upstream.mode);
+      $('up-protocol').value = data.upstream.protocol;
+      $('up-baseurl').value = data.upstream.baseUrl || '';
+      $('up-model').value = data.upstream.defaultModel || '';
+      $('up-multiplier').value = String(data.upstream.priceMultiplier ?? 1);
+      $('up-apikey').value = '';
+    }
+    const keyBadge = $('up-key-badge');
+    const clearBtn = $('btn-clear-key');
+    if (data.upstream.apiKeyConfigured) {
+      keyBadge.className = 'badge badge-ok';
+      keyBadge.textContent = '已配置 · 尾号 ' + data.upstream.apiKeyTail;
+      $('up-apikey').placeholder = '已保存密钥，留空保持不变';
+      clearBtn.style.display = 'inline-flex';
+    } else {
+      keyBadge.className = 'badge badge-warn';
+      keyBadge.textContent = '未配置';
+      $('up-apikey').placeholder = '输入真实上游 API Key';
+      clearBtn.style.display = 'none';
+    }
+
+    $('model-chips').innerHTML = data.models.map((m) => (
+      '<span class="chip"><span>' + esc(m.id) + '</span>' +
+      (m.builtin ? '' : '<button type="button" title="移除模型" data-del-model="' + esc(m.id) + '">×</button>') +
+      '</span>'
+    )).join('');
+
+    const logsBody = $('logs-tbody');
+    if (!data.logs.length) {
+      logsBody.innerHTML = '<tr><td colspan="8" class="empty">暂无调用记录</td></tr>';
+    } else {
+      logsBody.innerHTML = data.logs.slice(0, 100).map((r) => {
+        const stCls = r.status >= 200 && r.status < 300 ? 'badge-ok' : r.status === 429 ? 'badge-warn' : 'badge-err';
+        const modeTag = r.mode === 'proxy'
+          ? '<span class="badge badge-ok">真实上游</span>'
+          : '<span class="badge badge-brand">本地模拟</span>';
+        const modelLabel = r.upstreamModel && r.upstreamModel !== r.model
+          ? esc(r.model) + ' → ' + esc(r.upstreamModel)
+          : esc(r.model);
+        return '<tr>' +
+          '<td data-label="时间" class="mono">' + esc(formatTime(r.time)) + '</td>' +
+          '<td data-label="员工账号">' + esc(r.account) + '</td>' +
+          '<td data-label="请求模型" class="mono">' + modelLabel + '</td>' +
+          '<td data-label="模式">' + modeTag + '</td>' +
+          '<td data-label="Token" class="mono">' + formatInt(r.inputTokens) + ' / ' + formatInt(r.cachedTokens) + ' / ' + formatInt(r.outputTokens) + '</td>' +
+          '<td data-label="扣费" class="mono">¥ ' + Number(r.costCny || 0).toFixed(4) + '</td>' +
+          '<td data-label="状态"><span class="badge ' + stCls + '">' + esc(r.status) + '</span></td>' +
+          '<td data-label="耗时" class="mono">' + esc(r.latencyMs) + ' ms</td>' +
+        '</tr>';
+      }).join('');
+    }
+  }
+
+  async function refresh(forceFormSync = false) {
+    try {
+      const data = await api('/admin/api/state');
+      renderState(data, forceFormSync);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function applyTheme(theme) {
+    const root = document.documentElement;
+    if (theme === 'dark' || theme === 'light') {
+      root.setAttribute('data-theme', theme);
+      localStorage.setItem('mock-fasthub-theme', theme);
+    } else {
+      root.removeAttribute('data-theme');
+      localStorage.removeItem('mock-fasthub-theme');
+    }
+  }
+  const savedTheme = localStorage.getItem('mock-fasthub-theme');
+  if (savedTheme === 'dark' || savedTheme === 'light') applyTheme(savedTheme);
+
+  $('btn-theme').addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    if (!cur) applyTheme(prefersDark ? 'light' : 'dark');
+    else applyTheme(cur === 'dark' ? 'light' : 'dark');
+  });
+
+  $('btn-copy-dsh').addEventListener('click', () => {
+    if (appState?.server?.dshCommand) {
+      copyText(appState.server.dshCommand, '已复制 DSH 联调启动命令');
+    }
+  });
+
+  $('accounts-tbody').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const act = btn.dataset.act;
+    if (act === 'copy') {
+      copyText(btn.dataset.key, '已复制员工 API Key');
+      return;
+    }
+    const id = encodeURIComponent(btn.dataset.id);
+    btn.disabled = true;
+    try {
+      if (act === 'recharge') {
+        await api('/admin/api/accounts/' + id + '/recharge', 'POST', { amountCny: 100 });
+        showToast('已充值 ¥100.00');
+      } else if (act === 'zero') {
+        await api('/admin/api/accounts/' + id + '/zero', 'POST', {});
+        showToast('已清零余额');
+      } else if (act === 'toggle') {
+        await api('/admin/api/accounts/' + id + '/toggle', 'POST', {});
+        showToast('已切换账号状态');
+      }
+      await refresh(false);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('add-account-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const username = $('new-username').value.trim();
+    const balanceCny = Number($('new-balance').value || 0);
+    if (!username) return;
+    try {
+      await api('/admin/api/accounts', 'POST', { username, balanceCny });
+      $('new-username').value = '';
+      showToast('已创建员工 Key：' + username);
+      await refresh(false);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  for (const id of ['mode-btn-mock', 'mode-btn-proxy']) {
+    $(id).addEventListener('click', () => {
+      setModeUi($(id).dataset.mode);
+      dirtyUpstream = true;
+    });
+  }
+  for (const id of ['up-protocol', 'up-baseurl', 'up-apikey', 'up-model', 'up-multiplier']) {
+    $(id).addEventListener('input', () => { dirtyUpstream = true; });
+  }
+
+  $('upstream-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const payload = {
+      mode: currentMode,
+      protocol: $('up-protocol').value,
+      baseUrl: $('up-baseurl').value.trim(),
+      defaultModel: $('up-model').value.trim(),
+      priceMultiplier: Number($('up-multiplier').value || 1),
+    };
+    const newKey = $('up-apikey').value.trim();
+    if (newKey) payload.apiKey = newKey;
+    $('btn-save-up').disabled = true;
+    try {
+      await api('/admin/api/upstream', 'POST', payload);
+      dirtyUpstream = false;
+      $('up-apikey').value = '';
+      showToast('配置已保存');
+      await refresh(true);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      $('btn-save-up').disabled = false;
+    }
+  });
+
+  $('btn-clear-key').addEventListener('click', async () => {
+    try {
+      await api('/admin/api/upstream', 'POST', { clearApiKey: true });
+      dirtyUpstream = false;
+      showToast('已清除上游密钥');
+      await refresh(true);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $('btn-test-up').addEventListener('click', async () => {
+    const out = $('up-test-result');
+    out.className = 'test-result';
+    out.textContent = '正在测试连通性……';
+    $('btn-test-up').disabled = true;
+    try {
+      const payload = {
+        protocol: $('up-protocol').value,
+        baseUrl: $('up-baseurl').value.trim(),
+        defaultModel: $('up-model').value.trim(),
+      };
+      const typedKey = $('up-apikey').value.trim();
+      if (typedKey) payload.apiKey = typedKey;
+      const res = await api('/admin/api/upstream/test', 'POST', payload);
+      out.className = 'test-result ' + (res.ok ? 'ok' : 'err');
+      out.textContent = res.message + ' · ' + res.latencyMs + ' ms';
+    } catch (err) {
+      out.className = 'test-result err';
+      out.textContent = err.message;
+    } finally {
+      $('btn-test-up').disabled = false;
+    }
+  });
+
+  $('add-model-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const id = $('new-model-id').value.trim();
+    if (!id) return;
+    try {
+      await api('/admin/api/models', 'POST', { id });
+      $('new-model-id').value = '';
+      showToast('已添加模型：' + id);
+      await refresh(false);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $('model-chips').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-del-model]');
+    if (!btn) return;
+    try {
+      await api('/admin/api/models/' + encodeURIComponent(btn.dataset.delModel), 'DELETE');
+      showToast('已移除模型');
+      await refresh(false);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $('btn-refresh').addEventListener('click', () => refresh(false));
+  $('btn-clear-logs').addEventListener('click', async () => {
+    try {
+      await api('/admin/api/logs/clear', 'POST', {});
+      showToast('流水已清空');
+      await refresh(false);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  function setupAutoRefresh() {
+    clearInterval(refreshTimer);
+    if ($('auto-refresh').checked) {
+      refreshTimer = setInterval(() => refresh(false), 4000);
+    }
+  }
+  $('auto-refresh').addEventListener('change', setupAutoRefresh);
+
+  refresh(true);
+  setupAutoRefresh();
+})();
+</script>
+</body>
+</html>`;
+}
+
+function createMockFastHubServer(opts) {
+  const store = new StateStore(opts.stateDir);
+  const rateTracker = { recentRequests: 0, recentTokens: 0 };
+  const portalHtml = renderPortalHtml();
+  let boundPort = opts.port;
+  let baseOrigin = `http://${opts.host}:${opts.port}`;
+
+  const getServerInfo = () => ({
+    host: opts.host,
+    port: boundPort,
+    fastHubUrl: baseOrigin,
+    stateDir: opts.stateDir,
+    devPatchPath: path.join(opts.stateDir, 'dev-models.patch.yml'),
+    dshCommand: buildDshLaunchCommand(baseOrigin, opts.stateDir),
+  });
+
+  const syncDevPatchIfExists = () => {
+    const patchPath = path.join(opts.stateDir, 'dev-models.patch.yml');
+    if (fs.existsSync(patchPath)) {
+      writeDevConfigFiles(opts.stateDir, baseOrigin, store.state.models);
+    }
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const startedAt = Date.now();
+    let urlObj;
+    try {
+      urlObj = new URL(req.url || '/', `http://${opts.host}:${boundPort}`);
+    } catch {
+      sendJson(res, 400, { error: { message: 'Invalid URL', type: 'invalid_request_error' } });
+      return;
+    }
+    const pathname = urlObj.pathname;
+    const method = (req.method || 'GET').toUpperCase();
+
+    // CORS preflight for gateway API routes
+    if (method === 'OPTIONS' && (pathname.startsWith('/v1/') || pathname.startsWith('/api/v1/'))) {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': req.headers.origin || '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Origin, Content-Type, Authorization, X-Api-Key, Accept, X-Requested-With, Anthropic-Version',
+        'Access-Control-Max-Age': '600',
+      });
+      res.end();
+      return;
+    }
+
+    // Portal static routes
+    if (method === 'GET' && pathname === '/favicon.svg') {
+      res.writeHead(200, {
+        'Content-Type': 'image/svg+xml; charset=utf-8',
+        'Cache-Control': 'public, max-age=3600',
+      });
+      res.end(FAVICON_SVG);
+      return;
+    }
+    if (method === 'GET' && (pathname === '/' || pathname === '/balance' || pathname === '/en' || pathname === '/en/' || pathname === '/en/balance')) {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'SAMEORIGIN',
+      });
+      res.end(portalHtml);
+      return;
+    }
+
+    // Admin API routes (strictly loopback + same-origin + CSRF header)
+    if (pathname.startsWith('/admin/api/')) {
+      if (!isAllowedAdminOrigin(req, boundPort)) {
+        sendJson(res, 403, { error: { message: '拒绝跨站或缺少校验头的管理请求', type: 'forbidden' } });
+        return;
+      }
+      try {
+        if (method === 'GET' && pathname === '/admin/api/state') {
+          sendJson(res, 200, renderAdminState(store, getServerInfo()), { 'Cache-Control': 'no-store' });
+          return;
+        }
+        if (method === 'POST' && pathname === '/admin/api/accounts') {
+          const body = await readJsonBody(req, 1024 * 1024);
+          const rawName = typeof body.username === 'string' ? body.username.trim() : '';
+          if (!rawName || !/^[a-zA-Z0-9._-]{1,32}$/.test(rawName)) {
+            sendJson(res, 400, { error: { message: '账号名仅支持字母、数字、点、下划线和短横线（1-32 位）', type: 'invalid_request_error' } });
+            return;
+          }
+          if (store.state.accounts.some((a) => a.id === rawName)) {
+            sendJson(res, 409, { error: { message: `账号已存在：${rawName}`, type: 'conflict' } });
+            return;
+          }
+          const bal = Number.isFinite(Number(body.balanceCny)) && Number(body.balanceCny) >= 0 ? Number(body.balanceCny) : 248.6;
+          const acc = makeAccount(rawName, typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim() : rawName, bal);
+          store.state.accounts.push(acc);
+          store.save();
+          sendJson(res, 201, { ok: true, account: acc });
+          return;
+        }
+        const accActionMatch = /^\/admin\/api\/accounts\/([^/]+)\/(recharge|zero|toggle)$/.exec(pathname);
+        if (method === 'POST' && accActionMatch) {
+          const id = decodeURIComponent(accActionMatch[1]);
+          const action = accActionMatch[2];
+          const acc = store.state.accounts.find((a) => a.id === id);
+          if (!acc) {
+            sendJson(res, 404, { error: { message: '员工账号不存在', type: 'not_found_error' } });
+            return;
+          }
+          if (action === 'recharge') {
+            const body = await readJsonBody(req, 64 * 1024);
+            const delta = Number.isFinite(Number(body.amountCny)) && Number(body.amountCny) > 0 ? Number(body.amountCny) : 100;
+            acc.credits += Math.round(delta * CREDIT_RATE);
+          } else if (action === 'zero') {
+            acc.credits = 0;
+          } else if (action === 'toggle') {
+            acc.enabled = !acc.enabled;
+          }
+          acc.updatedAt = new Date().toISOString();
+          store.save();
+          sendJson(res, 200, { ok: true, account: acc });
+          return;
+        }
+        const accDelMatch = /^\/admin\/api\/accounts\/([^/]+)$/.exec(pathname);
+        if (method === 'DELETE' && accDelMatch) {
+          const id = decodeURIComponent(accDelMatch[1]);
+          const idx = store.state.accounts.findIndex((a) => a.id === id);
+          if (idx < 0) {
+            sendJson(res, 404, { error: { message: '员工账号不存在', type: 'not_found_error' } });
+            return;
+          }
+          store.state.accounts.splice(idx, 1);
+          store.save();
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (method === 'POST' && pathname === '/admin/api/models') {
+          const body = await readJsonBody(req, 64 * 1024);
+          const id = typeof body.id === 'string' ? body.id.trim() : '';
+          if (!id || id.length > 128 || /\s/.test(id)) {
+            sendJson(res, 400, { error: { message: '模型 ID 无效', type: 'invalid_request_error' } });
+            return;
+          }
+          if (store.state.models.some((m) => m.id === id)) {
+            sendJson(res, 409, { error: { message: `模型已存在：${id}`, type: 'conflict' } });
+            return;
+          }
+          const model = {
+            id,
+            ownedBy: typeof body.ownedBy === 'string' && body.ownedBy.trim() ? body.ownedBy.trim() : 'custom',
+            contextWindow: Number.isFinite(Number(body.contextWindow)) && Number(body.contextWindow) > 0 ? Math.round(Number(body.contextWindow)) : 128000,
+            maxTokens: Number.isFinite(Number(body.maxTokens)) && Number(body.maxTokens) > 0 ? Math.round(Number(body.maxTokens)) : 16384,
+            contracts: ['openai_chat_completions', 'openai_responses', 'anthropic_messages'],
+            inputPricePerMillion: Number.isFinite(Number(body.inputPricePerMillion)) && Number(body.inputPricePerMillion) >= 0 ? Number(body.inputPricePerMillion) : 4.0,
+            cachedInputPricePerMillion: Number.isFinite(Number(body.cachedInputPricePerMillion)) && Number(body.cachedInputPricePerMillion) >= 0 ? Number(body.cachedInputPricePerMillion) : 0.4,
+            outputPricePerMillion: Number.isFinite(Number(body.outputPricePerMillion)) && Number(body.outputPricePerMillion) >= 0 ? Number(body.outputPricePerMillion) : 16.0,
+            builtin: false,
+          };
+          store.state.models.push(model);
+          store.save();
+          syncDevPatchIfExists();
+          sendJson(res, 201, { ok: true, model });
+          return;
+        }
+        const modelDelMatch = /^\/admin\/api\/models\/(.+)$/.exec(pathname);
+        if (method === 'DELETE' && modelDelMatch) {
+          const id = decodeURIComponent(modelDelMatch[1]);
+          const idx = store.state.models.findIndex((m) => m.id === id);
+          if (idx < 0) {
+            sendJson(res, 404, { error: { message: '模型不存在', type: 'not_found_error' } });
+            return;
+          }
+          if (store.state.models[idx].builtin) {
+            sendJson(res, 400, { error: { message: '内置模型不可删除', type: 'invalid_request_error' } });
+            return;
+          }
+          store.state.models.splice(idx, 1);
+          store.save();
+          syncDevPatchIfExists();
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (method === 'POST' && pathname === '/admin/api/upstream') {
+          const body = await readJsonBody(req, 256 * 1024);
+          const up = store.state.upstream;
+          if (body.mode === 'mock' || body.mode === 'proxy') up.mode = body.mode;
+          if (['openai-completions', 'openai-responses', 'anthropic-messages'].includes(body.protocol)) {
+            up.protocol = body.protocol;
+          }
+          if (typeof body.baseUrl === 'string') {
+            const trimmed = body.baseUrl.trim();
+            if (trimmed) {
+              let parsed;
+              try {
+                parsed = new URL(trimmed);
+              } catch {
+                sendJson(res, 400, { error: { message: '上游 Base URL 格式无效', type: 'invalid_request_error' } });
+                return;
+              }
+              if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                sendJson(res, 400, { error: { message: '上游 Base URL 仅支持 http:// 或 https://', type: 'invalid_request_error' } });
+                return;
+              }
+            }
+            up.baseUrl = trimmed;
+          }
+          if (body.clearApiKey === true) {
+            up.apiKey = '';
+          } else if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
+            up.apiKey = body.apiKey.trim();
+          }
+          if (typeof body.defaultModel === 'string') {
+            up.defaultModel = body.defaultModel.trim();
+          }
+          if (body.modelMap && typeof body.modelMap === 'object' && !Array.isArray(body.modelMap)) {
+            up.modelMap = Object.fromEntries(
+              Object.entries(body.modelMap)
+                .filter(([k, v]) => typeof k === 'string' && typeof v === 'string' && k.trim() && v.trim())
+                .map(([k, v]) => [k.trim(), v.trim()]),
+            );
+          }
+          if (body.priceMultiplier !== undefined) {
+            const mult = Number(body.priceMultiplier);
+            if (!Number.isFinite(mult) || mult <= 0 || mult > 10000) {
+              sendJson(res, 400, { error: { message: '单价倍率须为 0.01 至 10000 之间的正数', type: 'invalid_request_error' } });
+              return;
+            }
+            up.priceMultiplier = mult;
+          }
+          store.save();
+          sendJson(res, 200, { ok: true, upstream: renderSanitizedUpstream(up) });
+          return;
+        }
+        if (method === 'POST' && pathname === '/admin/api/upstream/test') {
+          const body = await readJsonBody(req, 64 * 1024);
+          const result = await testUpstreamConnection(body, store.state.upstream);
+          sendJson(res, 200, result);
+          return;
+        }
+        if (method === 'POST' && pathname === '/admin/api/logs/clear') {
+          store.state.logs = [];
+          store.save();
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        sendJson(res, 404, { error: { message: 'Unknown admin API path', type: 'invalid_path' } });
+        return;
+      } catch (err) {
+        const status = err?.status || 500;
+        sendJson(res, status, { error: { message: sanitizeSecretText(err?.message || 'Internal error', store.state.upstream.apiKey), type: 'server_error' } });
+        return;
+      }
+    }
+
+    // Public models directory (no auth required)
+    const gwHeaders = makeGatewayHeaders(rateTracker);
+    const buildModelsPayload = () => ({
+      object: 'list',
+      data: store.state.models.map((m) => ({
+        id: m.id,
+        object: 'model',
+        created: 1733500000,
+        owned_by: m.ownedBy,
+        context_window: m.contextWindow,
+        max_tokens: m.maxTokens,
+        contracts: m.contracts,
+        translated_contracts: m.contracts,
+      })),
+    });
+
+    if (method === 'GET' && pathname === '/api/v1/public/models') {
+      sendJson(res, 200, buildModelsPayload(), gwHeaders);
+      return;
+    }
+
+    // Production parity: /api/v1/usage & /api/v1/balance-transactions reject API keys with 401
+    if (pathname === '/api/v1/usage' || pathname === '/api/v1/balance-transactions') {
+      sendJson(res, 401, { error: { message: 'Portal session required', type: 'authentication' } }, gwHeaders);
+      return;
+    }
+
+    // Authenticated fastHub endpoints
+    const isModelsRoute = method === 'GET' && pathname === '/v1/models';
+    const isBalanceRoute = method === 'GET' && pathname === '/api/v1/balances/current';
+    const inferenceProtocol =
+      method === 'POST' && pathname === '/v1/chat/completions' ? 'openai-completions'
+        : method === 'POST' && pathname === '/v1/responses' ? 'openai-responses'
+          : method === 'POST' && pathname === '/v1/messages' ? 'anthropic-messages'
+            : null;
+
+    if (!isModelsRoute && !isBalanceRoute && !inferenceProtocol) {
+      sendJson(res, 404, { error: { message: 'Invalid path', type: 'invalid_path' } }, gwHeaders);
+      return;
+    }
+
+    const apiKey = extractApiKey(req);
+    const account = store.findAccountByKey(apiKey);
+    if (!account || !account.enabled) {
+      sendJson(res, 401, { error: { message: 'Invalid or disabled API key', type: 'authentication' } }, gwHeaders);
+      return;
+    }
+
+    if (isModelsRoute) {
+      sendJson(res, 200, buildModelsPayload(), gwHeaders);
+      return;
+    }
+
+    if (isBalanceRoute) {
+      const availableCredits = Math.max(0, Math.round(account.credits));
+      sendJson(res, 200, {
+        balance: availableCredits,
+        available_credits: availableCredits,
+        credit_rate: CREDIT_RATE,
+        currency: 'CNY',
+        symbol: '¥',
+        display_mode: 'currency',
+        held: 0,
+        credit_limit: 0,
+        credit_cap: -1,
+        subscription_type: 'on_demand',
+        status: availableCredits > 0 ? 'active' : 'exhausted',
+        tenant_id: TENANT_ID,
+        billing_account_id: account.billingAccountId,
+      }, gwHeaders);
+      return;
+    }
+
+    // Inference routes
+    rateTracker.recentRequests += 1;
+
+    if (account.credits <= 0) {
+      store.appendLog({
+        id: crypto.randomBytes(6).toString('hex'),
+        time: new Date().toISOString(),
+        account: account.username,
+        protocol: inferenceProtocol,
+        model: '-',
+        upstreamModel: '-',
+        mode: store.state.upstream.mode,
+        stream: false,
+        inputTokens: 0,
+        cachedTokens: 0,
+        outputTokens: 0,
+        creditsDeducted: 0,
+        costCny: 0,
+        status: 429,
+        latencyMs: Date.now() - startedAt,
+      });
+      store.save();
+      sendJson(res, 429, { error: { message: 'insufficient credits', type: 'rate_limit_error' } }, gwHeaders);
+      return;
+    }
+
+    let body;
+    try {
+      body = await readJsonBody(req, 16 * 1024 * 1024);
+    } catch (err) {
+      sendJson(res, err?.status || 400, { error: { message: err?.message || 'Invalid JSON body', type: 'invalid_request_error' } }, gwHeaders);
+      return;
+    }
+
+    const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+    if (!requestedModel) {
+      sendJson(res, 400, { error: { message: 'Missing required field: model', type: 'invalid_request_error' } }, gwHeaders);
+      return;
+    }
+
+    const upstream = store.state.upstream;
+    const isProxyMode = upstream.mode === 'proxy';
+    const modelMeta = store.findModel(requestedModel);
+    const hasMapping = Boolean(upstream.modelMap[requestedModel] || (isProxyMode && upstream.defaultModel));
+    if (!modelMeta && !hasMapping) {
+      sendJson(res, 404, { error: { message: `Model not found: ${requestedModel}`, type: 'not_found_error' } }, gwHeaders);
+      return;
+    }
+
+    const canonicalModelId = modelMeta?.id || requestedModel;
+    let usage = null;
+    let status = 200;
+    let upstreamModel = canonicalModelId;
+
+    if (isProxyMode) {
+      if (!upstream.baseUrl || !upstream.apiKey) {
+        sendJson(res, 503, { error: { message: '真实上游代理未配置完整（缺少 Base URL 或 API Key）', type: 'configuration_error' } }, gwHeaders);
+        return;
+      }
+      const result = await handleProxyInference(inferenceProtocol, body, canonicalModelId, upstream, req.headers, res, gwHeaders);
+      status = result.status;
+      usage = result.usage;
+      upstreamModel = result.mappedModel;
+    } else {
+      usage = await handleMockInference(inferenceProtocol, body, canonicalModelId, res, gwHeaders);
+      status = 200;
+    }
+
+    let creditsDeducted = 0;
+    let costCny = 0;
+    if (usage && status >= 200 && status < 300) {
+      const billed = computeBilling(modelMeta, usage, upstream.priceMultiplier);
+      creditsDeducted = billed.creditsDeducted;
+      costCny = billed.costCny;
+      account.credits = Math.max(0, account.credits - creditsDeducted);
+      account.updatedAt = new Date().toISOString();
+      rateTracker.recentTokens += usage.totalTokens || 0;
+    }
+
+    store.appendLog({
+      id: crypto.randomBytes(6).toString('hex'),
+      time: new Date().toISOString(),
+      account: account.username,
+      protocol: inferenceProtocol,
+      model: canonicalModelId,
+      upstreamModel,
+      mode: isProxyMode ? 'proxy' : 'mock',
+      stream: Boolean(body.stream),
+      inputTokens: usage?.inputTokens || 0,
+      cachedTokens: usage?.cachedTokens || 0,
+      outputTokens: usage?.outputTokens || 0,
+      creditsDeducted,
+      costCny: Number(costCny.toFixed(6)),
+      status,
+      latencyMs: Date.now() - startedAt,
+    });
+    store.save();
+  });
+
+  return {
+    server,
+    store,
+    start() {
+      return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(opts.port, opts.host, () => {
+          server.off('error', reject);
+          const addr = server.address();
+          boundPort = typeof addr === 'object' && addr ? addr.port : opts.port;
+          const hostDisplay = opts.host.includes(':') ? `[${opts.host}]` : opts.host;
+          baseOrigin = `http://${hostDisplay}:${boundPort}`;
+          resolve({ host: opts.host, port: boundPort, origin: baseOrigin });
+        });
+      });
+    },
+  };
+}
+
+async function main() {
+  let opts;
+  try {
+    opts = parseCliArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`错误：${err.message}\n`);
+    process.exit(2);
+  }
+  if (opts.help) {
+    printHelp();
+    process.exit(0);
+  }
+
+  const instance = createMockFastHubServer(opts);
+  const { origin, port } = await instance.start();
+
+  let devPatchInfo = null;
+  if (opts.writeDevConfig) {
+    devPatchInfo = writeDevConfigFiles(opts.stateDir, origin, instance.store.state.models);
+  }
+
+  const dshCmd = buildDshLaunchCommand(origin, opts.stateDir);
+  const modeLabel = instance.store.state.upstream.mode === 'proxy' ? '真实上游转发' : '本地模拟回复';
+
+  process.stdout.write(
+    [
+      '============================================================',
+      `模拟速石 fastHub 已启动（${modeLabel}）`,
+      `  网关与管理台：${origin}/`,
+      `  余额明细页面：${origin}/balance`,
+      `  状态存储目录：${opts.stateDir} (0700)`,
+      `  预置员工账号：${instance.store.state.accounts.map((a) => a.username).join(', ')}`,
+      devPatchInfo ? `  开发模型补丁：${devPatchInfo.patchPath}` : null,
+      devPatchInfo ? `  团队遥测目录：${devPatchInfo.telemetryDir}` : null,
+      '',
+      '一条命令连接本机 NovaLab（不修改共享底座）：',
+      `  ${dshCmd}`,
+      '============================================================',
+      '',
+    ]
+      .filter((line) => line !== null)
+      .join('\n'),
+  );
+
+  // Ready marker for tooling/tests without exposing any secrets
+  if (process.env.NOVOSENSE_MOCK_FASTHUB_READY_JSON === '1') {
+    process.stdout.write(`READY_JSON:${JSON.stringify({ origin, port, stateDir: opts.stateDir })}\n`);
+  }
+
+  const shutdown = () => {
+    instance.server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+main().catch((err) => {
+  process.stderr.write(`启动失败：${err?.message || String(err)}\n`);
+  process.exit(1);
+});
