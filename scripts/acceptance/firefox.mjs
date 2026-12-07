@@ -1,0 +1,195 @@
+// Run inside the acceptance worker, with its fresh HOME, mock and authenticated DSH.
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { once } from 'node:events'
+import { join } from 'node:path'
+import { userInfo } from 'node:os'
+import { setTimeout as delay } from 'node:timers/promises'
+
+const [base, output, ...users] = process.argv.slice(2)
+const binary = join(base, 'runtime/firefox/firefox')
+const release = execFileSync(binary, ['--version'], { encoding: 'utf8' }).trim()
+assert.equal(release, 'Mozilla Firefox 153.8.0esr')
+const profile = await mkdtemp(join(process.env.TMPDIR || '/tmp', 'novalab-firefox-'))
+await mkdir(output, { recursive: true })
+const project = 'NovaLab-acceptance'
+await mkdir(join(process.env.HOME, project))
+const browser = spawn(binary, ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', '0', 'about:blank'], {
+  stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, XDG_RUNTIME_DIR: profile },
+})
+const exited = once(browser, 'exit')
+let socket
+try {
+  let startup = ''
+  browser.stderr.setEncoding('utf8')
+  browser.stderr.on('data', chunk => { startup = (startup + chunk).slice(-16000) })
+  async function until(description, read, ms = 12000) {
+    const end = Date.now() + ms
+    do {
+      const result = await read()
+      if (result) return result
+      await delay(80)
+    } while (Date.now() < end)
+    const visible = socket && description !== 'Firefox WebDriver BiDi'
+      ? await evaluate('document.body.innerText.slice(0, 900)') : ''
+    throw new Error('等待超时：' + description + '\n' + visible)
+  }
+  const endpoint = await until('Firefox WebDriver BiDi', () => startup.match(/WebDriver BiDi listening on (ws:\/\/127\.0\.0\.1:\d+)/)?.[1])
+  socket = new WebSocket(endpoint + '/session')
+  await once(socket, 'open', { signal: AbortSignal.timeout(8000) })
+  let nextId = 0
+  const pending = new Map(), errors = [], external = new Set()
+  socket.onmessage = ({ data }) => {
+    const m = JSON.parse(data)
+    if (pending.has(m.id)) {
+      const { resolve, reject } = pending.get(m.id)
+      if (m.error) reject(new Error(m.error + ': ' + m.message))
+      else resolve(m.result)
+    } else if (m.method === 'log.entryAdded' && m.params.level === 'error') {
+      errors.push((m.params.text || m.params.type).replace(/token=[^\s&]+/g, 'token=…'))
+    } else if (m.method === 'network.beforeRequestSent' && /^https?:/.test(m.params.request.url)) {
+      const url = new URL(m.params.request.url)
+      if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost') external.add(url.origin)
+    }
+  }
+  async function call(method, params) {
+    const id = ++nextId
+    let timer
+    try {
+      return await new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Firefox timeout: ' + method)), 15000)
+        pending.set(id, { resolve, reject })
+        socket.send(JSON.stringify({ id, method, params }))
+      })
+    } finally { clearTimeout(timer); pending.delete(id) }
+  }
+  await call('session.new', { capabilities: { alwaysMatch: {} } })
+  const { contexts: [{ context }] } = await call('browsingContext.getTree', {})
+  await call('session.subscribe', { events: ['log.entryAdded', 'network.beforeRequestSent'] })
+  const viewport = (width, height) => call('browsingContext.setViewport', { context, viewport: { width, height }, devicePixelRatio: 1 })
+  const screenshot = async name => {
+    // Capture the settled workspace after the transient notices and panel slides.
+    await until('启动提示收起', () => evaluate('!document.body.innerText.includes("无法创建默认工作区")'))
+    await delay(450)
+    const { data } = await call('browsingContext.captureScreenshot', { context, origin: 'viewport' })
+    await writeFile(join(output, name + '.png'), Buffer.from(data, 'base64'))
+  }
+  async function evaluate(expression) {
+    const result = await call('script.evaluate', { target: { context }, expression: 'JSON.stringify(' + expression + ')', awaitPromise: false })
+    if (result.type === 'exception') throw new Error(result.exceptionDetails.text)
+    return result.result.value === undefined ? null : JSON.parse(result.result.value)
+  }
+  const visibleText = text => until(text, () => evaluate('document.body.innerText.includes(' + JSON.stringify(text) + ')'))
+  const pointer = (x, y) => call('input.performActions', { context, actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' },
+    actions: [{ type: 'pointerMove', x, y }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }] }] })
+  async function click(selector, label) {
+    const point = await until(label || selector, () => evaluate(`(() => {
+      const nodes = [...document.querySelectorAll(${JSON.stringify(selector)})]
+      for (const el of nodes) {
+        if (!el.offsetWidth || el.disabled || (${JSON.stringify(label ?? '')} && el.innerText.trim() !== ${JSON.stringify(label ?? '')})) continue
+        el.scrollIntoView({block:'nearest',inline:'nearest'})
+        const r = el.getBoundingClientRect(), x = Math.floor(r.x + r.width / 2), y = Math.floor(r.y + r.height / 2)
+        if (el.contains(document.elementFromPoint(x,y))) return [x,y]
+      }
+      return null
+    })()`))
+    await pointer(...point)
+  }
+  const button = label => click('button,[role="menuitem"]', label)
+  const textInput = value => call('input.performActions', { context, actions: [{ type: 'key', id: 'keyboard',
+    actions: [...value].flatMap(value => [{ type: 'keyDown', value }, { type: 'keyUp', value }]) }] })
+  const widthCheck = async selector => {
+    // Resizing animates the DSH sidebar before the panel takes its final width.
+    await until('布局稳定且无横向溢出 ' + selector, async () => {
+      const dims = await evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});return [innerWidth,document.documentElement.scrollWidth,e.clientWidth,e.scrollWidth]})()`)
+      return dims[0] === dims[1] && dims[2] > 0 && dims[3] <= dims[2] + 1
+    }, 3000)
+  }
+  const login = execFileSync(join(base, 'bin/novosense-dsh'), ['url'], { encoding: 'utf8' }).trim()
+  await viewport(1440, 900)
+  await call('browsingContext.navigate', { context, url: login, wait: 'complete' })
+  await visibleText('绑定 API Key')
+  await widthCheck('.naa-dialog')
+  await viewport(390, 844)
+  await widthCheck('.naa-dialog')
+  await screenshot('onboarding-390')
+  await click('#naa-key')
+  await textInput('mock-acceptance-' + userInfo().username)
+  await button('验证并进入')
+  await visibleText('API Key 已绑定')
+  await viewport(1440, 900)
+  if (await evaluate('[...document.querySelectorAll("button")].some(b => b.innerText === "继续")')) await button('继续')
+  await call('browsingContext.reload', { context, wait: 'complete' })
+  await visibleText('全公司用量')
+  assert.equal(await evaluate('document.title'), '纳芯智研 · NovaLab')
+  assert.equal(await evaluate('!!document.querySelector(".naa-dialog[open],canvas[data-home-whale]")'), false)
+  const art = await evaluate('[...document.images].filter(i=>i.offsetWidth && i.complete && i.naturalWidth && i.src.startsWith("data:image/svg")).map(i=>decodeURIComponent(i.src))')
+  for (const box of ['0 0 24 24', '0 0 92 24', '0 0 48 48']) assert.ok(art.some(svg => svg.includes('viewBox="' + box + '"') && svg.includes('NovaLab')), box)
+  if (await evaluate('[...document.querySelectorAll("button")].some(b => b.innerText === "继续")')) await button('继续')
+  await screenshot('home-light')
+  if (!await evaluate(`!!document.querySelector('button[aria-label="引用电路"]')`)) {
+    await click('button[aria-label="选择工作区"]')
+    await button(project)
+    await button('打开')
+  }
+  await visibleText('引用电路')
+  await click('button[aria-label="打开右侧边栏"]')
+  await button('设计库\n浏览 Virtuoso 设计库、Cell 与 View，并快速引用到对话')
+  await visibleText('工程设计库')
+  await screenshot('design-sidebar')
+  await button('上下文洞察')
+  await visibleText('¥ 248.60')
+  async function balance() {
+    const text = await evaluate('document.querySelector(".lc-bal")?.innerText')
+    for (const label of ['速石余额', '¥ 248.60', '正常', '刷新', '更换 Key', '速石明细 ↗']) assert.ok(text.includes(label), label)
+    assert.equal(await evaluate('document.querySelector(".lc-bal a").href'), process.env.NOVOSENSE_FASTHUB_URL + '/balance')
+  }
+  await balance()
+  await click('.lc-bal button','刷新')
+  await until('余额刷新完成', () => evaluate('!document.querySelector(".lc-bal button").disabled'))
+  await screenshot('balance-light')
+  await click('.lc-bal button','更换 Key')
+  await visibleText('更换 API Key')
+  await button('稍后配置')
+  await button('全公司用量')
+  for (const user of users) await visibleText(user)
+  const rows = await evaluate('[...document.querySelectorAll(".naa-row")].map(r=>[...r.cells].map(c=>c.innerText.trim()))')
+  for (const user of users) {
+    const row = rows.find(r=>r[0] === user)
+    assert.ok(row && row[1] && row[2] === '已绑定' && row[4] === '0' && row[5].includes('分钟'), user + ' 用量记录')
+  }
+  await screenshot('company-light')
+  await click('button[aria-label="账号菜单"]')
+  await button('设置')
+  await button('深色')
+  await button('关闭')
+  await until('深色主题', () => evaluate('getComputedStyle(document.body).colorScheme === "dark"'))
+  await viewport(390,844)
+  await widthCheck('.naa-page')
+  await screenshot('company-dark-390')
+  await viewport(1440,900)
+  await button('上下文洞察')
+  await visibleText('¥ 248.60')
+  await viewport(390,844)
+  await widthCheck('.lc-bal')
+  await balance()
+  await screenshot('balance-dark-390')
+  await click('.lc-bal button','更换 Key')
+  await visibleText('更换 API Key')
+  await widthCheck('.naa-dialog')
+  await screenshot('rebind-dark-390')
+  await button('稍后配置')
+  assert.deepEqual(errors, [], 'Firefox 控制台错误')
+  assert.deepEqual([...external], [], '页面尝试外联')
+  console.log('PASS：' + release + ' 品牌与双主题、首次绑定、刷新、换绑弹窗、侧栏设计库和全公司用量；390px 无横向溢出，控制台错误 0，页面外联 0')
+  await call('session.end', {})
+} finally {
+  socket?.close()
+  if (browser.exitCode === null && browser.signalCode === null) {
+    browser.kill('SIGTERM')
+    const force = setTimeout(() => browser.kill('SIGKILL'), 5000)
+    try { await exited } finally { clearTimeout(force) }
+  }
+  await rm(profile, { recursive: true, force: true })
+}

@@ -7,3 +7,6 @@ plugins:
   dsh-better-sidebar: "0.34.0-alpha.3"
   dshmarket: "1.86.0"
   novosense-design-library: "0.1.0"
+  novosense-brand: "0.1.0"
+  novosense-account-admin: "0.1.0"
+  dsh-context: "0.90.1"

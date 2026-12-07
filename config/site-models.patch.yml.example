@@ -1,53 +1,53 @@
-# 示例使用保留域名和凭据引用名；替换后再启用。
+# 纳芯微内网速石 fastHub 三协议模型站点模板（零真实密钥，个人 Key 统一存各自 $DSH_HOME/.credentials.yaml）
+# 实测基线：http://192.168.6.44:8080（纯 HTTP）；Gemini 经 fastHub 转译走 OpenAI/Anthropic 协议；Anthropic baseURL 不带 /v1。
 - insert:
-    - id: llm-pi-ai-dsh-hub-deepseek
+    - id: llm-pi-ai-novosense-openai-chat
       name: '@deepseek-ai/dsh-llm-pi-ai/provider'
       config:
-        provider: novosense-deepseek
-        displayName: Novosense DeepSeek Gateway
+        provider: novosense-fasthub-chat
+        displayName: NovaLab fastHub Chat
         api: openai-completions
-        baseURL: https://gateway.example.invalid/v1
+        baseURL: http://192.168.6.44:8080/v1
         apiKeyEnv: NOVOSENSE_GATEWAY_KEY
         models:
-          - id: deepseek-model-placeholder
-            contextWindow: 128000
-            maxTokens: 8192
+          - id: deepseek/deepseek-v4-pro
+            contextWindow: 1048576
+            maxTokens: 16384
+          - id: deepseek/deepseek-v4.1-flash
+            contextWindow: 1048576
+            maxTokens: 16384
+          - id: google/gemini-4-neon
+            contextWindow: 1048576
+            maxTokens: 16384
+          - id: google/gemini-4-carbon
+            contextWindow: 1048576
+            maxTokens: 16384
+          - id: google/gemini-4-argon
+            contextWindow: 1048576
+            maxTokens: 16384
 - insert:
-    - id: llm-pi-ai-dsh-hub-gpt
+    - id: llm-pi-ai-novosense-openai-responses
       name: '@deepseek-ai/dsh-llm-pi-ai/provider'
       config:
-        provider: novosense-gpt
-        displayName: Novosense GPT Gateway
+        provider: novosense-fasthub-responses
+        displayName: NovaLab fastHub Responses
         api: openai-responses
-        baseURL: https://gateway.example.invalid/v1
+        baseURL: http://192.168.6.44:8080/v1
         apiKeyEnv: NOVOSENSE_GATEWAY_KEY
         models:
-          - id: gpt-model-placeholder
-            contextWindow: 128000
-            maxTokens: 8192
+          - id: openai/gpt-6-sol
+            contextWindow: 1050000
+            maxTokens: 16384
 - insert:
-    - id: llm-pi-ai-dsh-hub-claude
+    - id: llm-pi-ai-novosense-anthropic
       name: '@deepseek-ai/dsh-llm-pi-ai/provider'
       config:
-        provider: novosense-claude
-        displayName: Novosense Claude Gateway
+        provider: novosense-fasthub-anthropic
+        displayName: NovaLab fastHub Anthropic
         api: anthropic-messages
-        baseURL: https://gateway.example.invalid
+        baseURL: http://192.168.6.44:8080
         apiKeyEnv: NOVOSENSE_GATEWAY_KEY
         models:
-          - id: claude-model-placeholder
-            contextWindow: 200000
-            maxTokens: 8192
-- insert:
-    - id: llm-pi-ai-dsh-hub-google
-      name: '@deepseek-ai/dsh-llm-pi-ai/provider'
-      config:
-        provider: novosense-google
-        displayName: Novosense Google Gateway
-        api: google-generative-ai
-        baseURL: https://gateway.example.invalid
-        apiKeyEnv: NOVOSENSE_GATEWAY_KEY
-        models:
-          - id: google-model-placeholder
-            contextWindow: 128000
-            maxTokens: 8192
+          - id: anthropic/claude-opus-5
+            contextWindow: 1000000
+            maxTokens: 16384

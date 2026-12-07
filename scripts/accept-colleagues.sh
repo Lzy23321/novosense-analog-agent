@@ -5,7 +5,7 @@ umask 077
 unset LD_LIBRARY_PATH LD_PRELOAD NODE_OPTIONS NODE_PATH
 BASE_DIR=/var/tmp/novosense-analog-agent-base
 USERS_TEXT='colleague1 colleague2'
-MODE=auto KEEP=0 PHASE=all RUN_ID=
+MODE=auto FIREFOX=0 KEEP=0 PHASE=all RUN_ID=
 SELF_SOURCE=${BASH_SOURCE[0]:-}
 SELF=
 if [[ -n $SELF_SOURCE ]]; then SELF=$(readlink -f -- "$SELF_SOURCE") || exit 3; fi
@@ -19,11 +19,12 @@ while (($#)); do
         --phase) PHASE=$2 ;; --run-id) RUN_ID=$2 ;;
       esac
       shift 2 ;;
+    --firefox) FIREFOX=1; shift ;;
     --keep-running) KEEP=1; shift ;;
     -h|--help)
       cat <<'HELP'
 用法：accept-colleagues.sh [--base DIR] [--users "colleague1 colleague2"]
-                          [--keep-running] [--mode auto|single-user]
+                          [--firefox] [--keep-running] [--mode auto|single-user]
 默认自动切换至两个普通账号，并发启动后验收；结束时停止并清理。
 single-user 供没有切换权限的同事本人执行，只证明该账号的单人流程。
 测试使用全新的个人 acceptance 子目录，不删除已有配置。已有服务运行时会拒绝测试。
@@ -35,7 +36,7 @@ done
 fail() { printf 'FAIL：%s\n' "$*" >&2; exit 5; }
 pass() { printf 'PASS：%s\n' "$*"; }
 [[ $MODE == auto || $MODE == single-user ]] || fail '--mode 应为 auto 或 single-user'
-[[ $PHASE == all || $PHASE == init || $PHASE == start || $PHASE == inspect || $PHASE == restart || $PHASE == stop || $PHASE == cleanup ]] || fail '无效验收阶段'
+[[ $PHASE == all || $PHASE == firefox || $PHASE == bind || $PHASE == overview || $PHASE == init || $PHASE == start || $PHASE == inspect || $PHASE == restart || $PHASE == stop || $PHASE == cleanup ]] || fail '无效验收阶段'
 BASE_DIR=$(readlink -f -- "$BASE_DIR") || fail '底座路径不存在'
 NODE="$BASE_DIR/runtime/node/bin/node"
 CLI="$BASE_DIR/bin/novosense-dsh"
@@ -56,14 +57,14 @@ worker_setup() {
   export DSH_HOME="$TEST_ROOT/dsh"
   RUNTIME="/tmp/novosense-analog-agent-$CURRENT_USER"
   # Override inherited per-user runtime settings, never the user's env files.
-  unset NOVOSENSE_DSH_PORT NOVOSENSE_DEFAULT_WORKSPACE NOVOSENSE_SITE_MODELS_PATCH
+  unset NOVOSENSE_DSH_PORT NOVOSENSE_DEFAULT_WORKSPACE
   export NOVOSENSE_BASE_DIR="$BASE_DIR"
-  EXPECT_PORT=31001
-  [[ $CURRENT_USER != colleague2 ]] || EXPECT_PORT=31002
-  local index
-  for index in "${!TEST_USERS[@]}"; do
-    [[ $CURRENT_USER != "${TEST_USERS[$index]}" ]] || EXPECT_PORT=$((31001 + index))
-  done
+  EXPECT_PORT=$((16000 + $(id -u) % 10000))
+  if [[ $CURRENT_USER =~ ^ns([0-9]+)$ ]]; then
+    local digits="0000${BASH_REMATCH[1]}"
+    EXPECT_PORT=$((16000 + 10#${digits: -4}))
+  fi
+  export HOME="$TEST_ROOT/home"
 }
 worker_cli() { "$CLI" --base "$BASE_DIR" "$@" </dev/null; }
 worker_status() {
@@ -84,6 +85,9 @@ try {
   assert(s.running && s.healthy, '进程未运行或 /favicon.svg 不是 HTTP 200');
   assert(s.port === Number(expected), '指定验收端口被其他服务占用：' + s.port);
   assert(s.dsh_home === home && s.runtime_dir === runtime, '个人路径不匹配');
+  const args = fs.readFileSync('/proc/' + s.pid + '/cmdline', 'utf8').split('\0');
+  assert(args.some((arg, i) => arg === '--patch' && args[i + 1] === process.env.NOVOSENSE_SITE_MODELS_PATCH),
+    '服务缺少本次验收的站点模型补丁');
   for (const p of [home, runtime, runtime + '/tmp']) {
     const st = fs.lstatSync(p);
     assert(st.isDirectory() && !st.isSymbolicLink() && (st.mode & 0o777) === 0o700, '目录权限不是 0700：' + p);
@@ -130,7 +134,7 @@ worker_init() {
     fail "$CURRENT_USER 已有服务记录或锁，请先用原 DSH_HOME 执行 stop"
   fi
   [[ ! -e $TEST_ROOT ]] || fail "验收目录已存在：$TEST_ROOT"
-  mkdir -p -- "$TEST_ROOT" || fail "无法创建验收目录"
+  mkdir -p -- "$HOME" || fail "无法创建验收目录"
   chmod 0700 -- "$TEST_ROOT"
   printf "%s\n" "$RUN_ID" > "$TEST_ROOT/.owned"
   printf '正在验收 %s，独立 DSH_HOME=%s\n' "$CURRENT_USER" "$DSH_HOME"
@@ -139,18 +143,18 @@ worker_init() {
       ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 \
       NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
       "$CLI" --base "$BASE_DIR" init </dev/null || fail "$CURRENT_USER 干净离线初始化失败"
-  # init itself runs web --dump-config and checks both required bundle IDs.
+  # init checks the installed bundles and the resolved web configuration.
   [[ -f $DSH_HOME/profiles/web/package.json ]] || fail '离线 init 没有生成 web profile'
-  pass "$CURRENT_USER 干净离线 init 和三个插件（侧栏、商城、设计库）的最终配置校验通过"
+  pass "$CURRENT_USER 干净离线 init 和六个标配离线插件的最终配置校验通过"
   worker_cli init || fail '重复 init 失败'
   pass "$CURRENT_USER 重复 init 可用"
 }
 worker_start() {
-  worker_cli start --port "$EXPECT_PORT" --workspace "$HOME" || fail "$CURRENT_USER 启动失败"
+  worker_cli start --workspace "$HOME" || fail "$CURRENT_USER 启动失败"
   assert_running || fail "$CURRENT_USER 运行校验失败"
   local first second
   first=$(cat -- "$RUNTIME/dsh.pid")
-  worker_cli start --port "$EXPECT_PORT" --workspace "$HOME" || fail '重复 start 失败'
+  worker_cli start --workspace "$HOME" || fail '重复 start 失败'
   second=$(cat -- "$RUNTIME/dsh.pid")
   [[ $first == "$second" ]] || fail '重复 start 生成了第二个进程'
   pass "$CURRENT_USER 重复 start 保持同一 PID"
@@ -186,10 +190,10 @@ JS
 }
 worker_restart() {
   worker_stop
-  worker_cli start --port "$EXPECT_PORT" --workspace "$HOME" || fail "$CURRENT_USER 停止后无法恢复"
+  worker_cli start --workspace "$HOME" || fail "$CURRENT_USER 停止后无法恢复"
   local before_pid
   before_pid=$(cat -- "$RUNTIME/dsh.pid")
-  worker_cli restart --port "$EXPECT_PORT" --workspace "$HOME" || fail "$CURRENT_USER restart 失败"
+  worker_cli restart --workspace "$HOME" || fail "$CURRENT_USER restart 失败"
   [[ $(cat -- "$RUNTIME/dsh.pid") != "$before_pid" ]] || fail 'restart 没有更换服务进程'
   assert_running || fail "$CURRENT_USER 重启后不可用"
   pass "$CURRENT_USER restart 恢复正常"
@@ -197,7 +201,7 @@ worker_restart() {
 worker_cleanup() {
   [[ -f $TEST_ROOT/.owned ]] || return 0
   # This path is constructed locally; do not recursively touch default user data.
-  [[ $TEST_ROOT == "$HOME/.novosense-analog-agent/acceptance/"run-* ]] || fail '验收清理路径不安全'
+  [[ $(<"$TEST_ROOT/.owned") == "$RUN_ID" && $TEST_ROOT == */.novosense-analog-agent/acceptance/"$RUN_ID" ]] || fail '验收清理路径不安全'
   "$NODE" - "$TEST_ROOT" <<'JS'
 const fs = require('node:fs');
 fs.rmSync(process.argv[2], { recursive: true, force: true });
@@ -206,6 +210,8 @@ JS
 if [[ $PHASE != all ]]; then
   worker_setup
   case $PHASE in
+    firefox) "$NODE" "${ACCEPT_HELPER%/*}/firefox.mjs" "$BASE_DIR" "$TEST_ROOT/screenshots" "${TEST_USERS[@]}" ;;
+    bind|overview) "$NODE" "$ACCEPT_HELPER" "$PHASE" "$CLI" "${TEST_USERS[@]}" ;;
     init) worker_init ;; start) worker_start ;; inspect) assert_running ;;
     restart) worker_restart ;; stop) worker_stop ;; cleanup) worker_cleanup ;;
   esac
@@ -262,7 +268,8 @@ run_as() {
   local user=$1 phase=$2 cmd
   local -a args=(--base "$BASE_DIR" --users "$USERS_TEXT" --mode single-user --phase "$phase" --run-id "$RUN_ID")
   local -a clean=(env -u LD_LIBRARY_PATH -u LD_PRELOAD -u NODE_OPTIONS -u NODE_PATH -u DSH_HOME -u NOVOSENSE_BASE_DIR
-    -u NOVOSENSE_DSH_PORT -u NOVOSENSE_DEFAULT_WORKSPACE -u NOVOSENSE_SITE_MODELS_PATCH)
+    -u NOVOSENSE_PORT -u NOVOSENSE_PORT_BASE -u NOVOSENSE_PORT_SPAN -u NOVOSENSE_DSH_PORT -u NOVOSENSE_DEFAULT_WORKSPACE -u NOVOSENSE_SITE_MODELS_PATCH)
+  clean+=("NOVOSENSE_SITE_MODELS_PATCH=$REPORT_DIR/site-models.patch.yml" "NOVOSENSE_FASTHUB_URL=$MOCK_URL" "NOVOSENSE_ADMIN_USERS=${TEST_USERS[0]}" "NOVOSENSE_TELEMETRY_DIR=$REPORT_DIR/telemetry" "ACCEPT_HELPER=$REPORT_DIR/account.mjs")
   case ${RUNNER[$user]} in
     self) "${clean[@]}" bash "$SELF" "${args[@]}" ;;
     sudo) sudo -n -H -u "$user" "${clean[@]}" bash -s -- "${args[@]}" < "$SELF" ;;
@@ -284,7 +291,7 @@ fi
 for user in "${TEST_USERS[@]}"; do choose_runner "$user"; done
 REPORT_DIR=$(mktemp -d /tmp/novosense-acceptance.XXXXXX) || fail '无法创建验收临时目录'
 declare -a STARTED_USERS=() JOBS=()
-MANIFEST_READY=0 FINISHED=0
+MANIFEST_READY=0 FINISHED=0 MOCK_PID= MOCK_URL=
 finish() {
   local rc=$? user job changed=0
   trap - EXIT INT TERM HUP
@@ -300,7 +307,12 @@ finish() {
       pass '验收前后共享底座清单、权限、时间戳和内容哈希零变更'
     else printf 'FAIL：共享底座发生变化，清单保留在 %s\n' "$REPORT_DIR" >&2; rc=5; changed=1; fi
   fi
-  if ((!changed)); then rm -f -- "$REPORT_DIR/before.json" "$REPORT_DIR/after.json"; rmdir -- "$REPORT_DIR"; fi
+  if ((!KEEP || rc != 0)); then
+    if [[ -n $MOCK_PID ]]; then kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null || true; fi
+    if ((!changed)); then rm -rf -- "$REPORT_DIR"; fi
+  else
+    printf '本次 mock 服务 PID %s，测试数据目录 %s\n' "$MOCK_PID" "$REPORT_DIR"
+  fi
   if ((rc == 0 && FINISHED)); then
     if [[ $MODE == single-user ]]; then
       pass '单账号流程全部通过；此结果不代表双人并发隔离已通过'
@@ -314,6 +326,21 @@ finish() {
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
+chmod 0711 "$REPORT_DIR"
+install -m 0644 "${SELF%/*}/acceptance/account.mjs" "$REPORT_DIR/account.mjs"
+if ((FIREFOX)); then install -m 0644 "${SELF%/*}/acceptance/firefox.mjs" "$REPORT_DIR/firefox.mjs"; fi
+mkdir -m 1733 "$REPORT_DIR/telemetry"
+if [[ $MODE == auto ]]; then
+  setfacl -m "u:${TEST_USERS[0]}:rwx,d:u:${TEST_USERS[0]}:r--" "$REPORT_DIR/telemetry"
+fi
+setsid "$NODE" "$REPORT_DIR/account.mjs" mock "$REPORT_DIR/mock.port" "${TEST_USERS[@]}" </dev/null >"$REPORT_DIR/mock.log" 2>&1 &
+MOCK_PID=$!
+for _ in {1..100}; do [[ -s $REPORT_DIR/mock.port ]] && break; sleep 0.05; done
+[[ -s $REPORT_DIR/mock.port ]] || fail '本地 mock fastHub 未就绪'
+MOCK_URL="http://127.0.0.1:$(<"$REPORT_DIR/mock.port")"
+# Use the production model declarations with only the gateway authority replaced.
+sed "s|http://192.168.6.44:8080|$MOCK_URL|g" "$BASE_DIR/config/site-models.patch.yml.example" > "$REPORT_DIR/site-models.patch.yml"
+chmod 0444 "$REPORT_DIR/site-models.patch.yml"
 manifest "$REPORT_DIR/before.json" || fail '共享底座权限检查失败'
 MANIFEST_READY=1
 for user in "${TEST_USERS[@]}"; do
@@ -326,11 +353,16 @@ start_failed=0
 for job in "${JOBS[@]}"; do wait "$job" || start_failed=1; done
 ((!start_failed)) || fail '并发启动阶段失败'
 for user in "${TEST_USERS[@]}"; do run_as "$user" inspect || fail "$user 并发运行检查失败"; done
-if [[ $MODE == auto ]]; then
-  # Worker checks require exactly 31001 and 31002, so success proves distinct ports.
-  pass '两位同事同时在线，分别监听 31001、31002；各用独立 DSH_HOME 和 0700 临时目录'
-fi
-for user in "${TEST_USERS[@]}"; do run_as "$user" restart || fail "$user 重启清理阶段失败"; done
+for user in "${TEST_USERS[@]}"; do
+  if ((FIREFOX)) && [[ $user == "${TEST_USERS[0]}" ]]; then continue; fi
+  run_as "$user" bind || fail "$user 绑定失败"
+done
+if ((FIREFOX)); then run_as "${TEST_USERS[0]}" firefox || fail 'Firefox 界面验收失败'; fi
+for user in "${TEST_USERS[@]}"; do run_as "$user" overview || fail "$user 总览检查失败"; done
+for user in "${TEST_USERS[@]}"; do
+  run_as "$user" restart || fail "$user 重启清理阶段失败"
+  run_as "$user" overview || fail "$user 重启后绑定或遥测未恢复"
+done
 if ((!KEEP)); then
   for user in "${TEST_USERS[@]}"; do run_as "$user" stop || fail "$user 最终清理失败"; done
 fi

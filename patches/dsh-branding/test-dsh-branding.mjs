@@ -1,24 +1,30 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { entryFrom } from './apply-dsh-branding.mjs'
 
-const upstream = '/var/tmp/novosense-analog-agent-base/dsh/node_modules'
+const npmCache = fileURLToPath(new URL('../../.runtime/cache/npm/', import.meta.url))
 const script = fileURLToPath(new URL('./apply-dsh-branding.mjs', import.meta.url))
 
 test('DSH 0.2.3-alpha.3 real artifacts: preflight, apply, syntax, idempotence, and drift', () => {
   const root = mkdtempSync(join(tmpdir(), 'novosense-brand-test-'))
   const read = file => readFileSync(file, 'utf8')
-  function copy(pkg, path) {
-    const relative = join('@deepseek-ai', pkg, path)
-    const file = join(root, relative)
-    mkdirSync(dirname(file), { recursive: true })
-    copyFileSync(join(upstream, relative), file)
-    return file
+  const extracted = new Set()
+  function copy(pkg, asset) {
+    const dir = join(root, '@deepseek-ai', pkg)
+    if (!extracted.has(pkg)) {
+      mkdirSync(dir, { recursive: true })
+      const packed = execFileSync('npm', ['pack', '--offline', '--ignore-scripts', '--json', '--cache', npmCache,
+        '--pack-destination', root, 'https://registry.npmjs.org/@deepseek-ai/' + pkg + '/-/' + pkg + '-0.2.3-alpha.3.tgz'], { encoding: 'utf8', timeout: 30000 })
+      const archive = join(root, JSON.parse(packed)[0].filename)
+      execFileSync('tar', ['-xzf', archive, '-C', dir, '--strip-components=1'], { timeout: 30000 })
+      extracted.add(pkg)
+    }
+    return join(dir, asset)
   }
   function run(...args) {
     return spawnSync(process.execPath, [script, root, ...args], { encoding: 'utf8', timeout: 45_000 })

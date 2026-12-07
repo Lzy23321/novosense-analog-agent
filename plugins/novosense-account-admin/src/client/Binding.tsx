@@ -44,26 +44,42 @@ function BindingDialog({ status, t, close, success }: { status: Status; t: Trans
     </form>
   </dialog>
 }
-export function Binding({ status, error, refresh, t }: { status?: Status; error?: Key; refresh(): void; t: Translate }) {
-  const [manual, setManual] = useState(false)
-  const [dismissed, setDismissed] = useState(false)
-  const [notice, setNotice] = useState(false)
+type BindingProps = { status?: Status; error?: Key; refresh(): void; t: Translate }
+
+export function Onboarding({ status, error, refresh, t, complete }: BindingProps & { complete(): void }) {
   const storageKey = 'novosense-account-admin:later:' + (status?.uid ?? '')
-  let deferred = dismissed
-  try { deferred ||= sessionStorage.getItem(storageKey) === '1' } catch { /* Private windows can disable storage. */ }
+  let deferred = false
+  try { deferred = sessionStorage.getItem(storageKey) === '1' } catch { /* Optional tab preference. */ }
+  const skip = !!error || (status && (status.bound || !status.onboardingEnabled || deferred))
+  useEffect(() => { if (skip) complete() }, [skip, complete])
+  if (!status || skip) return null
+  return <BindingDialog status={status} t={t} close={() => {
+    try { sessionStorage.setItem(storageKey, '1') } catch { /* The coordinator still advances. */ }
+    complete()
+  }} success={() => {
+    refresh()
+    window.dispatchEvent(new Event('novosense:key-updated'))
+    complete()
+  }}/>
+}
+
+export function Binding({ status, error, refresh, t }: BindingProps) {
+  const [manual, setManual] = useState(false)
+  const [notice, setNotice] = useState(false)
   useEffect(() => {
     const open = () => { setManual(true); refresh() }
+    const updated = () => setNotice(true)
     window.addEventListener('novosense:open-rebind', open)
-    return () => window.removeEventListener('novosense:open-rebind', open)
+    window.addEventListener('novosense:key-updated', updated)
+    return () => {
+      window.removeEventListener('novosense:open-rebind', open)
+      window.removeEventListener('novosense:key-updated', updated)
+    }
   }, [refresh])
   useEffect(() => { if (notice) { const timer = setTimeout(() => setNotice(false), 2500); return () => clearTimeout(timer) } }, [notice])
-  function close() {
-    setManual(false); setDismissed(true)
-    try { sessionStorage.setItem(storageKey, '1') } catch { /* React state still defers this mount. */ }
-  }
-  if (status && (manual || (!status.bound && status.onboardingEnabled && !deferred))) {
-    return <BindingDialog status={status} t={t} close={close} success={() => {
-      setManual(false); setDismissed(true); setNotice(true); refresh()
+  if (status && manual) {
+    return <BindingDialog status={status} t={t} close={() => setManual(false)} success={() => {
+      setManual(false); refresh()
       window.dispatchEvent(new Event('novosense:key-updated'))
     }}/>
   }

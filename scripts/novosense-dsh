@@ -11,6 +11,7 @@ usage() {
 用法：novosense-dsh [--base DIR] <命令> [选项]
   open [--port PORT] [--workspace DIR]     一键启动 DSH 并用内置绿色中文 Firefox 打开（推荐）
   init [--reinit-plugins]                 初始化个人配置和离线插件
+  sync-plugins                           同步六个标配离线插件
   start|restart [--foreground] [--port PORT] [--workspace DIR]
   stop                                   停止个人服务
   status [--json]                         查看状态（不输出登录令牌）
@@ -38,7 +39,7 @@ while (($#)); do
     --json) JSON=1; shift ;;
     -f|--follow) FOLLOW=1; shift ;;
     -h|--help|help) usage; exit 0 ;;
-    open|init|start|stop|restart|status|url|logs)
+    open|init|sync-plugins|start|stop|restart|status|url|logs)
       [[ -z $COMMAND ]] || die 2 '只能指定一个子命令'
       COMMAND=$1; shift ;;
     *) die 2 "未知参数：$1（使用 --help 查看用法）" ;;
@@ -199,7 +200,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 # Treat env files as data; never execute their contents.
-SITE_PORT= USER_PORT= SITE_WORKSPACE= USER_WORKSPACE= SITE_PATCH= USER_PATCH=
+SITE_PORT= USER_PORT= SITE_LEGACY_PORT= USER_LEGACY_PORT= SITE_WORKSPACE= USER_WORKSPACE= SITE_PATCH= USER_PATCH=
+declare -A file_env=()
 expand_value() {
   local value=$1
   value=${value//\$\{HOME\}/$HOME}
@@ -223,7 +225,10 @@ read_env() {
     if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:${#value}-2}; else value=${value%%[[:space:]]#*}; fi
     value=$(expand_value "$value")
     case $key in
-      NOVOSENSE_DSH_PORT) printf -v "${prefix}_PORT" '%s' "$value" ;;
+      NOVOSENSE_FASTHUB_URL|NOVOSENSE_ADMIN_USERS|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN)
+        file_env[$key]=$value ;;
+      NOVOSENSE_PORT) printf -v "${prefix}_PORT" '%s' "$value" ;;
+      NOVOSENSE_DSH_PORT) printf -v "${prefix}_LEGACY_PORT" '%s' "$value" ;;
       NOVOSENSE_DEFAULT_WORKSPACE) printf -v "${prefix}_WORKSPACE" '%s' "$value" ;;
       NOVOSENSE_SITE_MODELS_PATCH) printf -v "${prefix}_PATCH" '%s' "$value" ;;
     esac
@@ -232,6 +237,10 @@ read_env() {
 load_config() {
   read_env "$BASE_DIR/config/site.env" SITE
   read_env "$PERSONAL_DIR/user.env" USER
+  local key
+  for key in NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_TELEMETRY_DIR NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN; do
+    if [[ ! -v $key && -v file_env[$key] ]]; then export "$key=${file_env[$key]}"; fi
+  done
   PATCH_FILE=${NOVOSENSE_SITE_MODELS_PATCH:-${USER_PATCH:-$SITE_PATCH}}
   if [[ -n $PATCH_FILE ]]; then
     [[ $PATCH_FILE == /* ]] || PATCH_FILE="$BASE_DIR/$PATCH_FILE"
@@ -287,12 +296,15 @@ if (fs.existsSync(lockPath)) {
 const items = found.filter(x => x.name && x.version && x.tarball).map(x => ({
   name: x.name, version: x.version, tarball: path.join(base, x.tarball),
 }));
-if (items.length === 0) process.exit(1);
+const required = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'dsh-context'];
+if (!required.every(name => items.some(item => item.name === name))) process.exit(1);
 process.stdout.write(JSON.stringify(items));
 JS
 }
 plugins_installed() {
-  local spec
+  local spec fingerprint
+  fingerprint=$(sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS") || return 1
+  [[ -f $DSH_HOME/profiles/web/.novosense-plugins && $(<"$DSH_HOME/profiles/web/.novosense-plugins") == "$fingerprint" ]] || return 1
   spec=$(base_plugins_json 2>/dev/null) || return 1
   "$NODE" - "$DSH_HOME/profiles/web" "$spec" <<'JS'
 const fs = require('node:fs');
@@ -303,7 +315,7 @@ try {
   const pkg = JSON.parse(fs.readFileSync(path.join(profileDir, 'package.json'), 'utf8'));
   const deps = { ...pkg.dependencies, ...pkg.devDependencies };
   const ok = expected.every(({ name, version }) => {
-    if (!deps[name]) return false;
+    if (!deps[name] || !pkg.dsh?.profile?.bundles?.includes(name)) return false;
     const modPkg = path.join(profileDir, 'node_modules', name, 'package.json');
     if (!fs.existsSync(modPkg)) return false;
     return JSON.parse(fs.readFileSync(modPkg, 'utf8')).version === version;
@@ -321,9 +333,10 @@ check_plugins() {
   if ! (cd -- "$DSH_HOME" && timeout 60s "$DSH_BIN" "${args[@]}") > "$dump" 2>&1; then
     rm -f -- "$dump"; die 5 'DSH 最终配置校验失败，请检查个人配置和插件'
   fi
-  if ! grep -q 'better-sidebar' "$dump" || ! grep -q 'dsh-market' "$dump" || ! grep -q 'novosense-design-library' "$dump"; then
-    rm -f -- "$dump"; die 5 '最终配置缺少 better-sidebar、dsh-market 或 novosense-design-library'
-  fi
+  local plugin
+  for plugin in better-sidebar dsh-market novosense-design-library novosense-brand novosense-account-admin dsh-context; do
+    grep -Fq -- "$plugin" "$dump" || { rm -f -- "$dump"; die 5 "最终配置缺少 $plugin"; }
+  done
   rm -f -- "$dump"
 }
 ensure_default_locale() {
@@ -383,21 +396,23 @@ init_user() {
     spec=$(base_plugins_json 2>/dev/null) || die 3 '缺少或无法解析底座插件清单 manifest/versions.lock.yaml'
     local -a tarballs=()
     mapfile -t tarballs < <("$NODE" - "$spec" <<'JS'
-for (const item of JSON.parse(process.argv[2])) console.log(item.tarball);
+// Naming each dependency lets pnpm replace a retired local path without opening it.
+for (const item of JSON.parse(process.argv[2])) console.log(item.name + '@file:' + item.tarball);
 JS
     )
     ((${#tarballs[@]} > 0)) || die 3 '底座插件清单为空'
     local tb
     for tb in "${tarballs[@]}"; do
-      [[ -r $tb ]] || die 3 "缺少离线插件包：$tb"
+      [[ -r ${tb#*@file:} ]] || die 3 "缺少离线插件包：${tb#*@file:}"
     done
-    printf '正在从本地离线包自动同步侧栏、插件商城与设计库插件……\n'
+    printf '正在从本地离线包同步六个标配插件……\n'
     (cd -- "$DSH_HOME" && timeout 180s "$DSH_BIN" plugin --profile web add --offline --ignore-scripts "${tarballs[@]}") ||
       die 5 '离线插件安装失败'
   fi
   ensure_default_locale
   check_plugins
-  printf '个人初始化完成：%s（侧栏、插件商城与设计库插件已校验）\n' "$DSH_HOME"
+  sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS" > "$DSH_HOME/profiles/web/.novosense-plugins"
+  printf '个人初始化完成：%s（六个标配插件已校验）\n' "$DSH_HOME"
 }
 valid_port() { [[ $1 =~ ^[0-9]+$ && ${#1} -le 5 ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
 read_port() {
@@ -433,18 +448,19 @@ choose_port() {
   PORT=$("$NODE" - "$requested" <<'JS'
 const net = require('node:net');
 const first = Number(process.argv[2]);
-function tryPort(port) {
-  if (port >= first + 200 || port > 65535) { process.exitCode = 4; return; }
+// Honor the first choice even when explicit. Keep all fallback probes below 32768.
+function tryPort(port, remaining) {
+  if (remaining === 0) { process.exitCode = 4; return; }
   const server = net.createServer();
   server.once('error', error => {
-    if (['EADDRINUSE', 'EACCES'].includes(error.code)) tryPort(port + 1);
+    if (['EADDRINUSE', 'EACCES'].includes(error.code)) tryPort(port >= 32767 ? 16000 : port + 1, remaining - 1);
     else { console.error(error.message); process.exitCode = 4; }
   });
   server.listen({ host: '127.0.0.1', port, exclusive: true }, () => server.close(() => console.log(port)));
 }
-tryPort(first);
+tryPort(first, 200);
 JS
-  ) || die 4 '连续 200 个候选端口均不可用'
+  ) || die 4 '首选端口和安全范围内的候选端口均不可用'
 }
 record_process() {
   local pid=$1 ticks state_file
@@ -454,7 +470,7 @@ record_process() {
     "$pid" "$USER_UID" "$ticks" "$(date -u +%FT%TZ)" "$WORKSPACE" > "$META_FILE"
   printf '%q ' "${WEB_ARGS[@]}" >> "$META_FILE"
   printf '\n' >> "$META_FILE"
-  printf 'dsh_home=%s\n' "$DSH_HOME" >> "$META_FILE"
+  printf 'dsh_home=%s\nplugins=%s\n' "$DSH_HOME" "$(sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS")" >> "$META_FILE"
   printf '%s\n' "$PORT" > "$PORT_FILE"
   # Publish PID last: status never sees incomplete identity metadata.
   printf '%s\n' "$pid" > "$PID_FILE"
@@ -498,9 +514,14 @@ start_user() {
   secure_dir "$DSH_HOME"
   secure_file "$DSH_HOME/.credentials.yaml"
   if read_pid && is_our_process "$PID"; then
-    read_port || die 5 '服务在运行，但端口记录无效'
-    printf '本用户 DSH 已在运行（PID %s）：http://127.0.0.1:%s/\n' "$PID" "$PORT"
-    return 0
+    if [[ $COMMAND == open ]] && { ! plugins_installed || ! grep -Fxq "plugins=$(sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS")" "$META_FILE"; }; then
+      grep -Fxq "dsh_home=$DSH_HOME" "$META_FILE" || die 4 '请先停止另一个个人目录中的 DSH'
+      stop_user
+    else
+      read_port || die 5 '服务在运行，但端口记录无效'
+      printf '本用户 DSH 已在运行（PID %s）：http://127.0.0.1:%s/\n' "$PID" "$PORT"
+      return 0
+    fi
   fi
   clear_state
   if [[ ! -f $DSH_HOME/profiles/web/package.json ]] || ((REINIT)) || ! plugins_installed; then init_user; fi
@@ -509,7 +530,20 @@ start_user() {
   WORKSPACE=${WORKSPACE_ARG:-${NOVOSENSE_DEFAULT_WORKSPACE:-${USER_WORKSPACE:-${SITE_WORKSPACE:-$PWD}}}}
   [[ -d $WORKSPACE && -r $WORKSPACE && -x $WORKSPACE ]] || die 2 "工作区不存在或不可进入：$WORKSPACE"
   WORKSPACE=$(cd -- "$WORKSPACE" && pwd -P) || die 3 '无法进入工作区'
-  local requested=${PORT_ARG:-${NOVOSENSE_DSH_PORT:-${USER_PORT:-${SITE_PORT:-$((30000 + USER_UID % 20000))}}}}
+  local configured=${USER_PORT:-${USER_LEGACY_PORT:-${SITE_PORT:-$SITE_LEGACY_PORT}}}
+  local requested=${PORT_ARG:-${NOVOSENSE_PORT:-${NOVOSENSE_DSH_PORT:-$configured}}}
+  if [[ -z $requested ]]; then
+    if [[ $USER_KEY =~ ^ns([0-9]+)$ ]]; then
+      local suffix=${BASH_REMATCH[1]}
+      suffix="0000$suffix"
+      requested=$((16000 + 10#${suffix: -4}))
+    else
+      local base=${NOVOSENSE_PORT_BASE:-16000} span=${NOVOSENSE_PORT_SPAN:-10000}
+      valid_port "$base" && valid_port "$span" && ((10#$base + 10#$span <= 32768)) ||
+        die 2 '自动端口段必须在 1 至 32767 之间'
+      requested=$((10#$base + USER_UID % 10#$span))
+    fi
+  fi
   choose_port "$requested"
   [[ $PORT == "$requested" ]] || printf '端口 %s 已占用，自动选择 %s。\n' "$requested" "$PORT"
   local -a WEB_ARGS=("$DSH_BIN" web)
@@ -599,6 +633,7 @@ open_user() {
 }
 case $COMMAND in
   open) open_user ;;
+  sync-plugins) REINIT=1; lock_acquire; init_user ;;
   init) lock_acquire; init_user ;;
   start) lock_acquire; start_user ;;
   stop) lock_acquire; stop_user ;;

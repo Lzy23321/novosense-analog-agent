@@ -3,7 +3,7 @@ import zh from '../../locale/zh.json'
 import en from '../../locale/en.json'
 import type { Status } from '../types'
 import { call, errorKey, type Key, type Translate } from './api'
-import { Binding } from './Binding'
+import { Binding, Onboarding } from './Binding'
 import { Company } from './Overview'
 import css from './style.css'
 
@@ -60,12 +60,18 @@ export function apply(ctx: Client) {
         state = { error: errorKey(e) }; syncAdmin(false)
       }).finally(() => { if (!ctrl.signal.aborted) listeners.forEach(fn => fn()) })
     }
+    const onboarding = ctx.slots.inject('settings.onboarding', () => ctx.slots.register({
+      name: 'settings.onboarding', id, order: -110, locale: id,
+    }, ({ complete }: { complete(): void }) => {
+      const snapshot = useSyncExternalStore(subscribe, () => state)
+      return <Onboarding {...snapshot} refresh={refresh} t={t} complete={complete}/>
+    }))
     const overlay = ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name: 'shell.overlay', id, locale: id }, () => {
       const snapshot = useSyncExternalStore(subscribe, () => state)
       return <Binding {...snapshot} refresh={refresh} t={t}/>
     }))
     const reset = ctx.on('connection/reset', refresh)
     refresh()
-    return () => { request?.abort(); reset(); overlay(); syncAdmin(false); listeners.clear() }
+    return () => { request?.abort(); reset(); onboarding(); overlay(); syncAdmin(false); listeners.clear() }
   })
 }
