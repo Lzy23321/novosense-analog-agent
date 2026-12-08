@@ -151,7 +151,13 @@ try {
   assert.doesNotMatch(await evaluate('document.body.innerText'), /没能加载|没有可用的插件|novosense-brand|novosense-account-admin|dshmarket|DeepSeek Harness|dsh-market|v1\.86\.0/)
   await screenshot('market-light')
   await button('插件')
-  for (const { description } of installed) await visibleText(description.zh)
+  for (const { description } of plugins) await visibleText(description.zh)
+  const hiddenInstalled = installed.filter(p => !names.includes(p.name))
+  assert.equal(hiddenInstalled.length, 3)
+  const installedPageText = await evaluate('document.body.innerText')
+  for (const hidden of hiddenInstalled) {
+    assert.equal(installedPageText.includes(hidden.description.zh), false, '核心底座插件不应出现在已安装插件列表中：' + hidden.name)
+  }
   await screenshot('plugins-light')
   await call('browsingContext.navigate', { context, url: login, wait: 'complete' })
   await visibleText('探寻未见之微')
@@ -211,7 +217,7 @@ try {
   await button('稍后配置')
   assert.deepEqual(errors, [], 'Firefox 控制台错误')
   assert.deepEqual([...external], [], '页面尝试外联')
-  console.log('PASS：' + release + ' 品牌与双主题、首次绑定、fastHub 默认模型、刷新、换绑弹窗、侧栏设计库、三张离线市场卡片与六个已装插件中文说明、全公司用量；390px 无横向溢出，控制台错误 0，页面外联 0')
+  console.log('PASS：' + release + ' 品牌与双主题、首次绑定、fastHub 默认模型、刷新、换绑弹窗、侧栏设计库、三张离线市场卡片与三个可见已装插件（隐藏三个核心底座插件）、全公司用量；390px 无横向溢出，控制台错误 0，页面外联 0')
   await call('session.end', {})
 } finally {
   socket?.close()

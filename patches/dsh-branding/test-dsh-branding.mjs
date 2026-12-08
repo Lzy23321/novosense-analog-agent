@@ -38,6 +38,8 @@ test('DSH 0.2.3-alpha.3 real artifacts: preflight, apply, syntax, idempotence, a
       ['dsh-client-remote-connection', 'lib/index.js'],
       ['dsh-client-ui-chat', 'lib/client.js'],
       ['dsh-client-ui-conversation', 'lib/client.js'],
+      ['dsh-client-ui-plugin-manager', 'lib/client.js'],
+      ['dsh-official-bundles', 'lib/index.js'],
     ]
     const files = targets.map(([pkg, path]) => {
       copy(pkg, 'package.json')
@@ -59,7 +61,7 @@ test('DSH 0.2.3-alpha.3 real artifacts: preflight, apply, syntax, idempotence, a
 
     const first = run()
     assert.equal(first.status, 0, first.stderr)
-    assert.equal(first.stdout.match(/^patched /gm)?.length, 6)
+    assert.equal(first.stdout.match(/^patched /gm)?.length, 8)
     const branded = files.map(read)
     assert.match(branded[0], /const productTitle=`纳芯智研 · NovaLab`/)
     assert.match(branded[1], /this\.wordmark=di\(fi\.wordmark,"NovaLab"\)/)
@@ -75,6 +77,10 @@ test('DSH 0.2.3-alpha.3 real artifacts: preflight, apply, syntax, idempotence, a
     assert.ok(branded[5].includes('"hero.headline":`探寻未见之微`'))
     assert.ok(branded[5].includes('"hero.headline":`Explore the Unseen`'))
     assert.ok(branded[5].includes('false&&(0,react_jsx_runtime.jsx)(`span`,{className:HeroShell_module_css_default.previewBadge,children:t(`hero.preview`)})'))
+    for (const core of ['novosense-brand', 'novosense-account-admin', 'dshmarket']) {
+      assert.ok(branded[6].includes('`' + core + '`'), 'client HIDDEN_BUNDLES missing ' + core)
+      assert.equal(branded[7].split('"' + core + '"').length - 1, 2, 'official bundles missing ' + core)
+    }
     for (const file of files) execFileSync(process.execPath, ['--check', file], { timeout: 30_000 })
 
     const stat = () => files.map(file => statSync(file, { bigint: true }).mtimeNs)
@@ -82,7 +88,7 @@ test('DSH 0.2.3-alpha.3 real artifacts: preflight, apply, syntax, idempotence, a
     for (const flags of [[], ['--check']]) {
       const again = run(...flags)
       assert.equal(again.status, 0, again.stderr)
-      assert.equal(again.stdout.match(/^verified /gm)?.length, 6)
+      assert.equal(again.stdout.match(/^verified /gm)?.length, 8)
       assert.deepEqual(files.map(read), branded)
       assert.deepEqual(stat(), times)
     }

@@ -93,6 +93,23 @@ const changes = [
       'false&&(0,react_jsx_runtime.jsx)(`span`,{className:HeroShell_module_css_default.previewBadge,children:t(`hero.preview`)})',
     )
   }],
+  ['dsh-client-ui-plugin-manager', 'lib/client.js', s => replaceOnce(
+    s,
+    'const HIDDEN_BUNDLES=new Set([`@deepseek-ai/dsh-base`,`@deepseek-ai/dsh-web-app`,`@deepseek-ai/dsh-headless`,`@deepseek-ai/dsh-sdk-app`,`@deepseek-ai/dsh-acp-app`,`@deepseek-ai/dsh-sdk-minimal`,`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`]);',
+    'const HIDDEN_BUNDLES=new Set([`@deepseek-ai/dsh-base`,`@deepseek-ai/dsh-web-app`,`@deepseek-ai/dsh-headless`,`@deepseek-ai/dsh-sdk-app`,`@deepseek-ai/dsh-acp-app`,`@deepseek-ai/dsh-sdk-minimal`,`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`,`novosense-brand`,`novosense-account-admin`,`dshmarket`]);',
+  )],
+  ['dsh-official-bundles', 'lib/index.js', s => {
+    s = replaceOnce(
+      s,
+      '\t"@deepseek-ai/dsh-tools",\n\t"@deepseek-ai/dsh-hmr"\n]);',
+      '\t"@deepseek-ai/dsh-tools",\n\t"@deepseek-ai/dsh-hmr",\n\t"novosense-brand",\n\t"novosense-account-admin",\n\t"dshmarket"\n]);',
+    )
+    return replaceOnce(
+      s,
+      '\t"@deepseek-ai/dsh-experimental-tool-worktree",\n\t"@deepseek-ai/dsh-cua-mcp"\n]);',
+      '\t"@deepseek-ai/dsh-experimental-tool-worktree",\n\t"@deepseek-ai/dsh-cua-mcp",\n\t"novosense-brand",\n\t"novosense-account-admin",\n\t"dshmarket"\n]);',
+    )
+  }],
 ]
 
 function checkSyntax(file) {
