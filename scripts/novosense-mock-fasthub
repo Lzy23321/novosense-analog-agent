@@ -1,6 +1,7 @@
 #!/bin/sh
 ':' //; unset LD_LIBRARY_PATH LD_PRELOAD; _b="${NOVOSENSE_BASE_DIR:-/var/tmp/novosense-analog-agent-base}"; _n="$_b/runtime/node/bin/node"; [ -x "$_n" ] || _n=/var/tmp/novosense-analog-agent-base/runtime/node/bin/node; [ -x "$_n" ] || _n=$(command -v node 2>/dev/null || true); [ -x "$_n" ] || { for _d in "$HOME"/.nvm/versions/node/*/bin/node; do [ -x "$_d" ] && _n=$_d; done; }; [ -x "$_n" ] || { echo "错误：未找到可用的 Node.js（请先构建底座或加载 nvm）" >&2; exit 127; }; exec "$_n" "$0" "$@"
 
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -14,6 +15,7 @@ const RATE_LIMIT_REQUESTS = 1860;
 const RATE_LIMIT_TOKENS = 10000000;
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 18080;
+const DEFAULT_SHARED_DIR = '/tmp/novosense-dev-fasthub';
 const DEFAULT_INITIAL_CREDITS = Math.round(248.6 * CREDIT_RATE);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const ADMIN_CSRF_HEADER = 'novosense-mock-fasthub';
@@ -116,8 +118,9 @@ function printHelp() {
       '选项：',
       `  --host <host>          监听地址，仅允许本机回环（默认 ${DEFAULT_HOST}）`,
       `  --port <port>          监听端口（默认 ${DEFAULT_PORT}，0 为随机端口）`,
-      '  --state-dir <dir>      状态目录（默认 ~/.novosense-analog-agent/mock-fasthub）',
-      '  --write-dev-config     生成本地开发模型补丁 dev-models.patch.yml 并打印 DSH 联调命令',
+      '  --state-dir <dir>      私密状态目录，仅存 state.json（默认 ~/.novosense-analog-agent/mock-fasthub）',
+      `  --shared-dir <dir>     双用户共享测试目录，存放零密钥模型补丁与遥测目录（默认 ${DEFAULT_SHARED_DIR}）`,
+      '  --write-dev-config     在共享测试目录生成 dev-models.patch.yml 与 telemetry 目录并打印联调命令',
       '  -h, --help             显示帮助信息',
       '',
     ].join('\n'),
@@ -129,6 +132,7 @@ function parseCliArgs(argv) {
     host: DEFAULT_HOST,
     port: DEFAULT_PORT,
     stateDir: path.join(os.homedir(), '.novosense-analog-agent', 'mock-fasthub'),
+    sharedDir: DEFAULT_SHARED_DIR,
     writeDevConfig: false,
     help: false,
   };
@@ -138,7 +142,7 @@ function parseCliArgs(argv) {
       opts.help = true;
     } else if (arg === '--write-dev-config') {
       opts.writeDevConfig = true;
-    } else if (arg === '--host' || arg === '--port' || arg === '--state-dir') {
+    } else if (arg === '--host' || arg === '--port' || arg === '--state-dir' || arg === '--shared-dir') {
       const val = argv[i + 1];
       if (val === undefined || val.startsWith('-')) {
         throw new Error(`参数 ${arg} 缺少取值`);
@@ -154,6 +158,7 @@ function parseCliArgs(argv) {
         opts.port = num;
       }
       if (arg === '--state-dir') opts.stateDir = path.resolve(val);
+      if (arg === '--shared-dir') opts.sharedDir = path.resolve(val);
     } else {
       throw new Error(`未知参数：${arg}（使用 --help 查看用法）`);
     }
@@ -174,6 +179,18 @@ function ensureSecureDir(dirPath) {
     fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   }
   fs.chmodSync(dirPath, 0o700);
+}
+
+function ensurePublicDir(dirPath, mode) {
+  if (fs.existsSync(dirPath)) {
+    const stat = fs.lstatSync(dirPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`共享目录不能是符号链接或普通文件：${dirPath}`);
+    }
+  } else {
+    fs.mkdirSync(dirPath, { recursive: true, mode });
+  }
+  fs.chmodSync(dirPath, mode);
 }
 
 function makeEmployeeKey(username) {
@@ -404,9 +421,21 @@ function buildDevModelsPatchYaml(baseOrigin, models) {
       )
       .join('\n');
 
+  const defaultChatModel = chatModels.some((m) => m.id === 'deepseek/deepseek-v4-pro')
+    ? 'deepseek/deepseek-v4-pro'
+    : chatModels[0].id;
+
   return [
     '# 本机模拟速石 fastHub 开发模型补丁（自动生成，零真实密钥）',
     `# 目标网关：${origin}`,
+    '- id: agent-default-model',
+    '  config:',
+    '    provider: novosense-fasthub-chat',
+    `    model: ${defaultChatModel}`,
+    '- id: llm-deepseek',
+    '  disabled: true',
+    '- id: llm-deepseek-account',
+    '  disabled: true',
     '- insert:',
     '    - id: llm-pi-ai-novosense-openai-chat',
     "      name: '@deepseek-ai/dsh-llm-pi-ai/provider'",
@@ -444,34 +473,65 @@ function buildDevModelsPatchYaml(baseOrigin, models) {
   ].join('\n');
 }
 
-function writeDevConfigFiles(stateDir, baseOrigin, models) {
-  ensureSecureDir(stateDir);
-  const patchPath = path.join(stateDir, 'dev-models.patch.yml');
-  const telemetryDir = path.join(stateDir, 'telemetry');
-  ensureSecureDir(telemetryDir);
+function writeDevConfigFiles(sharedDir, baseOrigin, models) {
+  ensurePublicDir(sharedDir, 0o755);
+  const patchPath = path.join(sharedDir, 'dev-models.patch.yml');
+  if (fs.existsSync(patchPath)) {
+    const st = fs.lstatSync(patchPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`模型补丁文件不能是符号链接或目录：${patchPath}`);
+    }
+  }
+  const telemetryDir = path.join(sharedDir, 'telemetry');
+  ensurePublicDir(telemetryDir, 0o1777);
+
+  const adminUser = os.userInfo().username || '';
+  let aclApplied = false;
+  if (/^[a-zA-Z0-9._-]+$/.test(adminUser)) {
+    const aclRes = spawnSync(
+      'setfacl',
+      ['-m', `u:${adminUser}:rwx,d:u:${adminUser}:r--`, telemetryDir],
+      { stdio: 'ignore' },
+    );
+    aclApplied = !aclRes.error && aclRes.status === 0;
+  }
+
   const content = buildDevModelsPatchYaml(baseOrigin, models);
-  const tmp = path.join(stateDir, `.patch.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
-  fs.writeFileSync(tmp, content, { mode: 0o600, encoding: 'utf8' });
-  fs.chmodSync(tmp, 0o600);
+  const tmp = path.join(sharedDir, `.patch.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+  fs.writeFileSync(tmp, content, { mode: 0o644, encoding: 'utf8' });
+  fs.chmodSync(tmp, 0o644);
   fs.renameSync(tmp, patchPath);
-  fs.chmodSync(patchPath, 0o600);
-  return { patchPath, telemetryDir };
+  fs.chmodSync(patchPath, 0o644);
+  return { sharedDir, patchPath, telemetryDir, aclApplied };
 }
 
-function buildDshLaunchCommand(baseOrigin, stateDir) {
-  const user = os.userInfo().username || 'mortal';
-  const patchPath = path.join(stateDir, 'dev-models.patch.yml');
-  const telemetryDir = path.join(stateDir, 'telemetry');
+function formatShellValue(val) {
+  const s = String(val ?? '');
+  return /^[A-Za-z0-9_./:@%+=,-]+$/.test(s) ? s : JSON.stringify(s);
+}
+
+function buildLaunchCommands(baseOrigin, sharedDir) {
+  const adminUser = os.userInfo().username || 'mortal';
+  const patchPath = path.join(sharedDir, 'dev-models.patch.yml');
+  const telemetryDir = path.join(sharedDir, 'telemetry');
   const dshBin = fs.existsSync('/var/tmp/novosense-analog-agent-base/bin/novosense-dsh')
     ? '/var/tmp/novosense-analog-agent-base/bin/novosense-dsh'
     : './scripts/novosense-dsh';
-  return (
-    `NOVOSENSE_FASTHUB_URL=${JSON.stringify(baseOrigin)} ` +
-    `NOVOSENSE_SITE_MODELS_PATCH=${JSON.stringify(patchPath)} ` +
-    `NOVOSENSE_ADMIN_USERS=${JSON.stringify(user)} ` +
-    `NOVOSENSE_TELEMETRY_DIR=${JSON.stringify(telemetryDir)} ` +
-    `${dshBin} restart`
-  );
+  const envArgs = [
+    `NOVOSENSE_FASTHUB_URL=${formatShellValue(baseOrigin)}`,
+    `NOVOSENSE_SITE_MODELS_PATCH=${formatShellValue(patchPath)}`,
+    `NOVOSENSE_ADMIN_USERS=${formatShellValue(adminUser)}`,
+    `NOVOSENSE_TELEMETRY_DIR=${formatShellValue(telemetryDir)}`,
+  ].join(' ');
+  const binArg = formatShellValue(dshBin);
+  return {
+    adminUser,
+    patchPath,
+    telemetryDir,
+    adminCommand: `env ${envArgs} ${binArg} restart`,
+    colleagueStartCommand: `wsl -d Rocky-8.10 -u colleague1 -- env ${envArgs} ${binArg} start`,
+    colleagueUrlCommand: `wsl -d Rocky-8.10 -u colleague1 -- ${binArg} url`,
+  };
 }
 
 function makeGatewayHeaders(rateTracker) {
@@ -1696,13 +1756,773 @@ function renderAdminState(store, serverInfo) {
   };
 }
 
-function renderPortalHtml() {
+function renderSelfUsage(store, account) {
+  const availableCredits = Math.max(0, Math.round(account.credits));
+  const ownLogs = [];
+  let totalInputTokens = 0;
+  let totalCachedTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCreditsSpent = 0;
+
+  for (const row of store.state.logs) {
+    if (row.account !== account.username) continue;
+    const inputTokens = Number(row.inputTokens) || 0;
+    const cachedTokens = Number(row.cachedTokens) || 0;
+    const outputTokens = Number(row.outputTokens) || 0;
+    const creditsDeducted = Number(row.creditsDeducted) || 0;
+    const costCny = Number(row.costCny) || 0;
+    totalInputTokens += inputTokens;
+    totalCachedTokens += cachedTokens;
+    totalOutputTokens += outputTokens;
+    totalCreditsSpent += creditsDeducted;
+    ownLogs.push({
+      id: row.id,
+      time: row.time,
+      model: row.model,
+      inputTokens,
+      cachedTokens,
+      outputTokens,
+      creditsDeducted,
+      costCny,
+      status: row.status,
+      latencyMs: Number(row.latencyMs) || 0,
+    });
+  }
+
+  return {
+    account: {
+      username: account.username,
+      displayName: account.displayName,
+      billingAccountId: account.billingAccountId,
+      status: availableCredits > 0 ? 'active' : 'exhausted',
+      balance: availableCredits,
+      availableCredits,
+      creditRate: CREDIT_RATE,
+      balanceCny: Number((availableCredits / CREDIT_RATE).toFixed(4)),
+      currency: 'CNY',
+      symbol: '¥',
+      updatedAt: account.updatedAt,
+    },
+    summary: {
+      totalCalls: ownLogs.length,
+      totalInputTokens,
+      totalCachedTokens,
+      totalOutputTokens,
+      totalTokens: totalInputTokens + totalOutputTokens,
+      totalCostCny: Number((totalCreditsSpent / CREDIT_RATE).toFixed(4)),
+    },
+    logs: ownLogs.slice(0, 100),
+  };
+}
+
+function renderBalanceHtml() {
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>模拟速石 fastHub · 控制台</title>
+<title>速石 fastHub · 个人余额</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+:root {
+  color-scheme: light dark;
+  --brand: #0459C1;
+  --brand-hover: #03499E;
+  --brand-soft: rgba(4, 89, 193, 0.10);
+  --bg: #F5F7FA;
+  --surface: #FFFFFF;
+  --surface-alt: #F8FAFC;
+  --border: #E2E8F0;
+  --text: #0F172A;
+  --text-muted: #64748B;
+  --ok: #0F766E;
+  --ok-bg: rgba(15, 118, 110, 0.10);
+  --warn: #B45309;
+  --warn-bg: rgba(180, 83, 9, 0.12);
+  --err: #B91C1C;
+  --err-bg: rgba(185, 28, 28, 0.10);
+  --radius: 12px;
+  --radius-sm: 8px;
+  --shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --brand: #529BFF;
+    --brand-hover: #73AEFF;
+    --brand-soft: rgba(82, 155, 255, 0.14);
+    --bg: #0B1120;
+    --surface: #111827;
+    --surface-alt: #162033;
+    --border: #243047;
+    --text: #F1F5F9;
+    --text-muted: #94A3B8;
+    --ok: #2DD4BF;
+    --ok-bg: rgba(45, 212, 191, 0.14);
+    --warn: #FBBF24;
+    --warn-bg: rgba(251, 191, 36, 0.14);
+    --err: #F87171;
+    --err-bg: rgba(248, 113, 113, 0.14);
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --brand: #529BFF;
+  --brand-hover: #73AEFF;
+  --brand-soft: rgba(82, 155, 255, 0.14);
+  --bg: #0B1120;
+  --surface: #111827;
+  --surface-alt: #162033;
+  --border: #243047;
+  --text: #F1F5F9;
+  --text-muted: #94A3B8;
+  --ok: #2DD4BF;
+  --ok-bg: rgba(45, 212, 191, 0.14);
+  --warn: #FBBF24;
+  --warn-bg: rgba(251, 191, 36, 0.14);
+  --err: #F87171;
+  --err-bg: rgba(248, 113, 113, 0.14);
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+.page {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 20px 16px 48px;
+}
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 22px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--brand-soft);
+  color: var(--brand);
+  flex-shrink: 0;
+}
+.brand-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.topbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.num {
+  font-variant-numeric: tabular-nums;
+}
+button, input {
+  font: inherit;
+  color: inherit;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.btn:hover:not(:disabled) {
+  background: var(--surface-alt);
+  border-color: var(--text-muted);
+}
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.btn-primary {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #FFFFFF;
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--brand-hover);
+  border-color: var(--brand-hover);
+}
+.btn-sm {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+input[type="text"], input[type="password"] {
+  height: 38px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  width: 100%;
+  min-width: 0;
+}
+input:focus {
+  outline: 2px solid var(--brand);
+  outline-offset: -1px;
+  border-color: var(--brand);
+}
+.hidden {
+  display: none !important;
+}
+.login-shell {
+  max-width: 460px;
+  margin: 40px auto 0;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  margin-bottom: 18px;
+  overflow: hidden;
+}
+.card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+}
+.card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+.card-body {
+  padding: 20px 18px;
+}
+.login-desc {
+  margin: 0 0 16px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+.field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.key-input-row {
+  display: flex;
+  gap: 8px;
+}
+.login-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.login-actions .btn-primary {
+  width: 100%;
+  height: 38px;
+}
+.alert-err {
+  margin-top: 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--err-bg);
+  color: var(--err);
+  font-size: 13px;
+  font-weight: 500;
+}
+.kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.kpi {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+  min-width: 0;
+}
+.kpi-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+.kpi-value {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  word-break: break-word;
+}
+.kpi-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.badge-ok { background: var(--ok-bg); color: var(--ok); }
+.badge-warn { background: var(--warn-bg); color: var(--warn); }
+.badge-err { background: var(--err-bg); color: var(--err); }
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+th, td {
+  text-align: left;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--surface-alt);
+  white-space: nowrap;
+}
+tbody tr:last-child td {
+  border-bottom: none;
+}
+.empty {
+  text-align: center;
+  padding: 32px 16px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 50;
+  background: var(--text);
+  color: var(--bg);
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.toast.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+@media (max-width: 760px) {
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .page { padding: 14px 12px 40px; }
+  .login-shell { margin-top: 20px; }
+  .card-head { padding: 12px 14px; }
+  .card-body { padding: 16px 14px; }
+  .kpi { padding: 12px 13px; }
+  .kpi-value { font-size: 17px; }
+  table.responsive thead { display: none; }
+  table.responsive, table.responsive tbody, table.responsive tr, table.responsive td {
+    display: block;
+    width: 100%;
+  }
+  table.responsive tr {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  table.responsive td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 0;
+    border: none;
+    text-align: right;
+  }
+  table.responsive td::before {
+    content: attr(data-label);
+    font-size: 12px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    text-align: left;
+  }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+          <g transform="translate(0.6 5.46) scale(0.042537)" fill="currentColor">
+            <path d="M0 307 175 15 348 307h-61l-86-144-87 144Z"/>
+            <path d="M188 0h61l86 144L422 0h114L361 292Z"/>
+          </g>
+        </svg>
+      </span>
+      <h1 class="brand-title">速石 fastHub · 个人余额</h1>
+    </div>
+    <div class="topbar-right">
+      <button type="button" id="btn-logout" class="btn btn-sm hidden">退出 / 切换账号</button>
+      <button type="button" id="btn-theme" class="btn btn-sm">切换主题</button>
+    </div>
+  </header>
+
+  <section id="login-panel" class="login-shell">
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title">个人额度查询</h2>
+      </div>
+      <div class="card-body">
+        <p class="login-desc">粘贴你的个人 API Key 查看实时余额与本人调用流水</p>
+        <form id="login-form">
+          <div class="field">
+            <label for="api-key-input">个人 API Key</label>
+            <div class="key-input-row">
+              <input type="password" id="api-key-input" placeholder="sk-fh-oat-..." autocomplete="off" spellcheck="false" required>
+              <button type="button" id="btn-toggle-key" class="btn">显示</button>
+            </div>
+          </div>
+          <div class="login-actions">
+            <button type="submit" id="btn-login" class="btn btn-primary">登录查看</button>
+          </div>
+          <div id="login-error" class="alert-err hidden" role="alert"></div>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <main id="dashboard-panel" class="hidden">
+    <section class="kpis" aria-label="个人账户概览">
+      <div class="kpi">
+        <div class="kpi-label">当前员工账号</div>
+        <div class="kpi-value">
+          <span id="self-username">-</span>
+          <span id="self-status-badge" class="badge badge-ok">正常</span>
+        </div>
+        <div class="kpi-sub mono" id="self-billing-id">-</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">实时可用余额</div>
+        <div class="kpi-value num" id="self-balance-cny">¥ 0.00</div>
+        <div class="kpi-sub num" id="self-credits">可用点数 0</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">本人调用次数</div>
+        <div class="kpi-value num" id="self-calls">0</div>
+        <div class="kpi-sub num" id="self-tokens">累计 Token 0</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">本人累计扣费</div>
+        <div class="kpi-value num" id="self-cost">¥ 0.0000</div>
+        <div class="kpi-sub" id="self-updated">-</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">本人调用流水</h2>
+        <button type="button" id="btn-refresh" class="btn btn-sm">刷新</button>
+      </div>
+      <div class="table-wrap">
+        <table class="responsive">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>模型</th>
+              <th>输入 / 缓存 / 输出 Token</th>
+              <th>扣费金额</th>
+              <th>耗时</th>
+            </tr>
+          </thead>
+          <tbody id="self-logs-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script>
+(() => {
+  const SESSION_KEY = 'fasthub-self-api-key';
+  const THEME_KEY = 'fasthub-balance-theme';
+  let activeKey = '';
+  let toastTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function showToast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  function showError(msg) {
+    const el = $('login-error');
+    if (!msg) {
+      el.textContent = '';
+      el.classList.add('hidden');
+      return;
+    }
+    el.textContent = msg;
+    el.classList.remove('hidden');
+  }
+
+  function formatTime(iso) {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '-';
+    const pad = (n) => String(n).padStart(2, '0');
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
+  function formatInt(n) {
+    return Number(n || 0).toLocaleString('zh-CN');
+  }
+
+  function applyTheme(theme) {
+    const root = document.documentElement;
+    if (theme === 'dark' || theme === 'light') {
+      root.setAttribute('data-theme', theme);
+      localStorage.setItem(THEME_KEY, theme);
+    } else {
+      root.removeAttribute('data-theme');
+      localStorage.removeItem(THEME_KEY);
+    }
+  }
+  const savedTheme = localStorage.getItem(THEME_KEY);
+  if (savedTheme === 'dark' || savedTheme === 'light') applyTheme(savedTheme);
+
+  $('btn-theme').addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    if (!cur) applyTheme(prefersDark ? 'light' : 'dark');
+    else applyTheme(cur === 'dark' ? 'light' : 'dark');
+  });
+
+  $('btn-toggle-key').addEventListener('click', () => {
+    const input = $('api-key-input');
+    const showing = input.type === 'text';
+    input.type = showing ? 'password' : 'text';
+    $('btn-toggle-key').textContent = showing ? '显示' : '隐藏';
+  });
+
+  function switchToLogin(errMsg) {
+    activeKey = '';
+    try { sessionStorage.removeItem(SESSION_KEY); } catch {}
+    $('dashboard-panel').classList.add('hidden');
+    $('btn-logout').classList.add('hidden');
+    $('login-panel').classList.remove('hidden');
+    $('self-logs-tbody').innerHTML = '';
+    showError(errMsg || '');
+  }
+
+  function renderDashboard(balData, usageData) {
+    const rate = Number(balData.credit_rate) || 10000;
+    const credits = Number(balData.available_credits ?? balData.balance ?? 0);
+    const symbol = balData.symbol || '¥';
+    const isOk = balData.status === 'active' && credits > 0;
+    const acc = usageData.account || {};
+    const sum = usageData.summary || {};
+    const logs = Array.isArray(usageData.logs) ? usageData.logs : [];
+
+    $('self-username').textContent = acc.username || '-';
+    $('self-billing-id').textContent = balData.billing_account_id || acc.billingAccountId || '-';
+    const badge = $('self-status-badge');
+    badge.className = 'badge ' + (isOk ? 'badge-ok' : 'badge-warn');
+    badge.textContent = isOk ? '正常' : '余额不足';
+
+    $('self-balance-cny').textContent = symbol + ' ' + (credits / rate).toFixed(2);
+    $('self-credits').textContent = '可用点数 ' + formatInt(credits);
+    $('self-calls').textContent = formatInt(sum.totalCalls || 0);
+    $('self-tokens').textContent = '累计 Token ' + formatInt(sum.totalTokens || 0);
+    $('self-cost').textContent = symbol + ' ' + Number(sum.totalCostCny || 0).toFixed(4);
+    $('self-updated').textContent = '最近刷新 ' + formatTime(new Date().toISOString());
+
+    const tbody = $('self-logs-tbody');
+    if (!logs.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty">暂无本人调用记录</td></tr>';
+    } else {
+      tbody.innerHTML = logs.map((r) => {
+        const statusTag = r.status >= 200 && r.status < 300
+          ? ''
+          : ' <span class="badge ' + (r.status === 429 ? 'badge-warn' : 'badge-err') + '">' + esc(r.status) + '</span>';
+        return '<tr>' +
+          '<td data-label="时间" class="mono">' + esc(formatTime(r.time)) + '</td>' +
+          '<td data-label="模型" class="mono">' + esc(r.model) + statusTag + '</td>' +
+          '<td data-label="输入 / 缓存 / 输出 Token" class="mono">' +
+            formatInt(r.inputTokens) + ' / ' + formatInt(r.cachedTokens) + ' / ' + formatInt(r.outputTokens) +
+          '</td>' +
+          '<td data-label="扣费金额" class="mono">' + esc(symbol) + ' ' + Number(r.costCny || 0).toFixed(4) + '</td>' +
+          '<td data-label="耗时" class="mono">' + esc(r.latencyMs) + ' ms</td>' +
+        '</tr>';
+      }).join('');
+    }
+
+    $('login-panel').classList.add('hidden');
+    $('dashboard-panel').classList.remove('hidden');
+    $('btn-logout').classList.remove('hidden');
+    showError('');
+  }
+
+  async function loadPersonalData(apiKey, silent = false) {
+    const key = String(apiKey || '').trim();
+    if (!key) {
+      switchToLogin('请输入个人 API Key');
+      return false;
+    }
+    const headers = { Authorization: 'Bearer ' + key };
+    const [balRes, usageRes] = await Promise.all([
+      fetch('/api/v1/balances/current', { headers }),
+      fetch('/api/v1/self/usage', { headers }),
+    ]);
+    if (balRes.status === 401 || usageRes.status === 401) {
+      switchToLogin('API Key 无效或不可用，请核对后重试');
+      return false;
+    }
+    if (!balRes.ok || !usageRes.ok) {
+      const msg = '读取个人余额失败，请稍后重试';
+      if (silent) showToast(msg);
+      else showError(msg);
+      return false;
+    }
+    const [balData, usageData] = await Promise.all([balRes.json(), usageRes.json()]);
+    activeKey = key;
+    try { sessionStorage.setItem(SESSION_KEY, key); } catch {}
+    renderDashboard(balData, usageData);
+    return true;
+  }
+
+  $('login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const key = $('api-key-input').value.trim();
+    if (!key) return;
+    $('btn-login').disabled = true;
+    showError('');
+    try {
+      const ok = await loadPersonalData(key, false);
+      if (ok) $('api-key-input').value = '';
+    } catch {
+      showError('无法连接到网关服务，请稍后重试');
+    } finally {
+      $('btn-login').disabled = false;
+    }
+  });
+
+  $('btn-refresh').addEventListener('click', async () => {
+    if (!activeKey) return;
+    $('btn-refresh').disabled = true;
+    try {
+      const ok = await loadPersonalData(activeKey, true);
+      if (ok) showToast('已刷新余额与流水');
+    } catch {
+      showToast('刷新失败');
+    } finally {
+      $('btn-refresh').disabled = false;
+    }
+  });
+
+  $('btn-logout').addEventListener('click', () => {
+    switchToLogin('');
+    $('api-key-input').value = '';
+    $('api-key-input').focus();
+    showToast('已退出当前账号');
+  });
+
+  try {
+    const stored = sessionStorage.getItem(SESSION_KEY);
+    if (stored) {
+      loadPersonalData(stored, false).catch(() => switchToLogin(''));
+    }
+  } catch {}
+})();
+</script>
+</body>
+</html>`;
+}
+
+function renderAdminHtml() {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模拟速石 fastHub · 管理员控制台</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 :root {
@@ -1790,7 +2610,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
 }
 .brand {
   display: flex;
@@ -1820,6 +2640,34 @@ body {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+.entry-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.entry-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+.entry-link {
+  color: var(--brand);
+  text-decoration: none;
+  font-weight: 600;
+}
+.entry-link:hover {
+  text-decoration: underline;
 }
 .pill {
   display: inline-flex;
@@ -1930,6 +2778,7 @@ button, input, select {
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  text-decoration: none;
   transition: background 0.15s ease, border-color 0.15s ease;
 }
 .btn:hover:not(:disabled) {
@@ -2050,31 +2899,27 @@ tbody tr:last-child td {
 .inline-form {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
   gap: 8px;
+  align-items: center;
   padding: 12px 18px;
-  background: var(--surface-alt);
   border-top: 1px solid var(--border);
+  background: var(--surface-alt);
 }
-.inline-form input {
-  height: 32px;
-  background: var(--surface);
-}
-.inline-form .field-user { width: 170px; flex: 1 1 130px; max-width: 220px; }
-.inline-form .field-bal { width: 120px; flex: 0 1 120px; }
+.inline-form .field-user { flex: 1 1 180px; max-width: 240px; }
+.inline-form .field-bal { width: 120px; }
 .seg {
   display: inline-flex;
   padding: 3px;
-  border-radius: 10px;
-  background: var(--surface-alt);
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border);
+  background: var(--surface-alt);
   gap: 3px;
 }
 .seg button {
   border: none;
   background: transparent;
-  padding: 6px 14px;
-  border-radius: 7px;
+  padding: 5px 12px;
+  border-radius: 6px;
   font-size: 13px;
   font-weight: 600;
   color: var(--text-muted);
@@ -2094,9 +2939,6 @@ tbody tr:last-child td {
   flex-direction: column;
   gap: 6px;
 }
-.field.full {
-  grid-column: 1 / -1;
-}
 .field label {
   font-size: 12px;
   font-weight: 600;
@@ -2110,7 +2952,6 @@ tbody tr:last-child td {
   display: flex;
   gap: 8px;
 }
-.key-input-row input { flex: 1; }
 .actions-bar {
   display: flex;
   flex-wrap: wrap;
@@ -2125,8 +2966,8 @@ tbody tr:last-child td {
 .test-result.ok { color: var(--ok); }
 .test-result.err { color: var(--err); }
 .models-bar {
-  margin-top: 16px;
-  padding-top: 14px;
+  margin-top: 18px;
+  padding-top: 16px;
   border-top: 1px solid var(--border);
 }
 .models-head {
@@ -2134,18 +2975,18 @@ tbody tr:last-child td {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   margin-bottom: 10px;
 }
 .models-title {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-muted);
 }
 .model-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 .chip {
   display: inline-flex;
@@ -2253,15 +3094,26 @@ tbody tr:last-child td {
           </g>
         </svg>
       </span>
-      <h1 class="brand-title">模拟速石 fastHub</h1>
+      <h1 class="brand-title">模拟速石 fastHub · 管理员控制台</h1>
     </div>
     <div class="topbar-right">
       <span id="mode-pill" class="pill mock"><span class="dot"></span><span id="mode-pill-text">本地模拟回复</span></span>
       <span id="addr-pill" class="pill mono">127.0.0.1</span>
-      <button type="button" id="btn-copy-dsh" class="btn btn-sm">复制联调命令</button>
+      <button type="button" id="btn-copy-admin-cmd" class="btn btn-sm">复制管理员启动命令</button>
+      <button type="button" id="btn-copy-colleague-cmd" class="btn btn-sm">复制员工启动命令</button>
       <button type="button" id="btn-theme" class="btn btn-sm">切换主题</button>
     </div>
   </header>
+
+  <section class="entry-strip" aria-label="访问入口说明">
+    <div class="entry-links">
+      <span class="badge badge-brand">管理员入口 /admin</span>
+      <a href="/balance" target="_blank" rel="noopener" class="entry-link">员工入口 /balance ↗</a>
+    </div>
+    <div class="toolbar">
+      <span class="pill mono" id="shared-dir-pill">共享目录 -</span>
+    </div>
+  </section>
 
   <section class="kpis" aria-label="概览指标">
     <div class="kpi">
@@ -2346,6 +3198,10 @@ tbody tr:last-child td {
           <div class="field">
             <label for="up-model">默认上游模型 ID</label>
             <input type="text" id="up-model" placeholder="deepseek-chat" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="field">
+            <label for="up-model-map">模型映射</label>
+            <input type="text" id="up-model-map" placeholder="deepseek/deepseek-v4-pro=deepseek-chat" autocomplete="off" spellcheck="false">
           </div>
           <div class="field">
             <label for="up-multiplier">单价倍率</label>
@@ -2448,7 +3304,7 @@ tbody tr:last-child td {
       document.body.appendChild(ta);
       ta.select();
       document.execCommand('copy');
-      document.body.removeChild(ta);
+      ta.remove();
       showToast(label || '已复制');
     }
   }
@@ -2480,6 +3336,24 @@ tbody tr:last-child td {
     return Number(n || 0).toLocaleString('zh-CN');
   }
 
+  function formatModelMap(mapObj) {
+    if (!mapObj || typeof mapObj !== 'object') return '';
+    return Object.entries(mapObj).map(([k, v]) => k + '=' + v).join(', ');
+  }
+
+  function parseModelMap(text) {
+    const result = {};
+    const parts = String(text || '').split(/[,\\n;]+/);
+    for (const part of parts) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (k && v) result[k] = v;
+    }
+    return result;
+  }
+
   function setModeUi(mode) {
     currentMode = mode === 'proxy' ? 'proxy' : 'mock';
     $('mode-btn-mock').classList.toggle('active', currentMode === 'mock');
@@ -2493,6 +3367,7 @@ tbody tr:last-child td {
     pill.className = 'pill ' + (isProxy ? 'proxy' : 'mock');
     $('mode-pill-text').textContent = isProxy ? '真实上游转发' : '本地模拟回复';
     $('addr-pill').textContent = data.server.host + ':' + data.server.port;
+    $('shared-dir-pill').textContent = '共享目录 ' + (data.server.sharedDir || '-');
 
     $('kpi-accounts').textContent = data.summary.activeAccounts + ' / ' + data.summary.totalAccounts;
     $('kpi-calls').textContent = formatInt(data.summary.totalCalls);
@@ -2531,6 +3406,7 @@ tbody tr:last-child td {
       $('up-protocol').value = data.upstream.protocol;
       $('up-baseurl').value = data.upstream.baseUrl || '';
       $('up-model').value = data.upstream.defaultModel || '';
+      $('up-model-map').value = formatModelMap(data.upstream.modelMap);
       $('up-multiplier').value = String(data.upstream.priceMultiplier ?? 1);
       $('up-apikey').value = '';
     }
@@ -2609,9 +3485,15 @@ tbody tr:last-child td {
     else applyTheme(cur === 'dark' ? 'light' : 'dark');
   });
 
-  $('btn-copy-dsh').addEventListener('click', () => {
-    if (appState?.server?.dshCommand) {
-      copyText(appState.server.dshCommand, '已复制 DSH 联调启动命令');
+  $('btn-copy-admin-cmd').addEventListener('click', () => {
+    if (appState?.server?.adminCommand) {
+      copyText(appState.server.adminCommand, '已复制管理员启动命令');
+    }
+  });
+
+  $('btn-copy-colleague-cmd').addEventListener('click', () => {
+    if (appState?.server?.colleagueCommand) {
+      copyText(appState.server.colleagueCommand, '已复制普通员工启动命令');
     }
   });
 
@@ -2665,7 +3547,7 @@ tbody tr:last-child td {
       dirtyUpstream = true;
     });
   }
-  for (const id of ['up-protocol', 'up-baseurl', 'up-apikey', 'up-model', 'up-multiplier']) {
+  for (const id of ['up-protocol', 'up-baseurl', 'up-apikey', 'up-model', 'up-model-map', 'up-multiplier']) {
     $(id).addEventListener('input', () => { dirtyUpstream = true; });
   }
 
@@ -2676,6 +3558,7 @@ tbody tr:last-child td {
       protocol: $('up-protocol').value,
       baseUrl: $('up-baseurl').value.trim(),
       defaultModel: $('up-model').value.trim(),
+      modelMap: parseModelMap($('up-model-map').value),
       priceMultiplier: Number($('up-multiplier').value || 1),
     };
     const newKey = $('up-apikey').value.trim();
@@ -2785,23 +3668,36 @@ tbody tr:last-child td {
 function createMockFastHubServer(opts) {
   const store = new StateStore(opts.stateDir);
   const rateTracker = { recentRequests: 0, recentTokens: 0 };
-  const portalHtml = renderPortalHtml();
+  const balanceHtml = renderBalanceHtml();
+  const adminHtml = renderAdminHtml();
   let boundPort = opts.port;
   let baseOrigin = `http://${opts.host}:${opts.port}`;
 
-  const getServerInfo = () => ({
-    host: opts.host,
-    port: boundPort,
-    fastHubUrl: baseOrigin,
-    stateDir: opts.stateDir,
-    devPatchPath: path.join(opts.stateDir, 'dev-models.patch.yml'),
-    dshCommand: buildDshLaunchCommand(baseOrigin, opts.stateDir),
-  });
+  const getServerInfo = () => {
+    const cmds = buildLaunchCommands(baseOrigin, opts.sharedDir);
+    return {
+      host: opts.host,
+      port: boundPort,
+      fastHubUrl: baseOrigin,
+      balanceUrl: `${baseOrigin}/balance`,
+      adminUrl: `${baseOrigin}/admin`,
+      stateDir: opts.stateDir,
+      sharedDir: opts.sharedDir,
+      devPatchPath: cmds.patchPath,
+      telemetryDir: cmds.telemetryDir,
+      adminUser: cmds.adminUser,
+      dshCommand: cmds.adminCommand,
+      adminCommand: cmds.adminCommand,
+      colleagueCommand: cmds.colleagueStartCommand,
+      colleagueUrlCommand: cmds.colleagueUrlCommand,
+    };
+  };
 
   const syncDevPatchIfExists = () => {
-    const patchPath = path.join(opts.stateDir, 'dev-models.patch.yml');
+    if (!opts.writeDevConfig) return;
+    const patchPath = path.join(opts.sharedDir, 'dev-models.patch.yml');
     if (fs.existsSync(patchPath)) {
-      writeDevConfigFiles(opts.stateDir, baseOrigin, store.state.models);
+      writeDevConfigFiles(opts.sharedDir, baseOrigin, store.state.models);
     }
   };
 
@@ -2838,14 +3734,32 @@ function createMockFastHubServer(opts) {
       res.end(FAVICON_SVG);
       return;
     }
-    if (method === 'GET' && (pathname === '/' || pathname === '/balance' || pathname === '/en' || pathname === '/en/' || pathname === '/en/balance')) {
+    if (method === 'GET' && (pathname === '/' || pathname === '/en' || pathname === '/en/')) {
+      res.writeHead(302, {
+        Location: '/balance',
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+      return;
+    }
+    if (method === 'GET' && (pathname === '/balance' || pathname === '/en/balance')) {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'SAMEORIGIN',
       });
-      res.end(portalHtml);
+      res.end(balanceHtml);
+      return;
+    }
+    if (method === 'GET' && (pathname === '/admin' || pathname === '/admin/')) {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'SAMEORIGIN',
+      });
+      res.end(adminHtml);
       return;
     }
 
@@ -3062,13 +3976,14 @@ function createMockFastHubServer(opts) {
     // Authenticated fastHub endpoints
     const isModelsRoute = method === 'GET' && pathname === '/v1/models';
     const isBalanceRoute = method === 'GET' && pathname === '/api/v1/balances/current';
+    const isSelfUsageRoute = method === 'GET' && pathname === '/api/v1/self/usage';
     const inferenceProtocol =
       method === 'POST' && pathname === '/v1/chat/completions' ? 'openai-completions'
         : method === 'POST' && pathname === '/v1/responses' ? 'openai-responses'
           : method === 'POST' && pathname === '/v1/messages' ? 'anthropic-messages'
             : null;
 
-    if (!isModelsRoute && !isBalanceRoute && !inferenceProtocol) {
+    if (!isModelsRoute && !isBalanceRoute && !isSelfUsageRoute && !inferenceProtocol) {
       sendJson(res, 404, { error: { message: 'Invalid path', type: 'invalid_path' } }, gwHeaders);
       return;
     }
@@ -3102,6 +4017,11 @@ function createMockFastHubServer(opts) {
         tenant_id: TENANT_ID,
         billing_account_id: account.billingAccountId,
       }, gwHeaders);
+      return;
+    }
+
+    if (isSelfUsageRoute) {
+      sendJson(res, 200, renderSelfUsage(store, account), gwHeaders);
       return;
     }
 
@@ -3241,25 +4161,30 @@ async function main() {
 
   let devPatchInfo = null;
   if (opts.writeDevConfig) {
-    devPatchInfo = writeDevConfigFiles(opts.stateDir, origin, instance.store.state.models);
+    devPatchInfo = writeDevConfigFiles(opts.sharedDir, origin, instance.store.state.models);
   }
 
-  const dshCmd = buildDshLaunchCommand(origin, opts.stateDir);
+  const cmds = buildLaunchCommands(origin, opts.sharedDir);
   const modeLabel = instance.store.state.upstream.mode === 'proxy' ? '真实上游转发' : '本地模拟回复';
 
   process.stdout.write(
     [
       '============================================================',
       `模拟速石 fastHub 已启动（${modeLabel}）`,
-      `  网关与管理台：${origin}/`,
-      `  余额明细页面：${origin}/balance`,
-      `  状态存储目录：${opts.stateDir} (0700)`,
+      `  员工余额页：${origin}/balance`,
+      `  管理员后台：${origin}/admin`,
+      `  私密状态目录：${opts.stateDir} (0700)`,
+      `  共享测试目录：${opts.sharedDir} (0755)`,
       `  预置员工账号：${instance.store.state.accounts.map((a) => a.username).join(', ')}`,
-      devPatchInfo ? `  开发模型补丁：${devPatchInfo.patchPath}` : null,
-      devPatchInfo ? `  团队遥测目录：${devPatchInfo.telemetryDir}` : null,
+      devPatchInfo ? `  开发模型补丁：${devPatchInfo.patchPath} (0644)` : null,
+      devPatchInfo ? `  团队遥测目录：${devPatchInfo.telemetryDir} (1777${devPatchInfo.aclApplied ? ', ACL' : ''})` : null,
       '',
-      '一条命令连接本机 NovaLab（不修改共享底座）：',
-      `  ${dshCmd}`,
+      `管理员本机启动命令（${cmds.adminUser}）：`,
+      `  ${cmds.adminCommand}`,
+      '',
+      '普通员工测试启动命令（colleague1）：',
+      `  ${cmds.colleagueStartCommand}`,
+      `  ${cmds.colleagueUrlCommand}`,
       '============================================================',
       '',
     ]
@@ -3269,7 +4194,16 @@ async function main() {
 
   // Ready marker for tooling/tests without exposing any secrets
   if (process.env.NOVOSENSE_MOCK_FASTHUB_READY_JSON === '1') {
-    process.stdout.write(`READY_JSON:${JSON.stringify({ origin, port, stateDir: opts.stateDir })}\n`);
+    process.stdout.write(
+      `READY_JSON:${JSON.stringify({
+        origin,
+        port,
+        stateDir: opts.stateDir,
+        sharedDir: opts.sharedDir,
+        devPatchPath: devPatchInfo ? devPatchInfo.patchPath : null,
+        telemetryDir: devPatchInfo ? devPatchInfo.telemetryDir : null,
+      })}\n`,
+    );
   }
 
   const shutdown = () => {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -638,51 +638,219 @@ test('4. 真实上游代理模式（非流式/流式 SSE/跨协议/真实 usage 
   const stateAfter = (await adminApi(gw.origin, '/admin/api/state')).json;
   assert.equal(JSON.stringify(stateAfter).includes(REAL_UPSTREAM_SECRET), false);
   assert.equal(stateAfter.logs.some((l) => l.mode === 'proxy' && l.upstreamModel === 'real-deepseek-chat'), true);
-  const htmlRoot = await (await fetch(`${gw.origin}/`)).text();
-  assert.equal(htmlRoot.includes(REAL_UPSTREAM_SECRET), false);
+  const htmlBalance = await (await fetch(`${gw.origin}/balance`)).text();
+  assert.equal(htmlBalance.includes(REAL_UPSTREAM_SECRET), false);
+  const htmlAdmin = await (await fetch(`${gw.origin}/admin`)).text();
+  assert.equal(htmlAdmin.includes(REAL_UPSTREAM_SECRET), false);
   const { stdout, stderr } = gw.getOutput();
   assert.equal(stdout.includes(REAL_UPSTREAM_SECRET), false);
   assert.equal(stderr.includes(REAL_UPSTREAM_SECRET), false);
 });
 
-test('5. 管理门户 HTML（/ 与 /balance）无外网 CDN 依赖，--write-dev-config 生成合法 YAML 补丁', async (t) => {
+function assertInlineScriptSyntax(html, label) {
+  const match = /<script>([\s\S]*?)<\/script>/i.exec(html);
+  assert.ok(match, `${label} 应包含内联 script`);
+  assert.doesNotThrow(() => new Function(match[1]), `${label} 内联脚本语法必须合法`);
+}
+
+test('5. 页面角色彻底拆分：GET / 重定向 /balance，/balance 纯员工零管理泄漏，/admin 完整可用', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mock-fh-t5-'));
   const stateDir = path.join(tmpDir, 'state');
-  const gw = await startMockFastHub(stateDir, ['--write-dev-config']);
+  const sharedDir = path.join(tmpDir, 'shared');
+  const gw = await startMockFastHub(stateDir, ['--shared-dir', sharedDir]);
   t.after(async () => {
     await gw.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  // Check / and /balance HTML + /favicon.svg
-  for (const route of ['/', '/balance']) {
-    const res = await fetch(`${gw.origin}${route}`);
-    assert.equal(res.status, 200);
-    assert.match(res.headers.get('content-type') || '', /text\/html/);
-    const html = await res.text();
-    assert.ok(html.includes('模拟速石 fastHub'));
-    assert.ok(html.includes('员工 API Key 与余额'));
-    assert.ok(html.includes('真实上游大模型通道'));
-    assert.ok(html.includes('实时调用流水与全员扣费账单'));
-    assert.ok(html.includes('M0 307 175 15 348 307'));
-    // Zero external CDN or remote asset dependencies
-    assert.doesNotMatch(html, /<(script|link|img)[^>]*(src|href)=["']https?:\/\//i);
-    assert.doesNotMatch(html, /cdn\.jsdelivr|unpkg\.com|cdnjs\.cloudflare|fonts\.googleapis/i);
+  // 5.1 GET / and /en 302 redirect to /balance
+  for (const route of ['/', '/en', '/en/']) {
+    const res = await fetch(`${gw.origin}${route}`, { redirect: 'manual' });
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get('location'), '/balance');
   }
+
+  // 5.2 GET /balance is pure employee self-service page with zero admin leakage
+  const balRes = await fetch(`${gw.origin}/balance`);
+  assert.equal(balRes.status, 200);
+  assert.match(balRes.headers.get('content-type') || '', /text\/html/);
+  const balHtml = await balRes.text();
+  assertInlineScriptSyntax(balHtml, '/balance');
+  assert.ok(balHtml.includes('速石 fastHub · 个人余额'));
+  assert.ok(balHtml.includes('登录查看'));
+  assert.ok(balHtml.includes('退出 / 切换账号'));
+  assert.ok(balHtml.includes('/api/v1/balances/current'));
+  assert.ok(balHtml.includes('/api/v1/self/usage'));
+  assert.ok(balHtml.includes('sessionStorage'));
+  assert.ok(balHtml.includes('M0 307 175 15 348 307'));
+  // Zero external CDN
+  assert.doesNotMatch(balHtml, /<(script|link|img)[^>]*(src|href)=["']https?:\/\//i);
+  assert.doesNotMatch(balHtml, /cdn\.jsdelivr|unpkg\.com|cdnjs\.cloudflare|fonts\.googleapis/i);
+  // Zero admin leakage on /balance
+  for (const forbidden of [
+    '/admin',
+    '员工 API Key 与余额',
+    '真实上游大模型通道',
+    '真实上游',
+    '新增员工 Key',
+    '+¥100',
+    '清零',
+    '禁用',
+    'novosense-mock-fasthub',
+    'colleague1',
+    'colleague2',
+    'ns503',
+  ]) {
+    assert.equal(balHtml.includes(forbidden), false, `/balance 不得泄露管理内容：${forbidden}`);
+  }
+
+  // 5.3 GET /admin has full admin controls and quick copy buttons
+  const adminRes = await fetch(`${gw.origin}/admin`);
+  assert.equal(adminRes.status, 200);
+  assert.match(adminRes.headers.get('content-type') || '', /text\/html/);
+  const adminHtml = await adminRes.text();
+  assertInlineScriptSyntax(adminHtml, '/admin');
+  assert.ok(adminHtml.includes('模拟速石 fastHub · 管理员控制台'));
+  assert.ok(adminHtml.includes('员工 API Key 与余额'));
+  assert.ok(adminHtml.includes('真实上游大模型通道'));
+  assert.ok(adminHtml.includes('模型映射'));
+  assert.ok(adminHtml.includes('实时调用流水与全员扣费账单'));
+  assert.ok(adminHtml.includes('复制管理员启动命令'));
+  assert.ok(adminHtml.includes('复制员工启动命令'));
+  assert.ok(adminHtml.includes('/balance'));
+  assert.ok(adminHtml.includes('/admin'));
+  assert.ok(adminHtml.includes('M0 307 175 15 348 307'));
+  assert.doesNotMatch(adminHtml, /<(script|link|img)[^>]*(src|href)=["']https?:\/\//i);
+  assert.doesNotMatch(adminHtml, /cdn\.jsdelivr|unpkg\.com|cdnjs\.cloudflare|fonts\.googleapis/i);
 
   const favRes = await fetch(`${gw.origin}/favicon.svg`);
   assert.equal(favRes.status, 200);
   assert.match(favRes.headers.get('content-type') || '', /image\/svg\+xml/);
+});
 
-  // Verify --write-dev-config output
-  const patchPath = path.join(stateDir, 'dev-models.patch.yml');
-  const telemetryDir = path.join(stateDir, 'telemetry');
+test('6. /api/v1/self/usage 严格按个人 API Key 隔离，仅返回本人流水，无效或禁用 Key 返 401', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mock-fh-t6-'));
+  const stateDir = path.join(tmpDir, 'state');
+  const sharedDir = path.join(tmpDir, 'shared');
+  const gw = await startMockFastHub(stateDir, ['--shared-dir', sharedDir]);
+  t.after(async () => {
+    await gw.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const state0 = (await adminApi(gw.origin, '/admin/api/state')).json;
+  const mortalKey = state0.accounts.find((a) => a.username === 'mortal').apiKey;
+  const col1Key = state0.accounts.find((a) => a.username === 'colleague1').apiKey;
+  const col2Key = state0.accounts.find((a) => a.username === 'colleague2').apiKey;
+
+  // Missing or invalid key -> 401
+  assert.equal((await fetch(`${gw.origin}/api/v1/self/usage`)).status, 401);
+  assert.equal(
+    (await fetch(`${gw.origin}/api/v1/self/usage`, { headers: { Authorization: 'Bearer sk-fh-oat-invalid' } })).status,
+    401,
+  );
+
+  // mortal calls deepseek/deepseek-v4-pro; colleague1 calls anthropic/claude-opus-5
+  const r1 = await fetch(`${gw.origin}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${mortalKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek/deepseek-v4-pro', messages: [{ role: 'user', content: 'mortal call' }] }),
+  });
+  assert.equal(r1.status, 200);
+
+  const r2 = await fetch(`${gw.origin}/v1/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${col1Key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: 'anthropic/claude-opus-5',
+      max_tokens: 256,
+      messages: [{ role: 'user', content: 'colleague1 call' }],
+    }),
+  });
+  assert.equal(r2.status, 200);
+
+  // mortal sees ONLY mortal's call
+  const mRes = await fetch(`${gw.origin}/api/v1/self/usage`, {
+    headers: { Authorization: `Bearer ${mortalKey}` },
+  });
+  assert.equal(mRes.status, 200);
+  const mJson = await mRes.json();
+  assert.equal(mJson.account.username, 'mortal');
+  assert.equal(mJson.summary.totalCalls, 1);
+  assert.equal(mJson.logs.length, 1);
+  assert.equal(mJson.logs[0].model, 'deepseek/deepseek-v4-pro');
+  assert.equal('upstreamModel' in mJson.logs[0], false);
+  assert.equal('mode' in mJson.logs[0], false);
+  const mRaw = JSON.stringify(mJson);
+  assert.equal(mRaw.includes('colleague1'), false);
+  assert.equal(mRaw.includes('anthropic/claude-opus-5'), false);
+  assert.equal(mRaw.includes(col1Key), false);
+  assert.equal(mRaw.includes(mortalKey), false);
+
+  // colleague1 sees ONLY colleague1's call
+  const c1Res = await fetch(`${gw.origin}/api/v1/self/usage`, {
+    headers: { Authorization: `Bearer ${col1Key}` },
+  });
+  assert.equal(c1Res.status, 200);
+  const c1Json = await c1Res.json();
+  assert.equal(c1Json.account.username, 'colleague1');
+  assert.equal(c1Json.summary.totalCalls, 1);
+  assert.equal(c1Json.logs.length, 1);
+  assert.equal(c1Json.logs[0].model, 'anthropic/claude-opus-5');
+  const c1Raw = JSON.stringify(c1Json);
+  assert.equal(c1Raw.includes('mortal'), false);
+  assert.equal(c1Raw.includes('deepseek/deepseek-v4-pro'), false);
+  assert.equal(c1Raw.includes(mortalKey), false);
+
+  // colleague2 with no calls sees empty logs
+  const c2Res = await fetch(`${gw.origin}/api/v1/self/usage`, {
+    headers: { Authorization: `Bearer ${col2Key}` },
+  });
+  assert.equal(c2Res.status, 200);
+  const c2Json = await c2Res.json();
+  assert.equal(c2Json.account.username, 'colleague2');
+  assert.equal(c2Json.summary.totalCalls, 0);
+  assert.equal(c2Json.logs.length, 0);
+
+  // Disabled account gets 401 on /api/v1/self/usage
+  await adminApi(gw.origin, '/admin/api/accounts/colleague1/toggle', 'POST', {});
+  const disabledRes = await fetch(`${gw.origin}/api/v1/self/usage`, {
+    headers: { Authorization: `Bearer ${col1Key}` },
+  });
+  assert.equal(disabledRes.status, 401);
+});
+
+test('7. --write-dev-config 生成共享测试目录与默认模型补丁，并通过真实 dsh --dump-config 验证', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mock-fh-t7-'));
+  const stateDir = path.join(tmpDir, 'state');
+  const sharedDir = path.join(tmpDir, 'shared');
+  const gw = await startMockFastHub(stateDir, ['--write-dev-config', '--shared-dir', sharedDir]);
+  t.after(async () => {
+    await gw.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // Private stateDir keeps 0700 and state.json keeps 0600, without public patch leaked into it
+  assert.equal(fs.statSync(stateDir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(path.join(stateDir, 'state.json')).mode & 0o777, 0o600);
+  assert.equal(fs.existsSync(path.join(stateDir, 'dev-models.patch.yml')), false);
+
+  // Shared dir permissions: dir 0755, patch 0644, telemetry 1777
+  const patchPath = path.join(sharedDir, 'dev-models.patch.yml');
+  const telemetryDir = path.join(sharedDir, 'telemetry');
   assert.equal(fs.existsSync(patchPath), true);
   assert.equal(fs.existsSync(telemetryDir), true);
-  assert.equal(fs.statSync(patchPath).mode & 0o777, 0o600);
-  assert.equal(fs.statSync(telemetryDir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(sharedDir).mode & 0o777, 0o755);
+  assert.equal(fs.statSync(patchPath).mode & 0o777, 0o644);
+  assert.equal(fs.statSync(telemetryDir).mode & 0o7777, 0o1777);
 
+  // Patch YAML switches default model to novosense-fasthub-chat + deepseek/deepseek-v4-pro & disables official deepseek
   const yaml = fs.readFileSync(patchPath, 'utf8');
+  assert.ok(yaml.includes('- id: agent-default-model'));
+  assert.ok(yaml.includes('provider: novosense-fasthub-chat'));
+  assert.ok(yaml.includes('model: deepseek/deepseek-v4-pro'));
+  assert.ok(yaml.includes('- id: llm-deepseek\n  disabled: true'));
+  assert.ok(yaml.includes('- id: llm-deepseek-account\n  disabled: true'));
   assert.ok(yaml.includes(`baseURL: ${gw.origin}/v1`));
   assert.ok(yaml.includes(`baseURL: ${gw.origin}\n`));
   assert.ok(yaml.includes('api: openai-completions'));
@@ -693,11 +861,47 @@ test('5. 管理门户 HTML（/ 与 /balance）无外网 CDN 依赖，--write-dev
   assert.ok(yaml.includes('"anthropic/claude-opus-5"'));
   assert.ok(yaml.includes('"openai/gpt-6-sol"'));
   assert.ok(yaml.includes('"google/gemini-4-neon"'));
+  // Zero secrets in shared patch
+  assert.equal(yaml.includes('sk-fh-oat-'), false);
 
-  // Startup output includes one-line DSH command with required env vars
+  // Startup output contains clean single-line env commands without single quotes
   const { stdout } = gw.getOutput();
-  assert.ok(stdout.includes('NOVOSENSE_FASTHUB_URL='));
-  assert.ok(stdout.includes('NOVOSENSE_SITE_MODELS_PATCH='));
-  assert.ok(stdout.includes('NOVOSENSE_ADMIN_USERS='));
-  assert.ok(stdout.includes('NOVOSENSE_TELEMETRY_DIR='));
+  assert.ok(stdout.includes(`${gw.origin}/balance`));
+  assert.ok(stdout.includes(`${gw.origin}/admin`));
+  assert.ok(stdout.includes('env NOVOSENSE_FASTHUB_URL='));
+  assert.ok(stdout.includes('wsl -d Rocky-8.10 -u colleague1 -- env NOVOSENSE_FASTHUB_URL='));
+  assert.ok(stdout.includes('novosense-dsh url'));
+
+  const stateJson = (await adminApi(gw.origin, '/admin/api/state')).json;
+  assert.equal(stateJson.server.balanceUrl, `${gw.origin}/balance`);
+  assert.equal(stateJson.server.adminUrl, `${gw.origin}/admin`);
+  assert.equal(stateJson.server.sharedDir, sharedDir);
+  assert.equal(stateJson.server.adminCommand.includes("'"), false);
+  assert.equal(stateJson.server.adminCommand.includes('\n'), false);
+  assert.equal(stateJson.server.colleagueCommand.includes("'"), false);
+  assert.equal(stateJson.server.colleagueCommand.includes('\n'), false);
+  assert.ok(stateJson.server.colleagueCommand.startsWith('wsl -d Rocky-8.10 -u colleague1 -- env '));
+
+  // Verify with real DSH base: dsh web --patch <dev-models.patch.yml> --dump-config
+  const dshBin = '/var/tmp/novosense-analog-agent-base/dsh/node_modules/.bin/dsh';
+  const nodeBinDir = '/var/tmp/novosense-analog-agent-base/runtime/node/bin';
+  if (fs.existsSync(dshBin)) {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.LD_LIBRARY_PATH;
+    delete cleanEnv.LD_PRELOAD;
+    cleanEnv.PATH = `${nodeBinDir}:${cleanEnv.PATH || ''}`;
+    const dumpRes = spawnSync(dshBin, ['web', '--patch', patchPath, '--dump-config'], {
+      env: cleanEnv,
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+    assert.equal(dumpRes.status, 0, `dsh --dump-config 失败：${dumpRes.stderr || dumpRes.stdout}`);
+    const dumped = dumpRes.stdout;
+    assert.match(dumped, /- id: agent-default-model[\s\S]*?provider: novosense-fasthub-chat[\s\S]*?model: deepseek\/deepseek-v4-pro/);
+    assert.match(dumped, /- id: llm-deepseek[\s\S]*?disabled: true/);
+    assert.match(dumped, /- id: llm-deepseek-account[\s\S]*?disabled: true/);
+    assert.ok(dumped.includes('id: llm-pi-ai-novosense-openai-chat'));
+    assert.ok(dumped.includes('id: llm-pi-ai-novosense-openai-responses'));
+    assert.ok(dumped.includes('id: llm-pi-ai-novosense-anthropic'));
+  }
 });
