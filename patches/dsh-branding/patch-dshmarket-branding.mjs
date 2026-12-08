@@ -30,5 +30,26 @@ for (const [lang, brand, originalSubtitle, subtitle] of [
 // Remove only the two passive header elements. Keep update and submit actions policy-controlled.
 code = replaceOnce(code, /\/\* @__PURE__ \*\/ \(0, react_jsx_runtime\.jsx\)\("a", \{\s*className: Market_module_css_default\.repoLink,\s*href: "https:\/\/github\.com\/dsh-market\/dsh-market",\s*target: "_blank",\s*rel: "noreferrer",\s*title: "dsh-market · GitHub",\s*children: "dsh-market"\s*\}\),/g, '', 'header repository link')
 code = replaceOnce(code, /\/\* @__PURE__ \*\/ \(0, react_jsx_runtime\.jsxs\)\("span", \{\s*className: Market_module_css_default\.version,\s*title: t\("versionHint"\),\s*children: \["v", version\]\s*\}\), /g, '', 'header version badge')
+
+// Hide core platform bundles from dshmarket's Installed tab, count, and grouping.
+const hideCore = 'name !== "novosense-brand" && name !== "novosense-account-admin"'
+code = replaceOnce(
+  code,
+  /installedOtherCount = Object\.keys\(installed\)\.filter\(\(name\) => name !== selfName && !dependencyOnlyNames\.has\(name\)\)\.length;/g,
+  'installedOtherCount = Object.keys(installed).filter((name) => name !== selfName && ' + hideCore + ' && !dependencyOnlyNames.has(name)).length;',
+  'installed tab count filter',
+)
+code = replaceOnce(
+  code,
+  /return Object\.entries\(displayedInstalled\)\.filter\(\(\[name\]\) => name !== selfName\)\.filter\(\(\[name\]\) => !dependencyOnlyNames\.has\(name\)\)\.sort\(/g,
+  'return Object.entries(displayedInstalled).filter(([name]) => name !== selfName && ' + hideCore + ').filter(([name]) => !dependencyOnlyNames.has(name)).sort(',
+  'installed tab list filter',
+)
+code = replaceOnce(
+  code,
+  /groupableNames = Object\.keys\(installed\)\.filter\(\(name\) => name !== "dsh-market" && name !== "dshmarket" && !dependencyOnlyNames\.has\(name\)\);/g,
+  'groupableNames = Object.keys(installed).filter((name) => name !== "dsh-market" && name !== "dshmarket" && ' + hideCore + ' && !dependencyOnlyNames.has(name));',
+  'installed tab group filter',
+)
 execFileSync(process.execPath, ['--check', '--input-type=commonjs'], { input: code, stdio: ['pipe', 'inherit', 'inherit'] })
 writeFileSync(client, code)
