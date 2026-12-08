@@ -275,6 +275,10 @@ branding="$repo/patches/dsh-branding/apply-dsh-branding.mjs"
 node "$branding" "$dist/dsh/node_modules"
 node "$branding" --check "$dist/dsh/node_modules"
 
+nfs_watch_patch="$repo/patches/dsh-nfs-skill-watch/apply-nfs-skill-watch.mjs"
+node "$nfs_watch_patch" "$dist/dsh/node_modules"
+node "$nfs_watch_patch" --check "$dist/dsh/node_modules"
+
 cat > "$dist/runtime/pnpm/bin/pnpm" <<'LAUNCHER'
 #!/bin/bash
 set -e
@@ -414,6 +418,9 @@ NODE
   elif [[ $name != dshmarket ]]; then
     [[ -f $archive/lib/client.js && -f $archive/icon.svg && -f $archive/locale/zh.json && -f $archive/locale/en.json ]] ||
       die "$package is missing plugin assets"
+    if [[ $name == novosense-skill-hub ]]; then
+      [[ -f $archive/skills-builtin/ns-skill-author/SKILL.md ]] || die "$package is missing builtin ns-skill-author skill"
+    fi
   else
     [[ -f $archive/client/client.js ]] || die "$package is missing market client assets"
   fi
@@ -430,7 +437,7 @@ for (const script of lifecycle.split(' ')) {
 NODE
 )
 
-names=(dsh-better-sidebar dshmarket novosense-design-library novosense-brand novosense-account-admin dsh-context)
+names=(dsh-better-sidebar dshmarket novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub dsh-context)
 archives=()
 for name in "${names[@]}"; do
   version=$(locked_plugin_version "$name")
@@ -468,6 +475,8 @@ const entries = [
     'NovaLab branding'],
   ['novosense-account-admin', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-account-admin',
     'Accounts and company usage'],
+  ['novosense-skill-hub', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-skill-hub',
+    'Enterprise skill governance and hub'],
   ['dsh-context', 'bowenliang123', 'https://github.com/bowenliang123/dsh-context',
     'Balance and context usage'],
 ];
@@ -482,7 +491,7 @@ const plugins = entries.map(([name, owner, url, en], index) => {
   };
 });
 fs.writeFileSync(path.join(dir, 'installed-manifest.json'), JSON.stringify({ plugins }, null, 2) + '\n');
-const discoverable = new Set(['dsh-better-sidebar', 'novosense-design-library', 'dsh-context']);
+const discoverable = new Set(['dsh-better-sidebar', 'novosense-design-library', 'novosense-skill-hub', 'dsh-context']);
 const marketPlugins = plugins.filter(plugin => discoverable.has(plugin.name));
 const catalog = {
   updated, count: marketPlugins.length, label: { zh: '纳芯智研离线插件库', en: 'Novosense offline plugins' },

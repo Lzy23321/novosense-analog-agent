@@ -1,0 +1,57 @@
+{
+  "name": "novosense-skill-hub",
+  "version": "0.1.0",
+  "description": "分层管理公司、项目与个人 Skill，支持单条启停、提报审核与一键引用。",
+  "author": "NOVOSENSE Advanced Lab",
+  "type": "module",
+  "engines": {
+    "dsh": "^0.2.3-alpha.3",
+    "node": ">=22"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "icon": "./icon.svg",
+  "files": [
+    "lib/index.js",
+    "lib/client.js",
+    "icon.svg",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs/DETAIL.md",
+    "skills-builtin/ns-skill-author/SKILL.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node build.mjs",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@deepseek-ai/schemastery": "3.20.0-alpha.3",
+    "@types/node": "24.19.4",
+    "@types/react": "18.3.32",
+    "react": "18.3.1",
+    "rolldown": "1.2.19",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  }
+}

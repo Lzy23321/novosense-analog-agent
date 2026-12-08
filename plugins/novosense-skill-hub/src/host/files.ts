@@ -1,0 +1,135 @@
+import { constants as F } from 'node:fs'
+import { chmod, lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { dirname, join } from 'node:path'
+import { MAX_PACKAGE_BYTES, SKILL_NAME_RE } from '../shared/constants'
+
+export class HubError extends Error {
+  constructor(message: string, readonly status = 400) { super(message) }
+}
+export function requireValue(condition: unknown, message: string, status = 400): asserts condition {
+  if (!condition) throw new HubError(message, status)
+}
+export function codeIs(error: unknown, ...codes: string[]) {
+  return error instanceof Error && codes.includes((error as NodeJS.ErrnoException).code || '')
+}
+export const failMissing = () => new HubError('未找到对应的记录或目录', 404)
+export function validName(value: unknown): asserts value is string {
+  requireValue(typeof value === 'string' && value.length <= 200 && SKILL_NAME_RE.test(value), '技能名应使用小写英文、数字和单连字符')
+}
+export function relativeFile(path: string) {
+  requireValue(typeof path === 'string' && Buffer.byteLength(path) <= 4096 && !/[\\:\x00-\x1f\x7f]/.test(path)
+    && path.split('/').every(s => s && s !== '.' && s !== '..' && Buffer.byteLength(s) <= 255), '包内路径无效或越界')
+  return path
+}
+export async function info(path: string) {
+  try { return await lstat(path) } catch (error) { if (codeIs(error, 'ENOENT')) return undefined; throw error }
+}
+export async function dir(path: string, mode = 0o700) {
+  const created = await mkdir(path, { recursive: true, mode })
+  requireValue((await lstat(path)).isDirectory(), '目录无效或包含符号链接')
+  if (created && mode !== 0o700) {
+    const h = await open(path, F.O_NOFOLLOW | F.O_DIRECTORY | F.O_RDONLY)
+    try { await h.chmod(((await h.stat()).mode & 0o2000) | mode) } finally { await h.close() }
+  }
+}
+export async function entries(path?: string) {
+  if (!path) return []
+  try {
+    return await pinnedDir(path, p => readdir(p, { withFileTypes: true }))
+  } catch (error) { if (codeIs(error, 'ENOENT', 'EACCES', 'ENOTDIR', 'ELOOP')) return []; throw error }
+}
+// Anchor every untrusted directory component on a live Linux directory descriptor.
+// Renaming a submission or replacing it with a symlink cannot redirect a later read.
+export async function pinnedDir<T>(path: string, fn: (anchored: string, uid: number) => Promise<T>): Promise<T> {
+  const handle = await open(path, F.O_RDONLY | F.O_NOFOLLOW | F.O_DIRECTORY)
+  try { return await fn('/proc/self/fd/' + handle.fd, (await handle.stat()).uid) }
+  finally { await handle.close() }
+}
+export async function readText(path: string, limit = MAX_PACKAGE_BYTES, uid?: number) {
+  const h = await open(path, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK)
+  try {
+    const st = await h.stat()
+    requireValue(st.isFile() && (uid === undefined || (uid === st.uid && st.nlink === 1)), '文件类型或属主无效', 403)
+    requireValue(st.size <= limit, '文件超出大小限制', 413)
+    const bytes = Buffer.alloc(st.size + 1)
+    let offset = 0
+    while (offset < bytes.length) {
+      const { bytesRead } = await h.read(bytes, offset, bytes.length - offset)
+      if (!bytesRead) break
+      offset += bytesRead
+    }
+    requireValue(offset === st.size, '文件已变动，请刷新后重试', 409)
+    return decodeText(bytes.subarray(0, offset))
+  } finally { await h.close() }
+}
+export function decodeText(bytes: Buffer) {
+  requireValue(!bytes.includes(0), '技能包包含二进制文件')
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) }
+  catch { throw new HubError('文件须使用 UTF-8 纯文本') }
+}
+export async function readJson<T>(path: string, fallback?: T): Promise<T> {
+  try { return JSON.parse(await readText(path)) }
+  catch (error) {
+    if (codeIs(error, 'ENOENT') && fallback !== undefined) return fallback
+    if (error instanceof SyntaxError) throw new HubError('保存的记录格式有误')
+    throw error
+  }
+}
+export const temporary = (parent: string) => join(parent, '.skill-hub-' + randomUUID())
+export async function atomicText(path: string, text: string, mode: number) {
+  const tmp = temporary(dirname(path))
+  try {
+    const file = await open(tmp, 'wx', mode)
+    try { await file.writeFile(text); await file.chmod(mode); await file.sync() }
+    finally { await file.close() }
+    await rename(tmp, path)
+  } finally { await rm(tmp, { force: true }) }
+}
+export type Tree = Map<string, string>
+export const MAX_ENTRIES = 1024
+export async function readTree(root: string, expectedUid?: number, report?: (file: string, message: string) => void) {
+  const files: Tree = new Map()
+  let bytes = 0, count = 0
+  async function walk(path: string, prefix: string) {
+    await pinnedDir(path, async (base, uid) => {
+      requireValue(expectedUid === undefined || expectedUid === uid, '提报目录属主不匹配', 403)
+      for (const item of await readdir(base, { withFileTypes: true })) {
+        const rel = relativeFile(prefix + item.name)
+        requireValue(++count <= MAX_ENTRIES && rel.split('/').length <= 32, '技能包含过多文件或目录层次')
+        const target = join(base, item.name)
+        if (item.isDirectory()) { await walk(target, rel + '/'); continue }
+        try {
+          requireValue(item.isFile(), '禁止符号链接及特殊文件：' + rel)
+          const content = await readText(target, MAX_PACKAGE_BYTES - bytes, expectedUid)
+          bytes += Buffer.byteLength(content)
+          files.set(rel, content)
+        } catch (e) {
+          if (!report || !(e instanceof HubError)) throw e
+          report(rel, e.message)
+        }
+      }
+    })
+  }
+  await walk(root, '')
+  return files
+}
+export async function writeTree(root: string, tree: Tree, shared: boolean, sharedMode = 0o755) {
+  const mode = shared ? sharedMode : 0o700
+  await mkdir(root, { mode })
+  for (const [path, content] of tree) {
+    const target = join(root, relativeFile(path))
+    const parts = path.split('/').slice(0, -1)
+    let parent = root
+    for (const part of parts) {
+      parent = join(parent, part)
+      await mkdir(parent, { recursive: true, mode })
+      if (shared) await chmod(parent, ((await lstat(parent)).mode & 0o2000) | mode)
+    }
+    const fileMode = shared ? 0o644 : 0o600
+    await writeFile(target, content, { flag: 'wx', mode: fileMode })
+    if (shared) await chmod(target, fileMode)
+  }
+  if (shared) await chmod(root, ((await lstat(root)).mode & 0o2000) | mode)
+}
+

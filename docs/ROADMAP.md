@@ -86,7 +86,7 @@ Phase 2（中长期战略演进）：
   - 盘点 `/opt/virtuoso-bridge-lite/src/skills/` 现有内置 Skill 的覆盖范围与质量；
   - 评估并补充面向纳芯微常用仿真场景的 Virtuoso Bridge 专用 Skill（渐进式披露：`SKILL.md` + `references/`）；
   - 在真实 DSH 运行态实测验证原生 `skill` / `skill-filesystem` / `tool-skill` 服务能否有效扫描、识别、展示并在对话中稳定触发这些 Skill。
-- [ ] **3. Skill 管理插件调研与双层治理体系（结构化记忆分层）**：
+- [x] **3. Skill 管理插件调研与分层治理体系（`novosense-skill-hub` 已交付验收）**：
   - 调研 DSH 生态及业界先进的 Skill 管理插件与治理办法（可见性、启停开关、版本管控、冲突仲裁与审计）；
   - 设计并落地双层 Skill 架构：
     - **管理员统一预置层（只读共享 Skill）**：放进只读共享底座或团队只读目录，由管理员统一审核发布，面向全员只读生效；

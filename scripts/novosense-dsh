@@ -11,7 +11,7 @@ usage() {
 用法：novosense-dsh [--base DIR] <命令> [选项]
   open [--port PORT] [--workspace DIR]     一键启动 DSH 并用内置绿色中文 Firefox 打开（推荐）
   init [--reinit-plugins]                 初始化个人配置和离线插件
-  sync-plugins                           同步六个标配离线插件
+  sync-plugins                           同步七个标配离线插件
   start|restart [--foreground] [--port PORT] [--workspace DIR]
   stop                                   停止个人服务
   status [--json]                         查看状态（不输出登录令牌）
@@ -225,7 +225,7 @@ read_env() {
     if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:${#value}-2}; else value=${value%%[[:space:]]#*}; fi
     value=$(expand_value "$value")
     case $key in
-      NOVOSENSE_FASTHUB_URL|NOVOSENSE_ADMIN_USERS|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN)
+      NOVOSENSE_FASTHUB_URL|NOVOSENSE_ADMIN_USERS|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_SHARED_SKILLS_DIR|NOVOSENSE_SKILL_SUBMISSIONS_DIR|NOVOSENSE_PROJECT_SKILLS_DIR|NOVOSENSE_NFS_POLLING|NOVOSENSE_CHOKIDAR_INTERVAL|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN)
         file_env[$key]=$value ;;
       NOVOSENSE_PORT) printf -v "${prefix}_PORT" '%s' "$value" ;;
       NOVOSENSE_DSH_PORT) printf -v "${prefix}_LEGACY_PORT" '%s' "$value" ;;
@@ -238,9 +238,11 @@ load_config() {
   read_env "$BASE_DIR/config/site.env" SITE
   read_env "$PERSONAL_DIR/user.env" USER
   local key
-  for key in NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_TELEMETRY_DIR NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN; do
+  for key in NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SHARED_SKILLS_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN; do
     if [[ ! -v $key && -v file_env[$key] ]]; then export "$key=${file_env[$key]}"; fi
   done
+  [[ -z ${NOVOSENSE_NFS_POLLING:-} ]] || export CHOKIDAR_USEPOLLING="$NOVOSENSE_NFS_POLLING"
+  [[ -z ${NOVOSENSE_CHOKIDAR_INTERVAL:-} ]] || export CHOKIDAR_INTERVAL="$NOVOSENSE_CHOKIDAR_INTERVAL"
   PATCH_FILE=${NOVOSENSE_SITE_MODELS_PATCH:-${USER_PATCH:-${SITE_PATCH:-config/site-models.patch.yml.example}}}
   if [[ -n $PATCH_FILE ]]; then
     [[ $PATCH_FILE == /* ]] || PATCH_FILE="$BASE_DIR/$PATCH_FILE"
@@ -281,7 +283,7 @@ const items = plugins.map(({ name, version, tarball }) => {
   if (!version || !/^\.\/tarballs\/[\w.+-]+\.tgz$/.test(tarball)) throw new Error('Invalid offline tarball');
   return { name, version, tarball: path.join(dir, tarball) };
 });
-const required = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'dsh-context'];
+const required = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'dsh-context'];
 if (items.length !== required.length || !required.every(name => items.some(item => item.name === name))) process.exit(1);
 process.stdout.write(JSON.stringify(items));
 JS
@@ -321,7 +323,7 @@ check_plugins() {
     rm -f -- "$dump"; die 5 'DSH 最终配置校验失败，请检查个人配置和插件'
   fi
   local plugin
-  for plugin in better-sidebar dsh-market novosense-design-library novosense-brand novosense-account-admin dsh-context; do
+  for plugin in better-sidebar dsh-market novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub dsh-context; do
     grep -Fq -- "$plugin" "$dump" || { rm -f -- "$dump"; die 5 "最终配置缺少 $plugin"; }
   done
   rm -f -- "$dump"
@@ -365,6 +367,7 @@ init_user() {
       chmod 0600 -- "$dest"
     fi
   done
+  secure_dir "$DSH_HOME/skills"
   secure_file "$DSH_HOME/.credentials.yaml"
   if [[ ! -e $DSH_HOME/.credentials.yaml ]]; then
     if [[ -r $BASE_DIR/config/credentials.yaml.example ]]; then
@@ -392,14 +395,14 @@ JS
     for tb in "${tarballs[@]}"; do
       [[ -r ${tb#*@file:} ]] || die 3 "缺少离线插件包：${tb#*@file:}"
     done
-    printf '正在从本地离线包同步六个标配插件……\n'
+    printf '正在从本地离线包同步七个标配插件……\n'
     (cd -- "$DSH_HOME" && timeout 180s "$DSH_BIN" plugin --profile web add --offline --ignore-scripts "${tarballs[@]}") ||
       die 5 '离线插件安装失败'
   fi
   ensure_default_locale
   check_plugins
   sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS" > "$DSH_HOME/profiles/web/.novosense-plugins"
-  printf '个人初始化完成：%s（六个标配插件已校验）\n' "$DSH_HOME"
+  printf '个人初始化完成：%s（七个标配插件已校验）\n' "$DSH_HOME"
 }
 valid_port() { [[ $1 =~ ^[0-9]+$ && ${#1} -le 5 ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
 read_port() {

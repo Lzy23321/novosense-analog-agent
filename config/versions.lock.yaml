@@ -9,4 +9,5 @@ plugins:
   novosense-design-library: "0.1.0"
   novosense-brand: "0.1.0"
   novosense-account-admin: "0.1.0"
+  novosense-skill-hub: "0.1.0"
   dsh-context: "0.90.1"

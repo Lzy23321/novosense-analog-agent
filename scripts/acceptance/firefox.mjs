@@ -74,6 +74,10 @@ try {
     await delay(450)
     const { data } = await call('browsingContext.captureScreenshot', { context, origin: 'viewport' })
     await writeFile(join(output, name + '.png'), Buffer.from(data, 'base64'))
+    if (process.env.NOVOSENSE_ACCEPT_SCREENSHOT_DIR) {
+      await mkdir(process.env.NOVOSENSE_ACCEPT_SCREENSHOT_DIR, { recursive: true })
+      await writeFile(join(process.env.NOVOSENSE_ACCEPT_SCREENSHOT_DIR, name + '.png'), Buffer.from(data, 'base64'))
+    }
   }
   async function evaluate(expression) {
     const result = await call('script.evaluate', { target: { context }, expression: 'JSON.stringify(' + expression + ')', awaitPromise: false })
@@ -133,15 +137,15 @@ try {
   const readManifest = async file => JSON.parse(await readFile(join(base, 'plugins-offline', file), 'utf8'))
   const { plugins, count } = await readManifest('plugins.json')
   const { plugins: installed } = await readManifest('installed-manifest.json')
-  const names = ['dsh-better-sidebar', 'dsh-context', 'novosense-design-library']
-  assert.equal(count, 3)
+  const names = ['dsh-better-sidebar', 'dsh-context', 'novosense-design-library', 'novosense-skill-hub']
+  assert.equal(count, 4)
   assert.deepEqual(plugins.map(p => p.name).sort(), names)
   assert.deepEqual(installed.map(p => p.name).sort(), [...names, 'dshmarket', 'novosense-account-admin', 'novosense-brand'].sort())
   for (const { description } of plugins) assert.match(description.zh, /\p{Script=Han}/u)
   await button('插件市场')
   await visibleText('发现适用于 纳芯智研 · NovaLab 的离线插件')
   await click('button,[role="tab"]', '发现')
-  await visibleText('全部 (3)')
+  await visibleText('全部 (4)')
   const cards = await until('发现页的三张中文插件卡片', async () => {
     const visible = await evaluate(`[...document.querySelectorAll('div[class$="_card"]')].filter(el => el.offsetWidth)
       .map(el => ({ name: el.querySelector('button[title]')?.title, text: el.innerText }))`)
@@ -150,7 +154,7 @@ try {
   assert.deepEqual(cards.map(card => card.name).sort(), names)
   assert.doesNotMatch(await evaluate('document.body.innerText'), /没能加载|没有可用的插件|novosense-brand|novosense-account-admin|dshmarket|DeepSeek Harness|dsh-market|v1\.86\.0/)
   await screenshot('market-light')
-  await click('button,[role="tab"]', '已安装 (3)')
+  await click('button,[role="tab"]', '已安装 (4)')
   await visibleText('更新检查')
   const marketInstalledText = await evaluate('document.body.innerText')
   for (const visible of names) assert.ok(marketInstalledText.includes(visible), '插件市场已安装页缺少：' + visible)
@@ -166,18 +170,65 @@ try {
   await screenshot('plugins-light')
   await call('browsingContext.navigate', { context, url: login, wait: 'complete' })
   await visibleText('探寻未见之微')
+  await until('工作区或输入栏就绪', () => evaluate(`!!document.querySelector('button[aria-label="引用电路"]') || document.body.innerText.includes('选择一个工作区开始')`))
   if (!await evaluate(`!!document.querySelector('button[aria-label="引用电路"]')`)) {
     await click('button[aria-label="选择工作区"]')
     await button(project)
     await button('打开')
   }
   await visibleText('引用电路')
+  await visibleText('创建 Skill')
   await until('新会话默认选中公司 fastHub Chat 的 DeepSeek V4 Pro', () => evaluate(
     `!!document.querySelector('button[aria-label^="选择模型"] [data-provider-id="novosense-fasthub-chat"][data-model-id="deepseek/deepseek-v4-pro"]')?.getClientRects().length`))
   await click('button[aria-label="打开右侧边栏"]')
   await button('设计库\n浏览 Virtuoso 设计库、Cell 与 View，并快速引用到对话')
   await visibleText('工程设计库')
   await screenshot('design-sidebar')
+  await until('打开右侧主栏新建标签页', () => evaluate(`(() => {
+    const btns = [...document.querySelectorAll('button[title="新建标签页"], button[aria-label="新建标签页"]')].filter(b => b.offsetWidth)
+    const btn = btns.find(b => b.getBoundingClientRect().left > window.innerWidth * 0.45) || btns[0]
+    if (!btn) return false
+    btn.click()
+    return true
+  })()`))
+  await until('打开技能中心标签页', () => evaluate(`(() => {
+    const btn = [...document.querySelectorAll('button')].find(el => el.offsetWidth && el.innerText.includes('技能中心'))
+    if (!btn) return false
+    btn.click()
+    return true
+  })()`))
+  await visibleText('默认对 AI 可见')
+  await visibleText('创建与整理个人 Skill')
+  await screenshot('skill-hub-light')
+  await click('button[aria-label="创建 Skill"]')
+  await until('点击创建 Skill 插入引导句', () => evaluate(`document.body.innerText.includes('/ns-skill-author')`))
+  if (users.length >= 2) {
+    await until('审核台标签页', () => evaluate(`(() => {
+      const btn = [...document.querySelectorAll('.nsh-panel [role="tab"]')].find(el => el.innerText.includes('审核台'))
+      if (!btn) return false
+      btn.click()
+      return true
+    })()`))
+    await visibleText('ns-bandgap-cold-start')
+    await until('打开审核详情', () => evaluate(`(() => {
+      const btn = [...document.querySelectorAll('.nsh-list button')].find(el => el.innerText.includes('ns-bandgap-cold-start'))
+      if (!btn) return false
+      btn.click()
+      return true
+    })()`))
+    await visibleText('带隙基准低温启动排查')
+    await screenshot('skill-hub-review-light')
+    await click('.nsh-govern button.nsh-primary')
+    await until('审核发布完成', () => evaluate(`!document.querySelector('.nsh-govern button.nsh-primary')`))
+    await until('切回公司共享查看收录', () => evaluate(`(() => {
+      const btn = [...document.querySelectorAll('.nsh-panel [role="tab"]')].find(el => el.innerText.includes('公司共享'))
+      if (!btn) return false
+      btn.click()
+      return true
+    })()`))
+    await visibleText('带隙基准低温启动排查')
+    await screenshot('skill-hub-published-light')
+  }
   await button('上下文洞察')
   await visibleText('¥ 248.60')
   async function balance() {
@@ -220,9 +271,29 @@ try {
   await widthCheck('.naa-dialog')
   await screenshot('rebind-dark-390')
   await button('稍后配置')
+  await viewport(1440, 900)
+  await call('browsingContext.navigate', { context, url: login, wait: 'complete' })
+  await visibleText('创建 Skill')
+  if (!await evaluate(`!!document.querySelector('.nsh-panel')`)) {
+    const toggle = await evaluate(`!!document.querySelector('button[aria-label="打开右侧边栏"]')`)
+    if (toggle) await click('button[aria-label="打开右侧边栏"]')
+    await until('切换到技能中心', () => evaluate(`(() => {
+      if (document.querySelector('.nsh-panel')) return true
+      const tab = [...document.querySelectorAll('button')].find(el => el.offsetWidth && el.innerText.includes('技能中心'))
+      if (tab) { tab.click(); return true }
+      const adds = [...document.querySelectorAll('button[title="新建标签页"], button[aria-label="新建标签页"]')].filter(b => b.offsetWidth)
+      const add = adds.find(b => b.getBoundingClientRect().left > window.innerWidth * 0.45) || adds[0]
+      if (add) add.click()
+      return false
+    })()`))
+  }
+  await visibleText('默认对 AI 可见')
+  await viewport(390, 844)
+  await widthCheck('.nsh-panel')
+  await screenshot('skill-hub-dark-390')
   assert.deepEqual(errors, [], 'Firefox 控制台错误')
   assert.deepEqual([...external], [], '页面尝试外联')
-  console.log('PASS：' + release + ' 品牌与双主题、首次绑定、fastHub 默认模型、刷新、换绑弹窗、侧栏设计库、三张离线市场卡片与三个可见已装插件（隐藏三个核心底座插件）、全公司用量；390px 无横向溢出，控制台错误 0，页面外联 0')
+  console.log('PASS：' + release + ' 品牌与双主题、首次绑定、fastHub 默认模型、刷新、换绑弹窗、侧栏设计库、四张离线市场卡片与四个可见已装插件、技能中心双分区/审核台/创建 Skill 按钮（隐藏三个核心底座插件）、全公司用量；390px 无横向溢出，控制台错误 0，页面外联 0')
   await call('session.end', {})
 } finally {
   socket?.close()

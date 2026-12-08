@@ -36,7 +36,7 @@ done
 fail() { printf 'FAIL：%s\n' "$*" >&2; exit 5; }
 pass() { printf 'PASS：%s\n' "$*"; }
 [[ $MODE == auto || $MODE == single-user ]] || fail '--mode 应为 auto 或 single-user'
-[[ $PHASE == all || $PHASE == firefox || $PHASE == bind || $PHASE == overview || $PHASE == init || $PHASE == start || $PHASE == inspect || $PHASE == restart || $PHASE == stop || $PHASE == cleanup ]] || fail '无效验收阶段'
+[[ $PHASE == all || $PHASE == firefox || $PHASE == bind || $PHASE == overview || $PHASE == skill-submit || $PHASE == skill-verify || $PHASE == init || $PHASE == start || $PHASE == inspect || $PHASE == restart || $PHASE == stop || $PHASE == cleanup ]] || fail '无效验收阶段'
 BASE_DIR=$(readlink -f -- "$BASE_DIR") || fail '底座路径不存在'
 NODE="$BASE_DIR/runtime/node/bin/node"
 CLI="$BASE_DIR/bin/novosense-dsh"
@@ -145,7 +145,7 @@ worker_init() {
       "$CLI" --base "$BASE_DIR" init </dev/null || fail "$CURRENT_USER 干净离线初始化失败"
   # init checks the installed bundles and the resolved web configuration.
   [[ -f $DSH_HOME/profiles/web/package.json ]] || fail '离线 init 没有生成 web profile'
-  pass "$CURRENT_USER 干净离线 init 和六个标配离线插件的最终配置校验通过"
+  pass "$CURRENT_USER 干净离线 init 和七个标配离线插件的最终配置校验通过"
   worker_cli init || fail '重复 init 失败'
   pass "$CURRENT_USER 重复 init 可用"
 }
@@ -212,6 +212,7 @@ if [[ $PHASE != all ]]; then
   case $PHASE in
     firefox) "$NODE" "${ACCEPT_HELPER%/*}/firefox.mjs" "$BASE_DIR" "$TEST_ROOT/screenshots" "${TEST_USERS[@]}" ;;
     bind|overview) "$NODE" "$ACCEPT_HELPER" "$PHASE" "$CLI" "${TEST_USERS[@]}" ;;
+    skill-submit|skill-verify) "$NODE" "${ACCEPT_HELPER%/*}/skill-hub.mjs" "$PHASE" "$CLI" "${TEST_USERS[@]}" ;;
     init) worker_init ;; start) worker_start ;; inspect) assert_running ;;
     restart) worker_restart ;; stop) worker_stop ;; cleanup) worker_cleanup ;;
   esac
@@ -269,7 +270,8 @@ run_as() {
   local -a args=(--base "$BASE_DIR" --users "$USERS_TEXT" --mode single-user --phase "$phase" --run-id "$RUN_ID")
   local -a clean=(env -u LD_LIBRARY_PATH -u LD_PRELOAD -u NODE_OPTIONS -u NODE_PATH -u DSH_HOME -u NOVOSENSE_BASE_DIR
     -u NOVOSENSE_PORT -u NOVOSENSE_PORT_BASE -u NOVOSENSE_PORT_SPAN -u NOVOSENSE_DSH_PORT -u NOVOSENSE_DEFAULT_WORKSPACE -u NOVOSENSE_SITE_MODELS_PATCH)
-  clean+=("NOVOSENSE_SITE_MODELS_PATCH=$REPORT_DIR/site-models.patch.yml" "NOVOSENSE_FASTHUB_URL=$MOCK_URL" "NOVOSENSE_ADMIN_USERS=${TEST_USERS[0]}" "NOVOSENSE_TELEMETRY_DIR=$REPORT_DIR/telemetry" "ACCEPT_HELPER=$REPORT_DIR/account.mjs")
+  clean+=("NOVOSENSE_SITE_MODELS_PATCH=$REPORT_DIR/site-models.patch.yml" "NOVOSENSE_FASTHUB_URL=$MOCK_URL" "NOVOSENSE_ADMIN_USERS=${TEST_USERS[0]}" "NOVOSENSE_TELEMETRY_DIR=$REPORT_DIR/telemetry" "NOVOSENSE_SHARED_SKILLS_DIR=$REPORT_DIR/shared-skills" "NOVOSENSE_SKILL_SUBMISSIONS_DIR=$REPORT_DIR/skills-submissions" "ACCEPT_HELPER=$REPORT_DIR/account.mjs")
+  [[ -z ${NOVOSENSE_ACCEPT_SCREENSHOT_DIR:-} ]] || clean+=("NOVOSENSE_ACCEPT_SCREENSHOT_DIR=$NOVOSENSE_ACCEPT_SCREENSHOT_DIR")
   case ${RUNNER[$user]} in
     self) "${clean[@]}" bash "$SELF" "${args[@]}" ;;
     sudo) sudo -n -H -u "$user" "${clean[@]}" bash -s -- "${args[@]}" < "$SELF" ;;
@@ -328,10 +330,19 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 chmod 0711 "$REPORT_DIR"
 install -m 0644 "${SELF%/*}/acceptance/account.mjs" "$REPORT_DIR/account.mjs"
+install -m 0644 "${SELF%/*}/acceptance/skill-hub.mjs" "$REPORT_DIR/skill-hub.mjs"
 if ((FIREFOX)); then install -m 0644 "${SELF%/*}/acceptance/firefox.mjs" "$REPORT_DIR/firefox.mjs"; fi
 mkdir -m 1733 "$REPORT_DIR/telemetry"
 if [[ $MODE == auto ]]; then
   setfacl -m "u:${TEST_USERS[0]}:rwx,d:u:${TEST_USERS[0]}:r--" "$REPORT_DIR/telemetry"
+fi
+mkdir -m 0755 "$REPORT_DIR/shared-skills"
+mkdir -m 1733 "$REPORT_DIR/skills-submissions"
+if [[ $MODE == auto ]]; then
+  setfacl -m "u:${TEST_USERS[0]}:rwx,d:u:${TEST_USERS[0]}:rwx,d:u:${TEST_USERS[1]}:r-x,d:o::r-x" "$REPORT_DIR/shared-skills"
+  setfacl -m "u:${TEST_USERS[0]}:rwx,d:u:${TEST_USERS[0]}:r-x" "$REPORT_DIR/skills-submissions"
+else
+  chmod 0755 "$REPORT_DIR/shared-skills" "$REPORT_DIR/skills-submissions"
 fi
 setsid "$NODE" "$REPORT_DIR/account.mjs" mock "$REPORT_DIR/mock.port" "${TEST_USERS[@]}" </dev/null >"$REPORT_DIR/mock.log" 2>&1 &
 MOCK_PID=$!
@@ -357,7 +368,13 @@ for user in "${TEST_USERS[@]}"; do
   if ((FIREFOX)) && [[ $user == "${TEST_USERS[0]}" ]]; then continue; fi
   run_as "$user" bind || fail "$user 绑定失败"
 done
+if [[ $MODE == auto ]]; then
+  run_as "${TEST_USERS[1]}" skill-submit || fail "${TEST_USERS[1]} Skill 提报与越权验收失败"
+else
+  run_as "${TEST_USERS[0]}" skill-submit || fail "${TEST_USERS[0]} Skill 提报验收失败"
+fi
 if ((FIREFOX)); then run_as "${TEST_USERS[0]}" firefox || fail 'Firefox 界面验收失败'; fi
+for user in "${TEST_USERS[@]}"; do run_as "$user" skill-verify || fail "$user Skill 发布与同步验收失败"; done
 for user in "${TEST_USERS[@]}"; do run_as "$user" overview || fail "$user 总览检查失败"; done
 for user in "${TEST_USERS[@]}"; do
   run_as "$user" restart || fail "$user 重启清理阶段失败"

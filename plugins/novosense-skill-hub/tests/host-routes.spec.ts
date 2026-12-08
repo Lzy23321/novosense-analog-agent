@@ -1,0 +1,122 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { once } from 'node:events'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir, userInfo } from 'node:os'
+import { join } from 'node:path'
+import { ROUTE_PREFIX } from '../src/shared/constants'
+import { SkillHub } from '../src/host/workflow'
+import { registerRoutes, type Admission } from '../src/host/routes'
+import { registerProviders, type SkillRegistry } from '../src/host/provider'
+
+let root: string, hub: SkillHub, cleanups: (() => void | Promise<void>)[]
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), 'nsh-routes-'))
+  hub = new SkillHub({ sharedSkillsDir: join(root, 'company'), dshHome: join(root, 'home'), pollIntervalMs: 1000 })
+  cleanups = []
+})
+afterEach(async () => {
+  for (const cleanup of cleanups.reverse()) await cleanup()
+  vi.unstubAllEnvs()
+  vi.useRealTimers()
+  await rm(root, { recursive: true, force: true })
+})
+async function server(admit: (req: IncomingMessage) => Admission) {
+  let handler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined
+  const unregister = registerRoutes({ register(route) {
+    expect(route.path).toBe('/' + ROUTE_PREFIX)
+    handler = route.handler
+    return () => { handler = undefined }
+  } }, hub, admit, err => { throw err })
+  const http = createServer((req,res) => handler ? void handler(req,res) : res.end())
+  http.listen(0, '127.0.0.1')
+  await once(http, 'listening')
+  cleanups.push(async () => { unregister(); http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve())) })
+  const address = http.address()
+  if (!address || typeof address === 'string') throw Error()
+  return { unregister, url: 'http://127.0.0.1:' + address.port + '/' + ROUTE_PREFIX + '/' }
+}
+it('全部读写端点及 SSE 均先调用原生鉴权', async () => {
+  const admit = vi.fn(() => ({ rejection: 401 }))
+  const { url } = await server(admit)
+  const routes = ['snapshot','detail','file','submission','events','toggle','submit','review/approve','review/reject','admin/tier','admin/restore-prev','export','import']
+  for (const path of routes) {
+    const res = await fetch(url + path, { method: routes.indexOf(path) < 5 ? 'GET' : 'POST' })
+    expect(res.status).toBe(401)
+    expect(await res.json()).toEqual({ error: expect.any(String) })
+  }
+  expect(admit).toHaveBeenCalledTimes(routes.length)
+})
+it('返回客户端约定的 JSON 结构，检查访客、错误方法、参数与请求体大小', async () => {
+  const { url } = await server(req => ({ peer: { principal: { kind: req.headers['x-test-guest'] ? 'guest' : 'owner' } } }))
+  expect((await fetch(url + 'snapshot', { headers: { 'x-test-guest': '1' } })).status).toBe(403)
+  const snapshot = await (await fetch(url + 'snapshot?cwd=' + encodeURIComponent(root))).json()
+  expect(snapshot).toMatchObject({ revision: 0, context: { cwd: root }, identity: { username: userInfo().username } })
+  expect((await fetch(url + 'detail?scope=corporate&name=ns-index')).status).toBe(200)
+  expect((await fetch(url + 'file?scope=corporate&name=ns-index&relPath=SKILL.md')).status).toBe(200)
+  expect((await fetch(url + 'file?scope=corporate&name=ns-index&relPath=../file')).status).toBe(400)
+  expect((await fetch(url + 'snapshot', { method: 'POST' })).status).toBe(405)
+  expect((await fetch(url + 'missing')).status).toBe(404)
+  const post = (path: string, body: string) => fetch(url + path, { method:'POST', headers: { 'Content-Type':'application/json' }, body })
+  expect((await post('toggle','broken')).status).toBe(400)
+  expect((await post('toggle','[]')).status).toBe(400)
+  expect((await post('toggle','x'.repeat(20000))).status).toBe(413)
+  const res = await post('toggle', JSON.stringify({ scope:'corporate',name:'ns-skill-author',enabled:false,cwd:root }))
+  expect(await res.json()).toEqual({ ok:true,enabled:false,revision:1 })
+})
+it('SSE 建连先发送当前版本，内部变更推送，断开与卸载释放连接', async () => {
+  const { url, unregister } = await server(() => ({ peer: { principal: { kind:'owner' } } }))
+  const abort = new AbortController()
+  const first = await fetch(url + 'events', { signal: abort.signal })
+  expect(first.headers.get('content-type')).toContain('text/event-stream')
+  const reader = first.body!.getReader()
+  const next = async () => new TextDecoder().decode((await reader.read()).value)
+  expect(await next()).toBe('event: change\ndata: {"revision":0}\n\n')
+  hub.notify()
+  expect(await next()).toContain('{"revision":1}')
+  abort.abort()
+  await vi.waitFor(() => expect(hub.changes.size).toBe(0))
+  const second = await fetch(url + 'events')
+  unregister()
+  expect(await second.text()).toContain('{"revision":1}')
+  expect(hub.changes.size).toBe(0)
+})
+it('Provider 分层、按需调用策略、个人过滤、清单变更与卸载', async () => {
+  const project = join(root,'project','skills'), cwd = join(root,'project/user/alice')
+  const corp = join(root,'company','current')
+  async function skill(base: string, name: string, tier: string) {
+    await mkdir(join(base,name),{recursive:true})
+    await writeFile(join(base,name,'SKILL.md'), '---\nname: ' + name + '\ndescription: 示范\nmetadata: {tier: ' + tier + '}\n---\n详细步骤')
+  }
+  await skill(corp,'ns-demo','catalog'); await skill(project,'demo','direct')
+  type Factory = Parameters<SkillRegistry['registerProvider']>[0]
+  const registered = new Map<string, ReturnType<Factory>>()
+  const invalidate = vi.fn(), intervals = vi.spyOn(global, 'setInterval')
+  const dispose = registerProviders({ registerProvider(factory) {
+    const ctrl = new AbortController()
+    const provider = factory({ signal:ctrl.signal, invalidate })
+    registered.set(provider.name,provider)
+    return () => { ctrl.abort(); registered.delete(provider.name) }
+  } }, hub, e => { throw e })
+  cleanups.push(() => { dispose(); intervals.mockRestore() })
+  const corpProvider = registered.get('novosense-skill-hub-corporate')!
+  const projectProvider = registered.get('novosense-skill-hub-project')!
+  expect(await projectProvider.list({ cwd:root })).toEqual([])
+  expect(intervals).not.toHaveBeenCalled()
+  expect((await projectProvider.list({ cwd }))[0]).toMatchObject({ name:'demo', rank:50, invocation:{modelInvocable:true,userInvocable:true} })
+  const list = await corpProvider.list({ cwd })
+  const demo = list.find(s => s.name === 'ns-demo')!
+  expect(demo.invocation).toEqual({ modelInvocable:false,userInvocable:true })
+  expect((await corpProvider.get(demo, { cwd }))?.content).toBe('详细步骤')
+  const index = list.find(s => s.name === 'ns-index')!
+  expect((await corpProvider.get(index, { cwd }))?.content).toContain(join(corp, 'ns-demo/SKILL.md'))
+  await writeFile(join(root,'company/registry.json'),'[]')
+  await vi.waitFor(() => expect(invalidate).toHaveBeenCalled(), { timeout:2500, interval:100 })
+  await hub.toggle({ scope:'corporate',name:'ns-demo',enabled:false,cwd })
+  expect(await corpProvider.get(demo, { cwd })).toBeUndefined()
+  expect((await corpProvider.get(index, { cwd }))?.content).not.toContain('/ns-demo')
+  dispose()
+  expect(hub.invalidators.size).toBe(0)
+  expect(registered.size).toBe(0)
+})
+
