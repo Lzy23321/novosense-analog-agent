@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
-import { mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { emptyUsage, fold, initial, projection, sumUsage, UsageSource, type JournalEvent } from '../src/host/usage'
 import { readMembers, overview, writeSnapshot } from '../src/host/telemetry'
@@ -49,15 +50,34 @@ describe('atomic publication and company aggregation', () => {
     const dir = await mkdtemp(join(process.cwd(),'.acceptance-'))
     try {
       const r = row('one')
-      await writeSnapshot(dir,r)
+      const withExtras = { ...r, message: 'private conversation', apiKey: 'private credential' }
+      await writeSnapshot(dir,withExtras)
+      expect(JSON.parse(await readFile(join(dir,'one.json'),'utf8'))).toEqual(r)
       const writes = Array.from({length:12},(_,n) => writeSnapshot(dir,{...r,sessionsCount:n}))
       const reads = Array.from({length:12},async () => JSON.parse(await readFile(join(dir,'one.json'),'utf8')))
       await Promise.all([...writes,...reads])
       expect(await readdir(dir)).toEqual(['one.json'])
-      expect((await stat(join(dir,'one.json'))).mode & 0o777).toBe(0o640)
+      // Compare with a file created under the same umask and default ACL.
+      const probe = join(dir,'permissions')
+      await writeFile(probe,'',{mode:0o640})
+      expect((await stat(join(dir,'one.json'))).mode).toBe((await stat(probe)).mode)
+      await rm(probe)
       await expect(writeSnapshot(dir,{...r,userId:'../one'})).rejects.toThrow()
       await expect(writeSnapshot(dir,{...r,displayName:'x'.repeat(2**22)})).rejects.toThrow()
       expect(await readdir(dir)).toEqual(['one.json'])
+    } finally { await rm(dir,{recursive:true,force:true}) }
+  })
+  it('allows the setgid team to read and honors a restrictive default ACL', async () => {
+    const dir = await mkdtemp(join(process.cwd(),'.acceptance-'))
+    const file = join(dir,'one.json')
+    try {
+      await chmod(dir,0o2700)
+      execFileSync('setfacl',['-k',dir])
+      await writeSnapshot(dir,row('one'))
+      expect((await stat(file)).mode & 0o777).toBe(0o640)
+      execFileSync('setfacl',['-m','d:u::rw-,d:g::---,d:o::---',dir])
+      await writeSnapshot(dir,row('one'))
+      expect((await stat(file)).mode & 0o777).toBe(0o600)
     } finally { await rm(dir,{recursive:true,force:true}) }
   })
   it('validates file owners and names, ignores symlinks, whitelists fields, isolates month and escapes CSV', async () => {

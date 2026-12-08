@@ -76,7 +76,9 @@ BASE=/var/tmp/novosense-analog-agent-base
 
 共享底座自带官方绿色简体中文版 **Firefox 153.8.0esr**（`runtime/firefox/`，企业离线策略禁自动更新与遥测），以及自包含的 **IBus + Rime 雾凇拼音**（`runtime/ime/`）。用户无需安装系统 Firefox 或中文输入法；系统仍需 X11 桌面及 GTK 等基础库。默认优先使用底座浏览器，`--firefox BIN` / `NOVOSENSE_FIREFOX_BIN` 可显式指定，`--system-firefox` 可跳过底座浏览器；`--dry-run` 会打印 `FIREFOX_SOURCE`。详见 [Firefox 与中文输入法说明](docs/engineering/firefox-ime.md)。
 
-默认启用增强侧栏、插件市场、设计库、NovaLab 品牌、账号管理和上下文洞察。普通账号的首选端口为 `16000 + UID % 10000`，例如 `colleague1` 使用 `17001`。`ns503` 等生产账号按末四位分配，使用 `16503`。可用 `--port` 临时指定端口。
+默认启用增强侧栏、插件市场、设计库、NovaLab 品牌、账号管理和上下文洞察。市场「发现」列出增强侧栏、设计库和上下文洞察三个工程工具。启动器默认加载 `config/site-models.patch.yml.example`，新会话使用 fastHub Chat 的 `deepseek/deepseek-v4-pro`。
+
+普通账号的首选端口为 `16000 + UID % 10000`，例如 `colleague1` 使用 `17001`。`ns503` 等生产账号按末四位分配，使用 `16503`。可用 `--port` 临时指定端口。
 
 ### 3. 多用户与裸机沙箱验收
 

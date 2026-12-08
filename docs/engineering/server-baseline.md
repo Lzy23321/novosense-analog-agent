@@ -146,4 +146,6 @@
 
 启动器先读取进程环境，再按个人 `user.env`、底座 `config/site.env` 的顺序取值。端口可用 `--port` 覆盖 `NOVOSENSE_PORT`，老配置 `NOVOSENSE_DSH_PORT` 仍可使用。非 `ns` 账号使用 `NOVOSENSE_PORT_BASE + UID % NOVOSENSE_PORT_SPAN`，两项默认值分别为 `16000` 和 `10000`。`ns` 加纯数字的账号使用 `16000 + 数字末四位`。遇到占用时，后续候选端口均低于 `32768`。
 
-站点配置可设置 `NOVOSENSE_FASTHUB_URL`、`NOVOSENSE_ADMIN_USERS`、`NOVOSENSE_TELEMETRY_DIR`。生产站点应按管理员身份配置共享目录的操作系统读取权限，普通员工仅需向目录发布自己的快照。模型声明可通过 `NOVOSENSE_SITE_MODELS_PATCH` 指向站点配置好的模型模板。
+站点配置可设置 `NOVOSENSE_FASTHUB_URL`、`NOVOSENSE_ADMIN_USERS`、`NOVOSENSE_TELEMETRY_DIR`。生产站点应按管理员身份配置共享目录的操作系统读取权限，普通员工仅需向目录发布自己的快照。启动器默认使用底座内的 `config/site-models.patch.yml.example`，可用 `NOVOSENSE_SITE_MODELS_PATCH` 指向站点自定义补丁。新会话默认走 fastHub Chat 的 `deepseek/deepseek-v4-pro`。模板关闭 DeepSeek 官方 API Key 和账号两个公网入口。
+
+离线包随 `plugins-offline/installed-manifest.json` 全量预装；市场「发现」只展示 `plugins-offline/plugins.json` 中的三个工程工具。

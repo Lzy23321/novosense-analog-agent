@@ -1,5 +1,16 @@
 # 纳芯微内网速石 fastHub 三协议模型站点模板（零真实密钥，个人 Key 统一存各自 $DSH_HOME/.credentials.yaml）
 # 实测基线：http://192.168.6.44:8080（纯 HTTP）；Gemini 经 fastHub 转译走 OpenAI/Anthropic 协议；Anthropic baseURL 不带 /v1。
+# 新建会话的默认模型。需要保留公网通道时，可注释对应的 id 和 disabled 两行。
+- id: agent-default-model
+  config:
+    provider: novosense-fasthub-chat
+    model: deepseek/deepseek-v4-pro
+
+- id: llm-deepseek
+  disabled: true
+- id: llm-deepseek-account
+  disabled: true
+
 - insert:
     - id: llm-pi-ai-novosense-openai-chat
       name: '@deepseek-ai/dsh-llm-pi-ai/provider'

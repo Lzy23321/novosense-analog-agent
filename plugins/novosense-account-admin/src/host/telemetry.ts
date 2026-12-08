@@ -1,5 +1,5 @@
 import { constants } from 'node:fs'
-import { open, readdir, rename, unlink } from 'node:fs/promises'
+import { open, readdir, rename, stat, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
@@ -23,14 +23,21 @@ export async function writeSnapshot(dir: string, row: Snapshot) {
   if (!accountName.test(row.userId)) throw new Error('Invalid account name')
   const target = join(dir, row.userId + '.json')
   const tmp = join(dir, row.userId + '.' + process.pid + '.' + randomUUID() + '.tmp')
-  const file = await open(tmp, 'wx', 0o600)
+  // The directory default ACL may grant administrators read access. Never grant access to others.
+  const file = await open(tmp, 'wx', 0o640)
   let renamed = false
   try {
     try {
-      const bytes = Buffer.from(JSON.stringify(row))
+      const bytes = Buffer.from(JSON.stringify(publicRow(row, row.userId, row.uid)))
       if (bytes.length > maxBytes) throw new Error('Snapshot exceeds size limit')
       await file.writeFile(bytes)
-      await file.chmod(0o640)
+      // A setgid team directory may use group ownership alone. The launcher's
+      // private umask masks g+r there. An explicit default ACL takes precedence.
+      const mode = (await file.stat()).mode
+      if (!(mode & 0o040) && ((await stat(dir)).mode & 0o2000)) {
+        const { stdout } = await run('getfacl', ['-cdp', '--', dir], { timeout: 2000, maxBuffer: 65536 })
+        if (!stdout.trim()) await file.chmod((mode & 0o777) | 0o040)
+      }
       await file.sync()
     } finally { await file.close() }
     await rename(tmp, target)

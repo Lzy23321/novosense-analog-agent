@@ -481,13 +481,16 @@ const plugins = entries.map(([name, owner, url, en], index) => {
     added: updated, version, tarball: './' + tarball,
   };
 });
+fs.writeFileSync(path.join(dir, 'installed-manifest.json'), JSON.stringify({ plugins }, null, 2) + '\n');
+const discoverable = new Set(['dsh-better-sidebar', 'novosense-design-library', 'dsh-context']);
+const marketPlugins = plugins.filter(plugin => discoverable.has(plugin.name));
 const catalog = {
-  updated, count: plugins.length, label: { zh: '纳芯智研离线插件库', en: 'Novosense offline plugins' },
-  categories: { tools: { zh: '工具', en: 'Tools' } }, plugins,
+  updated, count: marketPlugins.length, label: { zh: '纳芯智研离线插件库', en: 'Novosense offline plugins' },
+  categories: { tools: { zh: '工具', en: 'Tools' } }, plugins: marketPlugins,
 };
 fs.writeFileSync(path.join(dir, 'plugins.json'), JSON.stringify(catalog, null, 2) + '\n');
 NODE
-(cd -- "$offline_dir" && sha256sum -- plugins.json tarballs/*.tgz > SHA256SUMS)
+(cd -- "$offline_dir" && sha256sum -- installed-manifest.json plugins.json tarballs/*.tgz > SHA256SUMS)
 
 log 'testing offline plugin installation with an empty home, store and package cache'
 mkdir -- "$work/smoke-home"
@@ -503,7 +506,7 @@ if grep -Fq 'Issues with peer dependencies found' "$work/smoke-install.log"; the
   die 'Offline plugin install reported unresolved peer dependencies'
 fi
 profile="$work/smoke-home/dsh/profiles/web"
-node - "$profile" "$offline_dir/plugins.json" <<'NODE'
+node - "$profile" "$offline_dir/installed-manifest.json" <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');

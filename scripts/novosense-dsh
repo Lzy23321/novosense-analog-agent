@@ -241,7 +241,7 @@ load_config() {
   for key in NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_TELEMETRY_DIR NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN; do
     if [[ ! -v $key && -v file_env[$key] ]]; then export "$key=${file_env[$key]}"; fi
   done
-  PATCH_FILE=${NOVOSENSE_SITE_MODELS_PATCH:-${USER_PATCH:-$SITE_PATCH}}
+  PATCH_FILE=${NOVOSENSE_SITE_MODELS_PATCH:-${USER_PATCH:-${SITE_PATCH:-config/site-models.patch.yml.example}}}
   if [[ -n $PATCH_FILE ]]; then
     [[ $PATCH_FILE == /* ]] || PATCH_FILE="$BASE_DIR/$PATCH_FILE"
     [[ -f $PATCH_FILE && -r $PATCH_FILE ]] || die 2 "模型补丁不存在或不可读：$PATCH_FILE"
@@ -275,29 +275,14 @@ base_plugins_json() {
 const fs = require('node:fs');
 const path = require('node:path');
 const base = process.argv[2];
-const lockPath = path.join(base, 'manifest', 'versions.lock.yaml');
-const found = [];
-if (fs.existsSync(lockPath)) {
-  const lines = fs.readFileSync(lockPath, 'utf8').split(/\r?\n/);
-  let inPlugins = false, cur = null;
-  for (const line of lines) {
-    if (/^plugins:\s*$/.test(line)) { inPlugins = true; continue; }
-    if (inPlugins && /^\S/.test(line)) { inPlugins = false; cur = null; continue; }
-    if (!inPlugins) continue;
-    const mName = /^  ([A-Za-z0-9@._/-]+):\s*$/.exec(line);
-    if (mName) { cur = { name: mName[1], version: '', tarball: '' }; found.push(cur); continue; }
-    if (!cur) continue;
-    const mVer = /^    version:\s*"?([^"\s]+)"?\s*$/.exec(line);
-    if (mVer) { cur.version = mVer[1]; continue; }
-    const mTar = /^    tarball:\s*"?([^"\s]+)"?\s*$/.exec(line);
-    if (mTar) { cur.tarball = mTar[1]; continue; }
-  }
-}
-const items = found.filter(x => x.name && x.version && x.tarball).map(x => ({
-  name: x.name, version: x.version, tarball: path.join(base, x.tarball),
-}));
+const dir = path.join(base, 'plugins-offline');
+const { plugins } = JSON.parse(fs.readFileSync(path.join(dir, 'installed-manifest.json'), 'utf8'));
+const items = plugins.map(({ name, version, tarball }) => {
+  if (!version || !/^\.\/tarballs\/[\w.+-]+\.tgz$/.test(tarball)) throw new Error('Invalid offline tarball');
+  return { name, version, tarball: path.join(dir, tarball) };
+});
 const required = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'dsh-context'];
-if (!required.every(name => items.some(item => item.name === name))) process.exit(1);
+if (items.length !== required.length || !required.every(name => items.some(item => item.name === name))) process.exit(1);
 process.stdout.write(JSON.stringify(items));
 JS
 }
@@ -395,7 +380,7 @@ init_user() {
   secure_dir "$PNPM_CONFIG_CACHE_DIR"
   if ((REINIT)) || ! plugins_installed; then
     local spec
-    spec=$(base_plugins_json 2>/dev/null) || die 3 '缺少或无法解析底座插件清单 manifest/versions.lock.yaml'
+    spec=$(base_plugins_json 2>/dev/null) || die 3 '缺少或无法解析底座插件清单 plugins-offline/installed-manifest.json'
     local -a tarballs=()
     mapfile -t tarballs < <("$NODE" - "$spec" <<'JS'
 // Naming each dependency lets pnpm replace a retired local path without opening it.
