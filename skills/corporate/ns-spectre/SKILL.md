@@ -85,6 +85,7 @@ result = sim.run_simulation(
 3. **精度底线**：高精度瞬态、比较器、开关与环路仿真**禁止**用 `lx` / `vx`；`mx` 仅用于探索，验收须回 `aps` / `cx` / `ax`。
 4. **瞬态噪声防百倍算力**：从 Maestro 拷贝 `tran` 行时务必检查并覆盖 `noiseruns=1`（Maestro 默认常为 `100`）。
 5. **禁 CLI `-param` 与头后重声明**：用 Python 替换网表模板占位符并落盘新快照；不要在 `include` 头文件后再写 `parameters` 企图刷新已求值表达式。
+6. **手写网表二阶参数与 PDK 尺寸边界**：纯手写网表（仅 `w/l/nf/m`）只用于前期趋势摸底，必须标明未含 CDF 回调二阶参数；需精准对标前仿时，先借 Virtuoso 导出一次基准“种子网表”；每次跑完务必检查 `spectre.out` 是否存在模型越界/binning 警告（命中即视为尺寸非法）；最终 Sizing 定稿必须回 Virtuoso 刷一次 CDF 回调并回读核对。
 
 ## 5. 按需参考资料
 
