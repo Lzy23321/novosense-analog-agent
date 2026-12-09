@@ -70,3 +70,19 @@ run_netlist.write_text(rendered, encoding="utf-8")
 **注意事项**：
 - 若网表中使用了相对路径 `include`（如 `include "dut.scs"`）或 Verilog-A（`.va`），生成到热盘 `input.scs` 时应把 `include` 改为绝对路径，或通过 `params={"include_files": [...]}` 显式传入依赖文件。
 - 含 MOS 晶体管的网表文件开头注明端子顺序注释：`// MOS terminal order: D G S B`。
+
+## 5. 无原理图手写网表时的二阶参数与 PDK 尺寸边界
+
+当处于前期架构探索阶段、尚无原理图可导网表时，按以下 4 步处理晶体管二阶参数，避免“带宽乐观失真”或“乱填假参数”：
+
+1. **先确认 PDK 器件模型类型**：
+   - **带 wrapper `.subckt` 的工艺模型**（如 `nch_mac` 等宏模型）：子电路内部通常会根据 `w/l/nf/m` 自动计算 `as/ad/ps/pd` 乃至部分版图应力参数，直接按模型端口传 `w/l/nf/m` 即可；
+   - **裸 BSIM/PSP 模型**：查看模型卡是否定义了 `hdif`（若有，缺省 `as/ad/ps/pd` 时 Spectre 会按 `hdif` 估算；若无，缺省等于零源漏结电容，瞬态速度和相位裕度会偏乐观）。
+2. **源漏扩散寄生（`as / ad / ps / pd`）处理**：
+   - 若为裸模型且无 `hdif`，优先从同 PDK 任意一份已有网表反推单边扩散长度 $L_{\text{diff}} \approx as / w$，按单指 $as = ad = W \cdot L_{\text{diff}}$、$ps = pd = 2(W + L_{\text{diff}})$（多指共享源漏再按奇偶指折算）做合理估算；
+   - 若无法获取工艺扩散尺寸且仅做 DC / $g_m$ / 架构趋势摸底，可暂不手填，但必须在汇报中显式声明**“未含源漏结电容近似，不作为速度/相位裕度定型依据”**。
+3. **先进工艺版图效应（LOD `sa/sb/sd`、WPE `sca/scb/scc` 等）**：
+   - **严禁凭感觉编造数值**，统一留空交由 Foundry 模型卡的默认典型值处理。
+4. **PDK 尺寸边界守卫与定型闭环**：
+   - 每次仿真后检查 `spectre.out` 是否出现 binning / 越界 / 几何非法警告，命中即判定尺寸越界并修正；
+   - 方案定型与正式验收前，必须回到 Virtuoso 原理图放置真实 PDK 器件并触发 CDF 回调（或通过 `si -batch` / Maestro 导出正式网表）复核一次。

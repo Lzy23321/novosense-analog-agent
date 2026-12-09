@@ -28,28 +28,39 @@ OpenAccess 设计库在磁盘上按 `<lib>/<cell>/<view>/` 三级组织，内含
 - **仅在确认无活会话时清理孤儿锁**：确认 `maeGetSessions()` 和对应 Virtuoso 进程不再持有该视图后，才允许手工清理残留锁文件。
 - **只读与写后回读**：磁盘上看到的文件反映的是“已保存状态”，可能落后于 Virtuoso 内存中未保存的修改；出网表或导出前先确认内存已保存。
 
-## 3. 无需 Maestro 批量出纯电路网表（`si -batch`）
+## 3. 无需 Virtuoso GUI 批量出纯电路网表（`si -batch`）
 
-当只需导出纯净的电路结构网表（不含模型 include 与仿真分析语句）时，可用 `si` 批处理：
+当只需从 OA 原理图导出带真实 CDF 参数的纯净电路结构网表（不含模型 `include` 与仿真分析语句）时，**无需启动 Virtuoso GUI**，可直接用 Cadence `si` 批处理（需加载 IC 环境并能签出 `Virtuoso Framework (111)` License）：
 
-1. 让 CIW 自动生成 `si.env`（不要纯手写）：
-   ```python
-   client.execute_skill('sh("mkdir -p /tmp/si_run")')
-   client.execute_skill(
-       'simInitEnvWithArgs("/tmp/si_run" "myLib" "myCell" "schematic" "spectre" nil)'
-   )
+1. 在临时目录写入标准 `si.env`（按目标库/单元名替换前 3 行）：
+   ```skill
+   simLibName = "myLib"
+   simCellName = "myCell"
+   simViewName = "schematic"
+   simSimulator = "spectre"
+   simNotIncremental = 't
+   simReNetlistAll = nil
+   simViewList = '("spectre" "cmos_sch" "cmos.sch" "schematic" "veriloga")
+   simStopList = '("spectre")
+   simNetlistHier = 't
+   nlFormatterClass = 'spectreFormatter
+   nlCreateAmap = 't
+   nlDesignVarNameList = nil
    ```
+   *(若已有打开中的 Virtuoso 会话，也可用 `simInitEnvWithArgs("/tmp/si_run" "myLib" "myCell" "schematic" "spectre" nil)` 自动生成。)*
+
 2. 执行批量翻译（注意 csh 语法用 `;` 不用 `&&`）：
    ```bash
    cd /tmp/si_run ; si -batch -cdslib /path/to/cds.lib -command nl
    ```
-3. **关键避坑**：
-   - 导出 **Spectre** 网表必须用 **`-command nl`**；误写 `-command netlist` 会直接报 `OSSHNL-510` 错误；
-   - 导出 HSPICE / auCdl / Verilog 才用 `-command netlist`；
-   - 产出文件位于 `<runDir>/netlist`（单文件）。
 
-| 对比项 | `si -batch` 网表 | Maestro 导出网表（`create_netlist_for_corner`） |
+3. **关键避坑与二阶参数边界**：
+   - 导出 **Spectre** 网表必须用 **`-command nl`**；误写 `-command netlist` 会直接报 `OSSHNL-510` 错误；导出 HSPICE / auCdl / Verilog 才用 `-command netlist`。
+   - **二阶参数说明**：设 `simSimulator = "spectre"` 时，`si` 会加载 PDK `libInit.il` 并原样导出 OA 原理图器件上已保存的 CDF 二阶参数（如 `as/ad/ps/pd/m`），与 Maestro 导出的器件行一致；**但它不会动态重算 CDF 回调**——若事后手工修改导出网表中的 `w`/`l`，旧的 `as/ad/ps/pd` 不会自动更新。
+   - 产出文件位于 `<runDir>/netlist`（单文件，纯结构，需另行补齐模型 `include`、激励与分析语句后才可跑 Spectre）。
+
+| 对比项 | `si -batch`（`spectre`） | Maestro 导出网表（`create_netlist_for_corner`） |
 |---|---|---|
-| 纯电路拓扑 | 有 | 有 |
+| 纯电路拓扑与 OA 已存 CDF 二阶参数 | 有 | 有 |
 | `parameters` / 模型 `include` / 分析语句 | 无（纯结构） | 有（可直接跑 Spectre） |
-| 是否需打开 Maestro 会话 | 否 | 是 |
+| 是否需启动 Virtuoso GUI / Maestro | 否（仅需 IC 环境与 111 License） | 是 |
