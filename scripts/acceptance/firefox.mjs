@@ -198,7 +198,7 @@ try {
     return true
   })()`))
   await visibleText('默认对 AI 可见')
-  await visibleText('创建与整理个人 Skill')
+  await visibleText('ns skill author')
   await screenshot('skill-hub-light')
   await click('button[aria-label="创建 Skill"]')
   await until('点击创建 Skill 插入引导句', () => evaluate(`document.body.innerText.includes('/ns-skill-author')`))
@@ -209,14 +209,14 @@ try {
       btn.click()
       return true
     })()`))
-    await visibleText('ns-bandgap-cold-start')
+    await visibleText('ns bandgap cold start')
     await until('打开审核详情', () => evaluate(`(() => {
-      const btn = [...document.querySelectorAll('.nsh-list button')].find(el => el.innerText.includes('ns-bandgap-cold-start'))
+      const btn = [...document.querySelectorAll('.nsh-list button')].find(el => el.innerText.includes('ns bandgap cold start'))
       if (!btn) return false
       btn.click()
       return true
     })()`))
-    await visibleText('带隙基准低温启动排查')
+    await visibleText('/ns-bandgap-cold-start')
     await screenshot('skill-hub-review-light')
     await click('.nsh-govern button.nsh-primary')
     await until('审核发布完成', () => evaluate(`!document.querySelector('.nsh-govern button.nsh-primary')`))
@@ -226,7 +226,7 @@ try {
       btn.click()
       return true
     })()`))
-    await visibleText('带隙基准低温启动排查')
+    await visibleText('ns bandgap cold start')
     await screenshot('skill-hub-published-light')
   }
   await button('上下文洞察')

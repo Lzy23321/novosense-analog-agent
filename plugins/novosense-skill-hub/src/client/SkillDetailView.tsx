@@ -44,15 +44,25 @@ export function SkillDetailView({ skill, api, revision, identity, back, cite, re
     await api.restore({ scope, name }); setConfirm(false); toast('restored'); refresh()
   })
   return <div className="nsh-view">
-    <Back onClick={back}/>
+    <div className="nsh-drawer-bar"><Back onClick={back}/></div>
     <header className="nsh-detail-head nsh-skill-head">
-      <h2 className="nsh-skill-heading"><Title {...info}>
-        {metadata.version && <small>{metadata.version}</small>}
-        {metadata.category && <small>{categoryName(lang, metadata.category)}</small>}
-      </Title></h2>
-      <div className="nsh-actions"><IconButton icon="cite" label={t('citeToChat')} onClick={() => cite(name)}/>
+      <div className="nsh-skill-heading">
+        <h2><Title {...info}/></h2>
+        <div className="nsh-skill-sub">
+          <code>/{name}</code>
+          {metadata.category && <span className="nsh-chip-tag">{categoryName(lang, metadata.category)}</span>}
+          {metadata.version && <span className="nsh-chip-tag">{metadata.version}</span>}
+        </div>
+      </div>
+      <div className="nsh-actions">
+        <button type="button" className="nsh-tool-btn" title={t('citeToChat')} aria-label={t('citeToChat')} onClick={() => cite(name)}>
+          <Icon name="cite" size={14}/><span>{t('cite')}</span>
+        </button>
         <button type="button" className="nsh-tool-btn" title={t('export')} aria-label={t('export')} disabled={action.busy}
-          onClick={() => action.run(async () => { await downloadSkill(api, skill); toast('exported') })}><Icon name="export" size={14}/><span>{t('exportShort')}</span></button></div>
+          onClick={() => action.run(async () => { await downloadSkill(api, skill); toast('exported') })}>
+          <Icon name="export" size={14}/><span>{t('exportShort')}</span>
+        </button>
+      </div>
     </header>
     {submission?.status === 'rejected' && <section className="nsh-box nsh-danger"><h3>{t('rejection')}</h3><p className="nsh-prose">{submission.rejectionNote}</p>
       <small>{t('reviewer')} · {submission.reviewer} {submission.reviewedAt && <time dateTime={submission.reviewedAt}>{new Date(submission.reviewedAt).toLocaleString(lang)}</time>}</small></section>}

@@ -49,11 +49,9 @@ export function TabStrip<K extends string>({ id, label, items, active, select }:
 export function IconButton({ icon, label, onClick, disabled }: { icon: keyof typeof paths; label: string; onClick(): void; disabled?: boolean }) {
   return <button type="button" className="nsh-icon" title={label} aria-label={label} onClick={onClick} disabled={disabled}><Icon name={icon}/></button>
 }
-export function Title({ name, title, children }: { name: string; title?: string; children?: ReactNode }) {
+export function Title({ name, title, showCommand = false, children }: { name: string; title?: string; showCommand?: boolean; children?: ReactNode }) {
   const label = skillTitle({ name, title })
-  return <span className="nsh-title">{label.command
-    ? <><strong>{label.primary}</strong><code>{label.command}</code></>
-    : <code className="nsh-name">{label.primary}</code>}{children}</span>
+  return <span className="nsh-title"><strong>{label.primary}</strong>{showCommand && <code>{label.command}</code>}{children}</span>
 }
 export function Switch({ checked, label, disabled, onChange }: { checked: boolean; label: string; disabled?: boolean; onChange(): void }) {
   return <button type="button" role="switch" aria-checked={checked} aria-label={label} title={label} className="nsh-switch" disabled={disabled} onClick={onChange}><span/></button>

@@ -29,13 +29,14 @@ const proposal: SubmissionSummary = {
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
 
 describe('library presentation', () => {
-  it('shows a local title with its command and falls back for absent or blank titles', () => {
-    expect(skillTitle(skill)).toEqual({ primary: '偏置设计', command: '/ns-bias' })
-    for (const title of [undefined, '', '  ']) {
-      expect(skillTitle({ name: 'ns-bias', title })).toEqual({ primary: 'ns-bias', command: undefined })
-    }
+  it('formats the skill name with spaces while keeping the slash command', () => {
+    expect(skillTitle(skill)).toEqual({ primary: 'ns bias', command: '/ns-bias' })
+    expect(skillTitle({ name: 'ns-bandgap-cold-start', title: '带隙启动' })).toEqual({
+      primary: 'ns bandgap cold start',
+      command: '/ns-bandgap-cold-start',
+    })
   })
-  it.each(['偏置', '/NS-BIAS', ' nS-bIaS ', 'OPERATING'])('matches the bilingual query %s', query => {
+  it.each(['偏置', '/NS-BIAS', ' nS-bIaS ', 'ns bias', 'OPERATING'])('matches the bilingual query %s', query => {
     expect(matchesFilter(skill, query, 'circuit-design')).toBe(true)
     expect(matchesFilter(skill, query, 'sim-verify')).toBe(false)
   })
@@ -353,5 +354,7 @@ describe('client activation', () => {
     expect(css).toMatch(/\.nsh-group-body\s*\{[^}]*repeat\(auto-fill,\s*minmax\(min\(100%,\s*15\.5rem\),\s*1fr\)\)/)
     expect(dictionary('zh')('exportShort')).toBe('导出')
     expect(dictionary('zh')('importShort')).toBe('导入')
+    expect(dictionary('zh')('detail')).toBe('详情')
+    expect(css).toMatch(/\.nsh-drawer\s*\{/)
   })
 })

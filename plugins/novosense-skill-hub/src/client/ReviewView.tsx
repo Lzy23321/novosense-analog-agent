@@ -68,7 +68,7 @@ export function ReviewView({ item, api, revision, back, refresh, toast }: {
       back(); refresh()
     })
   }
-  return <div className="nsh-view"><Back onClick={back}/><header className="nsh-detail-head"><h2><Title title={record.title} name={record.targetName}/></h2>
+  return <div className="nsh-view"><Back onClick={back}/><header className="nsh-detail-head"><h2><Title title={record.title} name={record.targetName} showCommand/></h2>
     <div className="nsh-tags"><span>{t(record.targetScope)}</span><span>{t(record.isUpgrade ? 'upgrade' : 'newEntry')}</span><span>{t('submitter')} · {record.submitter}</span></div></header>
     <Notice error={detail.error} retry={detail.retry}/>{detail.loading && !data && <Skeleton/>}
     {data && audit && <>
