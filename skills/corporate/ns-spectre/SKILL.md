@@ -14,9 +14,7 @@ metadata:
 
 - **默认仿真入口**：只要用户**未明确指定**使用 ADE Maestro 或操作 Virtuoso GUI，所有仿真请求默认走本技能直接跑 Spectre，无需先探测 Virtuoso Bridge 或打开 Maestro。
 - **不适用**：用户明确要求操作打开中的 Virtuoso 原理图、版图或 ADE Maestro 会话（改用 `ns-virtuoso`）；需把杂乱 ADE/PEX 原始网表清洗分层（改用 `ns-netlist-cleanup`）。
-- **前置环境速查（1 步到位，勿盲试）**：
-  - **Spectre 加载**：不在 `PATH` 时，优先 `source ~/.bashrc.d/cadence.sh`（或站点 `NOVOSENSE_EDA_ENV_SCRIPT` / `.env` 的 `VB_CADENCE_CSHRC`）加载；
-  - **Python 解释器**（同时含 `numpy`、`matplotlib`、`virtuoso_bridge`）：按顺序选第一个存在的——① `$NOVOSENSE_SIM_PYTHON` → ② `$NOVOSENSE_BASE_DIR/runtime/python-sim/bin/python` → ③ `/var/tmp/novosense-dev-fasthub/python-sim/bin/python` → ④ `head -n1 "$(command -v virtuoso-bridge)"`。**严禁**用系统旧版 `python3` 盲试，**严禁**在缺少绘图库时手写逐像素 PNG 编码器或写脚本扫描 PNG 像素自检。
+- **前置环境**：若 `spectre` 不在默认 `PATH`，通过站点环境脚本（`NOVOSENSE_EDA_ENV_SCRIPT`、`~/.bashrc.d/cadence.sh` 或 `.env` 中的 `VB_CADENCE_CSHRC` / `VB_SPECTRE_BIN`）加载；调用 `virtuoso_bridge` 时使用其对应的 Python 环境。
 
 ## 2. 双模式目录与沙盒运行红线
 
