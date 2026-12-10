@@ -61,7 +61,7 @@ it('返回客户端约定的 JSON 结构，检查访客、错误方法、参数�
   expect((await post('toggle','broken')).status).toBe(400)
   expect((await post('toggle','[]')).status).toBe(400)
   expect((await post('toggle','x'.repeat(20000))).status).toBe(413)
-  const res = await post('toggle', JSON.stringify({ scope:'corporate',name:'ns-skill-author',enabled:false,cwd:root }))
+  const res = await post('toggle', JSON.stringify({ scope:'corporate',name:'ns-skill-creator-lite',enabled:false,cwd:root }))
   expect(await res.json()).toEqual({ ok:true,enabled:false,revision:1 })
 })
 it('SSE 建连先发送当前版本，内部变更推送，断开与卸载释放连接', async () => {

@@ -4,7 +4,7 @@ export const SKILL_HUB_TAB_ID = 'novosense-skill-hub'
 
 export const CORPORATE_PREFIX = 'ns-'
 export const INDEX_SKILL_NAME = 'ns-index'
-export const AUTHOR_SKILL_NAME = 'ns-skill-author'
+export const AUTHOR_SKILL_NAME = 'ns-skill-creator-lite'
 
 export const MAX_DESCRIPTION_CHARS = 450
 export const MAX_BODY_CHARS = 6000

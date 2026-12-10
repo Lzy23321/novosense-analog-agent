@@ -137,15 +137,15 @@ try {
   const readManifest = async file => JSON.parse(await readFile(join(base, 'plugins-offline', file), 'utf8'))
   const { plugins, count } = await readManifest('plugins.json')
   const { plugins: installed } = await readManifest('installed-manifest.json')
-  const names = ['dsh-better-sidebar', 'dsh-context', 'novosense-design-library', 'novosense-skill-hub']
-  assert.equal(count, 4)
+  const names = ['dsh-better-sidebar', 'dsh-context', 'novosense-design-library', 'novosense-sim', 'novosense-skill-hub']
+  assert.equal(count, 5)
   assert.deepEqual(plugins.map(p => p.name).sort(), names)
   assert.deepEqual(installed.map(p => p.name).sort(), [...names, 'dshmarket', 'novosense-account-admin', 'novosense-brand'].sort())
   for (const { description } of plugins) assert.match(description.zh, /\p{Script=Han}/u)
   await button('插件市场')
   await visibleText('发现适用于 纳芯智研 · NovaLab 的离线插件')
   await click('button,[role="tab"]', '发现')
-  await visibleText('全部 (4)')
+  await visibleText('全部 (5)')
   const cards = await until('发现页的三张中文插件卡片', async () => {
     const visible = await evaluate(`[...document.querySelectorAll('div[class$="_card"]')].filter(el => el.offsetWidth)
       .map(el => ({ name: el.querySelector('button[title]')?.title, text: el.innerText }))`)
@@ -154,7 +154,7 @@ try {
   assert.deepEqual(cards.map(card => card.name).sort(), names)
   assert.doesNotMatch(await evaluate('document.body.innerText'), /没能加载|没有可用的插件|novosense-brand|novosense-account-admin|dshmarket|DeepSeek Harness|dsh-market|v1\.86\.0/)
   await screenshot('market-light')
-  await click('button,[role="tab"]', '已安装 (4)')
+  await click('button,[role="tab"]', '已安装 (5)')
   await visibleText('更新检查')
   const marketInstalledText = await evaluate('document.body.innerText')
   for (const visible of names) assert.ok(marketInstalledText.includes(visible), '插件市场已安装页缺少：' + visible)
@@ -201,7 +201,7 @@ try {
   await visibleText('ns skill author')
   await screenshot('skill-hub-light')
   await click('button[aria-label="创建 Skill"]')
-  await until('点击创建 Skill 插入引导句', () => evaluate(`document.body.innerText.includes('/ns-skill-author')`))
+  await until('点击创建 Skill 插入引导句', () => evaluate(`document.body.innerText.includes('/ns-skill-creator-lite')`))
   if (users.length >= 2) {
     await until('审核台标签页', () => evaluate(`(() => {
       const btn = [...document.querySelectorAll('.nsh-panel [role="tab"]')].find(el => el.innerText.includes('审核台'))

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Novosense 仿真与 PDK 网表引擎",
+    "description": "Host 侧受控 Spectre 仿真与无 UI PDK CDF 网表生成引擎。",
+    "detail": "docs/DETAIL.md"
+  }
+}

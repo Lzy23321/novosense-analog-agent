@@ -20,6 +20,7 @@ firefox_lang=zh-CN
 offline=false
 build_ime=true
 build_firefox=true
+build_python=true
 
 die() { printf 'build-base: %s\n' "$*" >&2; exit 1; }
 log() { printf 'build-base: %s\n' "$*" >&2; }
@@ -41,6 +42,7 @@ while (( $# )); do
     --offline) offline=true; shift ;;
     --skip-ime) build_ime=false; shift ;;
     --skip-firefox) build_firefox=false; shift ;;
+    --skip-python) build_python=false; shift ;;
     -h|--help)
       printf '%s\n' 'Usage: build-base.sh [--output DIR] [--cache DIR] [--offline]' \
         '                     [--node-version VER] [--dsh-version VER] [--skip-ime]' \
@@ -125,6 +127,15 @@ ime_path=runtime/ime
 if [[ $build_ime == true ]]; then
   "$repo/scripts/build-ime-runtime.sh" --output "$dist"
   ime_status=enabled
+fi
+
+python_status=disabled
+python_path=runtime/python
+if [[ $build_python == true ]]; then
+  py_args=(--output "$dist" --cache "$cache")
+  [[ $offline != true ]] || py_args+=(--offline)
+  "$repo/scripts/build-python-runtime.sh" "${py_args[@]}"
+  python_status=enabled
 fi
 
 check_tree() {
@@ -341,10 +352,14 @@ build_plugin() (
     ' "$pnpm_version"
     bounded pnpm install --frozen-lockfile --ignore-scripts "${offline_args[@]}"
     bounded pnpm run build
+    local has_client
+    has_client=$(node -e 'const p = JSON.parse(require("node:fs").readFileSync("package.json", "utf8")); process.stdout.write(p.dsh?.client ? "1" : "0");')
     if [[ $name == dsh-better-sidebar ]]; then
       [[ -f lib/index.js && -f lib/clues.js && -f lib/client.js ]] || die "$name build output missing"
-    else
+    elif [[ $has_client == 1 ]]; then
       [[ -f lib/index.js && -f lib/client.js ]] || die "$name build output missing"
+    else
+      [[ -f lib/index.js ]] || die "$name build output missing"
     fi
   else
     bounded npm ci --ignore-scripts "${offline_args[@]}"
@@ -416,10 +431,18 @@ NODE
   if [[ $name == dsh-better-sidebar ]]; then
     [[ -f $archive/node_modules/yaml/bin.mjs && -f $archive/lib/clues.js && -f $archive/lib/client.js ]] || die "$package is missing sidebar assets"
   elif [[ $name != dshmarket ]]; then
-    [[ -f $archive/lib/client.js && -f $archive/icon.svg && -f $archive/locale/zh.json && -f $archive/locale/en.json ]] ||
+    local pkg_has_client
+    pkg_has_client=$(node -e 'const p = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(p.dsh?.client ? "1" : "0");' "$archive/package.json")
+    [[ -f $archive/icon.svg && -f $archive/locale/zh.json && -f $archive/locale/en.json ]] ||
       die "$package is missing plugin assets"
+    if [[ $pkg_has_client == 1 ]]; then
+      [[ -f $archive/lib/client.js ]] || die "$package is missing client bundle"
+    fi
     if [[ $name == novosense-skill-hub ]]; then
-      [[ -f $archive/skills-builtin/ns-skill-author/SKILL.md ]] || die "$package is missing builtin ns-skill-author skill"
+      [[ -f $archive/skills-builtin/ns-skill-creator-lite/SKILL.md && -f $archive/skills-builtin/ns-skill-creator/SKILL.md && -f $archive/skills-builtin/ns-skill-creator/scripts/run_eval.py ]] || die "$package is missing builtin ns-skill-creator skills"
+    fi
+    if [[ $name == novosense-sim ]]; then
+      [[ -f $archive/templates/pdk-netlist.il ]] || die "$package is missing templates/pdk-netlist.il"
     fi
   else
     [[ -f $archive/client/client.js ]] || die "$package is missing market client assets"
@@ -437,7 +460,7 @@ for (const script of lifecycle.split(' ')) {
 NODE
 )
 
-names=(dsh-better-sidebar dshmarket novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub dsh-context)
+names=(dsh-better-sidebar dshmarket novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim dsh-context)
 archives=()
 for name in "${names[@]}"; do
   version=$(locked_plugin_version "$name")
@@ -477,6 +500,8 @@ const entries = [
     'Accounts and company usage'],
   ['novosense-skill-hub', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-skill-hub',
     'Enterprise skill governance and hub'],
+  ['novosense-sim', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-sim',
+    'Host-managed Spectre runner and headless PDK CDF netlist engine'],
   ['dsh-context', 'bowenliang123', 'https://github.com/bowenliang123/dsh-context',
     'Balance and context usage'],
 ];
@@ -491,7 +516,7 @@ const plugins = entries.map(([name, owner, url, en], index) => {
   };
 });
 fs.writeFileSync(path.join(dir, 'installed-manifest.json'), JSON.stringify({ plugins }, null, 2) + '\n');
-const discoverable = new Set(['dsh-better-sidebar', 'novosense-design-library', 'novosense-skill-hub', 'dsh-context']);
+const discoverable = new Set(['dsh-better-sidebar', 'novosense-design-library', 'novosense-skill-hub', 'novosense-sim', 'dsh-context']);
 const marketPlugins = plugins.filter(plugin => discoverable.has(plugin.name));
 const catalog = {
   updated, count: marketPlugins.length, label: { zh: '纳芯智研离线插件库', en: 'Novosense offline plugins' },
@@ -564,6 +589,10 @@ built_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
   if [[ $build_firefox == true ]]; then
     printf 'firefox=%s\nfirefox_lang=%s\nfirefox_path=%s\n' "$firefox_version" "$firefox_lang" "$firefox_path"
   fi
+  printf 'python=%s\n' "$python_status"
+  if [[ $build_python == true ]]; then
+    printf 'python_marker=%s/PYTHON_MARKER\n' "$python_path"
+  fi
 } > "$dist/manifest/BASE_MARKER"
 cat > "$dist/manifest/versions.lock.yaml" <<EOF
 builtAt: "$built_at"
@@ -582,6 +611,13 @@ EOF
   done
   if [[ $build_firefox == true ]]; then
     printf 'firefox: "%s"\nfirefoxLang: "%s"\nfirefoxPath: "%s"\n' "$firefox_version" "$firefox_lang" "$firefox_path"
+  fi
+  printf 'python:\n  enabled: %s\n' "$build_python"
+  if [[ $build_python == true ]]; then
+    printf '  path: "%s"\n' "$python_path"
+    awk -F= '$1 ~ /^(python|release|sha256)$/ {
+      printf "  %s: \"%s\"\n", $1, $2
+    }' "$dist/$python_path/PYTHON_MARKER"
   fi
   printf 'ime:\n  enabled: %s\n' "$build_ime"
   if [[ $build_ime == true ]]; then

@@ -145,7 +145,7 @@ worker_init() {
       "$CLI" --base "$BASE_DIR" init </dev/null || fail "$CURRENT_USER 干净离线初始化失败"
   # init checks the installed bundles and the resolved web configuration.
   [[ -f $DSH_HOME/profiles/web/package.json ]] || fail '离线 init 没有生成 web profile'
-  pass "$CURRENT_USER 干净离线 init 和七个标配离线插件的最终配置校验通过"
+  pass "$CURRENT_USER 干净离线 init 和八个标配离线插件的最终配置校验通过"
   worker_cli init || fail '重复 init 失败'
   pass "$CURRENT_USER 重复 init 可用"
 }

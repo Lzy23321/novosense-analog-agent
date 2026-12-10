@@ -148,4 +148,4 @@
 
 站点配置可设置 `NOVOSENSE_FASTHUB_URL`、`NOVOSENSE_ADMIN_USERS`、`NOVOSENSE_TELEMETRY_DIR`、`NOVOSENSE_SHARED_SKILLS_DIR`、`NOVOSENSE_SKILL_SUBMISSIONS_DIR`、`NOVOSENSE_PROJECT_SKILLS_DIR`、`NOVOSENSE_NFS_POLLING` 与 `NOVOSENSE_CHOKIDAR_INTERVAL`。生产站点应按管理员身份配置共享目录的操作系统读取权限，普通员工仅需向目录发布自己的快照。启动器默认使用底座内的 `config/site-models.patch.yml.example`，可用 `NOVOSENSE_SITE_MODELS_PATCH` 指向站点自定义补丁。新会话默认走 fastHub Chat 的 `deepseek/deepseek-v4-pro`。模板关闭 DeepSeek 官方 API Key 和账号两个公网入口。
 
-离线包随 `plugins-offline/installed-manifest.json` 全量预装；市场「发现」展示 `plugins-offline/plugins.json` 中的四个工程工具（增强侧栏、设计库、技能中心、上下文洞察）。
+离线包随 `plugins-offline/installed-manifest.json` 全量预装（含 `novosense-sim` 共 8 个标配插件）；市场「发现」展示 `plugins-offline/plugins.json` 中的五个工程工具（增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎、上下文洞察）。底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–29999` 段 Virtuoso Bridge 隔离端口。

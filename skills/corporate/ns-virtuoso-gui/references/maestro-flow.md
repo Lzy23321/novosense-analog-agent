@@ -14,7 +14,7 @@
 
 1. **确认会话**：优先 `find_open_session()`；无可用会话时再显式 `open_session(lib, cell)`。
 2. **先读快照再改**：调用 `client.maestro.snapshot()` 掌握当前测试名、变量、Corner、启用的分析与未保存标记（`unsaved`）。如 `unsaved=True`，改动前先向工程师确认是否保存或保留现场。
-3. **导出网表脱离 GUI 跑（推荐）**：若要做大量参数扫描或复杂后处理，优先用 `create_netlist_for_corner(test, corner, output_dir, session=...)` 导出标准 `input.scs`，再切到 **`ns-spectre`** 按双模式目录独立跑，避免长时间占死 CIW 单线程队列。
+3. **导出网表脱离 GUI 跑（推荐）**：若要做大量参数扫描或复杂后处理，优先用 `create_netlist_for_corner(test, corner, output_dir, session=...)` 导出标准 `input.scs`，再切到 **`ns-spectre-run`** 按双模式目录独立跑，避免长时间占死 CIW 单线程队列。
 4. **在 Maestro 内跑仿真**：
    - 调用 `run_and_wait(session=..., timeout=...)` 并记录返回的明确 `history` 名称；
    - 调用 `read_results(session, lib=..., cell=..., history=<刚返回的历史名>)` 严格绑定本次历史读数，避免错读旧历史结果；

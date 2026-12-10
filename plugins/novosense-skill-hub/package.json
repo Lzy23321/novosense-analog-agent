@@ -38,7 +38,8 @@
     "cordis.patch.yml",
     "locale/*.json",
     "docs/DETAIL.md",
-    "skills-builtin/ns-skill-author/SKILL.md"
+    "skills-builtin/ns-skill-creator-lite/**/*",
+    "skills-builtin/ns-skill-creator/**/*"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",

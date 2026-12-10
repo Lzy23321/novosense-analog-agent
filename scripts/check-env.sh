@@ -31,6 +31,8 @@ if [[ -n $base ]]; then
   node=$base/runtime/node/bin/node; pnpm=$base/runtime/pnpm/bin/pnpm
   if [[ -x $node ]]; then v=$("$node" --version 2>/dev/null || true); [[ $v == v26.13.1 ]] && add runtime_node ok "$v" || add runtime_node fail "Expected v26.13.1, found ${v:-unavailable}"; else add runtime_node fail "Missing executable $node"; fi
   if [[ -x $pnpm ]]; then v=$("$pnpm" --version 2>/dev/null || true); [[ -n $v ]] && add runtime_pnpm ok "$v" || add runtime_pnpm fail "pnpm not runnable"; else add runtime_pnpm fail "Missing executable $pnpm"; fi
+  py=$base/runtime/python/bin/python3
+  if [[ -x $py ]]; then v=$("$py" --version 2>/dev/null || true); [[ $v == Python\ 3.11.* ]] && add runtime_python ok "$v" || add runtime_python fail "Unexpected Python: ${v:-unavailable}"; fi
   firefox=$base/runtime/firefox/firefox
   if [[ -e $firefox || -L $firefox ]]; then
    if [[ ! -f $firefox || ! -x $firefox ]]; then

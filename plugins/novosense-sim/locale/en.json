@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Novosense Simulation & PDK Netlist Engine",
+    "description": "Host-managed Spectre runner and headless PDK CDF netlist generator.",
+    "detail": "docs/DETAIL.md"
+  }
+}

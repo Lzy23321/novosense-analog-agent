@@ -151,7 +151,7 @@ describe('composer', () => {
   it('inserts the exact localized creation prompt and focuses the current session', () => {
     const { ctx, setDraft, focus, scoped } = composer({ draft: '' })
     expect(createSkill(ctx, 'active', dictionary('zh'))).toBe(true)
-    expect(setDraft).toHaveBeenCalledWith('/ns-skill-author 请结合当前对话，按公司规范帮我整理并创建一个个人 Skill：')
+    expect(setDraft).toHaveBeenCalledWith('/ns-skill-creator-lite 请结合当前对话，按公司规范帮我整理并创建一个个人 Skill：')
     expect(ctx.conversation?.input.for).toHaveBeenCalledWith(scoped)
     expect(focus).toHaveBeenCalledTimes(1)
     expect(dictionary('en')('create')).toBe('Create Skill')

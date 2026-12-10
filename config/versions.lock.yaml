@@ -1,5 +1,6 @@
 node: "26.13.1"
 pnpm: "11.16.0"
+python: "3.11.18"
 dsh: "0.2.3-alpha.3"
 firefox: "153.8.0esr"
 firefoxLang: "zh-CN"
@@ -10,4 +11,5 @@ plugins:
   novosense-brand: "0.1.0"
   novosense-account-admin: "0.1.0"
   novosense-skill-hub: "0.1.0"
+  novosense-sim: "0.1.0"
   dsh-context: "0.90.1"

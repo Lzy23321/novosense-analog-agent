@@ -9,7 +9,7 @@
   - 不新增 `skill_search` / `skill_read_resource` 等额外检索工具；
   - 不修改 DSH 核心源码（零侵入上游，原生 `/` 菜单不打补丁）；
   - 不修改 `/opt/virtuoso-bridge-lite/`，暂缓封装其 5 个上游 Skill（待人工审阅后再决定入库项）；
-  - 不做手填新建表单、不做 Fork 按钮（99% 由 AI 通过 `ns-skill-author` 直接完成）；
+  - 不做手填新建表单、不做 Fork 按钮（99% 由 AI 通过 `ns-skill-creator-lite`（日常快速版）或 `ns-skill-creator`（完整评测版）完成）；
   - 不做复杂字符级 Diff 算法和多版本归档树（仅保留上一版 `.prev` 极简备份，等公司引入 Git 后统一接管完整版本史）。
 
 ## 2. 四层物理存储与权限边界（NFS v3 / 无 sudo / 零 Git）
@@ -44,7 +44,7 @@
 - **L2 入口层（`SKILL.md` 正文）**：硬门禁 **≤ 6,000 字符**（确保含包装远低于 DSH 压缩裁剪器 8,192 码点红线），写清适用前提、骨架步骤与 L3 参考导航表。
 - **L3 深度参考与脚本（`references/`、`scripts/`）**：无硬性字数拦截（单文件超 8,000 字仅温和提示建议拆小或分段读）；严禁 `../` 越界引用、软链接和二进制可执行文件。
 - **四层对 AI 的加载分工**：
-  - **公司共享层**：分「常驻入口（`tier: core`，`modelInvocable: true`，含 `ns-index` 与 `ns-skill-author`）」和「总目录按需（`tier: catalog`，`disable-model-invocation: true`，不占 AI 启动列表但人仍可 `/name` 手动调）」。后端自动将所有按需项的名称、简介、**只读绝对路径**写入 `ns-index/SKILL.md`，AI 读完 `ns-index` 后用原生 `read()` 按需读取。
+  - **公司共享层**：分「常驻入口（`tier: core`，`modelInvocable: true`，含 `ns-index`、`ns-skill-creator-lite` 与高频默认技能；完整评测版 `ns-skill-creator` 归入 `tier: catalog`）」和「总目录按需（`tier: catalog`，`disable-model-invocation: true`，不占 AI 启动列表但人仍可 `/name` 手动调）」。后端自动将所有按需项的名称、简介、**只读绝对路径**写入 `ns-index/SKILL.md`，AI 读完 `ns-index` 后用原生 `read()` 按需读取。
   - **项目共享层**：首版默认全部 `modelInvocable: true` 直接对当前项目会话 AI 可见（不做二级总目录）。
   - **当前工作区个人 & 全局个人私有**：保持 DSH 原生全常驻，单条可停用。
 
@@ -58,7 +58,7 @@
 
 - **挂点**：
   1. `DSH-better-sidebar` 新增「技能中心」Tab（顶层 3 员工 Tab：`公司共享` / `项目共享` / `我的私有`，管理员额外显示 `审核台`；未启用项目目录时静默隐藏「项目共享」）。
-  2. `conversation.input.left` 新增极简按钮「创建 Skill」（与 M2「引用电路」并排，点完自动向输入框填充 `/ns-skill-author ...` 引导句）。
+  2. `conversation.input.left` 新增极简按钮「创建 Skill」（与 M2「引用电路」并排，点完自动向输入框填充 `/ns-skill-creator-lite ...` 引导句）。
 - **列表分组清晰**：公司共享分「默认对 AI 可见（常驻入口）」与「收录在公司总目录（按需调用）」双分区；我的私有分「当前工作区私有」与「全局个人私有」双分区。
 - **中英文标题**：有 `metadata.title` 时主标题显示中文、副标等宽显示 `/name`；无则平滑降级直接显示 `name`。
 - **样式红线**：纯 `--dsw-alias-*` + `color-mix()` / `light-dark()` + `nsh-` 前缀，零硬编码色值、零外部 UI 库、兼容 Firefox ESR 140 与 390px 窄屏。

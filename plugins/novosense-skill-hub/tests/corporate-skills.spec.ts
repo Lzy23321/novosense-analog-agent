@@ -12,7 +12,7 @@ import { unpack } from '../src/host/tarball'
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const corporateSrc = join(repoRoot, 'skills/corporate')
 const packerScript = join(repoRoot, 'scripts/pack-corporate-skills.mjs')
-const EXPECTED_SKILLS = ['ns-netlist-cleanup', 'ns-spectre', 'ns-virtuoso']
+const EXPECTED_SKILLS = ['ns-netlist-cleanup', 'ns-spectre-run', 'ns-virtuoso-gui']
 
 let tmpRoot: string, company: string, home: string, queue: string, cwd: string, packOut: string, hub: SkillHub
 
@@ -80,19 +80,21 @@ describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => 
         const subDetail = await hub.submission('corporate', sub.id, cwd)
         expect(subDetail.scripts.map(s => s.relPath)).toEqual(['scripts/check_spectre_netlist.py'])
       }
-      await hub.approve({ id: sub.id, targetScope: 'corporate', cwd })
+      await hub.approve({ id: sub.id, targetScope: 'corporate', tier: name === 'ns-spectre-run' ? 'core' : 'catalog', cwd })
     }
 
     const snap = await hub.snapshot(cwd)
     const corpNames = snap.skills.filter(s => s.scope === 'corporate').map(s => s.name).sort()
-    expect(corpNames).toEqual(['ns-index', 'ns-netlist-cleanup', 'ns-skill-author', 'ns-spectre', 'ns-virtuoso'])
+    expect(corpNames).toEqual(['ns-index', 'ns-netlist-cleanup', 'ns-skill-creator', 'ns-skill-creator-lite', 'ns-spectre-run', 'ns-virtuoso-gui'])
 
-    // Verify ns-index lists all 3 catalog skills with absolute paths
+    // Verify ns-index lists catalog skills (ns-virtuoso-gui, ns-netlist-cleanup, ns-skill-creator) and excludes core ns-spectre-run
     const indexDetail = await hub.detail('corporate', 'ns-index', cwd)
-    for (const name of EXPECTED_SKILLS) {
+    for (const name of ['ns-virtuoso-gui', 'ns-netlist-cleanup']) {
       expect(indexDetail.body).toContain('/' + name)
       expect(indexDetail.body).toContain(join(company, 'current', name, 'SKILL.md'))
     }
+    expect(indexDetail.body).toContain('/ns-skill-creator')
+    expect(indexDetail.body).not.toContain('/ns-spectre-run')
 
     // Verify provider invocation flags (catalog -> modelInvocable: false, userInvocable: true; core -> both true)
     const providers = new Map<string, ReturnType<Parameters<Parameters<typeof registerProviders>[0]['registerProvider']>[0]>>()
@@ -109,19 +111,19 @@ describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => 
       const listed = await corpProvider.list({ cwd })
       const byName = new Map(listed.map(s => [s.name, s]))
       expect(byName.get('ns-index')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
-      expect(byName.get('ns-spectre')?.invocation).toEqual({ modelInvocable: false, userInvocable: true })
-      expect(byName.get('ns-virtuoso')?.invocation).toEqual({ modelInvocable: false, userInvocable: true })
+      expect(byName.get('ns-spectre-run')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
+      expect(byName.get('ns-virtuoso-gui')?.invocation).toEqual({ modelInvocable: false, userInvocable: true })
       expect(byName.get('ns-netlist-cleanup')?.invocation).toEqual({ modelInvocable: false, userInvocable: true })
 
-      // Promote ns-spectre to core and verify provider updates invocation
-      await hub.setTier({ name: 'ns-spectre', tier: 'core' })
+      // Promote ns-virtuoso-gui to core and verify provider updates invocation
+      await hub.setTier({ name: 'ns-virtuoso-gui', tier: 'core' })
       const afterCore = new Map((await corpProvider.list({ cwd })).map(s => [s.name, s]))
-      expect(afterCore.get('ns-spectre')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
+      expect(afterCore.get('ns-virtuoso-gui')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
 
       // Toggle off personally and verify filtering
-      await hub.toggle({ scope: 'corporate', name: 'ns-virtuoso', enabled: false, cwd })
+      await hub.toggle({ scope: 'corporate', name: 'ns-virtuoso-gui', enabled: false, cwd })
       const afterDisable = new Map((await corpProvider.list({ cwd })).map(s => [s.name, s]))
-      expect(afterDisable.has('ns-virtuoso')).toBe(false)
+      expect(afterDisable.has('ns-virtuoso-gui')).toBe(false)
     } finally {
       stop()
     }

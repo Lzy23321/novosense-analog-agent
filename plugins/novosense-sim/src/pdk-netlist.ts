@@ -1,0 +1,546 @@
+import { access, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { OceanPool } from './ocean-pool.ts'
+import { allocateRunDir, buildEdaCommand, resolveEdaEnvScript } from './paths.ts'
+import { spawnManaged } from './process.ts'
+
+export interface PdkDeviceInput {
+  instance_name: string
+  lib: string
+  cell: string
+  view?: string
+  params?: Record<string, string | number | boolean>
+  pin_nets?: Record<string, string>
+}
+
+export interface PdkNetlistInput {
+  cds_lib?: string
+  devices: PdkDeviceInput[]
+  timeout_sec?: number
+  keep_scratch_lib?: boolean
+  eda_env_script?: string
+}
+
+export interface ClampedParam {
+  instance_name: string
+  param: string
+  requested: string
+  actual: string
+  numeric_clamped: boolean
+}
+
+export interface DeviceNetlistSummary {
+  instance_name: string
+  lib: string
+  cell: string
+  view: string
+  netlist_line: string
+  readback_params: Record<string, string>
+}
+
+export interface PdkNetlistResult {
+  ok: boolean
+  run_id: string
+  cds_lib: string
+  netlist_path: string
+  report_path: string
+  elapsed_ms: number
+  devices: DeviceNetlistSummary[]
+  clamped_params: ClampedParam[]
+  netlist_excerpt: string
+}
+
+export interface ClvCatalogLike {
+  getWorkspaceStatus(
+    request: { sessionId: string; signal?: AbortSignal },
+    options?: { discover?: boolean; startIndex?: boolean },
+  ): Promise<{ binding?: { cdsLibPath: string } | null }>
+}
+
+const SPICE_SCALE: Record<string, number> = {
+  f: 1e-15,
+  p: 1e-12,
+  n: 1e-9,
+  u: 1e-6,
+  m: 1e-3,
+  k: 1e3,
+  meg: 1e6,
+  g: 1e9,
+  t: 1e12,
+}
+
+export function parseSpiceNumber(raw: string): number | null {
+  const s = raw.trim()
+  if (!s) return null
+  const match = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(meg|[fpnumkgt])?(?:[a-zA-ZΩ]*)?$/i.exec(s)
+  if (!match) return null
+  const base = Number(match[1])
+  if (!Number.isFinite(base)) return null
+  const suffix = match[2]?.toLowerCase()
+  if (!suffix) return base
+  const scale = SPICE_SCALE[suffix]
+  return scale === undefined ? null : base * scale
+}
+
+export function detectClampedParams(
+  instanceName: string,
+  requested: Record<string, string>,
+  readback: Record<string, string>,
+): ClampedParam[] {
+  const clamped: ClampedParam[] = []
+  for (const [param, reqRaw] of Object.entries(requested)) {
+    const actRaw = readback[param]
+    if (actRaw === undefined || actRaw === '') continue
+    const reqNum = parseSpiceNumber(reqRaw)
+    const actNum = parseSpiceNumber(actRaw)
+    if (reqNum !== null && actNum !== null) {
+      const denom = Math.max(Math.abs(reqNum), Math.abs(actNum), 1e-18)
+      if (Math.abs(reqNum - actNum) / denom > 1e-4 && Math.abs(reqNum - actNum) > 1e-18) {
+        clamped.push({
+          instance_name: instanceName,
+          param,
+          requested: reqRaw,
+          actual: actRaw,
+          numeric_clamped: true,
+        })
+      }
+    } else if (reqRaw.trim() !== actRaw.trim()) {
+      clamped.push({
+        instance_name: instanceName,
+        param,
+        requested: reqRaw,
+        actual: actRaw,
+        numeric_clamped: false,
+      })
+    }
+  }
+  return clamped
+}
+
+export function extractInstanceLines(netlistText: string, instanceNames: readonly string[]): Record<string, string> {
+  const rawLines = netlistText.split(/\r?\n/)
+  const unfolded: string[] = []
+  let pending = ''
+  for (const raw of rawLines) {
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*')) {
+      if (pending) {
+        unfolded.push(pending.trim())
+        pending = ''
+      }
+      continue
+    }
+    if (pending) {
+      pending += ' ' + (trimmed.startsWith('+') ? trimmed.slice(1).trim() : trimmed)
+    } else if (trimmed.startsWith('+') && unfolded.length > 0) {
+      unfolded[unfolded.length - 1] += ' ' + trimmed.slice(1).trim()
+      continue
+    } else {
+      pending = trimmed
+    }
+    if (pending.endsWith('\\')) {
+      pending = pending.slice(0, -1).trimEnd()
+    } else {
+      unfolded.push(pending.trim())
+      pending = ''
+    }
+  }
+  if (pending) unfolded.push(pending.trim())
+
+  const found: Record<string, string> = {}
+  const lowerMap = new Map<string, string>()
+  for (const line of unfolded) {
+    const firstToken = line.split(/[\s(]+/, 1)[0]
+    if (!firstToken) continue
+    lowerMap.set(firstToken.toLowerCase(), line)
+    if (instanceNames.includes(firstToken)) found[firstToken] = line
+  }
+  for (const name of instanceNames) {
+    if (!found[name]) {
+      const ci = lowerMap.get(name.toLowerCase())
+      if (ci) found[name] = ci
+    }
+  }
+  return found
+}
+
+function escapeSkill(s: string): string {
+  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, ' ')
+}
+
+function renderSkillJobFile(opts: {
+  libName: string
+  libPath: string
+  cellName: string
+  devices: PdkDeviceInput[]
+  reportFile: string
+  token: string
+}): string {
+  const devForms = opts.devices.map(dev => {
+    const view = dev.view?.trim() || 'symbol'
+    const paramForms = Object.entries(dev.params ?? {})
+      .map(([k, v]) => `("${escapeSkill(k)}" "${escapeSkill(String(v))}")`)
+      .join(' ')
+    const pinForms = Object.entries(dev.pin_nets ?? {})
+      .map(([k, v]) => `("${escapeSkill(k)}" "${escapeSkill(v)}")`)
+      .join(' ')
+    return `("${escapeSkill(dev.instance_name)}" "${escapeSkill(dev.lib)}" "${escapeSkill(dev.cell)}" "${escapeSkill(view)}" (${paramForms}) (${pinForms}))`
+  })
+
+  return [
+    `nsPdkRunJob(`,
+    `  "${escapeSkill(opts.libName)}"`,
+    `  "${escapeSkill(opts.libPath)}"`,
+    `  "${escapeSkill(opts.cellName)}"`,
+    `  '(${devForms.join('\n    ')})`,
+    `  "${escapeSkill(opts.reportFile)}"`,
+    `  "${escapeSkill(opts.token)}"`,
+    `)`,
+    '',
+  ].join('\n')
+}
+
+function renderSiEnv(libName: string, cellName: string): string {
+  return [
+    `simLibName = "${escapeSkill(libName)}"`,
+    `simCellName = "${escapeSkill(cellName)}"`,
+    `simViewName = "schematic"`,
+    `simSimulator = "spectre"`,
+    `simNotIncremental = 't`,
+    `simReNetlistAll = nil`,
+    `simViewList = '("spectre" "cmos_sch" "cmos.sch" "schematic" "veriloga")`,
+    `simStopList = '("spectre")`,
+    `simNetlistHier = 't`,
+    `nlFormatterClass = 'spectreFormatter`,
+    `nlCreateAmap = 't`,
+    `nlDesignVarNameList = nil`,
+    '',
+  ].join('\n')
+}
+
+function parseCdfReport(text: string): Record<string, Record<string, string>> {
+  const byInst: Record<string, Record<string, string>> = {}
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.startsWith('DEV\t')) continue
+    const parts = line.split('\t')
+    if (parts.length < 5) continue
+    const [, instName, paramName, , value] = parts
+    if (!byInst[instName]) byInst[instName] = {}
+    byInst[instName][paramName] = value
+  }
+  return byInst
+}
+
+async function fileReadable(path: string): Promise<boolean> {
+  try {
+    await access(path, constants.R_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export interface PdkNetlistServiceOptions {
+  userSimDir: string
+  oceanPool: OceanPool
+  siBin?: string
+  defaultTimeoutSec?: number
+}
+
+export class PdkNetlistService {
+  private readonly siBin: string
+  private readonly defaultTimeoutSec: number
+
+  constructor(private readonly opts: PdkNetlistServiceOptions) {
+    this.siBin = opts.siBin ?? 'si'
+    this.defaultTimeoutSec = opts.defaultTimeoutSec ?? 60
+  }
+
+  async resolveCdsLib(
+    explicit: string | undefined,
+    ctx: { sessionId: string; workspaceDir: string; clvCatalog?: ClvCatalogLike; signal?: AbortSignal },
+  ): Promise<string> {
+    if (explicit?.trim()) {
+      const target = isAbsolute(explicit.trim()) ? explicit.trim() : resolve(ctx.workspaceDir, explicit.trim())
+      if (!(await fileReadable(target))) throw new Error(`Specified cds.lib is not readable: ${target}`)
+      return target
+    }
+
+    if (ctx.clvCatalog) {
+      const status = await ctx.clvCatalog.getWorkspaceStatus(
+        { sessionId: ctx.sessionId, signal: ctx.signal },
+        { discover: false, startIndex: false },
+      )
+      if (status.binding?.cdsLibPath) {
+        if (!(await fileReadable(status.binding.cdsLibPath))) {
+          throw new Error(`Bound design library cds.lib is no longer readable: ${status.binding.cdsLibPath}`)
+        }
+        return status.binding.cdsLibPath
+      }
+    }
+
+    const fallback = join(ctx.workspaceDir, 'cds.lib')
+    if (await fileReadable(fallback)) return fallback
+    throw new Error('No cds.lib found: pass cds_lib explicitly or bind a cds.lib in Design Library.')
+  }
+
+  async generate(
+    input: PdkNetlistInput,
+    ctx: { sessionId: string; workspaceDir: string; clvCatalog?: ClvCatalogLike; signal?: AbortSignal },
+  ): Promise<PdkNetlistResult> {
+    if (!Array.isArray(input.devices) || input.devices.length === 0) {
+      throw new Error('pdk_netlist_gen requires at least one device in devices[]')
+    }
+    const seenInst = new Set<string>()
+    for (const dev of input.devices) {
+      if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(dev.instance_name)) {
+        throw new Error(`Invalid instance_name: ${dev.instance_name}`)
+      }
+      if (seenInst.has(dev.instance_name)) {
+        throw new Error(`Duplicate instance_name in batch: ${dev.instance_name}`)
+      }
+      seenInst.add(dev.instance_name)
+    }
+
+    const startMs = performance.now()
+    const timeoutSec = input.timeout_sec ?? this.defaultTimeoutSec
+    if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
+      throw new Error('timeout_sec must be a positive number')
+    }
+
+    const cdsLibPath = await this.resolveCdsLib(input.cds_lib, ctx)
+    const edaEnvScript = resolveEdaEnvScript(input.eda_env_script)
+    const { runId, dir: jobDir } = await allocateRunDir(join(this.opts.userSimDir, 'pdk_netlist'))
+    const cellName = `sch_${runId.replace(/[^A-Za-z0-9]/g, '_')}`
+    const reportPath = join(jobDir, 'cdf_report.tsv')
+    const outNetlistPath = join(jobDir, 'netlist.scs')
+
+    const siResult = await this.opts.oceanPool.runJob({
+      sessionId: ctx.sessionId,
+      cdsLibPath,
+      edaEnvScript,
+      timeoutMs: timeoutSec * 1000,
+      signal: ctx.signal,
+      buildJobSkill: async (workerCtx, token) => {
+        const jobIlPath = join(jobDir, 'job.il')
+        const skill = renderSkillJobFile({
+          libName: 'AI_SCRATCH_LIB',
+          libPath: workerCtx.scratchLibPath,
+          cellName,
+          devices: input.devices,
+          reportFile: reportPath,
+          token,
+        })
+        await writeFile(jobIlPath, skill, { encoding: 'utf8', mode: 0o600 })
+        return { jobIlPath }
+      },
+      afterOcean: async (workerCtx, remainingMs, signal) => {
+        const siDir = join(jobDir, 'si_run')
+        await mkdir(siDir, { recursive: true, mode: 0o700 })
+        await writeFile(join(siDir, 'si.env'), renderSiEnv('AI_SCRATCH_LIB', cellName), { encoding: 'utf8', mode: 0o600 })
+
+        const releaseSi = await this.opts.oceanPool.acquireSiSlot(signal)
+        try {
+          const { cmd, args } = buildEdaCommand(
+            this.siBin,
+            ['-batch', '-cdslib', workerCtx.cdsLibPath, '-command', 'nl'],
+            edaEnvScript,
+          )
+          const handle = spawnManaged(cmd, args, {
+            cwd: siDir,
+            signal,
+            maxWallTimeoutMs: remainingMs,
+            pollIntervalMs: 200,
+          })
+          const res = await handle.promise
+          if (res.stopReason) {
+            throw new Error(`si netlister terminated (${res.stopReason}): ${res.stderrTail.slice(-300)}`)
+          }
+          if (res.exitCode !== 0) {
+            throw new Error(`si netlister failed (exit=${res.exitCode}): ${(res.stderrTail || res.stdoutTail).slice(-500)}`)
+          }
+          const rawNetlist = join(siDir, 'netlist')
+          await copyFile(rawNetlist, outNetlistPath)
+          return await readFile(outNetlistPath, 'utf8')
+        } finally {
+          releaseSi()
+          if (!input.keep_scratch_lib) {
+            await rm(join(workerCtx.scratchLibPath, cellName), { recursive: true, force: true }).catch(() => undefined)
+          }
+        }
+      },
+    })
+
+    const reportText = await readFile(reportPath, 'utf8').catch(() => '')
+    const readbackByInst = parseCdfReport(reportText)
+    const instNames = input.devices.map(d => d.instance_name)
+    const extracted = extractInstanceLines(siResult, instNames)
+
+    const devices: DeviceNetlistSummary[] = []
+    const clampedParams: ClampedParam[] = []
+    for (const dev of input.devices) {
+      const readback = readbackByInst[dev.instance_name] ?? {}
+      const requestedStrings = Object.fromEntries(
+        Object.entries(dev.params ?? {}).map(([k, v]) => [k, String(v)]),
+      )
+      clampedParams.push(...detectClampedParams(dev.instance_name, requestedStrings, readback))
+      devices.push({
+        instance_name: dev.instance_name,
+        lib: dev.lib,
+        cell: dev.cell,
+        view: dev.view?.trim() || 'symbol',
+        netlist_line: extracted[dev.instance_name] ?? '',
+        readback_params: readback,
+      })
+    }
+
+    const missing = devices.filter(d => !d.netlist_line).map(d => d.instance_name)
+    if (missing.length > 0) {
+      throw new Error(`si succeeded but did not emit instance line(s) for: ${missing.join(', ')}`)
+    }
+
+    const excerptLines = siResult.split(/\r?\n/).slice(0, 60).join('\n').slice(0, 6000)
+    return {
+      ok: true,
+      run_id: runId,
+      cds_lib: cdsLibPath,
+      netlist_path: outNetlistPath,
+      report_path: reportPath,
+      elapsed_ms: Math.round(performance.now() - startMs),
+      devices,
+      clamped_params: clampedParams,
+      netlist_excerpt: excerptLines,
+    }
+  }
+}
+
+export function createPdkNetlistTool(
+  service: PdkNetlistService,
+  resolveContext: (sessionId: string) => { workspaceDir: string; clvCatalog?: ClvCatalogLike },
+): ToolDefinition {
+  return defineTool({
+    name: 'pdk_netlist_gen',
+    description:
+      'Generate PDK-accurate Spectre device instance lines (with real CDF-computed as/ad/ps/pd/nrs/nrd and PDK clamp detection) via headless OCEAN + si -batch in an isolated scratch library. Never modifies user design libraries.',
+    isConcurrencySafe: () => true,
+    parameters: {
+      cds_lib: {
+        type: 'string',
+        description: 'Optional path to cds.lib. Defaults to the session bound Design Library cds.lib, or workspace ./cds.lib when unbound.',
+      },
+      devices: {
+        type: 'array',
+        required: true,
+        description: 'Batch of PDK devices to instantiate in one headless OCEAN call.',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            instance_name: { type: 'string', required: true, description: 'Instance name, e.g. MN0 or MP0.' },
+            lib: { type: 'string', required: true, description: 'PDK library name, e.g. smic18mmrf.' },
+            cell: { type: 'string', required: true, description: 'Device cell name, e.g. n18 or p18.' },
+            view: { type: 'string', default: 'symbol', description: 'Master view name (default symbol).' },
+            params: {
+              type: 'object',
+              additionalProperties: true,
+              description: 'CDF parameters to set in order (triggers formInitProc, per-param callbacks, and doneProc), e.g. { w: "2u", l: "180n", fingers: "2" }.',
+            },
+            pin_nets: {
+              type: 'object',
+              additionalProperties: true,
+              description: 'Optional terminal-to-net map, e.g. { D: "out", G: "in", S: "0", B: "0" }. Unspecified pins get unique placeholder nets.',
+            },
+          },
+        },
+      },
+      timeout_sec: {
+        type: 'number',
+        default: 60,
+        description: 'End-to-end hard timeout in seconds covering OCEAN startup, CDF callbacks, and si netlisting (default 60).',
+      },
+      keep_scratch_lib: {
+        type: 'boolean',
+        default: false,
+        description: 'Keep the temporary cell inside AI_SCRATCH_LIB for debugging (default false).',
+      },
+      eda_env_script: {
+        type: 'string',
+        description: 'Optional Cadence environment script path override.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          run_id: { type: 'string', required: true },
+          cds_lib: { type: 'string', required: true },
+          netlist_path: { type: 'string', required: true },
+          report_path: { type: 'string', required: true },
+          elapsed_ms: { type: 'integer', required: true },
+          devices: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                instance_name: { type: 'string', required: true },
+                lib: { type: 'string', required: true },
+                cell: { type: 'string', required: true },
+                view: { type: 'string', required: true },
+                netlist_line: { type: 'string', required: true },
+                readback_params: { type: 'object', additionalProperties: true, required: true },
+              },
+            },
+          },
+          clamped_params: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                instance_name: { type: 'string', required: true },
+                param: { type: 'string', required: true },
+                requested: { type: 'string', required: true },
+                actual: { type: 'string', required: true },
+                numeric_clamped: { type: 'boolean', required: true },
+              },
+            },
+          },
+          netlist_excerpt: { type: 'string', required: true },
+        },
+      },
+      render(_args, value) {
+        const lines = [
+          `run_id: ${value.run_id}  elapsed: ${value.elapsed_ms}ms  cds_lib: ${value.cds_lib}`,
+          `netlist_path: ${value.netlist_path}`,
+          'instances:',
+          ...value.devices.map(d => `  ${d.netlist_line}`),
+        ]
+        if (value.clamped_params.length > 0) {
+          lines.push(`clamped_params (${value.clamped_params.length}):`)
+          for (const c of value.clamped_params) {
+            lines.push(`  - ${c.instance_name}.${c.param}: requested=${c.requested} -> actual=${c.actual}${c.numeric_clamped ? ' [CLAMPED]' : ' [CHANGED]'}`)
+          }
+        }
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args, exec) {
+      exec.signal.throwIfAborted()
+      const sessionId = exec.agent?.session.id ?? 'default'
+      const { workspaceDir, clvCatalog } = resolveContext(sessionId)
+      return await service.generate(args as unknown as PdkNetlistInput, {
+        sessionId,
+        workspaceDir,
+        clvCatalog,
+        signal: exec.signal,
+      })
+    },
+  })
+}

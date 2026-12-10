@@ -145,7 +145,7 @@ owner: "ns503"
 └── spectre.out     # 完整仿真日志
 ```
 
-- **`<SIM_SCRATCH>` 三级路由**：优先 `$NOVOSENSE_SIM_SCRATCH` → 其次公司默认 `/simulation/<USER>/ai_sim` → 无 `/simulation` 时兜底 `0700` 权限的 `/tmp/novosense-analog-agent-<USER>/ai_sim`（并在 `run.json` 中同时记下主机名与路径）。
+- **`<SIM_SCRATCH>` 三级路由**：优先 `$NOVOSENSE_SIM_SCRATCH` → 其次公司默认 `/simulation/<USER>/ai_sim` → 无 `/simulation` 时兜底 `0700` 权限的 `/var/tmp/novosense-analog-agent-<USER>/sim`（避开 `bwrap --tmpfs /tmp` 跨命令清空陷阱，并在 `run.json` 中同时记下主机名与路径）。
 - **`<项目键>`**：规范化项目根路径的 SHA-256 前 16 位（避免不同产品线同名项目撞车并控制路径总长）。
 - **`run_id` 命名**：UTC 秒级时间戳 + 16 位随机 hex（如 `20261209T081530Z-7f4c91a283bd605e`），通过原子 `mkdir` 占坑。
 
