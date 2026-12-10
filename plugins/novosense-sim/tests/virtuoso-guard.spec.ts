@@ -1,0 +1,350 @@
+import { createServer } from 'node:net'
+import { describe, expect, it, vi } from 'vitest'
+import type { PreToolDecision, ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools'
+
+vi.mock('react', () => ({
+  createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) => ({
+    type,
+    props: { ...(props ?? {}), children },
+  }),
+  useState: <T,>(initial: T | (() => T)) => [typeof initial === 'function' ? (initial as () => T)() : initial, vi.fn()],
+}))
+import {
+  createVirtuosoCheckTool,
+  detectDirectVirtuosoCommand,
+  installVirtuosoBashApprovalHook,
+  probeVirtuosoConnection,
+  VIRTUOSO_CHECK_META_KIND,
+  type BashApprovalHookContext,
+} from '../src/virtuoso-guard.ts'
+import {
+  buildCardModel,
+  VIRTUOSO_GUARD_TURN_KEY,
+  virtuosoGuardTurnDefinition,
+  VirtuosoStatusTail,
+  type VirtuosoCheckMeta,
+} from '../src/client.ts'
+
+describe('detectDirectVirtuosoCommand', () => {
+  it('detects direct virtuoso / icfb / layoutPlus invocations including wrappers and paths', () => {
+    const positives = [
+      ['virtuoso -nograph -restore dump.il', 'virtuoso'],
+      ['cd /tmp && RB_PORT=27000 virtuoso &', 'virtuoso'],
+      ['timeout 60 /eda/cadence/IC261/bin/virtuoso -nograph', 'virtuoso'],
+      ['env FOO=1 nohup icfb -nograph', 'icfb'],
+      ['(layoutPlus -nograph -replay test.il)', 'layoutPlus'],
+      ['if true; then nice -n 5 virtuoso -nograph; fi', 'virtuoso'],
+    ] as const
+
+    for (const [cmd, expectedBin] of positives) {
+      const hit = detectDirectVirtuosoCommand(cmd)
+      expect(hit.matched, cmd).toBe(true)
+      if (hit.matched) {
+        expect(hit.executable).toBe(expectedBin)
+      }
+    }
+  })
+
+  it('does not false-positive on virtuoso-bridge, ocean, args, quotes, comments, version checks, or heredocs', () => {
+    const negatives = [
+      'virtuoso-bridge status',
+      'virtuoso-bridge skill-find schCreateSymbolPin',
+      'virtuoso-bridge skill-info schCreateSymbolPin',
+      'which virtuoso',
+      'ls -la /eda/cadence/IC261/tools.lnx86/dfII/bin/64bit/virtuoso',
+      'grep "virtuoso -nograph" run.log',
+      'echo "please run RB_PORT=27000 virtuoso &"',
+      '# virtuoso -nograph -restore dump.il',
+      'ocean -nograph < export.ocn',
+      'python3 -c "import virtuoso_bridge; print(1)"',
+      'virtuoso -W',
+      'virtuoso -version',
+      'virtuoso --help',
+      "cat <<'EOF' > /tmp/note.txt\nvirtuoso -nograph -restore dump.il\nEOF\necho done",
+      "python3 - <<'PY'\n# virtuoso -nograph\nprint('virtuoso')\nPY",
+    ]
+
+    for (const cmd of negatives) {
+      const hit = detectDirectVirtuosoCommand(cmd)
+      expect(hit.matched, `unexpected match for: ${cmd}`).toBe(false)
+    }
+  })
+})
+
+describe('createVirtuosoCheckTool', () => {
+  const SETUP_PATH = '/home/mortal/.local/state/virtuoso_bridge/local/virtuoso_setup.il'
+
+  function makeExec() {
+    const concludeTurn = vi.fn()
+    const exec = {
+      signal: new AbortController().signal,
+      callId: 'call-1',
+      rootCallId: 'call-1',
+      name: 'virtuoso_check_connection',
+      arguments: {},
+      deferContext: vi.fn(),
+      concludeTurn,
+      agent: { session: { id: 'sess-1' } },
+    } as unknown as ToolRunContext
+    return { exec, concludeTurn }
+  }
+
+  it('concludes turn and emits 3-step setup+launch+load commands with cds.lib dir when setup.il does not exist', async () => {
+    const tool = createVirtuosoCheckTool({
+      resolveLaunchDir: async () => '/home/mortal/Workspace_IC261/virtuoso_workspace_test',
+      probeFn: async () => ({
+        connected: false,
+        status: 'not_running',
+        host: '127.0.0.1',
+        port: 27000,
+        virtuoso_pid: null,
+        elapsed_ms: 12,
+        setup_path: SETUP_PATH,
+        setup_exists: false,
+        detail: 'Connection refused',
+      }),
+    })
+    const { exec, concludeTurn } = makeExec()
+    const res = await tool.execute({ action_summary: '新建 ai_test_inv 原理图' }, exec) as Record<string, unknown>
+    expect(concludeTurn).toHaveBeenCalledTimes(1)
+    expect(res.connected).toBe(false)
+    expect(String(res.message)).toContain('VB_REMOTE_HOST=localhost VB_REMOTE_PORT=27000 virtuoso-bridge start')
+    expect(String(res.message)).toContain('cd /home/mortal/Workspace_IC261/virtuoso_workspace_test && RB_PORT=27000 virtuoso &')
+    expect(String(res.message)).toContain(`load("${SETUP_PATH}")`)
+  })
+
+  it('concludes turn and omits virtuoso-bridge start when setup.il already exists', async () => {
+    const tool = createVirtuosoCheckTool({
+      probeFn: async () => ({
+        connected: false,
+        status: 'not_running',
+        host: '127.0.0.1',
+        port: 27000,
+        virtuoso_pid: null,
+        elapsed_ms: 10,
+        setup_path: SETUP_PATH,
+        setup_exists: true,
+        detail: 'Connection refused',
+      }),
+    })
+    const { exec, concludeTurn } = makeExec()
+    const res = await tool.execute({}, exec) as Record<string, unknown>
+    expect(concludeTurn).toHaveBeenCalledTimes(1)
+    expect(String(res.message)).not.toContain('virtuoso-bridge start')
+    expect(String(res.message)).toContain('RB_PORT=27000 virtuoso &')
+    expect(String(res.message)).toContain(`load("${SETUP_PATH}")`)
+  })
+
+  it('concludes turn on CIW busy and advises checking open window instead of launching a second Virtuoso', async () => {
+    const tool = createVirtuosoCheckTool({
+      probeFn: async () => ({
+        connected: false,
+        status: 'ciw_busy',
+        host: '127.0.0.1',
+        port: 27000,
+        virtuoso_pid: 12345,
+        elapsed_ms: 2001,
+        setup_path: SETUP_PATH,
+        setup_exists: true,
+        detail: 'timeout',
+      }),
+    })
+    const { exec, concludeTurn } = makeExec()
+    const res = await tool.execute({}, exec) as Record<string, unknown>
+    expect(concludeTurn).toHaveBeenCalledTimes(1)
+    expect(res.connected).toBe(false)
+    expect(String(res.message)).toContain('未关闭的弹窗')
+    expect(String(res.message)).not.toContain('RB_PORT=27000 virtuoso &')
+  })
+
+  it('does not concludeTurn when Virtuoso Bridge is healthy', async () => {
+    const tool = createVirtuosoCheckTool({
+      probeFn: async () => ({
+        connected: true,
+        status: 'connected',
+        host: '127.0.0.1',
+        port: 27000,
+        virtuoso_pid: 43210,
+        elapsed_ms: 45,
+        setup_path: SETUP_PATH,
+        setup_exists: true,
+        detail: 'ok',
+      }),
+    })
+    const { exec, concludeTurn } = makeExec()
+    const res = await tool.execute({}, exec) as Record<string, unknown>
+    expect(concludeTurn).not.toHaveBeenCalled()
+    expect(res.connected).toBe(true)
+    expect(String(res.message)).toContain('PID=43210')
+  })
+})
+
+describe('installVirtuosoBashApprovalHook', () => {
+  it('uses pure one-shot native ask approval showing original command without session bypass', async () => {
+    let preListener: ((exec: ToolExecution, next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>) | undefined
+    const ctx: BashApprovalHookContext = {
+      on(event: string, listener: unknown) {
+        if (event === 'tools/pre-execute') preListener = listener as typeof preListener
+        return () => {}
+      },
+    }
+    const hook = installVirtuosoBashApprovalHook(ctx)
+    const runPre = (callId: string, command: string) =>
+      preListener!(
+        {
+          callId,
+          name: 'bash',
+          arguments: { command },
+          agent: { session: { id: 's1' } },
+        } as unknown as ToolExecution,
+        () => Promise.resolve<PreToolDecision>({ kind: 'allow' }),
+      )
+
+    expect(await runPre('c0', 'virtuoso-bridge status')).toEqual({ kind: 'allow' })
+    expect(await runPre('c1', 'ocean -nograph < run.ocn')).toEqual({ kind: 'allow' })
+
+    const cmd = 'cd /work && virtuoso -nograph -restore dump.il'
+    const first = await runPre('c2', cmd)
+    expect(first.kind).toBe('ask')
+    if (first.kind === 'ask') {
+      expect(first.displayReason?.zh).toContain(cmd)
+      expect(first.displayReason?.zh).toContain('允许')
+      expect(first.displayReason?.zh).toContain('拒绝')
+    }
+    // Pure one-shot: subsequent direct virtuoso call still asks.
+    expect((await runPre('c3', cmd)).kind).toBe('ask')
+    hook.dispose()
+  })
+})
+
+describe('turnTail client reducer and card model', () => {
+  const disconnectedMeta: VirtuosoCheckMeta = {
+    kind: VIRTUOSO_CHECK_META_KIND,
+    connected: false,
+    status: 'not_running',
+    host: '127.0.0.1',
+    port: 27000,
+    setupPath: '/home/mortal/.local/state/virtuoso_bridge/local/virtuoso_setup.il',
+    setupExists: false,
+    launchDir: '/home/mortal/Workspace_IC261/virtuoso_workspace_test',
+    actionSummary: '新建 ai_test_inv 原理图',
+    detail: 'Connection refused',
+  }
+
+  it('accumulates disconnected check metadata per turn and clears if a later check succeeds', () => {
+    const startMatch = virtuosoGuardTurnDefinition.match({ type: 'turn/start', data: { turn: 1 } })
+    expect(startMatch).toEqual({ id: '1', role: 'start' })
+
+    const s0 = virtuosoGuardTurnDefinition.start({ state: undefined }, { event: { type: 'turn/start', data: { turn: 1 } } })
+    const s1 = virtuosoGuardTurnDefinition.update(
+      { state: s0 },
+      { event: { type: 'tool/result', surfaceOp: 'append', data: { turn: 1, meta: disconnectedMeta } } },
+    )
+    const loc1 = virtuosoGuardTurnDefinition.buildLocationData({ state: s1 }, 'turn')
+    expect(loc1?.key).toBe(VIRTUOSO_GUARD_TURN_KEY)
+    expect(loc1?.value).toEqual(disconnectedMeta)
+
+    // Referential stability when unchanged.
+    expect(virtuosoGuardTurnDefinition.buildLocationData({ state: s1 }, 'turn', loc1!)).toBe(loc1)
+
+    // Subsequent connected check clears the card.
+    const s2 = virtuosoGuardTurnDefinition.update(
+      { state: s1 },
+      { event: { type: 'tool/result', surfaceOp: 'append', data: { turn: 1, meta: { ...disconnectedMeta, connected: true, status: 'connected' } } } },
+    )
+    expect(virtuosoGuardTurnDefinition.buildLocationData({ state: s2 }, 'turn')?.value).toBeNull()
+  })
+
+  it('builds complete copyable commands for setupExists=false, setupExists=true, and ciw_busy', () => {
+    const m3 = buildCardModel(disconnectedMeta)
+    expect(m3.steps).toHaveLength(3)
+    expect(m3.steps[0]!.command).toBe('VB_REMOTE_HOST=localhost VB_REMOTE_PORT=27000 virtuoso-bridge start')
+    expect(m3.steps[1]!.command).toBe('cd /home/mortal/Workspace_IC261/virtuoso_workspace_test && RB_PORT=27000 virtuoso &')
+    expect(m3.steps[2]!.command).toBe('load("/home/mortal/.local/state/virtuoso_bridge/local/virtuoso_setup.il")')
+
+    const m2 = buildCardModel({ ...disconnectedMeta, setupExists: true })
+    expect(m2.steps).toHaveLength(2)
+    expect(m2.steps[0]!.command).toBe('cd /home/mortal/Workspace_IC261/virtuoso_workspace_test && RB_PORT=27000 virtuoso &')
+    expect(m2.steps[1]!.command).toBe('load("/home/mortal/.local/state/virtuoso_bridge/local/virtuoso_setup.il")')
+
+    const busy = buildCardModel({ ...disconnectedMeta, status: 'ciw_busy', detail: 'timeout' })
+    expect(busy.title).toContain('CIW 阻塞或繁忙')
+    expect(busy.steps).toHaveLength(0)
+    expect(busy.description).toContain('不要再新开一个 Virtuoso')
+
+    // VirtuosoStatusTail renders a card for disconnected meta and null when connected/absent.
+    const rendered = VirtuosoStatusTail({ turn: { data: new Map([[VIRTUOSO_GUARD_TURN_KEY, disconnectedMeta]]) } }) as {
+      type: string
+      props: Record<string, unknown>
+    }
+    expect(rendered.type).toBe('div')
+    expect(rendered.props.className).toBe('nsvg-card')
+    expect(rendered.props['data-status']).toBe('not_running')
+    expect(VirtuosoStatusTail({ turn: { data: new Map([[VIRTUOSO_GUARD_TURN_KEY, { ...disconnectedMeta, connected: true }]]) } })).toBeNull()
+    expect(VirtuosoStatusTail({ turn: { data: new Map() } })).toBeNull()
+  })
+})
+
+describe('probeVirtuosoConnection (live socket checks)', () => {
+  it('returns not_running rapidly when port is closed and ciw_busy when server hangs', async () => {
+    const pythonBin = '/var/tmp/novosense-analog-agent-base/runtime/python/bin/python3'
+
+    const unusedPort = await new Promise<number>((resolve, reject) => {
+      const s = createServer()
+      s.listen(0, '127.0.0.1', () => {
+        const addr = s.address()
+        const port = typeof addr === 'object' && addr ? addr.port : 0
+        s.close(err => (err ? reject(err) : resolve(port)))
+      })
+    })
+
+    const closed = await probeVirtuosoConnection({
+      pythonBin,
+      timeoutSec: 0.6,
+      env: {
+        ...process.env,
+        VB_REMOTE_HOST: 'localhost',
+        VB_REMOTE_PORT: String(unusedPort),
+        VB_LOCAL_PORT: String(unusedPort),
+        RB_PORT: String(unusedPort),
+        RB_PORT_OVERRIDE: String(unusedPort),
+        NOVOSENSE_BRIDGE_PORT: String(unusedPort),
+      },
+    })
+    expect(closed.connected).toBe(false)
+    expect(closed.status).toBe('not_running')
+    expect(closed.port).toBe(unusedPort)
+    expect(closed.setup_path).toContain('virtuoso_setup.il')
+
+    const hungServer = createServer(socket => {
+      socket.on('error', () => {})
+    })
+    const hungPort = await new Promise<number>((resolve, reject) => {
+      hungServer.listen(0, '127.0.0.1', () => {
+        const addr = hungServer.address()
+        if (typeof addr === 'object' && addr) resolve(addr.port)
+        else reject(new Error('no port'))
+      })
+    })
+    try {
+      const hung = await probeVirtuosoConnection({
+        pythonBin,
+        timeoutSec: 0.5,
+        env: {
+          ...process.env,
+          VB_REMOTE_HOST: 'localhost',
+          VB_REMOTE_PORT: String(hungPort),
+          VB_LOCAL_PORT: String(hungPort),
+          RB_PORT: String(hungPort),
+          RB_PORT_OVERRIDE: String(hungPort),
+          NOVOSENSE_BRIDGE_PORT: String(hungPort),
+        },
+      })
+      expect(hung.connected).toBe(false)
+      expect(hung.status).toBe('ciw_busy')
+      expect(hung.port).toBe(hungPort)
+    } finally {
+      hungServer.close()
+    }
+  })
+})

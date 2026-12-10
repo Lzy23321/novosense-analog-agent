@@ -13,7 +13,7 @@ metadata:
 ## 1. 什么时候用本技能、什么时候换别的
 
 - **默认首选本技能**：用户只要没明确说“去改打开中的 Virtuoso 原理图/版图”或“用 ADE Maestro 跑”，一律走本技能。
-- **改用其他技能**：需要读写正在运行的 Virtuoso 原理图/Symbol/版图或 Maestro 会话 → `ns-virtuoso-gui`；需要把杂乱的 ADE/PEX 原始网表整理成干净分层网表 → `ns-netlist-cleanup`。
+- **改用其他技能**：需要读写正在运行的 Virtuoso 原理图/Symbol/版图或 Maestro 会话 → `ns-virtuoso-gui`。
 
 ## 2. 两种仿真模式（先定模式再动手）
 

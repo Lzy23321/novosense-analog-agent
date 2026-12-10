@@ -95,7 +95,7 @@ describe('paths and plugin lifecycle', () => {
       }
 
       apply(fakeCtx as never)
-      expect(registeredTools).toEqual(['spectre_run', 'pdk_netlist_gen'])
+      expect(registeredTools).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection'])
       expect(promptSections[0]).toContain(join(base, 'sim'))
 
       const session = { id: 'sess-1' }

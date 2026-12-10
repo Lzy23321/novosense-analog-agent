@@ -1,0 +1,732 @@
+import { accessSync, constants } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import {
+  defineTool,
+  type PreToolDecision,
+  type ToolDefinition,
+  type ToolExecution,
+  type ToolRunContext,
+} from '@deepseek-ai/dsh-tools'
+import { spawnManaged } from './process.ts'
+
+const DIRECT_VIRTUOSO_BINS = new Set(['virtuoso', 'icfb', 'layoutPlus'])
+
+const SHELL_KEYWORDS = new Set([
+  'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until', 'for', 'in', '!', '{', '}',
+])
+
+const INFO_ONLY_FLAGS = new Set(['-W', '-V', '-version', '--version', '-help', '-h', '--help'])
+
+const WRAPPER_SKIP_ONE_ARG: Record<string, Set<string>> = {
+  env: new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string']),
+  nice: new Set(['-n', '--adjustment']),
+  timeout: new Set(['-k', '--kill-after', '-s', '--signal']),
+  stdbuf: new Set(['-i', '--input', '-o', '--output', '-e', '--error']),
+}
+
+const TRANSPARENT_WRAPPERS = new Set([
+  'env', 'nohup', 'nice', 'timeout', 'stdbuf', 'command', 'exec', 'time', 'setsid',
+])
+
+export const VIRTUOSO_CHECK_META_KIND = 'novosense-virtuoso-check'
+
+export interface DirectVirtuosoMatch {
+  readonly matched: true
+  readonly executable: string
+  readonly segment: string
+}
+
+export type DirectVirtuosoDetection = DirectVirtuosoMatch | { readonly matched: false }
+
+interface ParsedSegment {
+  readonly tokens: string[]
+  readonly raw: string
+}
+
+/**
+ * Split a bash command into top-level executable segments while ignoring
+ * quoted strings, comments, and heredoc bodies (so `cat <<'EOF'`, `grep`,
+ * `echo`, `which`, `virtuoso-bridge`, and Python script bodies never trigger).
+ */
+function parseShellSegments(command: string): ParsedSegment[] {
+  const segments: ParsedSegment[] = []
+  let tokens: string[] = []
+  let current = ''
+  let inToken = false
+  let segStart = 0
+  let inSingle = false
+  let inDouble = false
+  const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean }> = []
+
+  const pushToken = (): void => {
+    if (inToken) {
+      tokens.push(current)
+      current = ''
+      inToken = false
+    }
+  }
+
+  const pushSegment = (endIdx: number): void => {
+    pushToken()
+    if (tokens.length > 0) {
+      const raw = command.slice(segStart, endIdx).trim()
+      segments.push({ tokens, raw })
+      tokens = []
+    }
+    segStart = endIdx + 1
+  }
+
+  let i = 0
+  while (i < command.length) {
+    const ch = command[i]!
+    const next = i + 1 < command.length ? command[i + 1] : ''
+
+    if (inSingle) {
+      if (ch === '\'') inSingle = false
+      else current += ch
+      i += 1
+      continue
+    }
+
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < command.length) {
+        current += command[i + 1]!
+        i += 2
+        continue
+      }
+      if (ch === '"') inDouble = false
+      else current += ch
+      i += 1
+      continue
+    }
+
+    if (ch === '\\' && i + 1 < command.length) {
+      if (next === '\n') {
+        i += 2
+        continue
+      }
+      inToken = true
+      current += next
+      i += 2
+      continue
+    }
+
+    if (ch === '\'') {
+      inSingle = true
+      inToken = true
+      i += 1
+      continue
+    }
+
+    if (ch === '"') {
+      inDouble = true
+      inToken = true
+      i += 1
+      continue
+    }
+
+    if (ch === '#' && !inToken) {
+      while (i < command.length && command[i] !== '\n') i += 1
+      continue
+    }
+
+    if (ch === '<' && next === '<' && command[i + 2] !== '<') {
+      pushToken()
+      i += 2
+      let stripTabs = false
+      if (command[i] === '-') {
+        stripTabs = true
+        i += 1
+      }
+      while (i < command.length && (command[i] === ' ' || command[i] === '\t')) i += 1
+      let delim = ''
+      let quoteChar = ''
+      while (i < command.length) {
+        const c = command[i]!
+        if (quoteChar) {
+          if (c === quoteChar) {
+            quoteChar = ''
+            i += 1
+            continue
+          }
+          delim += c
+          i += 1
+          continue
+        }
+        if (c === '\'' || c === '"') {
+          quoteChar = c
+          i += 1
+          continue
+        }
+        if (c === '\\' && i + 1 < command.length) {
+          delim += command[i + 1]!
+          i += 2
+          continue
+        }
+        if (/[\s;&|()<>]/.test(c)) break
+        delim += c
+        i += 1
+      }
+      if (delim) pendingHeredocs.push({ delimiter: delim, stripTabs })
+      continue
+    }
+
+    if (ch === '\n') {
+      pushSegment(i)
+      i += 1
+      while (pendingHeredocs.length > 0 && i < command.length) {
+        const hd = pendingHeredocs.shift()!
+        while (i < command.length) {
+          const lineEnd = command.indexOf('\n', i)
+          const rawLine = lineEnd === -1 ? command.slice(i) : command.slice(i, lineEnd)
+          const normalized = (hd.stripTabs ? rawLine.replace(/^\t+/, '') : rawLine).replace(/\r$/, '')
+          i = lineEnd === -1 ? command.length : lineEnd + 1
+          if (normalized === hd.delimiter) break
+        }
+      }
+      segStart = i
+      continue
+    }
+
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      pushSegment(i)
+      i += 2
+      segStart = i
+      continue
+    }
+
+    if (ch === ';' || ch === '|' || ch === '&' || ch === '(' || ch === ')') {
+      pushSegment(i)
+      i += 1
+      segStart = i
+      continue
+    }
+
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      pushToken()
+      i += 1
+      continue
+    }
+
+    inToken = true
+    current += ch
+    i += 1
+  }
+
+  pushSegment(command.length)
+  return segments
+}
+
+function unwrapCommandTokens(tokens: readonly string[]): readonly string[] {
+  let idx = 0
+  while (idx < tokens.length) {
+    const tok = tokens[idx]!
+    if (SHELL_KEYWORDS.has(tok) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      idx += 1
+      continue
+    }
+    const base = tok.split('/').pop() ?? tok
+    if (!TRANSPARENT_WRAPPERS.has(base)) break
+
+    idx += 1
+    const skipArgFlags = WRAPPER_SKIP_ONE_ARG[base]
+    while (idx < tokens.length) {
+      const opt = tokens[idx]!
+      if (opt === '--') {
+        idx += 1
+        break
+      }
+      if (base === 'env' && /^[A-Za-z_][A-Za-z0-9_]*=/.test(opt)) {
+        idx += 1
+        continue
+      }
+      if (opt.startsWith('-') && opt.length > 1) {
+        idx += 1
+        if (skipArgFlags?.has(opt) && idx < tokens.length) idx += 1
+        continue
+      }
+      break
+    }
+    if (base === 'timeout' && idx < tokens.length) {
+      idx += 1
+    }
+  }
+  return tokens.slice(idx)
+}
+
+function isInfoOnlyInvocation(args: readonly string[]): boolean {
+  if (args.length === 0) return false
+  let sawInfoFlag = false
+  for (const arg of args) {
+    if (INFO_ONLY_FLAGS.has(arg)) {
+      sawInfoFlag = true
+      continue
+    }
+    return false
+  }
+  return sawInfoFlag
+}
+
+export function detectDirectVirtuosoCommand(command: string): DirectVirtuosoDetection {
+  if (!command || !/(?:virtuoso|icfb|layoutPlus)/.test(command)) {
+    return { matched: false }
+  }
+  for (const seg of parseShellSegments(command)) {
+    const effective = unwrapCommandTokens(seg.tokens)
+    if (effective.length === 0) continue
+    const rawBin = effective[0]!
+    const executable = rawBin.split('/').pop() ?? rawBin
+    if (!DIRECT_VIRTUOSO_BINS.has(executable)) continue
+    if (isInfoOnlyInvocation(effective.slice(1))) continue
+    const normalized = seg.raw.replace(/\s+/g, ' ').trim()
+    return {
+      matched: true,
+      executable,
+      segment: normalized,
+    }
+  }
+  return { matched: false }
+}
+
+export type VirtuosoProbeStatus =
+  | 'connected'
+  | 'not_running'
+  | 'ciw_busy'
+  | 'auth_error'
+  | 'runtime_error'
+
+export interface VirtuosoProbeResult {
+  readonly connected: boolean
+  readonly status: VirtuosoProbeStatus
+  readonly host: string
+  readonly port: number
+  readonly virtuoso_pid: number | null
+  readonly elapsed_ms: number
+  readonly setup_path: string
+  readonly setup_exists: boolean
+  readonly launch_dir?: string
+  readonly detail: string
+}
+
+export interface VirtuosoProbeOptions {
+  readonly timeoutSec?: number
+  readonly pythonBin?: string
+  readonly env?: NodeJS.ProcessEnv
+  readonly signal?: AbortSignal
+}
+
+export function resolveBridgePortFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  const candidates = [
+    env.NOVOSENSE_BRIDGE_PORT,
+    env.RB_PORT_OVERRIDE,
+    env.RB_PORT,
+    env.VB_LOCAL_PORT,
+    env.VB_REMOTE_PORT,
+  ]
+  for (const raw of candidates) {
+    if (!raw) continue
+    const n = Number(raw.trim())
+    if (Number.isInteger(n) && n >= 1 && n <= 65535) return n
+  }
+  const uid = process.getuid ? process.getuid() : 1000
+  return 26000 + (uid % 4000)
+}
+
+export function resolveLocalSetupIlPath(env: NodeJS.ProcessEnv = process.env): {
+  setupPath: string
+  setupExists: boolean
+} {
+  const explicit = env.EDA_BRIDGE_SETUP?.trim()
+  const stateRoot = env.VB_STATE_DIR?.trim()
+    || join(env.XDG_STATE_HOME?.trim() || join(env.HOME?.trim() || homedir(), '.local', 'state'), 'virtuoso_bridge')
+  const setupPath = explicit || join(stateRoot, 'local', 'virtuoso_setup.il')
+  let setupExists = false
+  try {
+    accessSync(setupPath, constants.R_OK)
+    setupExists = true
+  } catch {
+    setupExists = false
+  }
+  return { setupPath, setupExists }
+}
+
+function resolveStandalonePython(env: NodeJS.ProcessEnv): string {
+  const baseDir = env.NOVOSENSE_BASE_DIR?.trim()
+  if (baseDir) {
+    const candidate = join(baseDir, 'runtime', 'python', 'bin', 'python3')
+    try {
+      accessSync(candidate, constants.X_OK)
+      return candidate
+    } catch {
+      // Fall through to PATH python3.
+    }
+  }
+  return 'python3'
+}
+
+const PY_PROBE_SCRIPT = [
+  'import json, socket, sys, time',
+  'timeout = float(sys.argv[1])',
+  't0 = time.monotonic()',
+  'out = {"connected": False, "status": "runtime_error", "host": "127.0.0.1", "port": 0, "virtuoso_pid": None, "detail": ""}',
+  'try:',
+  '    from virtuoso_bridge import VirtuosoClient',
+  '    from virtuoso_bridge import daemon_auth',
+  '    from virtuoso_bridge.models import ExecutionStatus',
+  '    client = VirtuosoClient.from_env(timeout=timeout)',
+  '    out["host"] = str(client.host)',
+  '    out["port"] = int(client.port)',
+  '    try:',
+  '        caps = client._ensure_daemon_capabilities(time.monotonic() + timeout)',
+  '        pid = caps.get("virtuoso_pid") if isinstance(caps, dict) else None',
+  '        if isinstance(pid, int): out["virtuoso_pid"] = pid',
+  '    except daemon_auth.DaemonAuthError as exc:',
+  '        out["status"] = "auth_error"',
+  '        out["detail"] = str(exc)',
+  '    except (ConnectionRefusedError, FileNotFoundError) as exc:',
+  '        out["status"] = "not_running"',
+  '        out["detail"] = str(exc)',
+  '    except (TimeoutError, socket.timeout) as exc:',
+  '        out["status"] = "ciw_busy"',
+  '        out["detail"] = f"Bridge handshake timed out after {timeout:.1f}s: {exc}"',
+  '    except OSError as exc:',
+  '        out["status"] = "not_running"',
+  '        out["detail"] = str(exc)',
+  '    else:',
+  '        res = client.execute_skill("1+1", timeout=timeout, retry_connect=False)',
+  '        if res.status == ExecutionStatus.SUCCESS:',
+  '            out["connected"] = True',
+  '            out["status"] = "connected"',
+  '            out["detail"] = "ok"',
+  '        else:',
+  '            out["status"] = "ciw_busy"',
+  '            errs = "; ".join(res.errors) if res.errors else str(res.status)',
+  '            out["detail"] = f"Bridge reachable, but CIW did not answer 1+1 within {timeout:.1f}s: {errs}"',
+  'except Exception as exc:',
+  '    out["status"] = "runtime_error"',
+  '    out["detail"] = f"{type(exc).__name__}: {exc}"',
+  'out["elapsed_ms"] = int((time.monotonic() - t0) * 1000)',
+  'print(json.dumps(out, ensure_ascii=False))',
+].join('\n')
+
+export async function probeVirtuosoConnection(
+  options: VirtuosoProbeOptions = {},
+): Promise<VirtuosoProbeResult> {
+  const env = options.env ?? process.env
+  const timeoutSec = Math.min(Math.max(options.timeoutSec ?? 2, 0.5), 10)
+  const fallbackHost = env.VB_REMOTE_HOST?.trim() || 'localhost'
+  const fallbackPort = resolveBridgePortFromEnv(env)
+  const { setupPath, setupExists } = resolveLocalSetupIlPath(env)
+  const pythonBin = options.pythonBin ?? resolveStandalonePython(env)
+
+  const childEnv: NodeJS.ProcessEnv = { ...env }
+  delete childEnv.LD_LIBRARY_PATH
+  delete childEnv.LD_PRELOAD
+
+  const started = Date.now()
+  const handle = spawnManaged(pythonBin, ['-c', PY_PROBE_SCRIPT, String(timeoutSec)], {
+    cwd: process.cwd(),
+    env: childEnv,
+    signal: options.signal,
+    maxWallTimeoutMs: Math.round(timeoutSec * 1000) + 2500,
+    stallTimeoutMs: 0,
+    graceMs: 500,
+  })
+  const res = await handle.promise
+  const elapsedMs = Date.now() - started
+
+  if (res.stopReason === 'timed_out') {
+    return {
+      connected: false,
+      status: 'ciw_busy',
+      host: fallbackHost,
+      port: fallbackPort,
+      virtuoso_pid: null,
+      elapsed_ms: elapsedMs,
+      setup_path: setupPath,
+      setup_exists: setupExists,
+      detail: `探活进程在 ${timeoutSec}s 内未返回，请检查 Virtuoso CIW 是否卡在弹窗或繁忙任务中。`,
+    }
+  }
+
+  const lines = res.stdoutTail.trim().split(/\r?\n/).filter(Boolean)
+  const lastLine = lines.at(-1)
+  if (lastLine) {
+    try {
+      const parsed = JSON.parse(lastLine) as Partial<VirtuosoProbeResult>
+      const port = typeof parsed.port === 'number' && parsed.port > 0 ? parsed.port : fallbackPort
+      return {
+        connected: parsed.connected === true,
+        status: parsed.status ?? 'runtime_error',
+        host: typeof parsed.host === 'string' && parsed.host ? parsed.host : fallbackHost,
+        port,
+        virtuoso_pid: typeof parsed.virtuoso_pid === 'number' ? parsed.virtuoso_pid : null,
+        elapsed_ms: typeof parsed.elapsed_ms === 'number' ? parsed.elapsed_ms : elapsedMs,
+        setup_path: setupPath,
+        setup_exists: setupExists,
+        detail: typeof parsed.detail === 'string' ? parsed.detail : '',
+      }
+    } catch {
+      // Fall through to runtime_error.
+    }
+  }
+
+  return {
+    connected: false,
+    status: 'runtime_error',
+    host: fallbackHost,
+    port: fallbackPort,
+    virtuoso_pid: null,
+    elapsed_ms: elapsedMs,
+    setup_path: setupPath,
+    setup_exists: setupExists,
+    detail: (res.stderrTail || res.stdoutTail || `probe exited with code ${res.exitCode ?? 'null'}`).trim(),
+  }
+}
+
+function shellQuoteIfNeeded(dirPath: string): string {
+  return /^[A-Za-z0-9_./-]+$/.test(dirPath) ? dirPath : `'${dirPath.replace(/'/g, `'\\''`)}'`
+}
+
+export function formatLaunchVirtuosoCommand(port: number, launchDir?: string): string {
+  const base = `RB_PORT=${port} virtuoso &`
+  const trimmed = launchDir?.trim()
+  return trimmed ? `cd ${shellQuoteIfNeeded(trimmed)} && ${base}` : base
+}
+
+export function formatVirtuosoProbeMessage(result: VirtuosoProbeResult, actionSummary?: string): string {
+  const actionNote = actionSummary?.trim() ? `（计划执行：${actionSummary.trim()}）` : ''
+  if (result.connected) {
+    const pidPart = result.virtuoso_pid !== null ? `，Virtuoso PID=${result.virtuoso_pid}` : ''
+    return `Virtuoso Bridge 已连通（${result.host}:${result.port}${pidPart}，耗时 ${result.elapsed_ms} ms），可以继续通过 virtuoso_bridge 操作。`
+  }
+
+  const loadCmd = `load("${result.setup_path}")`
+  const startBridgeCmd = `VB_REMOTE_HOST=localhost VB_REMOTE_PORT=${result.port} virtuoso-bridge start`
+  const launchVirtuosoCmd = formatLaunchVirtuosoCommand(result.port, result.launch_dir)
+
+  if (result.status === 'not_running') {
+    const lines = [
+      `当前未检测到运行中的 Virtuoso Bridge（端口 ${result.host}:${result.port} 未监听）${actionNote}，已结束本轮，不会私自启动无头 Virtuoso。`,
+      '',
+    ]
+    if (!result.setup_exists) {
+      lines.push(
+        '请按以下 3 步初始化并启动（首次使用需生成本地桥接脚本）：',
+        '1. 在终端生成个人专属桥接脚本：',
+        '```bash',
+        startBridgeCmd,
+        '```',
+        '2. 进入 cds.lib 所在目录，用你的专属端口启动 Virtuoso：',
+        '```bash',
+        launchVirtuosoCmd,
+        '```',
+        '3. 在 Virtuoso CIW 命令行加载桥接脚本：',
+        '```scheme',
+        loadCmd,
+        '```',
+      )
+    } else {
+      lines.push(
+        '请按以下 2 步启动你的 Virtuoso 并加载桥接脚本：',
+        '1. 进入 cds.lib 所在目录，用你的专属端口启动 Virtuoso：',
+        '```bash',
+        launchVirtuosoCmd,
+        '```',
+        '2. 若 `.cdsinit` 未自动加载，请在 Virtuoso CIW 命令行执行：',
+        '```scheme',
+        loadCmd,
+        '```',
+      )
+    }
+    lines.push('', '提示：将上述 `load(...)` 行加入 `~/.cdsinit` 后，以后每次启动 Virtuoso 会自动挂载。完成后直接在本对话回复“好了”或“继续”。')
+    return lines.join('\n')
+  }
+
+  if (result.status === 'ciw_busy') {
+    return [
+      `Virtuoso Bridge 端口（${result.host}:${result.port}）已连通，但 CIW 在限定时间内未响应${actionNote}，已结束本轮避免盲目重试。`,
+      `原因：${result.detail || 'CIW 繁忙或被弹窗阻塞'}`,
+      '',
+      '请切回已打开的 Virtuoso 窗口（不要再新开一个 Virtuoso），检查是否有未关闭的弹窗（如 Next License 确认框、PDK 首次初始化表单）或正在执行的任务；处理完毕后直接在本对话回复“继续”。',
+    ].join('\n')
+  }
+
+  if (result.status === 'auth_error') {
+    return [
+      `端口 ${result.host}:${result.port} 握手认证失败${actionNote}，已结束本轮操作。`,
+      `详情：${result.detail}`,
+      '',
+      '若该端口是旧 Virtuoso 残留的 daemon，请在 Virtuoso CIW 中执行重置并重新加载：',
+      '```scheme',
+      'RBStop()',
+      loadCmd,
+      '```',
+      `若被其他程序占用，请先释放端口 ${result.port} 再重启 Virtuoso。处理后直接回复“继续”。`,
+    ].join('\n')
+  }
+
+  return [
+    `检查 Virtuoso Bridge（${result.host}:${result.port}）时发生异常${actionNote}，已结束本轮操作。`,
+    `详情：${result.detail}`,
+  ].join('\n')
+}
+
+export function createVirtuosoCheckTool(
+  options: {
+    probeFn?: (options: VirtuosoProbeOptions) => Promise<VirtuosoProbeResult>
+    resolveLaunchDir?: (sessionId: string, signal: AbortSignal) => Promise<string | undefined>
+  } = {},
+): ToolDefinition {
+  const probeFn = options.probeFn ?? probeVirtuosoConnection
+  const resolveLaunchDir = options.resolveLaunchDir
+  return defineTool({
+    name: 'virtuoso_check_connection',
+    description:
+      'Check whether the user\'s live Cadence Virtuoso GUI and RAMIC Bridge are reachable and responsive (fast bounded ~2s handshake + CIW 1+1 probe). Call this ONCE before the first live Virtuoso GUI operation in a conversation; while subsequent GUI operations on the same instance succeed, do not re-check on every step. Re-check only when switching instances/ports, after a disconnect or CIW timeout, or after the user fixes Virtuoso and says continue. If disconnected or blocked, this tool concludes the turn and surfaces an uncollapsed guidance card directly to the user.',
+    isConcurrencySafe: () => true,
+    parameters: {
+      timeout_sec: {
+        type: 'number',
+        description: 'Handshake timeout in seconds (default 2, range 0.5-10).',
+      },
+      action_summary: {
+        type: 'string',
+        description: 'Optional brief summary of the Virtuoso GUI task about to run.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          connected: { type: 'boolean', required: true },
+          status: { type: 'string', enum: ['connected', 'not_running', 'ciw_busy', 'auth_error', 'runtime_error'], required: true },
+          host: { type: 'string', required: true },
+          port: { type: 'integer', required: true },
+          virtuoso_pid: { type: 'integer' },
+          elapsed_ms: { type: 'integer', required: true },
+          setup_path: { type: 'string', required: true },
+          setup_exists: { type: 'boolean', required: true },
+          launch_dir: { type: 'string' },
+          detail: { type: 'string', required: true },
+          message: { type: 'string', required: true },
+        },
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: value.message }]
+      },
+      presentationMeta(args, value) {
+        return {
+          kind: VIRTUOSO_CHECK_META_KIND,
+          connected: value.connected,
+          status: value.status,
+          host: value.host,
+          port: value.port,
+          setupPath: value.setup_path,
+          setupExists: value.setup_exists,
+          launchDir: value.launch_dir ?? '',
+          actionSummary: args.action_summary ?? '',
+          detail: value.detail,
+        }
+      },
+    },
+    async execute(args, exec: ToolRunContext) {
+      exec.signal.throwIfAborted()
+      const rawProbe = await probeFn({
+        timeoutSec: args.timeout_sec ?? 2,
+        signal: exec.signal,
+      })
+      let launchDir = rawProbe.launch_dir
+      if (!rawProbe.connected && !launchDir && resolveLaunchDir) {
+        try {
+          launchDir = await resolveLaunchDir(exec.agent?.session?.id ?? 'default', exec.signal)
+        } catch {
+          // Best-effort cds.lib directory lookup; never fail the probe.
+        }
+      }
+      const probe: VirtuosoProbeResult = launchDir ? { ...rawProbe, launch_dir: launchDir } : rawProbe
+      const message = formatVirtuosoProbeMessage(probe, args.action_summary)
+      if (!probe.connected) {
+        exec.concludeTurn()
+      }
+      return {
+        connected: probe.connected,
+        status: probe.status,
+        host: probe.host,
+        port: probe.port,
+        ...(probe.virtuoso_pid !== null ? { virtuoso_pid: probe.virtuoso_pid } : {}),
+        elapsed_ms: probe.elapsed_ms,
+        setup_path: probe.setup_path,
+        setup_exists: probe.setup_exists,
+        ...(probe.launch_dir ? { launch_dir: probe.launch_dir } : {}),
+        detail: probe.detail,
+        message,
+      }
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: args.action_summary ? `检查 Virtuoso 连接：${args.action_summary}` : '检查 Virtuoso 连接',
+      kind: 'other',
+    }),
+    presentResult: (_args, result) => {
+      const firstBlock = result.content[0]
+      const text = firstBlock && firstBlock.type === 'text' ? firstBlock.text : ''
+      const title = text.includes('已连通（')
+        ? 'Virtuoso Bridge 已连通'
+        : text.includes('CIW 在限定时间内未响应')
+          ? 'Virtuoso CIW 阻塞或繁忙'
+          : 'Virtuoso 未连接'
+      return {
+        card: 'generic',
+        title,
+        content: result.content,
+      }
+    },
+  })
+}
+
+export interface BashApprovalHookContext {
+  on(
+    event: 'tools/pre-execute',
+    listener: (exec: ToolExecution, next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>,
+  ): () => void
+}
+
+function truncateSnippet(text: string, maxLen = 280): string {
+  return text.length <= maxLen ? text : `${text.slice(0, maxLen - 1)}…`
+}
+
+/**
+ * Pure one-shot human-in-the-loop approval guard for direct `virtuoso`/`icfb`/`layoutPlus`
+ * invocations in `bash`. Uses DSH's native `ask` decision with the exact original command.
+ */
+export function installVirtuosoBashApprovalHook(
+  ctx: BashApprovalHookContext,
+): { dispose(): void } {
+  const offPre = ctx.on('tools/pre-execute', async (exec, next) => {
+    if (exec.name !== 'bash') return next()
+    const rawArgs = exec.arguments as { command?: unknown } | undefined
+    if (typeof rawArgs?.command !== 'string') return next()
+
+    const hit = detectDirectVirtuosoCommand(rawArgs.command)
+    if (!hit.matched) return next()
+
+    const snippet = truncateSnippet(rawArgs.command.trim(), 280)
+    return {
+      kind: 'ask',
+      reason: `Detected direct ${hit.executable} launch in bash: ${snippet}`,
+      displayReason: {
+        en: `This bash command appears to launch "${hit.executable}" directly (instead of using Virtuoso Bridge). Please verify the command below — reject if the agent is trying to start headless Virtuoso on its own, or allow if it is intentional / a false positive:\n${snippet}`,
+        zh: `检测到命令疑似直接启动「${hit.executable}」，请确认原始命令：\n\`${snippet}\`\n若是模型绕过 Virtuoso Bridge 私自启动，请点「拒绝」；若是误判或你明确需要运行，请点「允许」。`,
+      },
+    }
+  })
+
+  return {
+    dispose() {
+      offPre()
+    },
+  }
+}

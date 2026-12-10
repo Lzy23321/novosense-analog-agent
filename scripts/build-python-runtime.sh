@@ -156,9 +156,119 @@ PY
 cat > "$py_dir/bin/virtuoso-bridge" <<'SH'
 #!/bin/sh
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-exec "$here/python3" -m virtuoso_bridge.cli "$@"
+exec "$here/python3" -c 'import sys; from virtuoso_bridge.cli import main; sys.argv[0] = "virtuoso-bridge"; sys.exit(main())' "$@"
 SH
 chmod 755 -- "$py_dir/bin/virtuoso-bridge"
+
+# Expose read-only NFS-safe Cadence FTS5 offline search CLI (queries $NOVOSENSE_CADENCE_INDEX_DIR/search.sqlite).
+cat > "$py_dir/bin/ns-cadence-search" <<'SH'
+#!/bin/sh
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+exec "$here/python3" - "$@" <<'PYEOF'
+import argparse, json, os, re, sqlite3, sys
+from pathlib import Path
+
+def resolve_index_dir(explicit=None):
+    if explicit:
+        return Path(explicit).expanduser()
+    for env_key in ("NOVOSENSE_CADENCE_INDEX_DIR", "VB_INDEX_DIR"):
+        val = os.environ.get(env_key, "").strip()
+        if val and (Path(val).expanduser() / "search.sqlite").is_file():
+            return Path(val).expanduser()
+    base = os.environ.get("NOVOSENSE_BASE_DIR", "").strip()
+    if base and (Path(base) / "cadence-index" / "search.sqlite").is_file():
+        return Path(base) / "cadence-index"
+    inferred = Path(sys.executable).resolve().parents[3] / "cadence-index"
+    return inferred
+
+def fts_query(raw):
+    try:
+        from virtuoso_bridge.unified_search import _fts_query
+        return _fts_query(raw)
+    except Exception:
+        toks = [t for t in re.findall(r"[A-Za-z0-9_./:-]+", raw) if t]
+        return " ".join('"' + t.replace('"', '""') + '"' for t in toks)
+
+def open_ro(db_file):
+    uri = f"file:{db_file.resolve()}?mode=ro&immutable=1"
+    return sqlite3.connect(uri, uri=True)
+
+def main():
+    ap = argparse.ArgumentParser(prog="ns-cadence-search", description="Read-only offline search over prebuilt Cadence SKILL/doc index.")
+    ap.add_argument("--index-dir", default=None)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="Show index status and counts")
+    sp = sub.add_parser("search", help="Search SKILL APIs and Cadence docs")
+    sp.add_argument("query")
+    sp.add_argument("--kinds", nargs="+", default=None, help="Filter kinds: skill doc topic lib cell file")
+    sp.add_argument("--limit", type=int, default=15)
+    sp.add_argument("--full", action="store_true", help="Print full indexed body text instead of short snippet")
+    sp.add_argument("--json", action="store_true", dest="as_json")
+    args = ap.parse_args()
+
+    idx_dir = resolve_index_dir(args.index_dir)
+    db_file = idx_dir / "search.sqlite"
+    man_file = idx_dir / "manifest.json"
+    if args.cmd == "status":
+        man = json.loads(man_file.read_text(encoding="utf-8")) if man_file.is_file() else {}
+        out = {
+            "available": db_file.is_file(),
+            "index_dir": str(idx_dir),
+            "db": str(db_file),
+            "size_bytes": db_file.stat().st_size if db_file.is_file() else 0,
+            "built_at": man.get("built_at"),
+            "counts": man.get("kinds", {}),
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if db_file.is_file() else 1
+
+    if not db_file.is_file():
+        print(f"Cadence offline index not found at {db_file}", file=sys.stderr)
+        return 1
+    match = fts_query(args.query)
+    if not match:
+        print("[]" if args.as_json else "(empty query)")
+        return 0
+    where = ["entries MATCH ?"]
+    params = [match]
+    if args.kinds:
+        where.append("kind IN (" + ",".join("?" * len(args.kinds)) + ")")
+        params.extend(args.kinds)
+    raw_q = args.query.strip()
+    sql = (
+        "SELECT kind, path, title, body, snippet(entries, 6, '[', ']', '…', 24) AS snip, "
+        "bm25(entries, 0,0,0,0,0, 6.0, 1.0) AS rank "
+        "FROM entries WHERE " + " AND ".join(where) +
+        " ORDER BY CASE WHEN lower(title) = lower(?) THEN 0 ELSE 1 END, rank LIMIT ?"
+    )
+    params.append(raw_q)
+    params.append(max(1, min(args.limit, 100)))
+    con = open_ro(db_file)
+    try:
+        rows = list(con.execute(sql, params))
+    finally:
+        con.close()
+    hits = []
+    for k, p, t, b, s, r in rows:
+        use_full = args.full or k == "skill"
+        cap = 4000 if args.full else 2000
+        text_out = (b or "").strip()[:cap] if use_full else (s or "")
+        hits.append({"kind": k, "title": t, "path": p, "snippet": text_out, "score": round(-float(r), 2)})
+    if args.as_json:
+        print(json.dumps(hits, ensure_ascii=False, indent=2))
+    else:
+        for h in hits:
+            print(f"[{h['kind']}] {h['title']}")
+            if h["path"]:
+                print(f"  path: {h['path']}")
+            if h["snippet"]:
+                print(f"  {h['snippet']}")
+    return 0
+
+raise SystemExit(main())
+PYEOF
+SH
+chmod 755 -- "$py_dir/bin/ns-cadence-search"
 
 # Copy minimal smoke verification with isolated environment (no host Python, no network).
 smoke_tmp=$(mktemp -d /tmp/ns-py-smoke.XXXXXX)
@@ -187,10 +297,12 @@ with Image.open(png) as im:
     assert im.size[0] > 0 and im.size[1] > 0
 
 if pathlib.Path("/opt/virtuoso-bridge-lite/src/src").is_dir():
-    import virtuoso_bridge
+    import subprocess, virtuoso_bridge
     from virtuoso_bridge.spectre.runner import SpectreSimulator
     vb_file = pathlib.Path(virtuoso_bridge.__file__).resolve()
     assert str(vb_file).startswith("/opt/virtuoso-bridge-lite/src/src"), f"Unexpected bridge path: {vb_file}"
+    cli_out = subprocess.check_output([str(py_dir / "bin" / "virtuoso-bridge"), "--help"], text=True)
+    assert "usage: virtuoso-bridge" in cli_out, f"virtuoso-bridge CLI shim failed: {cli_out[:120]}"
 print(f"python smoke ok: {sys.version.split()[0]} at {exe}")
 PY
 rm -rf -- "$smoke_tmp"

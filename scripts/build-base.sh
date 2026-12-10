@@ -136,6 +136,9 @@ if [[ $build_python == true ]]; then
   [[ $offline != true ]] || py_args+=(--offline)
   "$repo/scripts/build-python-runtime.sh" "${py_args[@]}"
   python_status=enabled
+  if [[ -x "$repo/scripts/build-cadence-index.sh" ]]; then
+    "$repo/scripts/build-cadence-index.sh" --output "$dist" --cache "$cache" --python "$dist/runtime/python/bin/python3"
+  fi
 fi
 
 check_tree() {

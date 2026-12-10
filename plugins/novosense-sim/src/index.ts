@@ -1,9 +1,21 @@
+import { mkdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { PreToolDecision, ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
 import { OceanPool } from './ocean-pool.ts'
 import { resolveUserSimDir } from './paths.ts'
 import { createPdkNetlistTool, PdkNetlistService, type ClvCatalogLike } from './pdk-netlist.ts'
 import { createSpectreTool, SpectreService } from './spectre.ts'
+import {
+  createVirtuosoCheckTool,
+  detectDirectVirtuosoCommand,
+  formatVirtuosoProbeMessage,
+  installVirtuosoBashApprovalHook,
+  probeVirtuosoConnection,
+  resolveBridgePortFromEnv,
+  resolveLocalSetupIlPath,
+  VIRTUOSO_CHECK_META_KIND,
+} from './virtuoso-guard.ts'
 
 export const name = 'novosense-sim'
 export const provide = ['novosenseSim']
@@ -35,10 +47,15 @@ type HostContext = Context & {
   }
   on(event: 'agent/created', listener: (payload: { agent: AgentLike }) => void): () => void
   on(event: 'agent/disposed', listener: (payload: { agent: AgentLike }) => void): () => void
+  on(
+    event: 'tools/pre-execute',
+    listener: (exec: ToolExecution, next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>,
+  ): () => void
 }
 
 export interface NovosenseSimService {
   readonly userSimDir: string
+  readonly vbCacheDir: string
   readonly spectre: SpectreService
   readonly oceanPool: OceanPool
   readonly pdkNetlist: PdkNetlistService
@@ -53,16 +70,23 @@ declare module '@deepseek-ai/cordis' {
 export function apply(context: Context): void {
   const ctx = context as HostContext
   const userSimDir = resolveUserSimDir()
+  const vbCacheDir = join(userSimDir, 'vb-cache')
+  mkdirSync(vbCacheDir, { recursive: true, mode: 0o700 })
+  if (!process.env.VB_CACHE_DIR?.trim()) {
+    process.env.VB_CACHE_DIR = vbCacheDir
+  }
+
   const spectre = new SpectreService({ userSimDir })
   const oceanPool = new OceanPool({ userSimDir })
   const pdkNetlist = new PdkNetlistService({ userSimDir, oceanPool })
 
-  const service: NovosenseSimService = { userSimDir, spectre, oceanPool, pdkNetlist }
+  const service: NovosenseSimService = { userSimDir, vbCacheDir, spectre, oceanPool, pdkNetlist }
   ctx.provide('novosenseSim', service)
 
   const grants = new WeakMap<SessionLike, () => void>()
   const sessionsById = new Map<string, SessionLike>()
   const pendingCleanups = new Set<Promise<void>>()
+  const bashApprovalHook = installVirtuosoBashApprovalHook(ctx)
 
   const grantSession = (session: SessionLike): void => {
     sessionsById.set(session.id, session)
@@ -103,6 +127,18 @@ export function apply(context: Context): void {
     workspaceDir: getWorkspaceDir(sessionId),
     clvCatalog: ctx.get('clvCatalog') as ClvCatalogLike | undefined,
   }))))
+  ctx.effect(() => ctx.tools.register(createVirtuosoCheckTool({
+    resolveLaunchDir: async (sessionId, signal) => {
+      const workspaceDir = getWorkspaceDir(sessionId)
+      const clvCatalog = ctx.get('clvCatalog') as ClvCatalogLike | undefined
+      try {
+        const cdsLibPath = await pdkNetlist.resolveCdsLib(undefined, { sessionId, workspaceDir, clvCatalog, signal })
+        return dirname(cdsLibPath)
+      } catch {
+        return workspaceDir
+      }
+    },
+  })))
 
   ctx.effect(() => ctx.systemPrompt.section({
     name,
@@ -112,11 +148,13 @@ export function apply(context: Context): void {
       `## Simulation Runtime (novosense-sim)`,
       `- Before writing netlists or running Spectre, load skill \`ns-spectre-run\` (keeps exploratory runs in single-point \`scratch\` mode without cluttering the workspace).`,
       `- For PDK transistors, call \`pdk_netlist_gen\` first to obtain CDF-computed \`as/ad/ps/pd\` and clamp checks instead of hand-writing bare MOS \`w/l\` lines.`,
-      `- External writable hot-disk root: \`${userSimDir}\` (persists across bash commands; default \`python3\` includes \`numpy\`, \`matplotlib\`, \`Pillow\`, and \`virtuoso_bridge\`).`,
+      `- Before the first live Cadence Virtuoso GUI operation (schematic/symbol/layout/Maestro/SOS), call \`virtuoso_check_connection\` once; while subsequent GUI operations on the same instance succeed, do not re-check on every step. Re-check only on port/instance switch, disconnect/CIW timeout, or after the user fixes Virtuoso and says continue. Never bypass a disconnected Bridge with raw \`virtuoso -nograph\`.`,
+      `- External writable hot-disk root: \`${userSimDir}\` (persists across bash commands; \`VB_CACHE_DIR\` is preconfigured there; default \`python3\` includes \`numpy\`, \`matplotlib\`, \`Pillow\`, and \`virtuoso_bridge\`).`,
     ].join('\n'),
   }))
 
   ctx.effect(() => async () => {
+    bashApprovalHook.dispose()
     await Promise.allSettled([
       spectre.dispose(),
       oceanPool.dispose(),
@@ -130,3 +168,13 @@ export { Semaphore, killProcessGroup, spawnManaged } from './process.ts'
 export { SpectreService, scanSpectreLog, writeJsonAtomic } from './spectre.ts'
 export { OceanPool, resolveIdleTtlSec } from './ocean-pool.ts'
 export { PdkNetlistService, parseSpiceNumber, detectClampedParams, extractInstanceLines } from './pdk-netlist.ts'
+export {
+  createVirtuosoCheckTool,
+  detectDirectVirtuosoCommand,
+  formatVirtuosoProbeMessage,
+  installVirtuosoBashApprovalHook,
+  probeVirtuosoConnection,
+  resolveBridgePortFromEnv,
+  resolveLocalSetupIlPath,
+  VIRTUOSO_CHECK_META_KIND,
+} from './virtuoso-guard.ts'

@@ -440,10 +440,34 @@ export_bridge_env() {
     export RB_PORT_OVERRIDE="$BRIDGE_PORT"
     export RB_PORT="$BRIDGE_PORT"
   fi
-  # Only fill local VB_* defaults when no remote SSH host or explicit VB port is configured.
-  if [[ -z ${VB_REMOTE_HOST:-} && -z ${VB_DAEMON_HOST:-} && -z ${VB_REMOTE_PORT:-} && -z ${VB_LOCAL_PORT:-} ]]; then
-    export VB_REMOTE_PORT="$BRIDGE_PORT"
-    export VB_LOCAL_PORT="$BRIDGE_PORT"
+  # Only fill local VB_* defaults when no remote SSH host is configured.
+  if [[ -z ${VB_REMOTE_HOST:-} && -z ${VB_DAEMON_HOST:-} ]]; then
+    export VB_REMOTE_HOST="localhost"
+    if [[ -z ${VB_REMOTE_PORT:-} && -z ${VB_LOCAL_PORT:-} ]]; then
+      export VB_REMOTE_PORT="$BRIDGE_PORT"
+      export VB_LOCAL_PORT="$BRIDGE_PORT"
+    fi
+  fi
+  # Local POSIX client + local Virtuoso CIW share the same filesystem; enable SOS local check unless overridden.
+  if [[ ( -z ${VB_REMOTE_HOST:-} || ${VB_REMOTE_HOST:-} == localhost ) && -z ${VB_DAEMON_HOST:-} && -z ${VB_SOS_LOCAL_FILESYSTEM:-} ]]; then
+    export VB_SOS_LOCAL_FILESYSTEM=1
+  fi
+  if [[ -z ${NOVOSENSE_CADENCE_INDEX_DIR:-} && -f $BASE_DIR/cadence-index/search.sqlite ]]; then
+    export NOVOSENSE_CADENCE_INDEX_DIR="$BASE_DIR/cadence-index"
+  fi
+  if [[ -z ${VB_CACHE_DIR:-} ]]; then
+    local sim_root=
+    if [[ -n ${NOVOSENSE_SIM_SCRATCH:-} ]]; then
+      sim_root=$NOVOSENSE_SIM_SCRATCH
+    elif [[ -d /simulation && -w /simulation ]]; then
+      sim_root="/simulation/$USER_KEY/ai_sim"
+    else
+      sim_root="/var/tmp/novosense-analog-agent-$USER_KEY/sim"
+    fi
+    secure_dir "${sim_root%/*}"
+    secure_dir "$sim_root"
+    secure_dir "$sim_root/vb-cache"
+    export VB_CACHE_DIR="$sim_root/vb-cache"
   fi
 }
 read_port() {

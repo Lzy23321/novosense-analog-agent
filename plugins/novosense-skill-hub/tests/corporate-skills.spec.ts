@@ -12,7 +12,7 @@ import { unpack } from '../src/host/tarball'
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const corporateSrc = join(repoRoot, 'skills/corporate')
 const packerScript = join(repoRoot, 'scripts/pack-corporate-skills.mjs')
-const EXPECTED_SKILLS = ['ns-netlist-cleanup', 'ns-spectre-run', 'ns-virtuoso-gui']
+const EXPECTED_SKILLS = ['ns-circuit-optimize', 'ns-spectre-run', 'ns-virtuoso-gui']
 
 let tmpRoot: string, company: string, home: string, queue: string, cwd: string, packOut: string, hub: SkillHub
 
@@ -43,12 +43,7 @@ describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => 
       expect(report.descriptionLength).toBeGreaterThan(20)
       expect(report.descriptionLength).toBeLessThanOrEqual(450)
       expect(report.bodyLength).toBeLessThanOrEqual(6000)
-      if (name === 'ns-netlist-cleanup') {
-        expect(report.hasScripts).toBe(true)
-        expect(report.scriptFiles).toEqual(['scripts/check_spectre_netlist.py'])
-      } else {
-        expect(report.hasScripts).toBe(false)
-      }
+      expect(report.hasScripts).toBe(false)
     }
   })
 
@@ -75,26 +70,22 @@ describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => 
       const pending = (await hub.snapshot(cwd)).pendingReviews.find(s => s.targetName === name && s.status === 'pending')
       expect(pending).toBeTruthy()
       const sub = pending!
-      if (name === 'ns-netlist-cleanup') {
-        expect(sub.hasScripts).toBe(true)
-        const subDetail = await hub.submission('corporate', sub.id, cwd)
-        expect(subDetail.scripts.map(s => s.relPath)).toEqual(['scripts/check_spectre_netlist.py'])
-      }
-      await hub.approve({ id: sub.id, targetScope: 'corporate', tier: name === 'ns-spectre-run' ? 'core' : 'catalog', cwd })
+      await hub.approve({ id: sub.id, targetScope: 'corporate', tier: (name === 'ns-spectre-run' || name === 'ns-virtuoso-gui') ? 'core' : 'catalog', cwd })
     }
 
     const snap = await hub.snapshot(cwd)
     const corpNames = snap.skills.filter(s => s.scope === 'corporate').map(s => s.name).sort()
-    expect(corpNames).toEqual(['ns-index', 'ns-netlist-cleanup', 'ns-skill-creator', 'ns-skill-creator-lite', 'ns-spectre-run', 'ns-virtuoso-gui'])
+    expect(corpNames).toEqual(['ns-circuit-optimize', 'ns-index', 'ns-skill-creator', 'ns-skill-creator-lite', 'ns-spectre-run', 'ns-virtuoso-gui'])
 
-    // Verify ns-index lists catalog skills (ns-virtuoso-gui, ns-netlist-cleanup, ns-skill-creator) and excludes core ns-spectre-run
+    // Verify ns-index lists catalog skills (ns-circuit-optimize, ns-skill-creator) and excludes core skills
     const indexDetail = await hub.detail('corporate', 'ns-index', cwd)
-    for (const name of ['ns-virtuoso-gui', 'ns-netlist-cleanup']) {
+    for (const name of ['ns-circuit-optimize']) {
       expect(indexDetail.body).toContain('/' + name)
       expect(indexDetail.body).toContain(join(company, 'current', name, 'SKILL.md'))
     }
     expect(indexDetail.body).toContain('/ns-skill-creator')
     expect(indexDetail.body).not.toContain('/ns-spectre-run')
+    expect(indexDetail.body).not.toContain('/ns-virtuoso-gui')
 
     // Verify provider invocation flags (catalog -> modelInvocable: false, userInvocable: true; core -> both true)
     const providers = new Map<string, ReturnType<Parameters<Parameters<typeof registerProviders>[0]['registerProvider']>[0]>>()
@@ -112,13 +103,13 @@ describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => 
       const byName = new Map(listed.map(s => [s.name, s]))
       expect(byName.get('ns-index')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
       expect(byName.get('ns-spectre-run')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
-      expect(byName.get('ns-virtuoso-gui')?.invocation).toEqual({ modelInvocable: false, userInvocable: true })
-      expect(byName.get('ns-netlist-cleanup')?.invocation).toEqual({ modelInvocable: false, userInvocable: true })
+      expect(byName.get('ns-virtuoso-gui')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
+      expect(byName.get('ns-circuit-optimize')?.invocation).toEqual({ modelInvocable: false, userInvocable: true })
 
       // Promote ns-virtuoso-gui to core and verify provider updates invocation
-      await hub.setTier({ name: 'ns-virtuoso-gui', tier: 'core' })
+      await hub.setTier({ name: 'ns-circuit-optimize', tier: 'core' })
       const afterCore = new Map((await corpProvider.list({ cwd })).map(s => [s.name, s]))
-      expect(afterCore.get('ns-virtuoso-gui')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
+      expect(afterCore.get('ns-circuit-optimize')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
 
       // Toggle off personally and verify filtering
       await hub.toggle({ scope: 'corporate', name: 'ns-virtuoso-gui', enabled: false, cwd })
@@ -129,10 +120,4 @@ describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => 
     }
   })
 
-  it('ns-netlist-cleanup 自带只读检查脚本可正常运行且不修改源文件', () => {
-    const checker = join(corporateSrc, 'ns-netlist-cleanup/scripts/check_spectre_netlist.py')
-    const out = execFileSync('python3', [checker, '--help'], { encoding: 'utf8' })
-    expect(out).toContain('--mode')
-    expect(out).toContain('--format')
-  })
 })
