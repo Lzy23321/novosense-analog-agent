@@ -10,6 +10,7 @@
 | 后端服务、Cordis 插件、配置/凭证、MCP、Agent 工具、市场打包 | `docs/engineering/backend-and-plugins.md` |
 | 公司服务器兼容、离线部署、端口/NFS 隔离、多同事验收 | `docs/engineering/server-baseline.md` |
 | 仿真目录与 `run.json`、知识蒸馏、Skill / RAG / TB 与 PDK 资产治理 | `docs/engineering/knowledge-and-sim-assets.md` |
+| 发版前人工验收 Check List、实机 Benchmark 与 Token 效率追踪 | `docs/engineering/release-benchmark.md` |
 
 ## 1. 沟通与协作原则（最高优先级）
 
