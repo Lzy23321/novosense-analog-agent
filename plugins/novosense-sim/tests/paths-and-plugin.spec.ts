@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildScrubbedEdaEnv, resolvePdkHostDir } from '../src/paths.ts'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { apply, allocateRunDir, buildEdaCommand, generateRunId, projectKey, resolveUserSimDir } from '../src/index.ts'
+import { apply, type NovosenseSimService, allocateRunDir, buildEdaCommand, generateRunId, projectKey, resolveUserSimDir } from '../src/index.ts'
 
 const temps: string[] = []
 function makeTemp(): string {
@@ -85,10 +85,11 @@ describe('paths and plugin lifecycle', () => {
       })
       const promptSections: string[] = []
 
+      const restored = { id: 'restored', workingDirectory: { get: () => join(base, 'restored') } }
       const fakeCtx = {
         logger: { warn: vi.fn(), debug: vi.fn() },
         provide: vi.fn(),
-        get: vi.fn(() => undefined),
+        get: vi.fn((key: string) => key === 'sessions' ? { list: () => [restored] } : undefined),
         tools: {
           register: vi.fn((tool: ToolDefinition) => {
             registeredTools.push(tool)
@@ -119,6 +120,11 @@ describe('paths and plugin lifecycle', () => {
       expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection'])
       expect(promptSections[0]).toContain(join(base, 'sim'))
 
+      expect(registerWritableRoot.mock.calls.map(([, dir]) => dir)).toContain(join(base, 'sim', projectKey(restored.workingDirectory.get())))
+      for (const fn of listeners.get('agent/created') ?? []) fn({ agent: { session: restored } })
+      expect(registerWritableRoot).toHaveBeenCalledTimes(3)
+      registerWritableRoot.mockClear()
+
       const session = { id: 'sess-1' }
       for (const fn of listeners.get('agent/created') ?? []) fn({ agent: { session } })
       expect(registerWritableRoot.mock.calls.map(([, dir]) => dir).sort()).toEqual(
@@ -131,10 +137,27 @@ describe('paths and plugin lifecycle', () => {
           .rejects.toThrow(/configured by the host/)
       }
 
+      const service = fakeCtx.provide.mock.calls[0][1] as NovosenseSimService
+      const run = vi.spyOn(service.spectre, 'run').mockResolvedValue({} as never)
+      const generate = vi.spyOn(service.pdkNetlist, 'generate').mockResolvedValue({} as never)
+      const live = { id: session.id, workingDirectory: { get: () => join(base, 'live') } }
+      const exec = { agent: { session: live }, signal: new AbortController().signal } as unknown as ToolRunContext
+      for (const tool of registeredTools.slice(0, 2)) {
+        const args = tool.name === 'spectre_run' ? { netlist_content: 'test' } : { devices: [{ instance_name: 'M1', lib: 'pdk', cell: 'n' }] }
+        await tool.execute(args, exec)
+        await expect(tool.execute(args, { signal: exec.signal } as ToolRunContext)).rejects.toThrow(/workspace directory/)
+      }
+      for (const spy of [run, generate]) {
+        expect(spy).toHaveBeenCalledWith(expect.any(Object), expect.objectContaining({ sessionId: session.id, workspaceDir: join(base, 'live') }))
+      }
+      await registeredTools[0].execute({}, { ...exec, agent: { session } } as ToolRunContext)
+      expect(run.mock.lastCall?.[1].workspaceDir).toBe(base)
+
       for (const fn of listeners.get('agent/disposed') ?? []) fn({ agent: { session } })
       expect(revokeMock).toHaveBeenCalledTimes(3)
 
       for (const d of effects) await d()
+      expect(revokeMock).toHaveBeenCalledTimes(6)
     } finally {
       if (prevScratch === undefined) delete process.env.NOVOSENSE_SIM_SCRATCH
       else process.env.NOVOSENSE_SIM_SCRATCH = prevScratch

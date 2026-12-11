@@ -3,5 +3,30 @@
     "title": "Novosense Simulation & PDK Netlist Engine",
     "description": "Host-managed Spectre runner and headless PDK CDF netlist generator.",
     "detail": "docs/DETAIL.md"
+  },
+  "card": {
+    "plannedAction": " (planned action: {action})",
+    "copy": "Copy",
+    "copied": "Copied ✓",
+    "copyFailed": "Copy failed",
+    "manualCopy": "Copy this command manually",
+    "launchFirst": "1. Start Virtuoso from the cds.lib directory using your assigned port",
+    "loadIfNeeded": "2. If ~/.cdsinit did not load the script, run this in the Virtuoso CIW",
+    "createBridge": "1. Generate your personal bridge script in a terminal",
+    "launchSecond": "2. Start Virtuoso from the cds.lib directory using your assigned port",
+    "loadBridge": "3. Load the bridge script in the Virtuoso CIW",
+    "offlineTitle": "Virtuoso Bridge disconnected (port {port})",
+    "offlineDescription": "No local Virtuoso Bridge was detected{actionNote}. This turn has stopped.",
+    "setupFooter": "To load the bridge at startup, add load(...) to ~/.cdsinit. Once the bridge is ready, reply “continue” in this conversation.",
+    "busyTitle": "Virtuoso CIW busy or blocked (port {port})",
+    "busyDescription": "The bridge is reachable, but CIW timed out{actionNote}. Check the open Virtuoso window for a license prompt, a PDK setup form, or a running task.",
+    "busyFooter": "Dismiss any dialogs or wait for the task to finish, then reply “continue”.",
+    "authTitle": "Virtuoso authentication failed (port {port})",
+    "authDescription": "Authentication failed at {host}:{port}{actionNote}. A stale daemon or another process may be using the port.",
+    "resetBridge": "To reset a stale daemon, run these commands in the Virtuoso CIW",
+    "resumeFooter": "Once the issue is resolved, reply “continue” in this conversation.",
+    "errorTitle": "Virtuoso connection check failed (port {port})",
+    "errorDescription": "The local Virtuoso Bridge check failed{actionNote}. This turn has stopped.",
+    "errorFooter": "After checking the error, reply “continue” in this conversation."
   }
 }

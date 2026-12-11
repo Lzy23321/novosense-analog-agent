@@ -50,6 +50,9 @@ export interface PdkNetlistResult {
   devices: DeviceNetlistSummary[]
   clamped_params: ClampedParam[]
   netlist_excerpt: string
+  truncated: boolean
+  device_count: number
+  clamped_param_count: number
 }
 
 export interface ClvCatalogLike {
@@ -57,6 +60,20 @@ export interface ClvCatalogLike {
     request: { sessionId: string; signal?: AbortSignal },
     options?: { discover?: boolean; startIndex?: boolean },
   ): Promise<{ binding?: { cdsLibPath: string } | null }>
+}
+
+const MAX_DEVICES_PER_CALL = 50
+const MAX_RENDER_CHARS = 12_000
+
+/** Keep complete rows so a partial CDF result is never presented as a full device. */
+function summaryRows<T>(rows: T[], budget: number): T[] {
+  const sample: T[] = []
+  for (const row of rows) {
+    budget -= JSON.stringify(row).length + 1
+    if (budget < 0) break
+    sample.push(row)
+  }
+  return sample
 }
 
 const SPICE_SCALE: Record<string, number> = {
@@ -302,6 +319,9 @@ export class PdkNetlistService {
     if (!Array.isArray(input.devices) || input.devices.length === 0) {
       throw new Error('pdk_netlist_gen requires at least one device in devices[]')
     }
+    if (input.devices.length > MAX_DEVICES_PER_CALL) {
+      throw new Error('pdk_netlist_gen accepts at most ' + MAX_DEVICES_PER_CALL + ' devices per call. Split this request into smaller batches.')
+    }
     const seenInst = new Set<string>()
     for (const dev of input.devices) {
       if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(dev.instance_name)) {
@@ -440,6 +460,8 @@ export class PdkNetlistService {
       await writeFile(join(dir, 'cdf_report.tsv'), reportText, { flag: 'wx', mode: 0o600 })
     })
     const excerptLines = netlist.split(/\r?\n/).slice(0, 60).join('\n').slice(0, 6000)
+    const deviceSample = summaryRows(devices, MAX_RENDER_CHARS / 2)
+    const clampSample = summaryRows(clampedParams, MAX_RENDER_CHARS / 4)
     return {
       ok: true,
       run_id: runId,
@@ -447,8 +469,11 @@ export class PdkNetlistService {
       netlist_path: outNetlistPath,
       report_path: reportPath,
       elapsed_ms: Math.round(performance.now() - startMs),
-      devices,
-      clamped_params: clampedParams,
+      devices: deviceSample,
+      clamped_params: clampSample,
+      device_count: devices.length,
+      clamped_param_count: clampedParams.length,
+      truncated: deviceSample.length < devices.length || clampSample.length < clampedParams.length,
       netlist_excerpt: excerptLines,
     }
   }
@@ -456,7 +481,7 @@ export class PdkNetlistService {
 
 export function createPdkNetlistTool(
   service: PdkNetlistService,
-  resolveContext: (sessionId: string) => { workspaceDir: string; clvCatalog?: ClvCatalogLike },
+  resolveContext: (sessionId: string, session?: { id: string }) => { workspaceDir: string; clvCatalog?: ClvCatalogLike },
 ): ToolDefinition {
   return defineTool({
     name: 'pdk_netlist_gen',
@@ -471,7 +496,7 @@ export function createPdkNetlistTool(
       devices: {
         type: 'array',
         required: true,
-        description: 'Batch of PDK devices to instantiate in one headless OCEAN call.',
+        description: `Batch of up to ${MAX_DEVICES_PER_CALL} PDK devices in one headless OCEAN call.`,
         items: {
           type: 'object',
           additionalProperties: false,
@@ -547,30 +572,39 @@ export function createPdkNetlistTool(
               },
             },
           },
+          device_count: { type: 'integer' },
+          clamped_param_count: { type: 'integer' },
+          truncated: { type: 'boolean' },
           netlist_excerpt: { type: 'string', required: true },
         },
       },
       render(_args, value) {
         const lines = [
-          `run_id: ${value.run_id}  elapsed: ${value.elapsed_ms}ms  cds_lib: ${value.cds_lib}`,
           `netlist_path: ${value.netlist_path}`,
-          'instances:',
+          `report_path: ${value.report_path}`,
+          `run_id: ${value.run_id}  elapsed: ${value.elapsed_ms}ms  cds_lib: ${value.cds_lib}`,
+          `instances (${value.device_count ?? value.devices.length}):`,
           ...value.devices.map(d => `  ${d.netlist_line}`),
         ]
-        if (value.clamped_params.length > 0) {
-          lines.push(`clamped_params (${value.clamped_params.length}):`)
+        if ((value.clamped_param_count ?? value.clamped_params.length) > 0) {
+          lines.push(`clamped_params (${value.clamped_param_count ?? value.clamped_params.length}):`)
           for (const c of value.clamped_params) {
             lines.push(`  - ${c.instance_name}.${c.param}: requested=${c.requested} -> actual=${c.actual}${c.numeric_clamped ? ' [CLAMPED]' : ' [CHANGED]'}`)
           }
         }
-        return [{ type: 'text', text: lines.join('\n') }]
+        const summary = lines.join('\n')
+        const notice = '\nSummary truncated. See netlist_path and report_path above for the full netlist and CDF report.'
+        const text = value.truncated || summary.length > MAX_RENDER_CHARS
+          ? summary.slice(0, MAX_RENDER_CHARS - notice.length) + notice
+          : summary
+        return [{ type: 'text', text }]
       },
     },
     async execute(args, exec) {
       exec.signal.throwIfAborted()
       if (Object.hasOwn(args, 'eda_env_script')) throw new Error('EDA environment scripts are configured by the host')
       const sessionId = exec.agent?.session.id ?? 'default'
-      const { workspaceDir, clvCatalog } = resolveContext(sessionId)
+      const { workspaceDir, clvCatalog } = resolveContext(sessionId, exec.agent?.session)
       return await service.generate(args as unknown as PdkNetlistInput, {
         sessionId,
         workspaceDir,

@@ -104,6 +104,47 @@ describe('pdk-netlist helpers and OceanPool', () => {
     ])
   })
 
+  it('rejects batches above 50 before starting OCEAN', async () => {
+    const dir = makeTemp()
+    const pool = new OceanPool({ userSimDir: dir, pdkHostDir: join(makeTemp(), 'host') })
+    const svc = new PdkNetlistService({ userSimDir: dir, oceanPool: pool })
+    const devices = Array.from({ length: 51 }, (_, i) => ({ instance_name: 'M' + i, lib: 'pdk', cell: 'n' }))
+    await expect(svc.generate({ devices }, { sessionId: 's', workspaceDir: dir })).rejects.toThrow(/50 devices.*split/i)
+    expect(pool.workerCount).toBe(0)
+    await pool.dispose()
+  })
+
+  it('bounds device and clamp samples and renders paths to the full output when truncated', async () => {
+    const dir = makeTemp()
+    const userSimDir = join(dir, 'sim')
+    writeFileSync(join(dir, 'cds.lib'), 'DEFINE pdk /fake\n')
+    const { oceanBin, siBin } = makeFakeOceanAndSi(dir)
+    // An unusually long generated instance and requested parameter exercise both independent budgets.
+    writeFileSync(siBin, readFileSync(siBin, 'utf8').replace(' + body)', " + body.trimEnd() + ' p=' + 'a'.repeat(16000))"))
+    const pool = new OceanPool({ userSimDir, pdkHostDir: join(dir, 'host'), oceanBin })
+    const svc = new PdkNetlistService({ userSimDir, oceanPool: pool, siBin })
+    const tool = createPdkNetlistTool(svc, () => ({ workspaceDir: dir }))
+    const input = { devices: [{ instance_name: 'MN0', lib: 'pdk', cell: 'n18', params: { w: 'w'.repeat(16000) } }] }
+    try {
+      const run = await svc.generate(input, { sessionId: 's', workspaceDir: dir })
+      expect(run).toMatchObject({ truncated: true, devices: [], clamped_params: [], device_count: 1, clamped_param_count: 1 })
+      expect(readFileSync(run.netlist_path, 'utf8').length).toBeGreaterThan(16_000)
+      expect(run.netlist_excerpt.length).toBeLessThanOrEqual(6000)
+      // Render still handles a large result stored by an older version of the tool.
+      for (const value of [run, { ...run, truncated: false, devices: [{ netlist_line: 'x'.repeat(15000) }] }]) {
+        const [block] = tool.output!.render(input, JSON.parse(JSON.stringify(value)))
+        expect(block.type).toBe('text')
+        if (block.type !== 'text') throw new Error('Expected a text summary')
+        expect(block.text.length).toBeLessThanOrEqual(12_000)
+        expect(block.text).toContain('truncated')
+        expect(block.text).toContain(run.netlist_path)
+        expect(block.text).toContain(run.report_path)
+      }
+    } finally {
+      await pool.dispose()
+    }
+  })
+
   it('unfolds Spectre line continuations when extracting instance lines', () => {
     const netlist = [
       '// comment',

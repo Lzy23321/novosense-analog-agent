@@ -1,4 +1,16 @@
-import { createElement, useState, type ReactNode } from 'react'
+import { createElement, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+
+import en from 'novosense-sim/locale/en.json'
+import zh from 'novosense-sim/locale/zh.json'
+
+const namespace = 'novosense-sim'
+type MessageKey = keyof typeof en.card
+type Translate = (key: MessageKey, params?: Record<string, string | number>) => string
+
+function fallbackTranslate(key: MessageKey, params: Record<string, string | number> = {}): string {
+  const messages = globalThis.navigator?.language?.toLowerCase().startsWith('zh') ? zh.card : en.card
+  return messages[key].replace(/\{(\w+)\}/g, (template, name: string) => String(params[name] ?? template))
+}
 
 export const VIRTUOSO_GUARD_TURN_KEY = 'novosense-virtuoso-guard'
 export const VIRTUOSO_CHECK_META_KIND = 'novosense-virtuoso-check'
@@ -71,6 +83,12 @@ interface ConversationNodeDefinitionLike<S> {
 type Dispose = () => void
 
 interface ClientContextLike {
+  locale: {
+    register(namespace: string, language: string, messages: Record<string, string>): Dispose
+    bind(namespace: string): Translate
+    subscribe(listener: () => void): Dispose
+    getSnapshot(): { active: string }
+  }
   uiConversation: {
     events: {
       register(definition: ConversationNodeDefinitionLike<VirtuosoGuardTurnState>): Dispose | void
@@ -93,26 +111,30 @@ interface VirtuosoGuardTurnState {
 
 const CARD_CSS = `
 .nsvg-card {
+  --nsvg-accent: var(--dsw-alias-state-warn-primary);
   margin-top: 8px;
-  border: 1px solid var(--border-subtle, rgba(217, 119, 6, 0.35));
-  border-left: 3px solid #d97706;
+  min-width: 0;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-left: 3px solid var(--nsvg-accent);
   border-radius: 10px;
   padding: 12px 14px;
-  background: var(--surface-secondary, rgba(254, 243, 199, 0.35));
-  color: var(--text-primary, #1f2937);
+  background: light-dark(color-mix(in srgb, var(--nsvg-accent) 6%, var(--dsw-alias-bg-layer-1)), color-mix(in srgb, var(--nsvg-accent) 10%, var(--dsw-alias-bg-layer-1)));
+  color: var(--dsw-alias-label-primary);
+  overflow-wrap: anywhere;
   font-size: 13px;
   line-height: 1.55;
 }
 .nsvg-card[data-status="ciw_busy"] {
-  border-left-color: #2563eb;
+  --nsvg-accent: var(--dsw-alias-brand-primary);
 }
 .nsvg-card[data-status="auth_error"],
 .nsvg-card[data-status="runtime_error"] {
-  border-left-color: #dc2626;
+  --nsvg-accent: var(--dsw-alias-state-error-primary);
 }
 .nsvg-header {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 6px;
@@ -120,20 +142,22 @@ const CARD_CSS = `
 .nsvg-title {
   font-weight: 600;
   font-size: 13.5px;
-  color: var(--text-primary, #111827);
+  color: var(--dsw-alias-label-primary);
 }
 .nsvg-badge {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--dsw-font-mono, monospace);
   font-size: 11.5px;
   padding: 2px 7px;
   border-radius: 999px;
-  background: var(--surface-tertiary, rgba(0, 0, 0, 0.06));
-  color: var(--text-secondary, #4b5563);
-  white-space: nowrap;
+  corner-shape: round;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .nsvg-desc {
   margin: 0 0 8px 0;
-  color: var(--text-secondary, #374151);
+  color: var(--dsw-alias-label-secondary);
 }
 .nsvg-steps {
   display: flex;
@@ -145,7 +169,7 @@ const CARD_CSS = `
   font-size: 12.5px;
   font-weight: 500;
   margin-bottom: 4px;
-  color: var(--text-primary, #1f2937);
+  color: var(--dsw-alias-label-primary);
 }
 .nsvg-cmd-row {
   display: flex;
@@ -153,8 +177,8 @@ const CARD_CSS = `
   gap: 8px;
   padding: 6px 10px;
   border-radius: 7px;
-  border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.1));
-  background: var(--surface-primary, rgba(255, 255, 255, 0.85));
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-1);
 }
 .nsvg-cmd {
   flex: 1;
@@ -162,39 +186,45 @@ const CARD_CSS = `
   margin: 0;
   overflow-x: auto;
   white-space: pre;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--dsw-font-mono, monospace);
   font-size: 12px;
-  color: var(--text-primary, #111827);
+  color: var(--dsw-alias-label-primary);
 }
 .nsvg-copy {
   flex-shrink: 0;
-  border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.14));
+  border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 6px;
   padding: 3px 8px;
   font-size: 11.5px;
   background: transparent;
-  color: var(--text-secondary, #374151);
+  color: var(--dsw-alias-label-secondary);
   cursor: pointer;
 }
-.nsvg-copy:hover {
-  background: var(--surface-tertiary, rgba(0, 0, 0, 0.06));
-  color: var(--text-primary, #111827);
+@media (hover: hover) {
+  .nsvg-copy:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+.nsvg-copy:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary);
+  outline-offset: 2px;
 }
 .nsvg-detail {
   margin: 6px 0;
   padding: 6px 10px;
   border-radius: 7px;
-  background: var(--surface-primary, rgba(255, 255, 255, 0.7));
-  border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.08));
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  background: var(--dsw-alias-bg-layer-1);
+  border: 1px solid var(--dsw-alias-border-l2);
+  font-family: var(--dsw-font-mono, monospace);
   font-size: 11.5px;
-  color: var(--text-secondary, #4b5563);
-  word-break: break-all;
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
 }
 .nsvg-footer {
   margin: 8px 0 0 0;
   font-size: 12px;
-  color: var(--text-secondary, #4b5563);
+  color: var(--dsw-alias-label-secondary);
 }
 `
 
@@ -253,25 +283,38 @@ export const virtuosoGuardTurnDefinition: ConversationNodeDefinitionLike<Virtuos
   },
 }
 
-function copyText(text: string): void {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    void navigator.clipboard.writeText(text).catch(() => {})
-    return
+export async function copyText(text: string, promptLabel: string): Promise<boolean> {
+  try {
+    if (typeof globalThis.navigator?.clipboard?.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // The async clipboard may be denied in a restricted browser.
   }
-  if (typeof document !== 'undefined') {
+  if (typeof document !== 'undefined' && document.body) {
     const area = document.createElement('textarea')
+    const previousFocus = document.activeElement
     area.value = text
     area.style.position = 'fixed'
     area.style.opacity = '0'
-    document.body.appendChild(area)
-    area.select()
     try {
-      document.execCommand('copy')
+      document.body.appendChild(area)
+      area.select()
+      if (document.execCommand('copy')) return true
     } catch {
-      // Ignore copy errors in restricted environments.
+      // Offer the command for manual copying below.
+    } finally {
+      area.remove()
+      if (typeof HTMLElement !== 'undefined' && previousFocus instanceof HTMLElement) previousFocus.focus({ preventScroll: true })
     }
-    area.remove()
   }
+  try {
+    if (typeof window !== 'undefined') window.prompt(promptLabel, text)
+  } catch {
+    // A sandboxed frame can also disable prompts.
+  }
+  return false
 }
 
 export interface CommandStep {
@@ -279,13 +322,13 @@ export interface CommandStep {
   readonly command: string
 }
 
-export function buildCardModel(meta: VirtuosoCheckMeta): {
+export function buildCardModel(meta: VirtuosoCheckMeta, t: Translate = fallbackTranslate): {
   readonly title: string
   readonly description: string
   readonly steps: readonly CommandStep[]
   readonly footer: string
 } {
-  const actionNote = meta.actionSummary.trim() ? `（计划执行：${meta.actionSummary.trim()}）` : ''
+  const actionNote = meta.actionSummary.trim() ? t('plannedAction', { action: meta.actionSummary.trim() }) : ''
   const loadCmd = `load("${meta.setupPath}")`
   const startBridgeCmd = `VB_REMOTE_HOST=localhost VB_REMOTE_PORT=${meta.port} virtuoso-bridge start`
   const trimmedDir = typeof meta.launchDir === 'string' ? meta.launchDir.trim() : ''
@@ -299,52 +342,67 @@ export function buildCardModel(meta: VirtuosoCheckMeta): {
   if (meta.status === 'not_running') {
     const steps: CommandStep[] = meta.setupExists
       ? [
-        { label: '1. 进入 cds.lib 所在目录，用专属隔离端口启动 Virtuoso：', command: launchVirtuosoCmd },
-        { label: '2. 若 ~/.cdsinit 未自动加载，请在 Virtuoso CIW 命令行执行：', command: loadCmd },
+        { label: t('launchFirst'), command: launchVirtuosoCmd },
+        { label: t('loadIfNeeded'), command: loadCmd },
       ]
       : [
-        { label: '1. 首次使用先在终端生成个人桥接脚本（含端口与认证令牌）：', command: startBridgeCmd },
-        { label: '2. 进入 cds.lib 所在目录，用专属隔离端口启动 Virtuoso：', command: launchVirtuosoCmd },
-        { label: '3. 在 Virtuoso CIW 命令行加载桥接脚本：', command: loadCmd },
+        { label: t('createBridge'), command: startBridgeCmd },
+        { label: t('launchSecond'), command: launchVirtuosoCmd },
+        { label: t('loadBridge'), command: loadCmd },
       ]
     return {
-      title: `Virtuoso Bridge 未连接（端口 ${meta.port}）`,
-      description: `当前未检测到本机运行中的 Virtuoso Bridge${actionNote}，已安全结束本轮，不会私自启动无头 Virtuoso。`,
+      title: t('offlineTitle', { port: meta.port }),
+      description: t('offlineDescription', { actionNote }),
       steps,
-      footer: '提示：把 load(...) 加入 ~/.cdsinit 后以后会自动挂载。启动并加载完成后，直接在本对话回复“好了”或“继续”。',
+      footer: t('setupFooter'),
     }
   }
 
   if (meta.status === 'ciw_busy') {
     return {
-      title: `Virtuoso CIW 阻塞或繁忙（端口 ${meta.port}）`,
-      description: `Virtuoso Bridge 端口已连通，但 CIW 在限定时间内未响应${actionNote}，已暂停本轮避免盲目重试。请切回已打开的 Virtuoso 窗口（不要再新开一个 Virtuoso），检查是否有未关闭的弹窗（如 Next License 确认框、PDK 首次使用表单）或正在执行的任务。`,
+      title: t('busyTitle', { port: meta.port }),
+      description: t('busyDescription', { actionNote }),
       steps: [],
-      footer: '处理完弹窗或待任务空闲后，直接在本对话回复“继续”。',
+      footer: t('busyFooter'),
     }
   }
 
   if (meta.status === 'auth_error') {
     return {
-      title: `Virtuoso 端口认证冲突（端口 ${meta.port}）`,
-      description: `端口 ${meta.host}:${meta.port} 握手认证失败${actionNote}，可能是旧 Virtuoso 残留 daemon 或其他进程占用了该端口。`,
+      title: t('authTitle', { port: meta.port }),
+      description: t('authDescription', { port: meta.port, host: meta.host, actionNote }),
       steps: [
-        { label: '若为旧 daemon 残留，请在 Virtuoso CIW 中重置并重新加载：', command: `RBStop()\n${loadCmd}` },
+        { label: t('resetBridge'), command: `RBStop()\n${loadCmd}` },
       ],
-      footer: '处理完成后直接在本对话回复“继续”。',
+      footer: t('resumeFooter'),
     }
   }
 
   return {
-    title: `Virtuoso 连接检查异常（端口 ${meta.port}）`,
-    description: `探测本机 Virtuoso Bridge 时遇到异常${actionNote}，已安全停止本轮操作。`,
+    title: t('errorTitle', { port: meta.port }),
+    description: t('errorDescription', { actionNote }),
     steps: [],
-    footer: '排查完成后直接在本对话回复“继续”。',
+    footer: t('errorFooter'),
   }
 }
 
-function CommandBlock(props: { step: CommandStep }): ReactNode {
-  const [copied, setCopied] = useState(false)
+function CommandBlock(props: { step: CommandStep; t: Translate }): ReactNode {
+  const [label, setLabel] = useState<MessageKey>('copy')
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const attempt = useRef(0)
+  useEffect(() => () => {
+    ++attempt.current
+    clearTimeout(timer.current)
+  }, [])
+  const onCopy = async () => {
+    const current = ++attempt.current
+    clearTimeout(timer.current)
+    setLabel('copy')
+    const copied = await copyText(props.step.command, props.t('manualCopy'))
+    if (current !== attempt.current) return
+    setLabel(copied ? 'copied' : 'copyFailed')
+    timer.current = setTimeout(() => setLabel('copy'), 2000)
+  }
   return createElement(
     'div',
     null,
@@ -358,23 +416,21 @@ function CommandBlock(props: { step: CommandStep }): ReactNode {
         {
           type: 'button',
           className: 'nsvg-copy',
-          onClick: () => {
-            copyText(props.step.command)
-            setCopied(true)
-            setTimeout(() => setCopied(false), 1600)
-          },
+          onClick: onCopy,
+          'aria-live': 'polite',
         },
-        copied ? '已复制 ✓' : '复制',
+        props.t(label),
       ),
     ),
   )
 }
 
-export function VirtuosoStatusTail(props: TurnTailPropsLike): ReactNode {
+export function VirtuosoStatusTail(props: TurnTailPropsLike & { t?: Translate }): ReactNode {
   const raw = props.turn?.data?.get(VIRTUOSO_GUARD_TURN_KEY)
   if (!isVirtuosoCheckMeta(raw) || raw.connected) return null
 
-  const model = buildCardModel(raw)
+  const t = props.t ?? fallbackTranslate
+  const model = buildCardModel(raw, t)
   const children: ReactNode[] = [
     createElement(
       'div',
@@ -390,7 +446,7 @@ export function VirtuosoStatusTail(props: TurnTailPropsLike): ReactNode {
       createElement(
         'div',
         { className: 'nsvg-steps' },
-        ...model.steps.map((step, idx) => createElement(CommandBlock, { key: String(idx), step })),
+        ...model.steps.map(step => createElement(CommandBlock, { key: step.command, step, t })),
       ),
     )
   }
@@ -423,9 +479,14 @@ function mountStyles(): Dispose {
   }
 }
 
-export const inject = ['slots', 'uiConversation']
+export const inject = ['slots', 'uiConversation', 'locale']
 
 export function apply(ctx: ClientContextLike): void {
+  ctx.effect(() => ctx.locale.register(namespace, 'zh', zh.card))
+  ctx.effect(() => ctx.locale.register(namespace, 'en', en.card))
+  const t = ctx.locale.bind(namespace)
+  const subscribe = (listener: () => void) => ctx.locale.subscribe(listener)
+  const language = () => ctx.locale.getSnapshot().active
   ctx.effect(mountStyles)
   const offEvents = ctx.uiConversation.events.register(virtuosoGuardTurnDefinition)
   if (typeof offEvents === 'function') ctx.effect(() => offEvents)
@@ -433,7 +494,10 @@ export function apply(ctx: ClientContextLike): void {
     'conversation.chat.turnTail',
     () => ctx.slots.register(
       { name: 'conversation.chat.turnTail', id: 'novosense-sim:virtuoso-guard' },
-      VirtuosoStatusTail,
+      props => {
+        useSyncExternalStore(subscribe, language, language)
+        return createElement(VirtuosoStatusTail, { ...props, t })
+      },
     ),
   )
 }

@@ -1,5 +1,5 @@
 import { createServer } from 'node:net'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PreToolDecision, ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools'
 
 vi.mock('react', () => ({
@@ -14,11 +14,13 @@ import {
   detectDirectVirtuosoCommand,
   installVirtuosoBashApprovalHook,
   probeVirtuosoConnection,
+  resolveBridgePortFromEnv,
   VIRTUOSO_CHECK_META_KIND,
   type BashApprovalHookContext,
 } from '../src/virtuoso-guard.ts'
 import {
   buildCardModel,
+  copyText,
   VIRTUOSO_GUARD_TURN_KEY,
   virtuosoGuardTurnDefinition,
   VirtuosoStatusTail,
@@ -204,6 +206,11 @@ describe('installVirtuosoBashApprovalHook', () => {
     expect(await runPre('c1', 'ocean -nograph < run.ocn')).toEqual({ kind: 'allow' })
 
     const cmd = 'cd /work && virtuoso -nograph -restore dump.il'
+    for (const decision of [{ kind: 'deny', reason: 'site policy' }, { kind: 'ask', reason: 'workspace review' }, { kind: 'cancel' }] as const) {
+      const next = vi.fn(async () => decision)
+      expect(await preListener!({ name: 'bash', arguments: { command: cmd } } as ToolExecution, next)).toBe(decision)
+      expect(next).toHaveBeenCalledOnce()
+    }
     const first = await runPre('c2', cmd)
     expect(first.kind).toBe('ask')
     if (first.kind === 'ask') {
@@ -218,6 +225,8 @@ describe('installVirtuosoBashApprovalHook', () => {
 })
 
 describe('turnTail client reducer and card model', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
   const disconnectedMeta: VirtuosoCheckMeta = {
     kind: VIRTUOSO_CHECK_META_KIND,
     connected: false,
@@ -230,6 +239,24 @@ describe('turnTail client reducer and card model', () => {
     actionSummary: '新建 ai_test_inv 原理图',
     detail: 'Connection refused',
   }
+
+  it('reports copy success only when a clipboard operation succeeds', async () => {
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValue(new Error('denied'))
+    const execCommand = vi.fn().mockReturnValueOnce(true).mockReturnValue(false)
+    const area = { style: {}, select: vi.fn(), remove: vi.fn() }
+    const prompt = vi.fn()
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    vi.stubGlobal('document', { createElement: () => area, body: { appendChild: vi.fn() }, execCommand })
+    vi.stubGlobal('window', { prompt })
+    expect(await copyText('command', 'Copy manually')).toBe(true)
+    expect(execCommand).not.toHaveBeenCalled()
+    expect(await copyText('command', 'Copy manually')).toBe(true)
+    expect(prompt).not.toHaveBeenCalled()
+    expect(await copyText('command', 'Copy manually')).toBe(false)
+    expect(execCommand).toHaveBeenCalledWith('copy')
+    expect(area.remove).toHaveBeenCalledTimes(2)
+    expect(prompt).toHaveBeenCalledWith('Copy manually', 'command')
+  })
 
   it('accumulates disconnected check metadata per turn and clears if a later check succeeds', () => {
     const startMatch = virtuosoGuardTurnDefinition.match({ type: 'turn/start', data: { turn: 1 } })
@@ -267,6 +294,9 @@ describe('turnTail client reducer and card model', () => {
     expect(m2.steps[0]!.command).toBe('cd /home/mortal/Workspace_IC261/virtuoso_workspace_test && RB_PORT=27000 virtuoso &')
     expect(m2.steps[1]!.command).toBe('load("/home/mortal/.local/state/virtuoso_bridge/local/virtuoso_setup.il")')
 
+    vi.stubGlobal('navigator', { language: 'en-US' })
+    expect(buildCardModel(disconnectedMeta).title).toBe('Virtuoso Bridge disconnected (port 27000)')
+    vi.stubGlobal('navigator', { language: 'zh-CN' })
     const busy = buildCardModel({ ...disconnectedMeta, status: 'ciw_busy', detail: 'timeout' })
     expect(busy.title).toContain('CIW 阻塞或繁忙')
     expect(busy.steps).toHaveLength(0)
@@ -346,5 +376,15 @@ describe('probeVirtuosoConnection (live socket checks)', () => {
     } finally {
       hungServer.close()
     }
+  })
+
+  it('resolveBridgePortFromEnv matches novosense-dsh 26000-31999 port allocation', () => {
+    expect(resolveBridgePortFromEnv({ USER: 'ns503' })).toBe(26503)
+    expect(resolveBridgePortFromEnv({ USER: 'ns12503' })).toBe(26000 + (12503 % 6000))
+    expect(resolveBridgePortFromEnv({ USER: 'ns503', NOVOSENSE_BRIDGE_PORT_BASE: '27000', NOVOSENSE_BRIDGE_PORT_SPAN: '2000' })).toBe(27503)
+    expect(resolveBridgePortFromEnv({ USER: 'ns503', NOVOSENSE_BRIDGE_PORT_BASE: '10000', NOVOSENSE_BRIDGE_PORT_SPAN: '99999' })).toBe(26503)
+    const uid = process.getuid ? process.getuid() : 1000
+    expect(resolveBridgePortFromEnv({ USER: 'colleague1' })).toBe(26000 + (uid % 6000))
+    expect(resolveBridgePortFromEnv({ USER: 'ns503', RB_PORT_OVERRIDE: '28888' })).toBe(28888)
   })
 })

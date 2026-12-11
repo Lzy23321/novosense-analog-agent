@@ -1,8 +1,9 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createSpectreTool, resolveSpectreLimits, scanSpectreLog, SpectreService } from '../src/spectre.ts'
+import { createSpectreTool, resolveSpectreLimits, scanSpectreLog, scanTreeActivity, SpectreService } from '../src/spectre.ts'
 
 import * as managed from '../src/process.ts'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -130,6 +131,10 @@ echo data > spectre.raw/dc
     const ctx = { sessionId: 's1', workspaceDir: dir }
     const extras = ['+aps', '+mt=8', '+preset=mx', '+errpreset=moderate', '+lqt', '-format', 'psfbin', '+rawfile']
     const res = await svc.run({ mode: 'experiment', netlist_content: 'test', expected_points: [{ point_id: 'tt' }], extra_args: extras }, ctx)
+    const record = JSON.parse(readFileSync(res.run_json_path, 'utf8'))
+    expect(record.extra_args).toEqual(extras)
+    expect(record.eda_env_script).toBe(script)
+    expect(record.spectre_args).toEqual(readFileSync(join(res.heavy_dir, 'argv.txt'), 'utf8').trim().split('\n'))
     expect(res.point_states).toEqual({ tt: 'ok' })
     expect(readFileSync(join(res.heavy_dir, 'argv.txt'), 'utf8').trim().split('\n')).toEqual([
       ...extras, '-format', 'psfascii', '-raw', res.raw_dir, '=log', res.log_path, join(res.heavy_dir, 'input.scs'),
@@ -258,6 +263,128 @@ wait
     expect(existsSync(join(res.heavy_dir, '.active'))).toBe(false)
     const childPid = Number(readFileSync(childPidFile, 'utf8').trim())
     expect(() => process.kill(childPid, 0)).toThrow()
+  })
+
+  it('resolves relative includes from the submitted deck and fingerprints nested Spectre and AHDL dependencies', async () => {
+    const dir = makeTemp()
+    const decks = join(dir, 'decks with spaces')
+    const dut = join(dir, 'dut')
+    mkdirSync(decks)
+    mkdirSync(dut)
+    const model = 'module gain(); endmodule'
+    const sub = 'ahdl_include "gain.va"\n'
+    writeFileSync(join(dut, 'gain.va'), model)
+    writeFileSync(join(dut, 'ota.scs'), sub)
+    writeFileSync(join(decks, 'bench.scs'), [
+      'simulator lang=spectre', 'include "../dut/ota.scs" section=tt', 'include "../dut/ota.scs" section=ss',
+      '/*\ninclude "commented.scs"\n*/', 'include "absent.scs"', 'include "/dev/zero"',
+    ].join('\n'))
+    const bin = makeFakeSpectre(dir, `
+while [[ "$1" != -I* ]]; do shift; done
+base="\${1#-I}"
+test -n "$base" && test "$PWD" != "$base"
+deck="\${!#}"
+relative=$(sed -n 's/^include "\\([^"]*\\)" section=tt.*/\\1/p' "$deck")
+test -s "$base/$relative"
+mkdir spectre.raw && echo wave > spectre.raw/point
+`)
+    const svc = new SpectreService({ userSimDir: dir, spectreBin: bin })
+    const run = await svc.run({ netlist_path: 'decks with spaces/bench.scs', mode: 'experiment' }, { sessionId: 's', workspaceDir: dir })
+    expect(run.status).toBe('ok')
+    const record = JSON.parse(readFileSync(run.run_json_path, 'utf8'))
+    expect(record.source_netlist).toBe(join(decks, 'bench.scs'))
+    expect(existsSync(join(run.heavy_dir, '.source-dir'))).toBe(false)
+    const hash = (data: string) => createHash('sha256').update(data).digest('hex')
+    expect(record.dependencies).toEqual([
+      { path: join(dut, 'ota.scs'), sha256: hash(sub), section: 'tt', status: 'ok' },
+      { path: join(dut, 'ota.scs'), sha256: hash(sub), section: 'ss', status: 'ok' },
+      { path: join(decks, 'absent.scs'), sha256: null, status: 'missing' },
+      { path: '/dev/zero', sha256: null, status: 'unreadable' },
+      { path: join(dut, 'gain.va'), sha256: hash(model), status: 'ok' },
+    ])
+    expect(record.dependencies_truncated).toBe(false)
+  })
+
+  it('limits static dependency discovery by depth, file size and number of references', async () => {
+    const dir = makeTemp()
+    const oversized = join(dir, 'large.scs')
+    writeFileSync(oversized, 'include "skipped.scs"\n')
+    truncateSync(oversized, 1024 * 1024 + 1)
+    writeFileSync(join(dir, 'root.scs'), 'include "large.scs"\ninclude "first.scs"')
+    writeFileSync(join(dir, 'first.scs'), 'include "second.scs"')
+    writeFileSync(join(dir, 'second.scs'), 'include "third.scs"')
+    const svc = new SpectreService({ userSimDir: dir, spectreBin: '/bin/true' })
+    const ctx = { sessionId: 's', workspaceDir: dir }
+    const limited = await svc.run({ netlist_path: 'root.scs' }, ctx)
+    const record = JSON.parse(readFileSync(limited.run_json_path, 'utf8'))
+    expect(record.dependencies_truncated).toBe(true)
+    expect(record.dependencies).toHaveLength(3)
+    expect(record.dependencies[0]).toEqual({ path: oversized, status: 'unreadable', sha256: null })
+
+    const inline = await svc.run({ netlist_content: Array.from({ length: 65 }, (_, i) => 'include "m' + i + '.scs"').join('\n') }, ctx)
+    const capped = JSON.parse(readFileSync(inline.run_json_path, 'utf8'))
+    expect(capped.dependencies).toHaveLength(64)
+    expect(capped.dependencies[63].path).toBe(join(inline.heavy_dir, 'm63.scs'))
+    expect(capped.dependencies_truncated).toBe(true)
+  })
+
+  it('rejects devices, directories and over-limit sparse netlists before copying or spawning', async () => {
+    const dir = makeTemp()
+    const large = join(dir, 'large.scs')
+    writeFileSync(large, '')
+    truncateSync(large, 512 * 1024 * 1024 + 1)
+    const svc = new SpectreService({ userSimDir: dir })
+    const ctx = { sessionId: 's', workspaceDir: dir }
+    const spawn = vi.spyOn(managed, 'spawnManaged')
+    for (const path of [dir, '/dev/zero']) {
+      await expect(svc.run({ netlist_path: path }, ctx)).rejects.toThrow(/regular file/)
+    }
+    await expect(svc.run({ netlist_path: large }, ctx)).rejects.toThrow(/512 MiB/)
+    expect(spawn).not.toHaveBeenCalled()
+  })
+
+  it.each(['dispose', 'cancelSession'] as const)('handles %s during disk preparation before spawning', async operation => {
+    const dir = makeTemp()
+    const svc = new SpectreService({ userSimDir: dir, spectreBin: '/bin/true' })
+    const spawn = vi.spyOn(managed, 'spawnManaged')
+    const result = svc.run({ netlist_content: 'test' }, { sessionId: 's', workspaceDir: dir })
+    await (operation === 'dispose' ? svc.dispose() : svc.cancelSession('s'))
+    const run = await result
+    expect(run.status).toBe('cancelled')
+    expect(existsSync(join(run.heavy_dir, '.active'))).toBe(false)
+    expect(spawn).not.toHaveBeenCalled()
+  })
+
+  it('counts every diagnostic occurrence while keeping bounded distinct samples in the result and run record', async () => {
+    const dir = makeTemp()
+    const bin = makeFakeSpectre(dir, `
+for i in {1..75}; do
+  echo "ERROR (SPECTRE-1): error $i"
+  echo "WARNING (CMI-2): out of range $i"
+  echo "ERROR (SPECTRE-1): error $i"
+done > spectre.out
+`)
+    const svc = new SpectreService({ userSimDir: dir, spectreBin: bin })
+    const run = await svc.run({ netlist_content: 'test' }, { sessionId: 's', workspaceDir: dir })
+    for (const result of [run, JSON.parse(readFileSync(run.run_json_path, 'utf8'))]) {
+      expect(result).toMatchObject({ error_count: 150, pdk_warning_count: 75, truncated: true })
+      expect(result.errors).toHaveLength(20)
+      expect(new Set(result.errors).size).toBe(20)
+      expect(result.pdk_warnings).toHaveLength(20)
+    }
+  })
+
+  it('observes waveform writes past entry 500 and changes to the raw directory itself', async () => {
+    const raw = makeTemp()
+    for (let i = 0; i < 550; i++) writeFileSync(join(raw, 'wave' + i), '')
+    const log = join(raw, 'spectre.out')
+    const before = await scanTreeActivity(log, raw)
+    expect(before.rawEntries).toBe(550)
+    writeFileSync(join(raw, readdirSync(raw).at(-1)!), 'wave')
+    const after = await scanTreeActivity(log, raw)
+    expect(after.rawBytes - before.rawBytes).toBe(4)
+    utimesSync(raw, new Date(0), new Date(0))
+    expect((await scanTreeActivity(log, raw)).rawDirMtimeMs).not.toBe(after.rawDirMtimeMs)
   })
 
   it('scans ERROR, non-convergence, and PDK binning warnings cleanly', async () => {

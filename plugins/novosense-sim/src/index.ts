@@ -1,5 +1,5 @@
 import { lstatSync, mkdirSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { PreToolDecision, ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
 import { OceanPool } from './ocean-pool.ts'
@@ -23,6 +23,7 @@ export const inject = ['tools', 'systemPrompt', 'sandboxPolicy', 'workingDirecto
 
 interface SessionLike {
   readonly id: string
+  readonly workingDirectory?: { get(): string }
 }
 
 interface AgentLike {
@@ -88,13 +89,27 @@ export function apply(context: Context): void {
   const pendingCleanups = new Set<Promise<void>>()
   const bashApprovalHook = installVirtuosoBashApprovalHook(ctx)
 
+  const getWorkspaceDir = (sessionId: string, live?: SessionLike): string => {
+    try {
+      const direct = live?.workingDirectory?.get()
+      if (direct && isAbsolute(direct)) return direct
+      const session = sessionsById.get(sessionId) ?? live
+      if (session) {
+        const workspace = ctx.workingDirectory.get(session)
+        if (workspace && isAbsolute(workspace)) return workspace
+      }
+    } catch (cause) {
+      throw new Error('Could not resolve workspace for session ' + sessionId, { cause })
+    }
+    throw new Error('No workspace directory available for session ' + sessionId)
+  }
+
   const grantSession = (session: SessionLike): void => {
     sessionsById.set(session.id, session)
     if (process.platform === 'win32' || grants.has(session)) return
     const roots = [join(userSimDir, 'scratch'), vbCacheDir]
     try {
-      const workspace = ctx.workingDirectory.get(session)
-      if (workspace) roots.push(join(userSimDir, projectKey(workspace)))
+      roots.push(join(userSimDir, projectKey(getWorkspaceDir(session.id, session))))
     } catch (err) {
       ctx.logger.warn(`${name}: could not resolve workspace for simulation access: ${String(err)}`)
     }
@@ -123,26 +138,18 @@ export function apply(context: Context): void {
   ctx.on('agent/created', ({ agent }) => grantSession(agent.session))
   ctx.on('agent/disposed', ({ agent }) => revokeSession(agent.session))
 
-  const getWorkspaceDir = (sessionId: string): string => {
-    const session = sessionsById.get(sessionId)
-    if (session) {
-      try {
-        return ctx.workingDirectory.get(session)
-      } catch {
-        // Fall through to process cwd.
-      }
-    }
-    return process.cwd()
-  }
+  const sessions = ctx.get('sessions') as { list?(): SessionLike[]; values?(): Iterable<SessionLike> } | undefined
+  const liveSessions = sessions?.list?.() ?? sessions?.values?.() ?? []
+  for (const session of liveSessions) grantSession(session)
 
   ctx.effect(() => ctx.tools.register(createSpectreTool(spectre, getWorkspaceDir)))
-  ctx.effect(() => ctx.tools.register(createPdkNetlistTool(pdkNetlist, sessionId => ({
-    workspaceDir: getWorkspaceDir(sessionId),
+  ctx.effect(() => ctx.tools.register(createPdkNetlistTool(pdkNetlist, (sessionId, session) => ({
+    workspaceDir: getWorkspaceDir(sessionId, session),
     clvCatalog: ctx.get('clvCatalog') as ClvCatalogLike | undefined,
   }))))
   ctx.effect(() => ctx.tools.register(createVirtuosoCheckTool({
-    resolveLaunchDir: async (sessionId, signal) => {
-      const workspaceDir = getWorkspaceDir(sessionId)
+    resolveLaunchDir: async (sessionId, signal, session) => {
+      const workspaceDir = getWorkspaceDir(sessionId, session)
       const clvCatalog = ctx.get('clvCatalog') as ClvCatalogLike | undefined
       try {
         const cdsLibPath = await pdkNetlist.resolveCdsLib(undefined, { sessionId, workspaceDir, clvCatalog, signal })
@@ -168,6 +175,8 @@ export function apply(context: Context): void {
 
   ctx.effect(() => async () => {
     bashApprovalHook.dispose()
+    for (const session of sessionsById.values()) grants.get(session)?.()
+    sessionsById.clear()
     await Promise.allSettled([
       spectre.dispose(),
       oceanPool.dispose(),

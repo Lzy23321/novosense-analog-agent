@@ -1,12 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { createReadStream } from 'node:fs'
-import { copyFile, lstat, mkdir, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { constants, createReadStream, type Stats } from 'node:fs'
+import { copyFile, lstat, mkdir, open, readdir, realpath, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { allocateRunDir, buildEdaCommand, buildScrubbedEdaEnv, projectKey, resolveEdaEnvScript, withRunDirectory } from './paths.ts'
-import { Semaphore, spawnManaged, type StopReason } from './process.ts'
+import { Semaphore, spawnManaged } from './process.ts'
 
 export type SimMode = 'scratch' | 'experiment'
 export type SolverMode = 'spectre' | 'aps' | 'ax' | 'cx' | 'mx'
@@ -18,6 +18,13 @@ export interface ExpectedPoint {
   params?: Record<string, string | number>
   seed?: number
   spec_criteria?: string
+}
+
+interface Dependency {
+  path: string
+  section?: string
+  sha256: string | null
+  status: 'ok' | 'missing' | 'unreadable'
 }
 
 export interface RunRecord {
@@ -36,6 +43,12 @@ export interface RunRecord {
   solver_mode: SolverMode
   output_format: string
   simulator_version: string
+  extra_args: string[]
+  eda_env_script?: string
+  spectre_args: string[]
+  dependencies: Dependency[]
+  dependencies_truncated: boolean
+  source_netlist?: string
   input_sha256: string
   exit_code: number | null
   paths: {
@@ -49,6 +62,9 @@ export interface RunRecord {
   expected_points: ExpectedPoint[]
   verification_note?: string
   point_states: Record<string, PointState>
+  error_count: number
+  pdk_warning_count: number
+  truncated: boolean
   errors: string[]
   pdk_warnings: string[]
 }
@@ -83,6 +99,7 @@ export interface SpectreRunResult {
   run_json_path: string
   point_states: Record<string, PointState>
   verification_note?: string
+  truncated: boolean
   error_count: number
   errors: string[]
   pdk_warning_count: number
@@ -93,6 +110,8 @@ export interface LogScanResult {
   simulatorVersion: string
   errors: string[]
   pdkWarnings: string[]
+  totalErrorCount: number
+  totalPdkWarningCount: number
   nonConverged: boolean
 }
 
@@ -125,6 +144,11 @@ function validateExtraArgs(args: readonly string[]): void {
   }
 }
 
+function checkNetlistFile(info: Stats, path: string): void {
+  if (!info.isFile()) throw new Error('netlist_path must be a regular file: ' + path)
+  if (info.size > 512 * 1024 * 1024) throw new Error('netlist_path exceeds the 512 MiB limit: ' + path)
+}
+
 async function hasNonEmptyRawOutput(dir: string): Promise<boolean> {
   try {
     if (!(await lstat(dir)).isDirectory()) return false
@@ -150,11 +174,13 @@ export async function scanSpectreLog(logPath: string, maxItems = 20): Promise<Lo
   const warnSet = new Set<string>()
   let simulatorVersion = 'unknown'
   let nonConverged = false
+  let totalErrorCount = 0
+  let totalPdkWarningCount = 0
 
   try {
     await stat(logPath)
   } catch {
-    return { simulatorVersion, errors, pdkWarnings, nonConverged }
+    return { simulatorVersion, errors, pdkWarnings, nonConverged, totalErrorCount, totalPdkWarningCount }
   }
 
   const rl = createInterface({ input: createReadStream(logPath, { encoding: 'utf8' }), crlfDelay: Infinity })
@@ -167,20 +193,24 @@ export async function scanSpectreLog(logPath: string, maxItems = 20): Promise<Lo
     }
     if (CONVERGENCE_RE.test(line)) nonConverged = true
     if (ERROR_RE.test(line)) {
+      totalErrorCount++
+      if (errors.length >= maxItems) continue
       const normalized = line.slice(0, 320)
       if (!errorSet.has(normalized)) {
         errorSet.add(normalized)
-        if (errors.length < maxItems) errors.push(normalized)
+        errors.push(normalized)
       }
     } else if (PDK_WARN_RE.test(line)) {
+      totalPdkWarningCount++
+      if (pdkWarnings.length >= maxItems) continue
       const normalized = line.slice(0, 320)
       if (!warnSet.has(normalized)) {
         warnSet.add(normalized)
-        if (pdkWarnings.length < maxItems) pdkWarnings.push(normalized)
+        pdkWarnings.push(normalized)
       }
     }
   }
-  return { simulatorVersion, errors, pdkWarnings, nonConverged }
+  return { simulatorVersion, errors, pdkWarnings, nonConverged, totalErrorCount, totalPdkWarningCount }
 }
 
 interface TreeActivity {
@@ -188,10 +218,11 @@ interface TreeActivity {
   logMtimeMs: number
   rawBytes: number
   rawMtimeMs: number
-  rawFiles: number
+  rawDirMtimeMs: number
+  rawEntries: number
 }
 
-async function scanTreeActivity(logPath: string, rawDir: string): Promise<TreeActivity> {
+export async function scanTreeActivity(logPath: string, rawDir: string): Promise<TreeActivity> {
   let logSize = 0
   let logMtimeMs = 0
   try {
@@ -204,26 +235,27 @@ async function scanTreeActivity(logPath: string, rawDir: string): Promise<TreeAc
 
   let rawBytes = 0
   let rawMtimeMs = 0
-  let rawFiles = 0
-  const maxEntries = 500
-  const walk = async (dir: string, depth: number): Promise<void> => {
-    if (depth > 4 || rawFiles >= maxEntries) return
+  let rawDirMtimeMs = 0
+  let rawEntries = 0
+  const walk = async (dir: string): Promise<void> => {
     let entries
     try {
+      const dirStat = await lstat(dir)
+      if (!dirStat.isDirectory()) return
+      if (dir === rawDir) rawDirMtimeMs = dirStat.mtimeMs
       entries = await readdir(dir, { withFileTypes: true })
+      rawEntries += entries.length
     } catch {
       return
     }
     for (const entry of entries) {
-      if (rawFiles >= maxEntries) return
       const full = join(dir, entry.name)
       try {
-        const st = await stat(full)
+        const st = await lstat(full)
         if (st.mtimeMs > rawMtimeMs) rawMtimeMs = st.mtimeMs
         if (entry.isDirectory()) {
-          await walk(full, depth + 1)
+          await walk(full)
         } else {
-          rawFiles += 1
           rawBytes += st.size
         }
       } catch {
@@ -231,8 +263,8 @@ async function scanTreeActivity(logPath: string, rawDir: string): Promise<TreeAc
       }
     }
   }
-  await walk(rawDir, 0)
-  return { logSize, logMtimeMs, rawBytes, rawMtimeMs, rawFiles }
+  await walk(rawDir)
+  return { logSize, logMtimeMs, rawBytes, rawMtimeMs, rawDirMtimeMs, rawEntries }
 }
 
 function activityChanged(prev: TreeActivity, next: TreeActivity): boolean {
@@ -241,7 +273,8 @@ function activityChanged(prev: TreeActivity, next: TreeActivity): boolean {
     prev.logMtimeMs !== next.logMtimeMs ||
     prev.rawBytes !== next.rawBytes ||
     prev.rawMtimeMs !== next.rawMtimeMs ||
-    prev.rawFiles !== next.rawFiles
+    prev.rawDirMtimeMs !== next.rawDirMtimeMs ||
+    prev.rawEntries !== next.rawEntries
   )
 }
 
@@ -249,6 +282,85 @@ async function sha256File(filePath: string): Promise<string> {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(filePath)) hash.update(chunk as Buffer)
   return hash.digest('hex')
+}
+
+const MAX_SCAN_BYTES = 1024 * 1024
+const MAX_DEPENDENCIES = 64
+const INCLUDE_DIRECTIVE = /^[\t ]*(?:include|ahdl_include)[\t ]+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"']+))(?:[\t ]+section[\t ]*=[\t ]*([^\s/]+))?/gim
+
+async function readScanFile(path: string, prefixOnly: boolean) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)
+  try {
+    const info = await file.stat()
+    if (!info.isFile() || (!prefixOnly && info.size > MAX_SCAN_BYTES)) {
+      throw new Error('Dependency is not a regular file within the scan size limit')
+    }
+    const data = Buffer.alloc(Math.min(info.size, MAX_SCAN_BYTES))
+    let offset = 0
+    while (offset < data.length) {
+      const { bytesRead } = await file.read(data, offset, data.length - offset, offset)
+      if (bytesRead === 0) throw new Error('File changed during dependency scan')
+      offset += bytesRead
+    }
+    return { data, partial: info.size > data.length }
+  } finally {
+    await file.close()
+  }
+}
+
+async function scanDependencies(inputScs: string, sourceDir: string) {
+  const heavyDir = dirname(inputScs)
+  const root = await readScanFile(inputScs, true)
+  let truncated = root.partial
+  let source = root.data.toString('utf8')
+  if (root.partial) source = source.slice(0, source.lastIndexOf('\n') + 1)
+  const queue = [{ source, directory: sourceDir, depth: 0 }]
+  const fingerprints = new Map<string, Omit<Dependency, 'section'>>()
+  const dependencies: Dependency[] = []
+  const recorded = new Set<string>()
+
+  for (const { source, directory, depth } of queue) {
+    // Verilog-A and Spectre both allow block comments containing whole directive lines.
+    const directives = source.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ').matchAll(INCLUDE_DIRECTIVE)
+    for (const match of directives) {
+      if (depth === 2) {
+        truncated = true
+        break
+      }
+      const target = match[1] ?? match[2] ?? match[3]
+      const section = match[4]?.replace(/^["']|["']$/g, '')
+      const candidates = new Set([directory, sourceDir, heavyDir].map(base => resolve(base, target)))
+      let chosen: Omit<Dependency, 'section'> | undefined
+      for (const path of candidates) {
+        let fingerprint = fingerprints.get(path)
+        if (!fingerprint) {
+          if (dependencies.length >= MAX_DEPENDENCIES) return { dependencies, truncated: true }
+          try {
+            const { data } = await readScanFile(path, false)
+            fingerprint = { path, sha256: createHash('sha256').update(data).digest('hex'), status: 'ok' }
+            queue.push({ source: data.toString('utf8'), directory: dirname(path), depth: depth + 1 })
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code
+            const missing = code === 'ENOENT' || code === 'ENOTDIR'
+            fingerprint = { path, sha256: null, status: missing ? 'missing' : 'unreadable' }
+          }
+          fingerprints.set(path, fingerprint)
+        }
+        chosen ??= fingerprint
+        if (fingerprint.status !== 'missing') {
+          chosen = fingerprint
+          break
+        }
+      }
+      const key = JSON.stringify([chosen!.path, section])
+      if (!recorded.has(key)) {
+        if (dependencies.length >= MAX_DEPENDENCIES) return { dependencies, truncated: true }
+        recorded.add(key)
+        dependencies.push({ ...chosen!, section })
+      }
+    }
+  }
+  return { dependencies, truncated }
 }
 
 const DEFAULT_SPECTRE_LIMITS = { maxConcurrent: 8, maxTimeoutSec: 0 }
@@ -273,16 +385,22 @@ export interface SpectreServiceOptions {
   graceMs?: number
 }
 
+interface RunContext {
+  sessionId: string
+  workspaceDir: string
+  signal?: AbortSignal
+}
+
 interface ActiveRun {
   sessionId: string
-  cancel: (reason: StopReason) => void
-  done: Promise<void>
+  controller: AbortController
+  done: Promise<SpectreRunResult>
 }
 
 export class SpectreService {
   private readonly semaphore: Semaphore
   private readonly maxTimeoutSec: number
-  private readonly activeRuns = new Map<string, ActiveRun>()
+  private readonly activeRuns = new Set<ActiveRun>()
   private readonly spectreBin: string
   private readonly defaultStallTimeoutSec: number
   private readonly pollIntervalMs: number
@@ -300,9 +418,22 @@ export class SpectreService {
 
   async run(
     input: SpectreRunInput,
-    ctx: { sessionId: string; workspaceDir: string; signal?: AbortSignal },
+    ctx: RunContext,
   ): Promise<SpectreRunResult> {
     if (this.disposed) throw new Error('novosense-sim plugin is shutting down')
+    const controller = new AbortController()
+    const signal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal
+    const done = Promise.resolve().then(() => this.executeRun(input, { ...ctx, signal }))
+    const entry = { sessionId: ctx.sessionId, controller, done }
+    this.activeRuns.add(entry)
+    try {
+      return await done
+    } finally {
+      this.activeRuns.delete(entry)
+    }
+  }
+
+  private async executeRun(input: SpectreRunInput, ctx: RunContext & { signal: AbortSignal }): Promise<SpectreRunResult> {
     const hasPath = Boolean(input.netlist_path?.trim())
     const hasContent = typeof input.netlist_content === 'string' && input.netlist_content.length > 0
     if (hasPath === hasContent) {
@@ -328,6 +459,8 @@ export class SpectreService {
         throw new Error(`Expected string or number parameter values for point ${pt.point_id}`)
       }
     }
+    const srcPath = hasPath ? resolve(ctx.workspaceDir, input.netlist_path!) : undefined
+    if (srcPath) checkNetlistFile(await stat(srcPath), srcPath)
     const edaEnvScript = resolveEdaEnvScript(this.opts.edaEnvScript)
     const heavyParent = mode === 'scratch'
       ? join(this.opts.userSimDir, 'scratch')
@@ -346,13 +479,32 @@ export class SpectreService {
     const activeMarker = join(heavyDir, '.active')
     const runJsonPath = join(recordDir, 'run.json')
 
-    if (hasPath) {
-      const srcPath = isAbsolute(input.netlist_path!) ? input.netlist_path! : resolve(ctx.workspaceDir, input.netlist_path!)
-      await copyFile(srcPath, inputScs)
+    if (srcPath) {
+      const file = await open(srcPath, constants.O_RDONLY | constants.O_NONBLOCK)
+      try {
+        checkNetlistFile(await file.stat(), srcPath)
+        // Copy the validated inode even if the source path is replaced during setup.
+        await copyFile('/proc/self/fd/' + file.fd, inputScs)
+      } finally {
+        await file.close()
+      }
     } else {
       await writeFile(inputScs, input.netlist_content!, 'utf8')
     }
 
+    const sourceDir = srcPath && dirname(srcPath)
+    // Spectre 26.1 requires -Idir as one argument and splits whitespace in the search path internally.
+    const sourceLink = sourceDir && /[^A-Za-z0-9_./-]/.test(sourceDir) ? '.source-dir' : undefined
+    const spectreArgs = [
+      ...SOLVER_FLAGS[solverMode],
+      ...(input.extra_args ?? []),
+      ...(sourceDir ? ['-I' + (sourceLink ?? sourceDir)] : []),
+      '-format', outputFormat,
+      '-raw', rawDir,
+      '=log', logPath,
+      inputScs,
+    ]
+    const provenance = await scanDependencies(inputScs, sourceDir || heavyDir)
     const inputSha = await sha256File(inputScs)
     const initialPointStates: Record<string, PointState> = Object.fromEntries(
       expectedPoints.map(pt => [pt.point_id, 'not_run' as const]),
@@ -372,7 +524,16 @@ export class SpectreService {
       solver_mode: solverMode,
       output_format: outputFormat,
       simulator_version: 'unknown',
+      source_netlist: srcPath,
       input_sha256: inputSha,
+      extra_args: [...(input.extra_args ?? [])],
+      eda_env_script: edaEnvScript,
+      spectre_args: spectreArgs,
+      dependencies: provenance.dependencies,
+      dependencies_truncated: provenance.truncated,
+      error_count: 0,
+      pdk_warning_count: 0,
+      truncated: false,
       exit_code: null,
       paths: {
         heavy_dir: heavyDir,
@@ -395,10 +556,6 @@ export class SpectreService {
     await writeFile(activeMarker, `${runId}\n${startedAt}\n`, { encoding: 'utf8', mode: 0o600 })
 
     let release: (() => void) | undefined
-    let resolveDone!: () => void
-    const done = new Promise<void>(r => { resolveDone = r })
-    let sessionCancelled = false
-
     const finalize = async (
       status: Exclude<RunStatus, 'running'>,
       exitCode: number | null,
@@ -431,8 +588,14 @@ export class SpectreService {
         expectedPoints.map(pt => [pt.point_id, finalPointState]),
       )
 
+      const counts = {
+        error_count: scan.totalErrorCount + (errors.length - scan.errors.length),
+        pdk_warning_count: scan.totalPdkWarningCount,
+        truncated: scan.totalErrorCount > scan.errors.length || scan.totalPdkWarningCount > scan.pdkWarnings.length,
+      }
       const finalRecord: RunRecord = {
         ...baseRecord,
+        ...counts,
         status: finalStatus,
         ...(terminationReason ? { termination_reason: terminationReason } : {}),
         ended_at: new Date().toISOString(),
@@ -463,49 +626,30 @@ export class SpectreService {
         run_json_path: runJsonPath,
         point_states: pointStates,
         ...(verificationNote ? { verification_note: verificationNote } : {}),
-        error_count: errors.length,
+        ...counts,
         errors,
-        pdk_warning_count: scan.pdkWarnings.length,
         pdk_warnings: scan.pdkWarnings,
       }
     }
 
-    const queueController = new AbortController()
-    const combinedSignal = ctx.signal
-      ? AbortSignal.any([ctx.signal, queueController.signal])
-      : queueController.signal
-
-    let activeCancel: (reason: StopReason) => void = () => {
-      sessionCancelled = true
-      queueController.abort()
-    }
-    this.activeRuns.set(runId, {
-      sessionId: ctx.sessionId,
-      cancel: reason => activeCancel(reason),
-      done,
-    })
-
+    let linkedSource: string | undefined
     try {
-      release = await this.semaphore.acquire(combinedSignal)
-      if (sessionCancelled || combinedSignal.aborted) {
-        return await finalize('cancelled', null, 0, 'Cancelled before Spectre started')
-      }
-
-      const spectreArgs = [
-        ...SOLVER_FLAGS[solverMode],
-        ...(input.extra_args ?? []),
-        '-format', outputFormat,
-        '-raw', rawDir,
-        '=log', logPath,
-        inputScs,
-      ]
+      release = await this.semaphore.acquire(ctx.signal)
       const { cmd, args } = buildEdaCommand(this.spectreBin, spectreArgs, edaEnvScript)
 
+      if (sourceLink && sourceDir) {
+        const path = join(heavyDir, sourceLink)
+        await symlink(sourceDir, path, 'dir')
+        linkedSource = path
+      }
       let prevActivity = await scanTreeActivity(logPath, rawDir)
+      if (this.disposed || ctx.signal.aborted) {
+        return await finalize('cancelled', null, 0, 'Cancelled before Spectre started')
+      }
       const handle = spawnManaged(cmd, args, {
         cwd: heavyDir,
         env: buildScrubbedEdaEnv(),
-        signal: combinedSignal,
+        signal: ctx.signal,
         maxWallTimeoutMs: maxWallSec * 1000,
         stallTimeoutMs: stallSec * 1000,
         pollIntervalMs: this.pollIntervalMs,
@@ -517,7 +661,6 @@ export class SpectreService {
           return changed
         },
       })
-      activeCancel = reason => handle.cancel(reason)
 
       const res = await handle.promise
       if (res.stopReason === 'stalled') {
@@ -539,22 +682,23 @@ export class SpectreService {
       const reason = res.exitCode === 0 ? undefined : `Spectre exited with code ${res.exitCode ?? 'null'}`
       return await finalize(status, res.exitCode, res.elapsedMs, reason, res.stderrTail)
     } catch (err) {
-      if (sessionCancelled || combinedSignal.aborted) {
+      if (ctx.signal.aborted) {
         return await finalize('cancelled', null, 0, 'Cancelled')
       }
       return await finalize('failed', null, 0, String(err))
     } finally {
       release?.()
-      this.activeRuns.delete(runId)
-      resolveDone()
+      if (linkedSource) await unlink(linkedSource).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error
+      })
     }
   }
 
   cancelSession(sessionId: string): Promise<void> {
-    const waiting: Promise<void>[] = []
+    const waiting: Promise<SpectreRunResult>[] = []
     for (const run of this.activeRuns.values()) {
       if (run.sessionId === sessionId) {
-        run.cancel('cancelled')
+        run.controller.abort('cancelled')
         waiting.push(run.done)
       }
     }
@@ -563,9 +707,9 @@ export class SpectreService {
 
   async dispose(): Promise<void> {
     this.disposed = true
-    const waiting: Promise<void>[] = []
+    const waiting: Promise<SpectreRunResult>[] = []
     for (const run of this.activeRuns.values()) {
-      run.cancel('disposed')
+      run.controller.abort('disposed')
       waiting.push(run.done)
     }
     await Promise.allSettled(waiting)
@@ -574,7 +718,7 @@ export class SpectreService {
 
 export function createSpectreTool(
   service: SpectreService,
-  getWorkspaceDir: (sessionId: string) => string,
+  getWorkspaceDir: (sessionId: string, session?: { id: string }) => string,
 ): ToolDefinition {
   return defineTool({
     name: 'spectre_run',
@@ -665,6 +809,7 @@ export function createSpectreTool(
           run_json_path: { type: 'string', required: true },
           point_states: { type: 'object', additionalProperties: true, required: true },
           verification_note: { type: 'string' },
+          truncated: { type: 'boolean' },
           error_count: { type: 'integer', required: true },
           errors: { type: 'array', items: { type: 'string' }, required: true },
           pdk_warning_count: { type: 'integer', required: true },
@@ -694,6 +839,9 @@ export function createSpectreTool(
           lines.push(`pdk_warnings (${value.pdk_warning_count}):`)
           for (const warn of value.pdk_warnings.slice(0, 8)) lines.push(`  - ${warn}`)
         }
+        if (value.truncated || value.errors.length > 8 || value.pdk_warnings.length > 8) {
+          lines.push('Diagnostic samples truncated. See log_path for the complete log.')
+        }
         return [{ type: 'text', text: lines.join('\n') }]
       },
     },
@@ -701,7 +849,7 @@ export function createSpectreTool(
       exec.signal.throwIfAborted()
       if (Object.hasOwn(args, 'eda_env_script')) throw new Error('EDA environment scripts are configured by the host')
       const sessionId = exec.agent?.session.id ?? 'default'
-      const workspaceDir = getWorkspaceDir(sessionId)
+      const workspaceDir = getWorkspaceDir(sessionId, exec.agent?.session)
       return await service.run(args as SpectreRunInput, { sessionId, workspaceDir, signal: exec.signal })
     },
   })

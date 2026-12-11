@@ -1,5 +1,5 @@
 import { accessSync, constants } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import {
   defineTool,
@@ -316,6 +316,22 @@ export interface VirtuosoProbeOptions {
   readonly signal?: AbortSignal
 }
 
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback
+  const trimmed = raw.trim()
+  if (!/^[0-9]{1,5}$/.test(trimmed)) return fallback
+  const n = Number.parseInt(trimmed, 10)
+  return Number.isInteger(n) ? n : fallback
+}
+
+function safeUsername(): string {
+  try {
+    return userInfo().username || ''
+  } catch {
+    return ''
+  }
+}
+
 export function resolveBridgePortFromEnv(env: NodeJS.ProcessEnv = process.env): number {
   const candidates = [
     env.NOVOSENSE_BRIDGE_PORT,
@@ -329,8 +345,20 @@ export function resolveBridgePortFromEnv(env: NodeJS.ProcessEnv = process.env): 
     const n = Number(raw.trim())
     if (Number.isInteger(n) && n >= 1 && n <= 65535) return n
   }
+  let base = parsePositiveInt(env.NOVOSENSE_BRIDGE_PORT_BASE, 26000)
+  let span = parsePositiveInt(env.NOVOSENSE_BRIDGE_PORT_SPAN, 6000)
+  if (base < 26000 || span <= 0 || base + span - 1 > 31999) {
+    base = 26000
+    span = 6000
+  }
+  const userKey = (env.USER !== undefined ? env.USER : safeUsername()).trim()
+  const nsMatch = /^ns([0-9]+)$/.exec(userKey)
+  if (nsMatch) {
+    const offset = Number(BigInt(nsMatch[1]) % BigInt(span))
+    return base + offset
+  }
   const uid = process.getuid ? process.getuid() : 1000
-  return 26000 + (uid % 4000)
+  return base + (uid % span)
 }
 
 export function resolveLocalSetupIlPath(env: NodeJS.ProcessEnv = process.env): {
@@ -576,7 +604,7 @@ export function formatVirtuosoProbeMessage(result: VirtuosoProbeResult, actionSu
 export function createVirtuosoCheckTool(
   options: {
     probeFn?: (options: VirtuosoProbeOptions) => Promise<VirtuosoProbeResult>
-    resolveLaunchDir?: (sessionId: string, signal: AbortSignal) => Promise<string | undefined>
+    resolveLaunchDir?: (sessionId: string, signal: AbortSignal, session?: { id: string }) => Promise<string | undefined>
   } = {},
 ): ToolDefinition {
   const probeFn = options.probeFn ?? probeVirtuosoConnection
@@ -641,7 +669,7 @@ export function createVirtuosoCheckTool(
       let launchDir = rawProbe.launch_dir
       if (!rawProbe.connected && !launchDir && resolveLaunchDir) {
         try {
-          launchDir = await resolveLaunchDir(exec.agent?.session?.id ?? 'default', exec.signal)
+          launchDir = await resolveLaunchDir(exec.agent?.session?.id ?? 'default', exec.signal, exec.agent?.session)
         } catch {
           // Best-effort cds.lib directory lookup; never fail the probe.
         }
@@ -706,12 +734,13 @@ export function installVirtuosoBashApprovalHook(
   ctx: BashApprovalHookContext,
 ): { dispose(): void } {
   const offPre = ctx.on('tools/pre-execute', async (exec, next) => {
-    if (exec.name !== 'bash') return next()
+    const downstream = await next()
+    if (downstream.kind !== 'allow' || exec.name !== 'bash') return downstream
     const rawArgs = exec.arguments as { command?: unknown } | undefined
-    if (typeof rawArgs?.command !== 'string') return next()
+    if (typeof rawArgs?.command !== 'string') return downstream
 
     const hit = detectDirectVirtuosoCommand(rawArgs.command)
-    if (!hit.matched) return next()
+    if (!hit.matched) return downstream
 
     const snippet = truncateSnippet(rawArgs.command.trim(), 280)
     return {

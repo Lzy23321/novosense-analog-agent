@@ -3,5 +3,30 @@
     "title": "Novosense 仿真与 PDK 网表引擎",
     "description": "Host 侧受控 Spectre 仿真与无 UI PDK CDF 网表生成引擎。",
     "detail": "docs/DETAIL.md"
+  },
+  "card": {
+    "plannedAction": "（计划执行：{action}）",
+    "copy": "复制",
+    "copied": "已复制 ✓",
+    "copyFailed": "复制失败",
+    "manualCopy": "请手动复制以下命令",
+    "launchFirst": "1. 进入 cds.lib 所在目录，用专属隔离端口启动 Virtuoso",
+    "loadIfNeeded": "2. 若 ~/.cdsinit 未自动加载，请在 Virtuoso CIW 命令行执行",
+    "createBridge": "1. 首次使用先在终端生成个人桥接脚本（含端口与认证令牌）",
+    "launchSecond": "2. 进入 cds.lib 所在目录，用专属隔离端口启动 Virtuoso",
+    "loadBridge": "3. 在 Virtuoso CIW 命令行加载桥接脚本",
+    "offlineTitle": "Virtuoso Bridge 未连接（端口 {port}）",
+    "offlineDescription": "当前未检测到本机运行中的 Virtuoso Bridge{actionNote}，已安全结束本轮，不会私自启动无头 Virtuoso",
+    "setupFooter": "提示：把 load(...) 加入 ~/.cdsinit 后以后会自动挂载。启动并加载完成后，直接在本对话回复“好了”或“继续”",
+    "busyTitle": "Virtuoso CIW 阻塞或繁忙（端口 {port}）",
+    "busyDescription": "Virtuoso Bridge 端口已连通，但 CIW 在限定时间内未响应{actionNote}，已暂停本轮避免盲目重试。请切回已打开的 Virtuoso 窗口（不要再新开一个 Virtuoso），检查是否有未关闭的弹窗（如 Next License 确认框、PDK 首次使用表单）或正在执行的任务",
+    "busyFooter": "处理完弹窗或待任务空闲后，直接在本对话回复“继续”",
+    "authTitle": "Virtuoso 端口认证冲突（端口 {port}）",
+    "authDescription": "端口 {host}:{port} 握手认证失败{actionNote}，可能是旧 Virtuoso 残留 daemon 或其他进程占用了该端口",
+    "resetBridge": "若为旧 daemon 残留，请在 Virtuoso CIW 中重置并重新加载",
+    "resumeFooter": "处理完成后直接在本对话回复“继续”",
+    "errorTitle": "Virtuoso 连接检查异常（端口 {port}）",
+    "errorDescription": "探测本机 Virtuoso Bridge 时遇到异常{actionNote}，已安全停止本轮操作",
+    "errorFooter": "排查完成后直接在本对话回复“继续”"
   }
 }
