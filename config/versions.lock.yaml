@@ -4,6 +4,7 @@ python: "3.11.18"
 dsh: "0.2.3-alpha.3"
 firefox: "153.8.0esr"
 firefoxLang: "zh-CN"
+dshContextUpstreamSha256: "cb4ad4f4695df6dc56e8ad2992883638d94fc2ad7a511a368ca487d6fe02d355"
 plugins:
   dsh-better-sidebar: "0.34.0-alpha.3"
   dshmarket: "1.86.0"

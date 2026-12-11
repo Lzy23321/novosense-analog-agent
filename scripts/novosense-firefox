@@ -10,7 +10,11 @@ BASE_DIR=${NOVOSENSE_BASE_DIR:-/var/tmp/novosense-analog-agent-base}
 [[ ! -f "$SELF_DIR/../manifest/BASE_MARKER" ]] || BASE_DIR=$(cd "$SELF_DIR/.." && pwd -P)
 IME_DIR=${NOVOSENSE_IME_DIR:-}
 FIREFOX_BIN=${NOVOSENSE_FIREFOX_BIN:-}
-PROFILE_DIR=${NOVOSENSE_FIREFOX_PROFILE:-$HOME/.novosense-analog-agent/firefox-profile}
+USER_UID=$(id -u)
+USER_KEY=$(id -un)
+USER_KEY=$(printf '%s' "$USER_KEY" | LC_ALL=C tr -c 'a-zA-Z0-9_-' '_')
+RUN_ROOT=/tmp/novosense-analog-agent-$USER_KEY
+PROFILE_DIR=${NOVOSENSE_FIREFOX_PROFILE:-$RUN_ROOT/firefox-profile}
 SYSTEM_IME=0 SYSTEM_FIREFOX=0 OPEN_DSH=0 DRY_RUN=0
 PASS_ARGS=()
 usage() {
@@ -22,7 +26,7 @@ usage() {
   --system-ime    显式使用系统 IBus，不启动私有服务
   --firefox BIN   显式指定 Firefox，优先于配置和自动发现
   --system-firefox 跳过底座浏览器，回退系统 firefox / firefox-esr
-  --profile DIR   独立 profile（默认 ~/.novosense-analog-agent/firefox-profile）
+  --profile DIR   独立 profile（默认 /tmp/novosense-analog-agent-<USER>/firefox-profile，可设 NOVOSENSE_FIREFOX_PROFILE）
   --dry-run       打印模式、路径、环境和命令，不创建文件或启动服务
   -h, --help      显示帮助
 默认使用 <BASE>/runtime/firefox/firefox 和 runtime/ime/IME_MARKER 标记的便携输入法。
@@ -88,11 +92,7 @@ if ((!SYSTEM_IME)); then
 else
   IME_DIR=
 fi
-USER_UID=$(id -u)
-USER_KEY=$(id -un)
-USER_KEY=$(printf '%s' "$USER_KEY" | LC_ALL=C tr -c 'a-zA-Z0-9_-' '_')
 DISPLAY_KEY=disp-$(printf '%s' "${DISPLAY:-none}" | LC_ALL=C tr -c 'a-zA-Z0-9_-' '_')
-RUN_ROOT=/tmp/novosense-analog-agent-$USER_KEY
 IME_RUN_DIR=$RUN_ROOT/ime/$DISPLAY_KEY
 RIME_USER_DIR=$RUN_ROOT/rime-user/$DISPLAY_KEY
 BUS_ADDRESS=unix:path=$IME_RUN_DIR/dbus.sock
@@ -130,16 +130,35 @@ elif [[ $MODE == legacy-ime-dir ]]; then
   done
   [[ -z $EXTRA_LD ]] || FF_ENV+=("LD_LIBRARY_PATH=$EXTRA_LD")
 fi
+FF_CMD=("$FIREFOX_BIN" --no-remote --profile "$PROFILE_DIR")
+REDIRECT_URLS=() REDIRECT_FILES=()
+add_redirect() {
+  local suffix= count=${#REDIRECT_FILES[@]}
+  ((count == 0)) || suffix="-$count"
+  local html="$RUN_ROOT/open-dsh-$$${suffix}.html"
+  REDIRECT_URLS+=("$1"); REDIRECT_FILES+=("$html"); FF_CMD+=("file://$html")
+}
+for arg in "${PASS_ARGS[@]}"; do
+  if [[ $arg == *'?token='* || $arg == *'&token='* ]]; then
+    [[ $arg == http://* || $arg == https://* ]] || fail '带登录令牌的参数须为 HTTP(S) 地址'
+    add_redirect "$arg"
+  else
+    FF_CMD+=("$arg")
+  fi
+done
 if ((OPEN_DSH)) || ((${#PASS_ARGS[@]} == 0)); then
   DSH_CLI=$BASE_DIR/bin/novosense-dsh
   [[ -x $DSH_CLI ]] || DSH_CLI=$SELF_DIR/novosense-dsh
   if [[ -x $DSH_CLI ]]; then
-    DSH_URL=$("$DSH_CLI" url 2>/dev/null || true)
-    if [[ -n $DSH_URL ]]; then PASS_ARGS+=("$DSH_URL")
-    elif ((OPEN_DSH)); then fail "当前用户尚未启动 DSH，请先运行 $DSH_CLI start"; fi
+    if ((DRY_RUN)); then
+      add_redirect ''
+    else
+      DSH_URL=$("$DSH_CLI" url 2>/dev/null || true)
+      if [[ $DSH_URL == http://* || $DSH_URL == https://* ]]; then add_redirect "$DSH_URL"
+      elif ((OPEN_DSH)); then fail "当前用户尚未启动 DSH，请先运行 $DSH_CLI start"; fi
+    fi
   elif ((OPEN_DSH)); then fail "未找到 novosense-dsh：$BASE_DIR/bin/novosense-dsh"; fi
 fi
-FF_CMD=("$FIREFOX_BIN" --no-remote --profile "$PROFILE_DIR" "${PASS_ARGS[@]}")
 print_command() { printf ' %q' "$@"; printf '\n'; }
 if ((DRY_RUN)); then
   printf 'MODE=%s\nBASE_DIR=%s\nIME_DIR=%s\nFIREFOX_BIN=%s\nFIREFOX_SOURCE=%s\nFIREFOX_PROFILE_DIR=%s\nIME_RUN_DIR=%s\nRIME_USER_DIR=%s\n' "$MODE" "$BASE_DIR" "${IME_DIR:-<system>}" "$FIREFOX_BIN" "$FIREFOX_SOURCE" "$PROFILE_DIR" "$IME_RUN_DIR" "$RIME_USER_DIR"
@@ -152,9 +171,7 @@ if ((DRY_RUN)); then
     printf 'READY: private ibus engine = rime + deployed rime_ice schema (15 seconds maximum)\n'
   fi
   for kv in "${FF_ENV[@]}"; do printf 'FIREFOX_ENV %s\n' "$kv"; done
-  # 登录地址里的 token 不写入诊断输出。
-  SAFE_CMD=(); for arg in "${FF_CMD[@]}"; do SAFE_CMD+=("${arg%%\?token=*}"); done
-  printf 'FIREFOX:'; print_command env "${FF_ENV[@]}" "${SAFE_CMD[@]}"
+  printf 'FIREFOX:'; print_command env "${FF_ENV[@]}" "${FF_CMD[@]}"
   exit 0
 fi
 # runtime 的每一级目录都拒绝软链及其他属主，不追随 /tmp 中的预置链接。
@@ -166,7 +183,17 @@ secure_dir() {
   chmod 0700 -- "$dir"
 }
 [[ ! -L $PROFILE_DIR ]] || fail "profile 不可为软链：$PROFILE_DIR"
-mkdir -p -- "${PROFILE_DIR%/*}"
+if [[ $PROFILE_DIR == "$RUN_ROOT/"* ]]; then
+  secure_dir "$RUN_ROOT"
+  parent=$RUN_ROOT
+  rest=${PROFILE_DIR#"$RUN_ROOT/"}
+  while [[ $rest == */* ]]; do
+    parent+=/${rest%%/*}; rest=${rest#*/}
+    secure_dir "$parent"
+  done
+else
+  mkdir -p -- "${PROFILE_DIR%/*}"
+fi
 secure_dir "$PROFILE_DIR"
 # GTK 缓存字符串使用 GLib 风格引号和反斜线转义。
 glib_string() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
@@ -191,12 +218,56 @@ check_x11_display() {
     exit 3
   fi
 }
+# 跳转文件用独占创建的描述符写入，先登记清理路径，再把登录地址从标准输入送给编码器。
+OPEN_FILES=()
+FF_PID=
+cleanup_firefox() {
+  local html deadline
+  for html in "${OPEN_FILES[@]}"; do rm -f -- "$html"; done
+  if [[ -n $FF_PID ]] && kill -0 "$FF_PID" 2>/dev/null; then
+    kill -TERM "$FF_PID" 2>/dev/null || true
+    deadline=$((SECONDS+5))
+    while kill -0 "$FF_PID" 2>/dev/null && ((SECONDS < deadline)); do sleep 0.1; done
+    kill -KILL "$FF_PID" 2>/dev/null || true; wait "$FF_PID" 2>/dev/null || true
+  fi
+}
+launch_firefox() {
+  local i html fd node_bin status=0
+  if ((${#REDIRECT_FILES[@]})); then
+    secure_dir "$RUN_ROOT"
+    node_bin=$BASE_DIR/runtime/node/bin/node
+    [[ -x $node_bin ]] || node_bin=$(command -v node) || fail '登录跳转需要底座 Node'
+    for i in "${!REDIRECT_FILES[@]}"; do
+      html=${REDIRECT_FILES[i]}
+      set -C
+      [[ ! -e $html && ! -L $html ]] && exec {fd}>"$html" || fail "无法创建私有登录跳转文件：$html"
+      set +C
+      OPEN_FILES+=("$html")
+      printf '%s' "${REDIRECT_URLS[i]}" | "$node_bin" -e '
+        const url = require("node:fs").readFileSync(0, "utf8");
+        const html = url.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("\"", "&quot;");
+        const js = JSON.stringify(url).replaceAll("<", "\\u003c");
+        process.stdout.write(`<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0; url=${html}"><script>window.location.replace(${js});</script>\n`);
+      ' >&"$fd"
+      exec {fd}>&-
+    done
+  fi
+  env "${FF_ENV[@]}" "${FF_CMD[@]}" 9>&- &
+  FF_PID=$!
+  if [[ $MODE == portable ]]; then printf '%s\n' "$FF_PID" > "$IME_RUN_DIR/lock/firefox.pid"; fi
+  wait "$FF_PID" || status=$?
+  FF_PID=
+  return "$status"
+}
 check_x11_display
-if [[ $MODE == system ]]; then exec env "${FF_ENV[@]}" "${FF_CMD[@]}"; fi
+trap cleanup_firefox EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+if [[ $MODE == system ]]; then launch_firefox; exit; fi
 secure_dir "$RUN_ROOT"; secure_dir "$RUN_ROOT/ime"; secure_dir "$IME_RUN_DIR"
 if [[ $MODE == legacy-ime-dir ]]; then
   write_im_cache "$IM_IBUS_SO"
-  exec env "${FF_ENV[@]}" "${FF_CMD[@]}"
+  launch_firefox; exit
 fi
 command -v flock >/dev/null || fail '便携会话需要系统 flock（util-linux）'
 command -v timeout >/dev/null || fail '便携会话需要系统 timeout（coreutils）'
@@ -224,7 +295,7 @@ if [[ -d $IME_RUN_DIR/lock ]]; then
 fi
 mkdir -- "$IME_RUN_DIR/lock"
 printf '%s\n' "$$" > "$IME_RUN_DIR/lock/launcher.pid"
-DBUS_PID= IBUS_PID= FF_PID=
+DBUS_PID= IBUS_PID=
 private_ibus() { env "${DAEMON_ENV[@]}" timeout 1 "$IME_DIR/bin/ibus" "$@" 9>&-; }
 # 只识别继承本会话标记的进程，不按名字误杀桌面或其他显示号的 IBus。
 session_pids() {
@@ -243,14 +314,9 @@ stop_pids() {
 cleanup() {
   local status=$? deadline
   local -a pids=()
-  trap - EXIT INT TERM
+  trap - EXIT INT TERM HUP
   set +e
-  if [[ -n $FF_PID ]] && kill -0 "$FF_PID" 2>/dev/null; then
-    kill -TERM "$FF_PID" 2>/dev/null
-    deadline=$((SECONDS+5))
-    while kill -0 "$FF_PID" 2>/dev/null && ((SECONDS < deadline)); do sleep 0.1; done
-    kill -KILL "$FF_PID" 2>/dev/null; wait "$FF_PID" 2>/dev/null
-  fi
+  cleanup_firefox
   private_ibus exit >/dev/null 2>&1
   deadline=$((SECONDS+5))
   while :; do
@@ -275,8 +341,6 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 secure_dir "$RUN_ROOT/rime-user"; secure_dir "$RIME_USER_DIR"
 for dir in components log xdg-config xdg-cache; do secure_dir "$IME_RUN_DIR/$dir"; done
 # 首次只复制用户定制，活动数据库永远位于本机 /tmp；不回写 NFS。
@@ -344,9 +408,4 @@ while ((SECONDS < deadline)); do
 done
 ((READY)) || fail "15 秒内便携输入法未就绪（Rime 引擎或候选窗 ibus-ui-gtk3），请查看 $IME_RUN_DIR/ibus.log、$IME_RUN_DIR/panel.log 和 $IME_RUN_DIR/log"
 printf '便携输入法就绪：%s；关闭此 Firefox 后自动释放会话。\n' "$IME_RUN_DIR" >&2
-env "${FF_ENV[@]}" "${FF_CMD[@]}" 9>&- &
-FF_PID=$!; printf '%s\n' "$FF_PID" > "$IME_RUN_DIR/lock/firefox.pid"
-status=0
-wait "$FF_PID" || status=$?
-FF_PID=
-exit "$status"
+launch_firefox

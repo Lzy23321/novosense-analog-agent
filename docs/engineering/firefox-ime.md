@@ -21,9 +21,9 @@ BASE=/var/tmp/novosense-analog-agent-base
 "$BASE/bin/novosense-firefox" --system-firefox --dsh
 ```
 
-`--dsh` 读取当前用户的 `novosense-dsh url`；应先用 `novosense-dsh start` 启动个人工作台。不要把带登录 token 的链接发到共享日志。
+`--dsh` 读取当前用户的 `novosense-dsh url`。应先用 `novosense-dsh start` 启动个人工作台。启动器把登录地址写入本机 `0600` 私有跳转页，Firefox 命令行只显示文件路径，浏览器退出后启动器删除该页。
 
-默认 profile 为 `~/.novosense-analog-agent/firefox-profile`，权限 `0700`。Firefox 使用 `--no-remote --profile`，不会把网址转交给桌面中已打开的其他 Firefox。启动器前台等待浏览器退出；关闭此专用 Firefox 后，自动停止对应的私有输入法服务。想放后台运行，可在命令末尾加 `&`。
+默认 profile 位于本机 `/tmp/novosense-analog-agent-<USER>/firefox-profile`，权限 `0700`。书签、浏览记录和登录状态保存在这台机器的临时盘，系统清理 `/tmp` 后需重新登录。此路径让 SQLite WAL 和 `.parentlock` 使用本地文件锁，避开 NFS 家目录的锁冲突。需要持久保存时，可用 `NOVOSENSE_FIREFOX_PROFILE` 指向个人的持久本地目录，或用优先级更高的 `--profile DIR` 指定。升级后默认创建新 profile；原家目录中的 profile 可用这两个选项显式选回。Firefox 使用 `--no-remote --profile`，不会把网址转交给桌面中已打开的其他 Firefox。启动器前台等待浏览器退出；关闭此专用 Firefox 后，自动停止对应的私有输入法服务。想放后台运行，可在命令末尾加 `&`。
 
 同一用户、同一 `DISPLAY` 同时只允许一套便携 Firefox/IBus 会话。再次运行会提示已有会话，应先关闭前一个专用 Firefox。不同用户或不同显示号使用不同的本机运行目录；如需同一用户多显示号同时运行，另用 `--profile` 分配不同的 Firefox profile，避免 Firefox 自身的 profile 锁冲突。
 

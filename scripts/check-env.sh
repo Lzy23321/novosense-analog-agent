@@ -55,7 +55,7 @@ else
  [[ -d $script_dir/../upstream ]] && add upstream ok "upstream directory exists" || add upstream fail "upstream directory missing"
 fi
 tmp=/tmp/novosense-analog-agent-$user
-if mkdir -p -- "$tmp" 2>/dev/null && [[ -w $tmp ]]; then add temp_directory ok "$tmp is writable"; else add temp_directory fail "$tmp is not writable"; fi
+if mkdir -p -m 0700 -- "$tmp" 2>/dev/null && [[ -w $tmp ]]; then add temp_directory ok "$tmp is writable"; else add temp_directory fail "$tmp is not writable"; fi
 if [[ $json == true ]]; then
  printf '{"ok":%s,"checks":[' "$([[ $failed == 0 ]] && echo true || echo false)"
  for i in "${!names[@]}"; do ((i==0)) || printf ','; printf '{"name":"%s","status":"%s","detail":"%s"}' "${names[$i]}" "${statuses[$i]}" "${details[$i]}"; done

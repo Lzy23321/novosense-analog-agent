@@ -24,9 +24,7 @@ const PACKAGE_NAME = 'dsh-context';
 const PACKAGE_VERSION = '0.90.1';
 const UPSTREAM_TGZ_NAME = `${PACKAGE_NAME}-${PACKAGE_VERSION}.tgz`;
 const DEFAULT_BASE_DSH_DIR = '/var/tmp/novosense-analog-agent-base/dsh';
-const SEED_CACHE_CANDIDATES = [
-  '/tmp/dsh-context-audit/dsh-context-0.90.1.tgz',
-];
+const UPSTREAM_TARBALL_SHA256 = 'cb4ad4f4695df6dc56e8ad2992883638d94fc2ad7a511a368ca487d6fe02d355';
 
 const LIFECYCLE_SCRIPTS = [
   'preinstall',
@@ -150,24 +148,30 @@ function resolveUpstreamTarball(cacheDir) {
   fs.mkdirSync(cacheDir, { recursive: true });
   const cachedPath = path.join(cacheDir, UPSTREAM_TGZ_NAME);
   if (fs.existsSync(cachedPath)) {
-    return { path: cachedPath, source: 'cache' };
+    return { bytes: verifiedUpstream(cachedPath), source: 'cache' };
   }
-  for (const seed of SEED_CACHE_CANDIDATES) {
-    if (fs.existsSync(seed)) {
-      fs.copyFileSync(seed, cachedPath);
-      return { path: cachedPath, source: `seeded-from:${seed}` };
-    }
+  console.error(`[build] Upstream cache miss; fetching ${PACKAGE_NAME}@${PACKAGE_VERSION} via npm pack...`);
+  const downloadDir = fs.mkdtempSync(path.join(cacheDir, '.download-'));
+  try {
+    execFileSync('npm', ['pack', `${PACKAGE_NAME}@${PACKAGE_VERSION}`, '--ignore-scripts', '--pack-destination', downloadDir], {
+      env: cleanEnv(), stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000,
+    });
+    const download = path.join(downloadDir, UPSTREAM_TGZ_NAME);
+    const bytes = verifiedUpstream(download);
+    fs.renameSync(download, cachedPath);
+    return { bytes, source: 'npm-fetch' };
+  } finally {
+    fs.rmSync(downloadDir, { recursive: true, force: true });
   }
-  console.log(`[build] Upstream cache miss; fetching ${PACKAGE_NAME}@${PACKAGE_VERSION} via npm pack...`);
-  execFileSync(
-    'npm',
-    ['pack', `${PACKAGE_NAME}@${PACKAGE_VERSION}`, '--pack-destination', cacheDir],
-    { env: cleanEnv(), stdio: 'inherit', timeout: 60_000 },
-  );
-  if (!fs.existsSync(cachedPath)) {
-    throw new Error(`npm pack did not produce expected archive: ${cachedPath}`);
+}
+
+function verifiedUpstream(filePath) {
+  const bytes = fs.readFileSync(filePath);
+  const actual = createHash('sha256').update(bytes).digest('hex');
+  if (actual !== UPSTREAM_TARBALL_SHA256) {
+    throw new Error(`Upstream SHA-256 mismatch for ${filePath}: expected ${UPSTREAM_TARBALL_SHA256}, got ${actual}`);
   }
-  return { path: cachedPath, source: 'npm-fetch' };
+  return bytes;
 }
 
 function checkNoSymlinks(dir) {
@@ -620,9 +624,10 @@ function main() {
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-context-offline-build-'));
 
   try {
-    execFileSync('tar', ['-xzf', upstream.path, '--no-same-owner', '-C', stagingRoot], {
+    execFileSync('tar', ['-xzf', '-', '--no-same-owner', '-C', stagingRoot], {
       env: cleanEnv(),
-      stdio: 'inherit',
+      input: upstream.bytes,
+      stdio: ['pipe', 'ignore', 'inherit'],
       timeout: 30_000,
     });
     const pkgDir = path.join(stagingRoot, 'package');

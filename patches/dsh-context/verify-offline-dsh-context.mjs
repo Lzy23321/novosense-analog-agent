@@ -131,7 +131,6 @@ async function main() {
 
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-context-verify-'));
   const tgzPath = path.join(sandbox, 'dsh-context-0.90.1.tgz');
-  const cacheDir = path.join(sandbox, 'cache');
   const unpackedDir = path.join(sandbox, 'unpacked');
 
   const originalFetch = globalThis.fetch;
@@ -146,8 +145,8 @@ async function main() {
     console.log('[1/5] Building offline dsh-context@0.90.1 tarball...');
     const buildStdout = execFileSync(
       process.execPath,
-      [BUILD_SCRIPT, '--out', tgzPath, '--cache-dir', cacheDir, '--base-dsh-dir', baseDshDir],
-      { env: cleanEnv(), encoding: 'utf8', timeout: 120_000 },
+      [BUILD_SCRIPT, '--out', tgzPath, '--base-dsh-dir', baseDshDir],
+      { env: cleanEnv({ npm_config_offline: 'true' }), encoding: 'utf8', timeout: 120_000 },
     );
     const buildResult = JSON.parse(buildStdout);
     assert.equal(buildResult.ok, true);
