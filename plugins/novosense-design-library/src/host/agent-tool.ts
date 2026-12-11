@@ -45,7 +45,7 @@ export function registerAgentTool(tools: ToolRegistry, catalog: ClvCatalog): () 
                 library: { type: 'string', required: true },
                 cell: { type: 'string' },
                 view: { type: 'string' },
-                path: { type: 'string', required: true },
+                path: { type: 'string', required: true, description: 'Library, cell or view path. Unresolved environment variables are shown literally.' },
                 group: { type: 'string', enum: ['design', 'reference'] },
                 available: { type: 'boolean' },
                 invisible: { type: 'boolean' },

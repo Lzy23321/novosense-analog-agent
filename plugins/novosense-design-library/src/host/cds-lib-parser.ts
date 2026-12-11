@@ -1,6 +1,6 @@
 import { constants } from 'node:fs'
 import { access, open, realpath, stat } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { dirname, isAbsolute, resolve } from 'node:path'
 import type { LibraryEntry, ParseWarning } from '../shared/types.ts'
 import { containsPath, fsErrorCode, isMissing, withDeadline } from './fs-boundary.ts'
 
@@ -21,6 +21,7 @@ export interface ParseResult {
 }
 
 const variables = /\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g
+const sensitiveHostEnv = /^(?:DSH_.*|NOVOSENSE_GATEWAY_KEY|.*(?:API_KEY|ACCESS_KEY|SECRET|TOKEN|PASSWORD|PASSWD))/i
 const maxFileBytes = 4 * 1024 * 1024
 const maxIncludes = 512
 
@@ -92,19 +93,22 @@ export async function parseCdsLib(cdsLibPath: string, options: ParseOptions): Pr
     const pinned = new Set(options.pinnedLibraries)
     let includeCount = 0
 
+    const env = options.processEnv ?? process.env
+
     function expand(raw: string, file: string, line: number): { path: string; missing: boolean } {
-      const env = options.processEnv ?? process.env
       let missing = false
       const path = raw.replace(variables, (whole: string, braced: string | undefined, plain: string | undefined) => {
         const variable = braced ?? plain!
         if (options.envOverrides && Object.hasOwn(options.envOverrides, variable)) return options.envOverrides[variable]
-        if (Object.hasOwn(env, variable) && env[variable] !== undefined) return env[variable]
+        if (!sensitiveHostEnv.test(variable) && Object.hasOwn(env, variable) && env[variable] !== undefined) return env[variable]
         unresolved.add(variable)
         missing = true
         warnings.push({ code: 'missing_env', message: 'Environment variable ' + variable + ' is not set', file, line, variable })
         return whole
       })
-      return { path: resolve(dirname(file), path), missing }
+      // Normalizing '..' across an unresolved variable can hide which segment is missing.
+      const absolute = missing ? (isAbsolute(path) ? path : dirname(file) + '/' + path) : resolve(dirname(file), path)
+      return { path: absolute, missing }
     }
 
     async function define(name: string, rawPath: string, via: LibraryEntry['definedVia'], file: string, line: number, direct: boolean) {

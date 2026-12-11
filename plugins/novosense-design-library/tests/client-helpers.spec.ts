@@ -8,6 +8,7 @@ import {
   insertClvReference,
   leadFor,
 } from '../src/client/composer-insert.ts'
+import { PanelScopeGeneration } from '../src/client/panel-scope.ts'
 import { hostRouteUrl } from '../src/client/host-route-url.ts'
 import { attachLocale, en, getActiveLocale, t, zh } from '../src/client/locales.ts'
 import { clvReferenceRule, createClvTriggerSource } from '../src/client/mention.tsx'
@@ -25,6 +26,34 @@ import {
 afterEach(() => {
   attachLocale(undefined)
   resetNavigationBus()
+})
+
+describe('panel request scope', () => {
+  it('drops late completions across binding changes, workspace switches and unmount', async () => {
+    const scope = new PanelScopeGeneration()
+    const committed: string[] = []
+    let finish!: () => void
+    const responses = new Promise<void>(resolve => { finish = resolve })
+    const request = async (label: string, signal: AbortSignal) => {
+      await responses
+      if (!signal.aborted) committed.push(label)
+    }
+    const first = request('original binding', scope.signal())
+    scope.renew()
+    const local = new AbortController()
+    const second = request('another workspace', scope.signal(local.signal))
+    scope.renew()
+    const cancelledSearch = request('cancelled search', scope.signal(local.signal))
+    local.abort()
+    const current = request('current binding', scope.signal())
+    finish()
+    await Promise.all([first, second, cancelledSearch, current])
+    expect(committed).toEqual(['current binding'])
+    const late = request('after unmount', scope.signal())
+    scope.invalidate()
+    await late
+    expect(committed).toEqual(['current binding'])
+  })
 })
 
 describe('hostRouteUrl', () => {

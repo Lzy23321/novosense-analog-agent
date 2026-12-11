@@ -8,6 +8,7 @@ import { containsPath, fsErrorCode, isMissing, withDeadline } from './fs-boundar
 const metadata = new Set(['cdsinfo.tag', 'data.dm', 'prop.xx', 'master.tag', '.oalib'])
 const knownViews = new Set(['schematic', 'symbol', 'layout', 'spectre', 'functional', 'veriloga', 'maestro', 'extracted'])
 const maxEntries = 150_000
+export const defaultCatalogCacheTtl = 45_000
 const ioTimeout = 3_000
 
 export function isClvName(name: string): boolean {
@@ -286,7 +287,7 @@ export class ClvIndex {
       if (!state.controller.signal.aborted) this.options.onError?.(error)
     }).finally(() => {
       state.pending = undefined
-      state.checkAfter = Date.now() + (this.options.pollMs ?? 2_000)
+      state.checkAfter = Date.now() + (this.options.pollMs ?? defaultCatalogCacheTtl)
     })
     state.pending = pending
     this.queue = pending
@@ -365,7 +366,7 @@ export class ClvIndex {
     const state = this.states.get(indexKey(input))
     const { data } = state ?? {}
     return {
-      ready: data !== undefined, indexing: state?.pending !== undefined, totalCells: data?.totalCells ?? 0,
+      ready: data !== undefined, indexing: state?.pending !== undefined && state.data === undefined, totalCells: data?.totalCells ?? 0,
       totalViews: data?.totalViews ?? 0, truncated: data?.truncated ?? false, updatedAt: data?.updatedAt,
     }
   }
@@ -399,6 +400,6 @@ export class ClvIndex {
       const library = catalog.get(hit.library)
       if (library?.available && containsPath(library.path, hit.path)) add(hit, library)
     }
-    return { items, total, truncated: state?.data?.truncated ?? false, indexing: state?.pending !== undefined }
+    return { items, total, truncated: state?.data?.truncated ?? false, indexing: state?.pending !== undefined && state.data === undefined }
   }
 }

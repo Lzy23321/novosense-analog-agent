@@ -4,7 +4,7 @@ import { isAbsolute, resolve } from 'node:path'
 import type { BindingRecord, CellsPageResult, LibraryEntry, SearchHit, SearchResult, ViewsResult, WorkspaceStatusResult } from '../shared/types.ts'
 import type { BindingStore } from './binding-store.ts'
 import { parseCdsLib, type ParseResult } from './cds-lib-parser.ts'
-import { ClvIndex, emptyIndexStatus, fingerprintPaths, indexKey, isClvName, listCells, listViews, type IndexInput, type PageOptions } from './clv-index.ts'
+import { ClvIndex, defaultCatalogCacheTtl, emptyIndexStatus, fingerprintPaths, indexKey, isClvName, listCells, listViews, type IndexInput, type PageOptions } from './clv-index.ts'
 import { containsPath, isMissing, withDeadline } from './fs-boundary.ts'
 import { scanWorkspace } from './workspace-scan.ts'
 
@@ -48,7 +48,6 @@ export class CatalogError extends Error {
 
 const emptyScan: ScannedWorkspace = { candidates: [], scanTruncated: false }
 const pathHash = (path: string) => 'path_' + createHash('sha256').update(path).digest('hex')
-const cacheTtl = 2_000
 const maxCachedWorkspaces = 32
 
 export class ClvCatalog {
@@ -59,7 +58,12 @@ export class ClvCatalog {
   private readonly pendingParses = new Map<string, Promise<CatalogSnapshot>>()
   private readonly writes = new Map<string, Promise<unknown>>()
 
-  constructor(private readonly host: WorkspaceHost, private readonly store: BindingStore, private readonly index = new ClvIndex()) {}
+  constructor(
+    private readonly host: WorkspaceHost,
+    private readonly store: BindingStore,
+    private readonly index = new ClvIndex(),
+    private readonly cacheTtl = defaultCatalogCacheTtl,
+  ) {}
 
   async dispose(): Promise<void> {
     this.lifetime.abort()
@@ -123,7 +127,7 @@ export class ClvCatalog {
     let pending = this.pendingScans.get(id)
     if (!pending) {
       pending = scanWorkspace(workspace.workspaceRoot, { signal: this.lifetime.signal }).then(value => {
-        this.remember(this.scanCache, id, { until: Date.now() + cacheTtl, value })
+        this.remember(this.scanCache, id, { until: Date.now() + this.cacheTtl, value })
         return value
       }).finally(() => this.pendingScans.delete(id))
       this.pendingScans.set(id, pending)
@@ -141,7 +145,7 @@ export class ClvCatalog {
       // cancels a catalog update another caller is waiting for.
       pending = withDeadline(6_000, this.lifetime.signal, async check => {
         if (!force && cached && await fingerprintPaths(cached.parse.sourcePaths, check) === cached.fingerprint) {
-          cached.pollAfter = Date.now() + cacheTtl
+          cached.pollAfter = Date.now() + this.cacheTtl
           return cached
         }
 
@@ -164,8 +168,10 @@ export class ClvCatalog {
           }
         }
 
-        const snapshot = { parse, fingerprint: await fingerprintPaths(parse.sourcePaths, check), pollAfter: Date.now() + cacheTtl }
+        const snapshot = { parse, fingerprint: await fingerprintPaths(parse.sourcePaths, check), pollAfter: Date.now() + this.cacheTtl }
         check.throwIfAborted()
+        // A warm sidebar only polls for completion when the status reports a rebuild.
+        if (cached && cached.fingerprint !== snapshot.fingerprint) this.index.invalidate(key)
         this.remember(this.parses, key, snapshot)
         return snapshot
       }).finally(() => this.pendingParses.delete(key))

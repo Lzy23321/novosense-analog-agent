@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { parseCdsLib } from '../src/host/cds-lib-parser.ts'
 
 let fixture: string
@@ -79,6 +79,33 @@ describe('static cds.lib parser', () => {
       expect.objectContaining({ code: 'missing_env', variable: 'MISSING', line: 3 }),
       expect.objectContaining({ code: 'missing_env', variable: 'NOT_SET', line: 4 }),
     ])
+  })
+
+  it('keeps sensitive host variables literal and accepts explicitly configured workspace paths', async () => {
+    vi.stubEnv('MY_SECRET_TOKEN', 'private-token-value')
+    vi.stubEnv('DSH_INTERNAL_TOKEN', 'private-host-value')
+    vi.stubEnv('PDK_PATH', workspace)
+    try {
+      await writeFile(primary, [
+        'DEFINE token "$PDK_PATH/$MY_SECRET_TOKEN"',
+        'DEFINE internal "${DSH_INTERNAL_TOKEN}/../lib"',
+        'DEFINE normal "$PDK_PATH"',
+      ].join('\n'))
+      const parsed = await parseCdsLib(primary, { workspaceRoot: workspace })
+      expect(parsed.unresolvedEnvVars).toEqual(['DSH_INTERNAL_TOKEN', 'MY_SECRET_TOKEN'])
+      expect(parsed.libraries).toMatchObject([
+        { path: join(workspace, '$MY_SECRET_TOKEN'), available: false },
+        { path: workspace + '/${DSH_INTERNAL_TOKEN}/../lib', available: false },
+        { path: workspace, available: true },
+      ])
+      expect(JSON.stringify(parsed)).not.toMatch(/private-token-value|private-host-value/)
+
+      const overridden = await parseCdsLib(primary, { workspaceRoot: workspace, envOverrides: { MY_SECRET_TOKEN: 'Includes' } })
+      expect(overridden.libraries[0]).toMatchObject({ path: join(workspace, 'Includes'), available: true })
+      expect(overridden.unresolvedEnvVars).toEqual(['DSH_INTERNAL_TOKEN'])
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 
   it('stops symlink include cycles and reports malformed supported directives', async () => {

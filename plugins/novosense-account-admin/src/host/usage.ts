@@ -104,22 +104,27 @@ export class UsageSource {
   constructor(private query: SessionQuery, private live: (id: string) => Usage | undefined) {}
   mark(id: string) { this.dirty.add(id) }
   async read(signal: AbortSignal) {
-    const ids = new Set(this.dirty)
+    const remaining = new Set(this.dirty)
     this.dirty.clear()
     try {
       if (!this.loaded) for (const row of await this.query.listSessions(signal)) {
-        if (row.formatStatus !== 'migration-required') ids.add(row.header.id)
+        if (row.formatStatus !== 'migration-required' && !this.summaries.has(row.header.id)) remaining.add(row.header.id)
       }
-      for (const id of ids) {
+      for (const id of remaining) {
         signal.throwIfAborted()
         const live = this.live(id)
-        if (live) { this.summaries.set(id, live); continue }
+        if (live) {
+          this.summaries.set(id, live)
+          remaining.delete(id)
+          continue
+        }
         let observation: Awaited<ReturnType<SessionQuery['observeSession']>>
         try {
           observation = await this.query.observeSession(id, { signal, projectionMode: 'none' })
         } catch (error) {
           if (error instanceof Error && 'code' in error && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
             this.summaries.delete(id)
+            remaining.delete(id)
             continue
           }
           throw error
@@ -127,11 +132,12 @@ export class UsageSource {
         try {
           this.summaries.set(id, observation.events.reduce(fold, initial(observation.inheritedEventCount)).usage)
         } finally { observation[Symbol.dispose]() }
+        remaining.delete(id)
       }
       this.loaded = true
       return sumUsage(this.summaries.values())
     } catch (error) {
-      for (const id of ids) this.dirty.add(id)
+      for (const id of remaining) this.dirty.add(id)
       throw error
     }
   }

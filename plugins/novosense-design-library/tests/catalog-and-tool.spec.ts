@@ -193,6 +193,44 @@ describe('DSH host plugin', () => {
     expect(host.close).toHaveBeenCalledTimes(1)
   })
 
+  it('reuses the bound catalog for 45 seconds and reparses immediately on manual refresh', async () => {
+    const host = await setup()
+    const id = { sessionId: host.startSession.id }
+    const path = join(alpha, 'cds.lib')
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+    try {
+      expect((await host.call('workspace.bind', { ...id, cdsLibPath: path })).body.data.libraries[0].name).toBe('alpha')
+      await writeFile(path, 'DEFINE renamed alpha')
+      now.mockReturnValue(now() + 44_999)
+      expect((await host.call('workspace.status', id)).body.data.libraries[0].name).toBe('alpha')
+      now.mockReturnValue(now() + 2)
+      expect((await host.call('workspace.status', id)).body.data).toMatchObject({
+        libraries: [{ name: 'renamed' }], indexStatus: { indexing: true },
+      })
+      await writeFile(path, 'DEFINE manual alpha')
+      expect((await host.call('catalog.refresh', id)).body.data.libraries[0].name).toBe('manual')
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  it('returns unresolved host variables literally in library listings and search', async () => {
+    vi.stubEnv('MY_SECRET_TOKEN', 'private-test-value')
+    try {
+      const host = await setup()
+      await writeFile(join(alpha, 'cds.lib'), 'DEFINE unresolved "$MY_SECRET_TOKEN/lib"')
+      const binding = await host.call('workspace.bind', { sessionId: host.startSession.id, cdsLibPath: 'cds.lib' })
+      expect(binding.body.data.libraries[0].available).toBe(false)
+      for (const action of ['list_libraries', 'search']) {
+        const result = await host.execute({ action, query: 'unresolved' })
+        expect(result).toMatchObject({ items: [{ path: join(alpha, '$MY_SECRET_TOKEN/lib') }] })
+        expect(JSON.stringify(host.tool()!.output.render({}, result as never))).not.toContain('private-test-value')
+      }
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('persists independent JSON records when the storage domain is absent', async () => {
     const profile = join(fixture, 'profile')
     const record: BindingRecord = { workspaceId: 'a', workspaceRoot: alpha, cdsLibPath: join(alpha, 'cds.lib'),

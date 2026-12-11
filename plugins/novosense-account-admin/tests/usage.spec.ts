@@ -30,6 +30,33 @@ describe('session projections', () => {
     expect(series.reduce(fold,initial(7)).usage).toEqual(emptyUsage())
     expect(sumUsage([state.usage,emptyUsage()]).sessionsCount).toBe(1)
   })
+  it('resumes an interrupted cold scan and refreshes sessions dirtied after they were folded', async () => {
+    const controller = new AbortController()
+    const timeout = new DOMException('Usage scan timed out', 'TimeoutError')
+    const dispose = vi.fn()
+    const query = {
+      listSessions: async () => ['finished', 'changed', 'interrupted', 'pending'].map(id => ({ header: { id } })),
+      observeSession: vi.fn(async (id: string, { signal }: { signal: AbortSignal }) => {
+        if (id === 'interrupted' && signal === controller.signal) {
+          controller.abort(timeout)
+          signal.throwIfAborted()
+        }
+        return { inheritedEventCount: 0, events: series, [Symbol.dispose]: dispose }
+      }),
+    }
+    const source = new UsageSource(query, () => undefined)
+    await expect(source.read(controller.signal)).rejects.toBe(timeout)
+    expect(query.observeSession.mock.calls.map(([id]) => id)).toEqual(['finished', 'changed', 'interrupted'])
+    expect(dispose).toHaveBeenCalledTimes(2)
+
+    source.mark('changed')
+    query.observeSession.mockClear()
+    const result = await source.read(new AbortController().signal)
+    expect(query.observeSession.mock.calls.map(([id]) => id).sort()).toEqual(['changed', 'interrupted', 'pending'])
+    expect(result).toMatchObject({ sessionsCount: 4, totalInputTokens: 80 })
+    expect(dispose).toHaveBeenCalledTimes(5)
+  })
+
   it('leases historical sessions once, excludes inherited events and refreshes only the changed session', async () => {
     const dispose = vi.fn()
     const query = { listSessions:vi.fn(async () => [{header:{id:'cold'}},{header:{id:'live'}}]),

@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ClvIndex, indexKey, listCells, listViews, type IndexInput } from '../src/host/clv-index.ts'
 
 let fixture: string
@@ -86,6 +86,33 @@ it('persists a private keyed cache and refreshes after file and library root cha
   expect(another.search({ ...input, libraries: [{ ...input.libraries[0], invisible: true }] }, { query: 'newcell' }).total).toBe(0)
   expect(another.status({ ...input, workspaceId: 'workspace-b' }).ready).toBe(false)
   expect(indexKey({ ...input, envOverrides: { ROOT: '/new-root' } })).not.toBe(indexKey(input))
+})
+
+it('serves the warm index during fingerprint checks and forces an immediate rebuild on refresh', async () => {
+  await add('Alpha')
+  const index = makeIndex({ pollMs: undefined })
+  const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+  try {
+    await index.start(input)
+    const ready = index.status(input)
+    now.mockReturnValue(now() + 45_001)
+    const verifying = index.start(input)
+    expect(index.status(input)).toEqual(ready)
+    expect(index.search(input, { query: 'Alpha' })).toMatchObject({ indexing: false, total: 2 })
+    await verifying
+    expect(index.status(input)).toEqual(ready)
+
+    await add('Beta')
+    now.mockReturnValue(now() + 3_000)
+    await index.start(input)
+    expect(index.search(input, { query: 'Beta' }).total).toBe(0)
+    const refresh = index.start(input, true)
+    expect(index.status(input)).toMatchObject({ indexing: true })
+    await refresh
+    expect(index.search(input, { query: 'Beta' })).toMatchObject({ indexing: false, total: 2 })
+  } finally {
+    now.mockRestore()
+  }
 })
 
 it('bounds indexing and preserves paginated reads independently', async () => {

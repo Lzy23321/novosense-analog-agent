@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -39,6 +40,7 @@ import {
   IconView,
   IconWarning,
 } from './icons.tsx'
+import { PanelScopeGeneration } from './panel-scope.ts'
 import { useLocale } from './locales.ts'
 import {
   consumePendingNavigation,
@@ -139,12 +141,25 @@ function buildEnvDraftRows(
 }
 
 export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
-  const { t } = useLocale()
   const resolvedScope = useMemo(
     () => resolveSessionScope(ctx, scope.sessionId, scope.cwd),
     [ctx, scope.sessionId, scope.cwd],
   )
   const scopeKey = `${resolvedScope.sessionId}\0${resolvedScope.cwd ?? ''}`
+
+  return <ScopedLibraryPanel key={scopeKey} ctx={ctx} scope={resolvedScope} visible={visible} />
+}
+
+function ScopedLibraryPanel({ ctx, scope: resolvedScope, visible }: LibraryPanelProps) {
+  const { t } = useLocale()
+  const scopeGenerationRef = useRef<PanelScopeGeneration | null>(null)
+  if (scopeGenerationRef.current === null) scopeGenerationRef.current = new PanelScopeGeneration()
+  const requests = scopeGenerationRef.current
+
+  useLayoutEffect(() => {
+    if (requests.signal().aborted) requests.renew()
+    return () => requests.invalidate()
+  }, [requests])
 
   const [status, setStatus] = useState<WorkspaceStatusResult | null>(null)
   const [initialLoading, setInitialLoading] = useState(true)
@@ -200,20 +215,26 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
   viewsByCellRef.current = viewsByCell
 
   const showNotice = useCallback((message: string) => {
+    const signal = requests.signal()
     setFooterNotice(message)
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current)
-    noticeTimerRef.current = setTimeout(() => setFooterNotice(''), 3000)
-  }, [])
+    noticeTimerRef.current = setTimeout(() => {
+      if (!signal.aborted) setFooterNotice('')
+    }, 3000)
+  }, [requests])
 
   const triggerFlash = useCallback((targetKey: string) => {
+    const signal = requests.signal()
     setSelectedKey(targetKey)
     setFlashKey(targetKey)
     if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
-    flashTimerRef.current = setTimeout(() => setFlashKey(''), 1800)
+    flashTimerRef.current = setTimeout(() => {
+      if (!signal.aborted) setFlashKey('')
+    }, 1800)
 
     const scrollTarget = () => {
       const container = treeRef.current
-      if (!container) return
+      if (!container || signal.aborted) return
       const rows = container.querySelectorAll<HTMLElement>('[data-clv-id]')
       for (const row of rows) {
         if (row.dataset.clvId === targetKey) {
@@ -227,7 +248,7 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
     } else {
       scrollTarget()
     }
-  }, [])
+  }, [requests])
 
   useEffect(() => {
     return () => {
@@ -238,6 +259,33 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
   }, [])
 
   const applyWorkspaceStatus = useCallback((next: WorkspaceStatusResult, clearTreeCaches: boolean) => {
+    const previous = statusRef.current
+    const bindingChanged = previous?.binding?.cdsLibPath !== next.binding?.cdsLibPath ||
+      (previous !== null && (previous.workspaceId !== next.workspaceId ||
+        JSON.stringify(previous.binding?.envOverrides) !== JSON.stringify(next.binding?.envOverrides)))
+    if (clearTreeCaches || bindingChanged) {
+      requests.renew()
+      setActionBusy(null)
+      setSearchResult(null)
+      setSelectedKey('')
+      setCopiedId('')
+      setFlashKey('')
+      setFooterNotice('')
+      if (bindingChanged) {
+        setActiveDrawer('none')
+        setEnvRows([])
+        setEnvError(null)
+      }
+      if (previous?.binding) pendingRevealRef.current = null
+      cellsByLibRef.current = {}
+      viewsByCellRef.current = {}
+      setCellsByLib({})
+      setViewsByCell({})
+      setExpandedLibs({})
+      setExpandedCells({})
+    }
+    statusRef.current = next
+    setInitialLoading(false)
     setStatus(next)
     setLoadError(null)
     setActionError(null)
@@ -266,50 +314,31 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
       setDebouncedQuery('')
       setSearchResult(null)
     }
+  }, [requests])
 
-    if (clearTreeCaches) {
-      setCellsByLib({})
-      setViewsByCell({})
-      setExpandedLibs({})
-      setExpandedCells({})
-    }
-  }, [])
-
-  const fetchStatus = useCallback(async (signal?: AbortSignal) => {
+  const fetchStatus = useCallback(async (local?: AbortSignal) => {
+    const signal = requests.signal(local)
+    if (signal.aborted) return
     setInitialLoading(statusRef.current === null)
     try {
       const next = await designLibraryApi.workspaceStatus(resolvedScope, signal)
-      if (signal?.aborted) return
+      if (signal.aborted) return
       applyWorkspaceStatus(next, false)
     } catch (error) {
-      if (signal?.aborted) return
+      if (signal.aborted) return
       const msg = errorMessage(error, t('errorLoadStatus'))
       if (statusRef.current === null) setLoadError(msg)
       else setActionError(msg)
     } finally {
-      if (!signal?.aborted) setInitialLoading(false)
+      if (!signal.aborted) setInitialLoading(false)
     }
-  }, [applyWorkspaceStatus, resolvedScope, t])
+  }, [applyWorkspaceStatus, requests, resolvedScope, t])
 
   useEffect(() => {
-    setStatus(null)
-    setInitialLoading(true)
-    setLoadError(null)
-    setActionError(null)
-    setActiveDrawer('none')
-    setCellsByLib({})
-    setViewsByCell({})
-    setExpandedLibs({})
-    setExpandedCells({})
-    setSearchInput('')
-    setDebouncedQuery('')
-    setSearchResult(null)
-    setScopeLibrary('')
-
     const controller = new AbortController()
     void fetchStatus(controller.signal)
     return () => controller.abort()
-  }, [scopeKey, fetchStatus])
+  }, [fetchStatus])
 
   useEffect(() => {
     if (!visible || !status || status.state !== 'bound' || !status.indexStatus.indexing) return
@@ -326,12 +355,12 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
   useEffect(() => {
     return subscribeWorkspaceStatus((sid, next) => {
       if (sid !== resolvedScope.sessionId) return
-      const bindingChanged = statusRef.current?.binding?.cdsLibPath !== next.binding?.cdsLibPath
-      applyWorkspaceStatus(next, bindingChanged)
+      if (!requests.signal().aborted) applyWorkspaceStatus(next, false)
     })
-  }, [applyWorkspaceStatus, resolvedScope.sessionId])
+  }, [applyWorkspaceStatus, requests, resolvedScope.sessionId])
 
   useEffect(() => {
+    const signal = requests.signal()
     const trimmed = searchInput.trim()
     const isNowSearching = trimmed.length > 0
     if (isNowSearching && !wasSearchingRef.current && treeRef.current) {
@@ -339,22 +368,25 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
     }
 
     const timer = setTimeout(() => {
+      if (signal.aborted) return
       setDebouncedQuery(trimmed)
       if (!isNowSearching && wasSearchingRef.current) {
         requestAnimationFrame(() => {
-          if (treeRef.current) treeRef.current.scrollTop = browsingScrollRef.current
+          if (!signal.aborted && treeRef.current) treeRef.current.scrollTop = browsingScrollRef.current
         })
       }
       wasSearchingRef.current = isNowSearching
     }, trimmed === '' ? 0 : SEARCH_DEBOUNCE_MS)
 
     return () => clearTimeout(timer)
-  }, [searchInput])
+  }, [searchInput, requests, requests.version])
 
   const showInvisible = status?.binding?.showInvisible ?? false
   const isBound = status?.state === 'bound'
 
-  const runSearch = useCallback(async (query: string, signal?: AbortSignal) => {
+  const runSearch = useCallback(async (query: string, local?: AbortSignal) => {
+    const signal = requests.signal(local)
+    if (signal.aborted) return
     if (!query) {
       setSearchResult(null)
       setSearchError(null)
@@ -374,15 +406,15 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
         },
         signal,
       )
-      if (signal?.aborted) return
+      if (signal.aborted) return
       setSearchResult(res)
     } catch (error) {
-      if (signal?.aborted) return
+      if (signal.aborted) return
       setSearchError(errorMessage(error, t('errorSearch')))
     } finally {
-      if (!signal?.aborted) setSearchLoading(false)
+      if (!signal.aborted) setSearchLoading(false)
     }
-  }, [resolvedScope, scopeLibrary, showInvisible, t])
+  }, [requests, resolvedScope, scopeLibrary, showInvisible, t])
 
   useEffect(() => {
     if (!isBound || !debouncedQuery) {
@@ -394,9 +426,10 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
     const controller = new AbortController()
     void runSearch(debouncedQuery, controller.signal)
     return () => controller.abort()
-  }, [isBound, debouncedQuery, runSearch])
+  }, [isBound, debouncedQuery, runSearch, requests.version])
 
   const loadCells = useCallback(async (libraryName: string, offset = 0, append = false): Promise<readonly CellEntry[]> => {
+    const signal = requests.signal()
     setCellsByLib(prev => {
       const existing = prev[libraryName]
       return {
@@ -416,7 +449,8 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
         library: libraryName,
         offset,
         limit: CELLS_PAGE_SIZE,
-      })
+      }, signal)
+      if (signal.aborted) return []
       let merged: CellEntry[] = []
       setCellsByLib(prev => {
         const existing = append ? (prev[libraryName]?.items ?? []) : []
@@ -441,6 +475,7 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
       })
       return merged
     } catch (error) {
+      if (signal.aborted) return []
       const msg = errorMessage(error, t('errorLoadCells'))
       setCellsByLib(prev => {
         const existing = prev[libraryName]
@@ -458,9 +493,10 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
       })
       return cellsByLibRef.current[libraryName]?.items ?? []
     }
-  }, [resolvedScope, t])
+  }, [requests, resolvedScope, t])
 
   const loadViews = useCallback(async (libraryName: string, cellName: string): Promise<readonly ViewEntry[]> => {
+    const signal = requests.signal()
     const key = clvKey(libraryName, cellName)
     setViewsByCell(prev => ({
       ...prev,
@@ -474,7 +510,8 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
       const result = await designLibraryApi.catalogViews(resolvedScope, {
         library: libraryName,
         cell: cellName,
-      })
+      }, signal)
+      if (signal.aborted) return []
       setViewsByCell(prev => ({
         ...prev,
         [key]: {
@@ -484,6 +521,7 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
       }))
       return result.views
     } catch (error) {
+      if (signal.aborted) return []
       const msg = errorMessage(error, t('errorLoadViews'))
       setViewsByCell(prev => ({
         ...prev,
@@ -495,9 +533,11 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
       }))
       return viewsByCellRef.current[key]?.items ?? []
     }
-  }, [resolvedScope, t])
+  }, [requests, resolvedScope, t])
 
   const executeReveal = useCallback(async (ref: ClvRef) => {
+    const signal = requests.signal()
+    if (signal.aborted) return
     const currentStatus = statusRef.current
     if (!currentStatus || currentStatus.state !== 'bound') {
       pendingRevealRef.current = ref
@@ -518,12 +558,14 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
 
     if (targetLib.invisible && !currentStatus.binding?.showInvisible) {
       try {
-        const updated = await designLibraryApi.workspaceUpdatePrefs(resolvedScope, { showInvisible: true })
+        const updated = await designLibraryApi.workspaceUpdatePrefs(resolvedScope, { showInvisible: true }, signal)
+        if (signal.aborted) return
         applyWorkspaceStatus(updated, false)
         notifyWorkspaceStatus(resolvedScope.sessionId, updated)
       } catch {
-        // Best-effort; continue reveal.
+        // Best-effort; continue reveal in the same scope.
       }
+      if (signal.aborted) return
     }
 
     setExpandedGroups(prev => ({
@@ -543,6 +585,7 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
     if (!loadedCells.some(c => c.cell === ref.cell)) {
       if (loadedCells.length === 0) {
         loadedCells = await loadCells(ref.library, 0, false)
+        if (signal.aborted) return
       }
       if (!loadedCells.some(c => c.cell === ref.cell)) {
         try {
@@ -550,7 +593,8 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
             library: ref.library,
             query: ref.cell,
             limit: 50,
-          })
+          }, signal)
+          if (signal.aborted) return
           const exact = targeted.cells.find(c => c.cell === ref.cell)
           if (exact) {
             setCellsByLib(prev => {
@@ -571,6 +615,7 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
             loadedCells = [...loadedCells, exact]
           }
         } catch {
+          if (signal.aborted) return
           // Ignore targeted lookup error.
         }
       }
@@ -592,6 +637,7 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
     let loadedViews = viewsByCellRef.current[cellId]?.items ?? []
     if (!loadedViews.some(v => v.view === ref.view)) {
       loadedViews = await loadViews(ref.library, ref.cell)
+      if (signal.aborted) return
     }
 
     if (!loadedViews.some(v => v.view === ref.view)) {
@@ -601,19 +647,22 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
     }
 
     triggerFlash(clvKey(ref.library, ref.cell, ref.view))
-  }, [applyWorkspaceStatus, loadCells, loadViews, resolvedScope, showNotice, t, triggerFlash])
+  }, [applyWorkspaceStatus, loadCells, loadViews, requests, resolvedScope, showNotice, t, triggerFlash])
 
   const handleNavigationIntent = useCallback((intent: NavigationIntent) => {
-    if (intent.sessionId !== resolvedScope.sessionId) return
+    const signal = requests.signal()
+    if (signal.aborted || intent.sessionId !== resolvedScope.sessionId) return
     if (intent.kind === 'search') {
       setScopeLibrary('')
       setSearchInput(intent.query)
       setDebouncedQuery(intent.query.trim())
-      requestAnimationFrame(() => searchInputRef.current?.focus())
+      requestAnimationFrame(() => {
+        if (!signal.aborted) searchInputRef.current?.focus()
+      })
     } else if (intent.kind === 'reveal') {
       void executeReveal(intent.ref)
     }
-  }, [executeReveal, resolvedScope.sessionId])
+  }, [executeReveal, requests, resolvedScope.sessionId])
 
   useEffect(() => {
     const pending = consumePendingNavigation(resolvedScope.sessionId)
@@ -634,66 +683,78 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
   }, [status, executeReveal])
 
   const handleRescan = async () => {
+    const signal = requests.signal()
     setActionBusy('scan')
     setActionError(null)
     try {
-      const next = await designLibraryApi.workspaceScan(resolvedScope)
+      const next = await designLibraryApi.workspaceScan(resolvedScope, signal)
+      if (signal.aborted) return
       applyWorkspaceStatus(next, false)
       notifyWorkspaceStatus(resolvedScope.sessionId, next)
     } catch (error) {
+      if (signal.aborted) return
       setActionError(errorMessage(error, t('errorAction')))
     } finally {
-      setActionBusy(null)
+      if (!signal.aborted) setActionBusy(null)
     }
   }
 
   const handleBind = async (cdsLibPath: string) => {
+    const signal = requests.signal()
     if (!cdsLibPath) return
     setActionBusy('bind')
     setActionError(null)
     try {
-      const next = await designLibraryApi.workspaceBind(resolvedScope, cdsLibPath)
+      const next = await designLibraryApi.workspaceBind(resolvedScope, cdsLibPath, signal)
+      if (signal.aborted) return
       applyWorkspaceStatus(next, true)
       notifyWorkspaceStatus(resolvedScope.sessionId, next)
       setActiveDrawer('none')
     } catch (error) {
+      if (signal.aborted) return
       setActionError(errorMessage(error, t('errorAction')))
     } finally {
-      setActionBusy(null)
+      if (!signal.aborted) setActionBusy(null)
     }
   }
 
   const handleUnbind = async () => {
+    const signal = requests.signal()
     setActionBusy('unbind')
     setActionError(null)
     try {
-      const next = await designLibraryApi.workspaceUnbind(resolvedScope)
+      const next = await designLibraryApi.workspaceUnbind(resolvedScope, signal)
+      if (signal.aborted) return
       applyWorkspaceStatus(next, true)
       notifyWorkspaceStatus(resolvedScope.sessionId, next)
       setActiveDrawer('none')
     } catch (error) {
+      if (signal.aborted) return
       setActionError(errorMessage(error, t('errorAction')))
     } finally {
-      setActionBusy(null)
+      if (!signal.aborted) setActionBusy(null)
     }
   }
 
   const handleRefresh = async () => {
+    const signal = requests.signal()
     setActionBusy('refresh')
     setActionError(null)
     try {
-      const next = await designLibraryApi.catalogRefresh(resolvedScope)
+      const next = await designLibraryApi.catalogRefresh(resolvedScope, signal)
+      if (signal.aborted) return
       applyWorkspaceStatus(next, true)
       notifyWorkspaceStatus(resolvedScope.sessionId, next)
-      if (debouncedQuery) void runSearch(debouncedQuery)
     } catch (error) {
+      if (signal.aborted) return
       setActionError(errorMessage(error, t('errorAction')))
     } finally {
-      setActionBusy(null)
+      if (!signal.aborted) setActionBusy(null)
     }
   }
 
   const handleTogglePin = async (library: LibraryEntry) => {
+    const signal = requests.signal()
     if (!status?.binding) return
     const currentPinned = status.binding.pinnedLibraries
     const isPinned = library.pinned || currentPinned.includes(library.name)
@@ -713,16 +774,19 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
     try {
       const updated = await designLibraryApi.workspaceUpdatePrefs(resolvedScope, {
         pinnedLibraries: nextPinned,
-      })
+      }, signal)
+      if (signal.aborted) return
       applyWorkspaceStatus(updated, false)
       notifyWorkspaceStatus(resolvedScope.sessionId, updated)
     } catch (error) {
+      if (signal.aborted) return
       setStatus(prevStatus)
       setActionError(errorMessage(error, t('errorAction')))
     }
   }
 
   const handleToggleShowInvisible = async () => {
+    const signal = requests.signal()
     if (!status?.binding) return
     const nextValue = !status.binding.showInvisible
     const prevStatus = status
@@ -733,10 +797,12 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
     try {
       const updated = await designLibraryApi.workspaceUpdatePrefs(resolvedScope, {
         showInvisible: nextValue,
-      })
+      }, signal)
+      if (signal.aborted) return
       applyWorkspaceStatus(updated, false)
       notifyWorkspaceStatus(resolvedScope.sessionId, updated)
     } catch (error) {
+      if (signal.aborted) return
       setStatus(prevStatus)
       setActionError(errorMessage(error, t('errorAction')))
     }
@@ -756,16 +822,13 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
 
   const toggleSwitchDrawer = () => {
     setActionError(null)
-    setActiveDrawer(prev => {
-      const next = prev === 'switch' ? 'none' : 'switch'
-      if (next === 'switch' && (statusRef.current?.candidates.length ?? 0) === 0) {
-        void handleRescan()
-      }
-      return next
-    })
+    const next = activeDrawer === 'switch' ? 'none' : 'switch'
+    setActiveDrawer(next)
+    if (next === 'switch' && (statusRef.current?.candidates.length ?? 0) === 0) void handleRescan()
   }
 
   const handleSaveEnv = async (event: FormEvent) => {
+    const signal = requests.signal()
     event.preventDefault()
     setActionBusy('env')
     setEnvError(null)
@@ -778,24 +841,30 @@ export function LibraryPanel({ ctx, scope, visible }: LibraryPanelProps) {
     try {
       const updated = await designLibraryApi.workspaceUpdatePrefs(resolvedScope, {
         envOverrides: overrides,
-      })
+      }, signal)
+      if (signal.aborted) return
       applyWorkspaceStatus(updated, true)
       notifyWorkspaceStatus(resolvedScope.sessionId, updated)
       setActiveDrawer('none')
       showNotice(t('envSaved'))
     } catch (error) {
+      if (signal.aborted) return
       setEnvError(errorMessage(error, t('errorAction')))
     } finally {
-      setActionBusy(null)
+      if (!signal.aborted) setActionBusy(null)
     }
   }
 
   const handleCopyPath = async (id: string, path: string, label: string) => {
+    const signal = requests.signal()
     const copied = await copyTextToClipboard(path, t('copyPromptLabel'))
+    if (signal.aborted) return
     if (copied) {
       setCopiedId(id)
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
-      copiedTimerRef.current = setTimeout(() => setCopiedId(''), 1200)
+      copiedTimerRef.current = setTimeout(() => {
+        if (!signal.aborted) setCopiedId('')
+      }, 1200)
       showNotice(t('copiedPath', { label }))
     } else {
       showNotice(t('copyFailed'))
