@@ -1,75 +1,7 @@
-; Stateless SKILL helper loaded once per OCEAN worker.
+; Stateless SKILL helper loaded once per OCEAN worker (after novosense_cdf_engine.il).
 ; Protocol: every job call emits one sentinel line:
 ;   __NS_OK__ <token>
 ;   __NS_ERR__ <token> <message>
-
-procedure(nsPdkCleanField(val)
-  let((s)
-    s = cond(
-      (stringp(val) val)
-      (val == nil "")
-      (val == t "t")
-      (t sprintf(nil "%L" val))
-    )
-    s = pcreReplace(pcreCompile("[\\t\\r\\n]+") s " " 0)
-    s
-  )
-)
-
-procedure(nsPdkInvokeProc(procSpec instCdf)
-  when(procSpec && procSpec != ""
-    cond(
-      (stringp(procSpec)
-        if(rexMatchp("(" procSpec) then
-          evalstring(procSpec)
-        else
-          funcall(stringToSymbol(procSpec) instCdf)
-        )
-      )
-      (symbolp(procSpec)
-        funcall(procSpec instCdf)
-      )
-      (t
-        funcall(procSpec instCdf)
-      )
-    )
-  )
-)
-
-procedure(nsPdkConvertVal(paramType rawVal)
-  cond(
-    (paramType == "int"
-      if(numberp(rawVal) then fix(rawVal) else atoi(sprintf(nil "%s" rawVal)))
-    )
-    (paramType == "float"
-      if(numberp(rawVal) then float(rawVal) else atof(sprintf(nil "%s" rawVal)))
-    )
-    (paramType == "boolean"
-      let((low)
-        low = lowerCase(sprintf(nil "%s" rawVal))
-        if(member(low '("t" "true" "1" "yes")) t nil)
-      )
-    )
-    (t
-      if(stringp(rawVal) then rawVal else sprintf(nil "%L" rawVal))
-    )
-  )
-)
-
-procedure(nsPdkApplyParam(instCdf inst key rawVal)
-  let((param cb)
-    param = cdfFindParamByName(instCdf key)
-    if(param then
-      param->value = nsPdkConvertVal(param->paramType rawVal)
-      cb = param->callback
-      when(stringp(cb) && strlen(cb) > 0
-        evalstring(cb)
-      )
-    else
-      dbReplaceProp(inst key "string" sprintf(nil "%s" rawVal))
-    )
-  )
-)
 
 procedure(nsPdkConnectPin(cv inst term netName)
   let((pin fig bbox pt wire p2)
@@ -91,25 +23,46 @@ procedure(nsPdkConnectPin(cv inst term netName)
   )
 )
 
-procedure(nsPdkWriteReport(port instName instCdf inst requestedKeys)
-  let((seen keys key param prop valStr ptype)
+procedure(nsPdkWriteReport(port instName cdfRes requestedKeys)
+  let((seen keys afterTbl row key valStr chg)
+    afterTbl = makeTable("nsAfter" nil)
+    foreach(row cdfRes->after
+      afterTbl[car(row)] = row
+    )
     seen = makeTable("nsSeen" nil)
     keys = append(requestedKeys '("model" "w" "l" "fw" "fingers" "nf" "m" "simW" "simM" "as" "ad" "ps" "pd" "nrs" "nrd"))
+    foreach(chg cdfRes->changed
+      keys = append(keys list(car(chg)))
+    )
     foreach(key keys
       unless(seen[key]
         seen[key] = t
-        param = cdfFindParamByName(instCdf key)
-        if(param then
-          ptype = if(stringp(param->paramType) param->paramType "string")
-          valStr = nsPdkCleanField(param->value)
-          fprintf(port "DEV\t%s\t%s\t%s\t%s\n" instName key ptype valStr)
-        else
-          prop = dbFindProp(inst key)
-          when(prop
-            fprintf(port "DEV\t%s\t%s\tprop\t%s\n" instName key nsPdkCleanField(prop~>value))
-          )
+        row = afterTbl[key]
+        when(row
+          fprintf(port "DEV\t%s\t%s\t%s\t%s\n" instName key cadr(row) caddr(row))
         )
       )
+    )
+    foreach(chg cdfRes->changed
+      fprintf(port "CHG\t%s\t%s\t%s\t%s\n" instName car(chg) cadr(chg) caddr(chg))
+    )
+  )
+)
+
+procedure(nsPdkFormatValidParams(validParams)
+  let((parts count vp)
+    parts = nil
+    count = 0
+    foreach(vp validParams
+      when(count < 25
+        parts = cons(sprintf(nil "%s(%s)" car(vp) cadr(vp)) parts)
+      )
+      count = count + 1
+    )
+    if(count > 25 then
+      sprintf(nil "%s, ... (%d total)" buildString(reverse(parts) ", ") count)
+    else
+      buildString(reverse(parts) ", ")
     )
   )
 )
@@ -122,6 +75,9 @@ procedure(nsPdkRunJob(libName libPath cellName devices reportFile token)
     xPos = 0.0
     res = errset(
       progn(
+        unless(isCallable('nsCdfApplyOrdered)
+          error("Shared CDF engine (novosense_cdf_engine.il) is not loaded")
+        )
         unless(ddGetObj(libName)
           unless(ddCreateLib(libName libPath)
             error("Failed to create scratch library %s at %s" libName libPath)
@@ -136,7 +92,7 @@ procedure(nsPdkRunJob(libName libPath cellName devices reportFile token)
           error("Failed to open report file %s" reportFile)
         )
         foreach(dev devices
-          let((instName masterLib masterCell masterView params pinNets master inst baseCdf instCdf reqKeys)
+          let((instName masterLib masterCell masterView params pinNets master inst cdfRes reqKeys)
             instName = nth(0 dev)
             masterLib = nth(1 dev)
             masterCell = nth(2 dev)
@@ -161,24 +117,18 @@ procedure(nsPdkRunJob(libName libPath cellName devices reportFile token)
                 nsPdkConnectPin(cv inst term netName)
               )
             )
-            baseCdf = cdfGetBaseCellCDF(master~>cell)
-            instCdf = cdfGetInstCDF(inst)
-            reqKeys = nil
-            let((cdfgData cdfgForm)
-              cdfgData = instCdf
-              cdfgForm = nil
-              when(baseCdf
-                nsPdkInvokeProc(baseCdf->formInitProc instCdf)
-              )
-              foreach(pair params
-                reqKeys = cons(car(pair) reqKeys)
-                nsPdkApplyParam(instCdf inst car(pair) cadr(pair))
-              )
-              when(baseCdf
-                nsPdkInvokeProc(baseCdf->doneProc instCdf)
+            reqKeys = foreach(mapcar pair params car(pair))
+            cdfRes = nsCdfApplyOrdered(inst params)
+            unless(cdfRes->ok
+              if(cdfRes->status == "unknown_param" then
+                error("[%s] %s Valid CDF parameters: [%s]"
+                  cdfRes->status cdfRes->error nsPdkFormatValidParams(cdfRes->validParams))
+              else
+                error("[%s/%s/%s] %s: %s"
+                  cdfRes->status cdfRes->stage cdfRes->param instName cdfRes->error)
               )
             )
-            nsPdkWriteReport(port instName instCdf inst reverse(reqKeys))
+            nsPdkWriteReport(port instName cdfRes reqKeys)
           )
         )
         close(port)
@@ -201,7 +151,7 @@ procedure(nsPdkRunJob(libName libPath cellName devices reportFile token)
     if(res then
       printf("__NS_OK__ %s\n" token)
     else
-      printf("__NS_ERR__ %s %s\n" token nsPdkCleanField(errset.errset))
+      printf("__NS_ERR__ %s %s\n" token nsCdfCleanText(errset.errset))
     )
     drain(poport)
   )

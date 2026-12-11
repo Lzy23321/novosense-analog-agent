@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { buildEdaCommand } from './paths.ts'
 import { BoundedTail, killProcessGroup, Semaphore } from './process.ts'
 
+const DEFAULT_CDF_ENGINE_IL = fileURLToPath(new URL('../templates/novosense_cdf_engine.il', import.meta.url))
 const DEFAULT_HELPER_IL = fileURLToPath(new URL('../templates/pdk-netlist.il', import.meta.url))
 
 export interface OceanPoolOptions {
@@ -17,6 +18,7 @@ export interface OceanPoolOptions {
   /** Idle TTL in seconds before OCEAN exits to release 111 license (default 3600; 0 = one-shot). */
   idleTtlSec?: number
   oceanBin?: string
+  cdfEngineIlPath?: string
   helperIlPath?: string
   graceMs?: number
 }
@@ -62,6 +64,7 @@ export class OceanPool {
   private readonly maxWarmWorkers: number
   private readonly idleTtlSec: number
   private readonly oceanBin: string
+  private readonly cdfEngineIlPath: string
   private readonly helperIlPath: string
   private readonly graceMs: number
   private readonly edaSlots: Semaphore
@@ -75,6 +78,7 @@ export class OceanPool {
     this.idleTtlSec = opts.idleTtlSec ?? resolveIdleTtlSec()
     this.maxWarmWorkers = this.idleTtlSec > 0 ? Math.max(1, this.maxEdaProcs - 1) : this.maxEdaProcs
     this.oceanBin = opts.oceanBin ?? 'ocean'
+    this.cdfEngineIlPath = opts.cdfEngineIlPath ?? DEFAULT_CDF_ENGINE_IL
     this.helperIlPath = opts.helperIlPath ?? DEFAULT_HELPER_IL
     this.graceMs = opts.graceMs ?? 2000
     this.edaSlots = new Semaphore(this.maxEdaProcs)
@@ -338,6 +342,7 @@ export class OceanPool {
     try {
       const readyToken = randomBytes(6).toString('hex')
       const bootSkill =
+        `load("${escapeSkillString(this.cdfEngineIlPath)}")\n` +
         `load("${escapeSkillString(this.helperIlPath)}")\n` +
         `printf("__NS_OK__ ${readyToken}\\n")\n` +
         `drain(poport)\n`

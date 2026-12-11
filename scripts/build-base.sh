@@ -445,7 +445,8 @@ NODE
       [[ -f $archive/skills-builtin/ns-skill-creator-lite/SKILL.md && -f $archive/skills-builtin/ns-skill-creator/SKILL.md && -f $archive/skills-builtin/ns-skill-creator/scripts/run_eval.py ]] || die "$package is missing builtin ns-skill-creator skills"
     fi
     if [[ $name == novosense-sim ]]; then
-      [[ -f $archive/templates/pdk-netlist.il ]] || die "$package is missing templates/pdk-netlist.il"
+      [[ -f $archive/templates/pdk-netlist.il && -f $archive/templates/novosense_cdf_engine.il ]] || die "$package is missing CDF/OCEAN templates"
+      cmp -s "$archive/templates/novosense_cdf_engine.il" "$repo/patches/virtuoso-bridge/novosense_cdf_engine.il" || die "$package novosense_cdf_engine.il drifted from patches/virtuoso-bridge/novosense_cdf_engine.il"
     fi
   else
     [[ -f $archive/client/client.js ]] || die "$package is missing market client assets"

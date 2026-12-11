@@ -51,8 +51,11 @@ for await (const raw of rl) {
     writeFileSync(reportFile, [
       'DEV\\tMN0\\tw\\tstring\\t' + clampedW,
       'DEV\\tMN0\\tl\\tstring\\t180n',
+      'DEV\\tMN0\\tfw\\tstring\\t' + clampedW,
       'DEV\\tMN0\\tas\\tstring\\t4.8e-13',
       'DEV\\tMN0\\tad\\tstring\\t4.8e-13',
+      'CHG\\tMN0\\tfw\\t220n\\t' + clampedW,
+      'CHG\\tMN0\\tas\\t1.984e-13\\t4.8e-13',
     ].join('\\n') + '\\n')
     writeFileSync(join(libPath, cellName, 'mock_netlist.txt'),
       'MN0 (out in 0 0) n18 w=' + clampedW + ' l=180n as=4.8e-13 ad=4.8e-13 ps=2.96u pd=2.96u\\n')
@@ -141,6 +144,10 @@ describe('pdk-netlist helpers and OceanPool', () => {
       )
       expect(r2.ok).toBe(true)
       expect(r2.clamped_params).toHaveLength(0)
+      expect(r2.devices[0].changed_params).toEqual({
+        fw: { before: '220n', after: '2u' },
+        as: { before: '1.984e-13', after: '4.8e-13' },
+      })
 
       // Both calls reused the exact same warm OCEAN PID!
       const pids = readFileSync(pidLog, 'utf8').trim().split('\n')

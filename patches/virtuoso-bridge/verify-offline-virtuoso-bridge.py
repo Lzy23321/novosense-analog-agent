@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Verify that a built standalone runtime/python contains our patched
+virtuoso_bridge (NOT imported from /opt/virtuoso-bridge-lite) and that its
+bundled novosense_cdf_engine.il matches the canonical shared engine."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import sys
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print("Usage: verify-offline-virtuoso-bridge.py <py-dir> <repo-root>", file=sys.stderr)
+        return 2
+
+    py_dir = Path(sys.argv[1]).resolve()
+    repo_root = Path(sys.argv[2]).resolve()
+
+    import virtuoso_bridge
+    from virtuoso_bridge.virtuoso.schematic import SchematicEditor, SchematicOps
+    from virtuoso_bridge.virtuoso.schematic.novosense_cdf import (
+        CdfParamUpdateResult,
+        build_editor_cdf_skill,
+        detect_clamped_params,
+        engine_il_path,
+        parse_cdf_result_string,
+    )
+    from virtuoso_bridge.virtuoso.schematic.params import set_instance_params
+
+    vb_file = Path(virtuoso_bridge.__file__).resolve()
+    assert str(vb_file).startswith(str(py_dir)), f"virtuoso_bridge imported from outside py_dir: {vb_file}"
+    assert "/opt/virtuoso-bridge-lite" not in str(vb_file), f"virtuoso_bridge fell back to /opt: {vb_file}"
+
+    packaged_il = engine_il_path().resolve()
+    canonical_il = (repo_root / "patches" / "virtuoso-bridge" / "novosense_cdf_engine.il").resolve()
+    sim_il = (repo_root / "plugins" / "novosense-sim" / "templates" / "novosense_cdf_engine.il").resolve()
+    assert str(packaged_il).startswith(str(py_dir)), f"engine_il_path outside py_dir: {packaged_il}"
+    assert sha256_file(packaged_il) == sha256_file(canonical_il), "packaged .il != patches/virtuoso-bridge/novosense_cdf_engine.il"
+    assert sha256_file(sim_il) == sha256_file(canonical_il), "novosense-sim .il != patches/virtuoso-bridge/novosense_cdf_engine.il"
+
+    # Unit checks on patched adapter functions
+    assert hasattr(SchematicEditor, "set_instance_params")
+    assert hasattr(SchematicOps, "set_instance_params")
+    assert "lib" in set_instance_params.__kwdefaults__
+
+    # Verify ordered SKILL generation preserves entryMode -> r order
+    skill = build_editor_cdf_skill("R0", [("entryMode", "by R"), ("r", "10k")])
+    assert skill.index('"entryMode"') < skill.index('"r"'), "parameter order was not preserved"
+    assert "nsCdfApplyOrdered" in skill
+
+    # Verify TSV parser & clamp detection
+    sample = (
+        '"OK\\t1\\nSTATUS\\tok\\nSTAGE\\tdone\\nPARAM\\t\\nERROR\\t\\n'
+        'VALID\\tw\\tstring\\nVALID\\tfw\\tstring\\n'
+        'BEFORE\\tw\\tstring\\t220n\\nBEFORE\\tfw\\tstring\\t220n\\n'
+        'AFTER\\tw\\tstring\\t2u\\nAFTER\\tfw\\tstring\\t2u\\n'
+        'CHANGED\\tw\\t220n\\t2u\\nCHANGED\\tfw\\t220n\\t2u"'
+    )
+    parsed = parse_cdf_result_string(sample)
+    assert parsed["ok"] is True
+    assert parsed["after"]["fw"] == "2u"
+    assert parsed["changed"]["fw"] == ("220n", "2u")
+    assert detect_clamped_params([("w", "2u")], parsed["after"]) == []
+    clamped = detect_clamped_params([("w", "50n")], {"w": "220n"})
+    assert len(clamped) == 1 and clamped[0]["numeric_clamped"] is True
+
+    # Verify CdfParamUpdateResult backward compatibility as dict
+    r = CdfParamUpdateResult(
+        {"w": "2u"}, status="verified", applied_order=["w"],
+        before={"w": "220n"}, after={"w": "2u", "fw": "2u"},
+        changed={"w": ("220n", "2u"), "fw": ("220n", "2u")},
+        clamped=[], valid_params=[("w", "string"), ("fw", "string")],
+    )
+    assert isinstance(r, dict) and r["w"] == "2u" and r.status == "verified"
+
+    print(f"OK: verified patched virtuoso_bridge at {vb_file} with shared CDF engine ({packaged_il.name})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

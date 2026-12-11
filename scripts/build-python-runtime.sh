@@ -11,7 +11,9 @@ offline=false
 python_version=3.11.18
 python_release=20261208
 python_sha256=c1f4fc504368f6dc26d486edf0a0ba49e5dbf0edaab4de11e66ff713df8c4203
-readonly_bridge_src=/opt/virtuoso-bridge-lite/src/src
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+repo_root=$(cd -- "$script_dir/.." && pwd -P)
+bridge_host_src=/opt/virtuoso-bridge-lite/src
 
 packages=(
   numpy
@@ -116,8 +118,22 @@ log "installing offline Python wheels into $py_dir"
 site_packages=$("$py_bin" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 [[ -d $site_packages ]] || die "could not locate site-packages inside $py_dir"
 
-# Mount virtuoso-bridge-lite source read-only without modifying /opt/virtuoso-bridge-lite.
-printf '%s\n' "$readonly_bridge_src" > "$site_packages/virtuoso_bridge_readonly.pth"
+# Build and install self-contained patched virtuoso_bridge wheel (shared CDF engine, zero runtime /opt dependency).
+vb_wheel_stage=$(mktemp -d /tmp/ns-vb-whl.XXXXXX)
+trap 'rm -rf -- "${vb_wheel_stage:-}"' EXIT
+log "building offline patched virtuoso_bridge wheel (with shared Novosense CDF engine)"
+"$py_bin" "$repo_root/patches/virtuoso-bridge/build-offline-virtuoso-bridge.py" \
+  --cache-src "$cache/virtuoso-bridge-src" \
+  --host-src "$bridge_host_src" \
+  --output-dir "$vb_wheel_stage"
+"$py_bin" -m pip install \
+  --no-index \
+  --no-deps \
+  --no-cache-dir \
+  --disable-pip-version-check \
+  "$vb_wheel_stage"/virtuoso_bridge-*.whl
+rm -rf -- "$vb_wheel_stage"
+trap - EXIT
 
 # Sandbox-safe matplotlib config dir when ~/.config/matplotlib is read-only.
 cat > "$site_packages/sitecustomize.py" <<'PY'
@@ -296,15 +312,17 @@ plt.close(fig)
 with Image.open(png) as im:
     assert im.size[0] > 0 and im.size[1] > 0
 
-if pathlib.Path("/opt/virtuoso-bridge-lite/src/src").is_dir():
-    import subprocess, virtuoso_bridge
-    from virtuoso_bridge.spectre.runner import SpectreSimulator
-    vb_file = pathlib.Path(virtuoso_bridge.__file__).resolve()
-    assert str(vb_file).startswith("/opt/virtuoso-bridge-lite/src/src"), f"Unexpected bridge path: {vb_file}"
-    cli_out = subprocess.check_output([str(py_dir / "bin" / "virtuoso-bridge"), "--help"], text=True)
-    assert "usage: virtuoso-bridge" in cli_out, f"virtuoso-bridge CLI shim failed: {cli_out[:120]}"
-print(f"python smoke ok: {sys.version.split()[0]} at {exe}")
+import subprocess, virtuoso_bridge
+from virtuoso_bridge.spectre.runner import SpectreSimulator
+vb_file = pathlib.Path(virtuoso_bridge.__file__).resolve()
+assert str(vb_file).startswith(str(py_dir)), f"virtuoso_bridge must be self-contained inside {py_dir}, got {vb_file}"
+assert "/opt/virtuoso-bridge-lite" not in str(vb_file), f"virtuoso_bridge fell back to /opt: {vb_file}"
+cli_out = subprocess.check_output([str(py_dir / "bin" / "virtuoso-bridge"), "--help"], text=True)
+assert "usage: virtuoso-bridge" in cli_out, f"virtuoso-bridge CLI shim failed: {cli_out[:120]}"
+print(f"python smoke ok: {sys.version.split()[0]} at {exe} (bridge={vb_file})")
 PY
+env -i PATH="$py_dir/bin:/usr/bin:/bin" HOME="$smoke_tmp" \
+  "$py_bin" "$repo_root/patches/virtuoso-bridge/verify-offline-virtuoso-bridge.py" "$py_dir" "$repo_root" 
 rm -rf -- "$smoke_tmp"
 trap - EXIT
 
@@ -312,6 +330,6 @@ actual_ver=$("$py_bin" -c 'import sys; print(".".join(map(str, sys.version_info[
 {
   printf 'python=%s\nrelease=%s\nsha256=%s\n' "$actual_ver" "$python_release" "$python_sha256"
   printf 'packages=%s\n' "${packages[*]}"
-  printf 'bridge_pth=%s\n' "$readonly_bridge_src"
+  printf 'bridge_mode=bundled-patched-wheel\n'
 } > "$py_dir/PYTHON_MARKER"
 log "standalone Python $actual_ver ready at $py_dir"

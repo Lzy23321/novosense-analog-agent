@@ -38,6 +38,7 @@ export interface DeviceNetlistSummary {
   view: string
   netlist_line: string
   readback_params: Record<string, string>
+  changed_params: Record<string, { before: string; after: string }>
 }
 
 export interface PdkNetlistResult {
@@ -220,17 +221,25 @@ function renderSiEnv(libName: string, cellName: string): string {
   ].join('\n')
 }
 
-function parseCdfReport(text: string): Record<string, Record<string, string>> {
-  const byInst: Record<string, Record<string, string>> = {}
+function parseCdfReport(text: string): {
+  readback: Record<string, Record<string, string>>
+  changed: Record<string, Record<string, { before: string; after: string }>>
+} {
+  const readback: Record<string, Record<string, string>> = {}
+  const changed: Record<string, Record<string, { before: string; after: string }>> = {}
   for (const line of text.split(/\r?\n/)) {
-    if (!line.startsWith('DEV\t')) continue
     const parts = line.split('\t')
-    if (parts.length < 5) continue
-    const [, instName, paramName, , value] = parts
-    if (!byInst[instName]) byInst[instName] = {}
-    byInst[instName][paramName] = value
+    if (line.startsWith('DEV\t') && parts.length >= 5) {
+      const [, instName, paramName, , value] = parts
+      if (!readback[instName]) readback[instName] = {}
+      readback[instName][paramName] = value
+    } else if (line.startsWith('CHG\t') && parts.length >= 5) {
+      const [, instName, paramName, before, after] = parts
+      if (!changed[instName]) changed[instName] = {}
+      changed[instName][paramName] = { before, after }
+    }
   }
-  return byInst
+  return { readback, changed }
 }
 
 async function fileReadable(path: string): Promise<boolean> {
@@ -374,14 +383,15 @@ export class PdkNetlistService {
     })
 
     const reportText = await readFile(reportPath, 'utf8').catch(() => '')
-    const readbackByInst = parseCdfReport(reportText)
+    const parsedReport = parseCdfReport(reportText)
     const instNames = input.devices.map(d => d.instance_name)
     const extracted = extractInstanceLines(siResult, instNames)
 
     const devices: DeviceNetlistSummary[] = []
     const clampedParams: ClampedParam[] = []
     for (const dev of input.devices) {
-      const readback = readbackByInst[dev.instance_name] ?? {}
+      const readback = parsedReport.readback[dev.instance_name] ?? {}
+      const changed = parsedReport.changed[dev.instance_name] ?? {}
       const requestedStrings = Object.fromEntries(
         Object.entries(dev.params ?? {}).map(([k, v]) => [k, String(v)]),
       )
@@ -393,6 +403,7 @@ export class PdkNetlistService {
         view: dev.view?.trim() || 'symbol',
         netlist_line: extracted[dev.instance_name] ?? '',
         readback_params: readback,
+        changed_params: changed,
       })
     }
 

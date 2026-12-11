@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+"""Build a self-contained, offline patched virtuoso_bridge wheel with the
+shared Novosense PDK-agnostic CDF parameter engine.
+
+Never mutates /opt/virtuoso-bridge-lite. Mirrors patches/dsh-context/ discipline:
+  - Seeds clean upstream snapshot into .runtime/cache/virtuoso-bridge-src once.
+  - Verifies exact SHA-256 of every patched upstream file before patching.
+  - Asserts every patch anchor matches exactly once.
+  - Packs a reproducible PEP 427 wheel (virtuoso_bridge-1.0.0+ns1-py3-none-any.whl)
+    using only Python stdlib (zero network, zero build-backend downloads).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import zipfile
+
+WHEEL_VERSION = "1.0.0+ns1"
+WHEEL_NAME = f"virtuoso_bridge-{WHEEL_VERSION}-py3-none-any.whl"
+DIST_INFO = f"virtuoso_bridge-{WHEEL_VERSION}.dist-info"
+
+EXPECTED_UPSTREAM_SHA256 = {
+    "virtuoso_bridge/virtuoso/schematic/params.py": "7035c2c0da5856675b2f8f3d9d1280dd603796510fb0264519737c475659f3a9",
+    "virtuoso_bridge/virtuoso/schematic/editor.py": "b1d5de2681703c92d711be7c8b3e2bc0385fc81c2d5f068de4b0f0d78fc85324",
+    "virtuoso_bridge/virtuoso/schematic/manifest.py": "bf5c4f5d239685e9eb38e55659ee098af382061993a2b245498d9a5ca4aab1d7",
+    "virtuoso_bridge/virtuoso/schematic/__init__.py": "b6cde6267f0cb4dc1214c26c1176ffafa01736a1c0608dbc47ecb5a297f67448",
+}
+
+PATCH_DIR = Path(__file__).resolve().parent
+REPO_ROOT = PATCH_DIR.parents[1]
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def replace_once(text: str, old: str, new: str, label: str) -> str:
+    count = text.count(old)
+    if count != 1:
+        raise RuntimeError(f"Patch anchor '{label}' expected 1 match, found {count}")
+    return text.replace(old, new, 1)
+
+
+def seed_upstream_snapshot(cache_src: Path, host_src: Path) -> Path:
+    pkg_dir = cache_src / "src" / "virtuoso_bridge"
+    if pkg_dir.is_dir():
+        return cache_src
+    if not (host_src / "src" / "virtuoso_bridge").is_dir():
+        raise FileNotFoundError(
+            f"Upstream virtuoso-bridge source not found in cache ({cache_src}) or host ({host_src})"
+        )
+    cache_src.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".vb-cache.", dir=str(cache_src.parent)))
+    try:
+        shutil.copytree(
+            host_src / "src" / "virtuoso_bridge",
+            tmp_dir / "src" / "virtuoso_bridge",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store"),
+        )
+        for meta_name in ("pyproject.toml", "LICENSE", "README.md"):
+            src_meta = host_src / meta_name
+            if src_meta.is_file():
+                shutil.copy2(src_meta, tmp_dir / meta_name)
+        if cache_src.exists():
+            shutil.rmtree(cache_src)
+        tmp_dir.rename(cache_src)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    return cache_src
+
+
+def apply_patches(pkg_root: Path) -> list[str]:
+    # 1. Verify exact upstream SHA-256 of every file we patch.
+    for rel, expected in EXPECTED_UPSTREAM_SHA256.items():
+        target = pkg_root / rel
+        if not target.is_file():
+            raise FileNotFoundError(f"Missing expected upstream file: {target}")
+        actual = sha256_file(target)
+        if actual != expected:
+            raise RuntimeError(
+                f"Upstream file hash mismatch for {rel}: expected {expected}, got {actual}. "
+                "Update patches/virtuoso-bridge/build-offline-virtuoso-bridge.py for the new upstream version."
+            )
+
+    applied: list[str] = []
+
+    # 2. Bundle shared novosense_cdf_engine.il and novosense_cdf.py adapter.
+    res_dir = pkg_root / "virtuoso_bridge" / "virtuoso" / "schematic" / "resources"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(PATCH_DIR / "novosense_cdf_engine.il", res_dir / "novosense_cdf_engine.il")
+    shutil.copy2(
+        PATCH_DIR / "cdf_engine_adapter.py",
+        pkg_root / "virtuoso_bridge" / "virtuoso" / "schematic" / "novosense_cdf.py",
+    )
+    applied.append("bundle:novosense_cdf_engine.il+novosense_cdf.py")
+
+    # 3. Patch params.py
+    params_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "schematic" / "params.py"
+    ptext = params_path.read_text(encoding="utf-8")
+    ptext = replace_once(
+        ptext,
+        "from virtuoso_bridge.virtuoso.ops import escape_skill_string\n",
+        "from virtuoso_bridge.virtuoso.ops import escape_skill_string\n"
+        "from virtuoso_bridge.virtuoso.schematic.novosense_cdf import (\n"
+        "    CdfParamUpdateResult,\n"
+        "    apply_cdf_params_on_cellview,\n"
+        ")\n",
+        "params.py:import",
+    )
+    ptext = replace_once(
+        ptext,
+        """def _resolve_names(
+    requested: dict[str, str],
+    shorthands: dict[str, str],
+    cdf: dict[str, tuple[str, bool]],
+    inst_lib: str,
+    inst_cell: str,
+) -> dict[str, str]:
+    \"\"\"Map shorthands and kwargs to CDF names, refusing anything absent.\"\"\"
+    resolved: dict[str, str] = {}
+    for short, value in shorthands.items():
+        candidates = _SHORTHAND_CANDIDATES[short]
+        name = next((c for c in candidates if c in cdf and cdf[c][1]), None)
+        if name is None:
+            widths = ", ".join(
+                f"{n} ({cdf[n][0]!r})" for n in sorted(cdf) if n in ("w", "wf", "Wfg", "W", "wt", "wr")
+            )
+            hint = f"; width parameters: {widths}" if widths else ""
+            raise ValueError(
+                f"{inst_lib}/{inst_cell} has no editable CDF parameter for {short}= "
+                f"(tried {', '.join(candidates)}){hint}. Pass the CDF name explicitly."
+            )
+        resolved[name] = value
+    unknown = sorted(name for name in requested if name not in cdf)
+    if unknown:
+        raise ValueError(f"{inst_lib}/{inst_cell} has no CDF parameter(s): {unknown}")
+    resolved.update(requested)
+    return resolved""",
+        """def _resolve_names(
+    requested: dict[str, str],
+    shorthands: dict[str, str],
+    cdf: dict[str, tuple[str, bool]],
+    inst_lib: str,
+    inst_cell: str,
+) -> dict[str, str]:
+    \"\"\"Map shorthands and kwargs to CDF names, preserving explicit kwarg order.\"\"\"
+    unknown = sorted(name for name in requested if name not in cdf)
+    if unknown:
+        valid = ", ".join(sorted(cdf)[:30])
+        raise ValueError(
+            f"{inst_lib}/{inst_cell} has no CDF parameter(s): {unknown}. "
+            f"Valid CDF parameters: [{valid}]"
+        )
+    resolved: dict[str, str] = dict(requested)
+    for short, value in shorthands.items():
+        candidates = _SHORTHAND_CANDIDATES[short]
+        name = next((c for c in candidates if c in cdf and cdf[c][1]), None)
+        if name is None:
+            widths = ", ".join(
+                f"{n} ({cdf[n][0]!r})" for n in sorted(cdf) if n in ("w", "wf", "Wfg", "W", "wt", "wr")
+            )
+            hint = f"; width parameters: {widths}" if widths else ""
+            raise ValueError(
+                f"{inst_lib}/{inst_cell} has no editable CDF parameter for {short}= "
+                f"(tried {', '.join(candidates)}){hint}. Pass the CDF name explicitly."
+            )
+        if name not in resolved:
+            resolved[name] = value
+    return resolved""",
+        "params.py:_resolve_names",
+    )
+    ptext = replace_once(
+        ptext,
+        """def _run_batched_param_update(
+    client: VirtuosoClient,
+    schematic_lib: str,
+    schematic_cell: str,
+    inst_name: str,
+    params: dict[str, str],
+) -> dict[str, str]:
+    if not params:
+        return {}
+
+    param_list = " ".join(f'"{escape_skill_string(name)}"' for name in params)
+    param_value_bindings = " ".join(
+        f'setarray(paramVals "{escape_skill_string(name)}" "{escape_skill_string(value)}")'
+        for name, value in params.items()
+    )
+
+    skill = (
+        "let((paramVals) "
+        "paramVals = makeTable('paramVals) "
+        f"{param_value_bindings} "
+        + _RUN_CALLBACKS_ON_CV.format(
+            slib=escape_skill_string(schematic_lib),
+            scell=escape_skill_string(schematic_cell),
+            inst=escape_skill_string(inst_name),
+            params=param_list,
+        )
+        + ")"
+    )
+
+    result = client.execute_skill(skill, timeout=30)
+    if result.errors:
+        raise RuntimeError(f"CDF callback update failed for {inst_name}: {result.errors[0]}")
+    return params""",
+        """def _run_batched_param_update(
+    client: VirtuosoClient,
+    schematic_lib: str,
+    schematic_cell: str,
+    inst_name: str,
+    params: dict[str, str],
+    *,
+    view: str = "schematic",
+    save: bool = True,
+    timeout: int = 30,
+) -> CdfParamUpdateResult:
+    return apply_cdf_params_on_cellview(
+        client,
+        schematic_lib,
+        schematic_cell,
+        inst_name,
+        params,
+        view=view,
+        do_check_save=save,
+        timeout=timeout,
+    )""",
+        "params.py:_run_batched_param_update",
+    )
+    ptext = replace_once(
+        ptext,
+        """def set_instance_params(
+    client: VirtuosoClient,
+    inst_name: str,
+    *,
+    w: str | None = None,
+    wf: str | None = None,
+    l: str | None = None,
+    nf: str | None = None,
+    m: str | None = None,
+    param_filters: str | Path | None = _DEFAULT_FILTERS_PATH,
+    strict: bool = False,
+    **kwargs: str,
+) -> dict[str, str]:""",
+        """def set_instance_params(
+    client: VirtuosoClient,
+    inst_name: str,
+    *,
+    lib: str | None = None,
+    cell: str | None = None,
+    view: str = "schematic",
+    save: bool = True,
+    timeout: int = 30,
+    w: str | None = None,
+    wf: str | None = None,
+    l: str | None = None,
+    nf: str | None = None,
+    m: str | None = None,
+    param_filters: str | Path | None = _DEFAULT_FILTERS_PATH,
+    strict: bool = False,
+    **kwargs: str,
+) -> CdfParamUpdateResult:""",
+        "params.py:set_instance_params_sig",
+    )
+    ptext = replace_once(
+        ptext,
+        """    if not shorthands and not kwargs:
+        return {}
+
+    schematic_lib, schematic_cell = _resolve_active_schematic_lib_cell(client)""",
+        """    if not shorthands and not kwargs:
+        return CdfParamUpdateResult(
+            {}, status="verified", applied_order=[], before={}, after={}, changed={}, clamped=[], valid_params=[],
+        )
+
+    if lib is not None and cell is not None:
+        schematic_lib, schematic_cell = lib, cell
+    elif lib is not None or cell is not None:
+        raise ValueError("Pass both lib and cell, or omit both to use the active schematic window")
+    else:
+        schematic_lib, schematic_cell = _resolve_active_schematic_lib_cell(client)""",
+        "params.py:resolve_lib_cell",
+    )
+    ptext = replace_once(
+        ptext,
+        """    return _run_batched_param_update(
+        client,
+        schematic_lib,
+        schematic_cell,
+        inst_name,
+        apply_params,
+    )""",
+        """    return _run_batched_param_update(
+        client,
+        schematic_lib,
+        schematic_cell,
+        inst_name,
+        apply_params,
+        view=view,
+        save=save,
+        timeout=timeout,
+    )""",
+        "params.py:call_batched",
+    )
+    params_path.write_text(ptext, encoding="utf-8")
+    applied.append("patch:params.py")
+
+    # 4. Patch editor.py to add SchematicEditor.set_instance_params()
+    editor_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "schematic" / "editor.py"
+    etext = editor_path.read_text(encoding="utf-8")
+    etext = replace_once(
+        etext,
+        "from typing import TYPE_CHECKING, Mapping\n",
+        "from typing import Any, Iterable, Mapping, TYPE_CHECKING\n",
+        "editor.py:typing",
+    )
+    etext = replace_once(
+        etext,
+        "from virtuoso_bridge.virtuoso.schematic.ops import (\n",
+        "from virtuoso_bridge.virtuoso.schematic.novosense_cdf import build_editor_cdf_skill\n"
+        "from virtuoso_bridge.virtuoso.schematic.ops import (\n",
+        "editor.py:import_cdf",
+    )
+    etext = replace_once(
+        etext,
+        """    def add(self, skill_cmd: str) -> None:
+        \"\"\"Append a SKILL command to the batch.\"\"\"
+        self.commands.append(skill_cmd)""",
+        """    def add(self, skill_cmd: str) -> None:
+        \"\"\"Append a SKILL command to the batch.\"\"\"
+        self.commands.append(skill_cmd)
+
+    def set_instance_params(
+        self,
+        instance_name: str,
+        params: Mapping[str, Any] | Iterable[tuple[str, Any]],
+    ) -> None:
+        \"\"\"Apply ordered CDF parameters on an instance in this open schematic via the shared CDF engine.\"\"\"
+        self.commands.append(build_editor_cdf_skill(instance_name, params))""",
+        "editor.py:set_instance_params",
+    )
+    editor_path.write_text(etext, encoding="utf-8")
+    applied.append("patch:editor.py")
+
+    # 5. Patch manifest.py to replace duplicate cCDF callback block with shared engine
+    manifest_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "schematic" / "manifest.py"
+    mtext = manifest_path.read_text(encoding="utf-8")
+    mtext = replace_once(
+        mtext,
+        "from virtuoso_bridge.virtuoso.editor import ensure_operation_response\n",
+        "from virtuoso_bridge.virtuoso.editor import ensure_operation_response\n"
+        "from virtuoso_bridge.virtuoso.schematic.novosense_cdf import build_editor_cdf_skill\n",
+        "manifest.py:import_cdf",
+    )
+    old_manifest_block = """def _set_instance_properties(
+    item: Mapping[str, Any], device: Mapping[str, Any]
+) -> str | None:
+    mapped = _mapped_parameters(item, device)
+    metadata = {
+        "vbSourceId": str(item.get("id") or ""),
+        "vbSourceTarget": str(item.get("sourceTarget") or ""),
+    }
+    body = [
+        "let((rbInst rbICDF rbCCDF rbSaved cdfgData cdfgForm rbParam "
+        "rbCallback rbCallbackResult rbUpdateAttempt)",
+        f'rbInst = car(setof(x cv~>instances x~>name == {_q(str(item["reference"]))}))',
+        'unless(rbInst error("instance not found for parameters"))',
+    ]
+    if mapped:
+        body.extend(
+            (
+                "rbICDF = cdfGetInstCDF(rbInst)",
+                'unless(rbICDF error("instance has no CDF"))',
+                "rbCCDF = cdfGetCellCDF(ddGetObj(rbInst~>libName rbInst~>cellName))",
+                'unless(rbCCDF error("cell CDF not found"))',
+                "rbSaved = makeTable('vbSaved)",
+                "foreach(rbParam rbCCDF~>parameters setarray(rbSaved rbParam~>name rbParam~>value))",
+                "foreach(rbParam rbCCDF~>parameters when(get(rbICDF rbParam~>name) putpropq(rbParam get(rbICDF rbParam~>name)~>value value)))",
+                "cdfgData = rbCCDF",
+                "cdfgForm = rbCCDF",
+                "rbUpdateAttempt = errset(unwindProtect(progn(",
+            )
+        )
+        for name, value in mapped.items():
+            body.extend(
+                (
+                    f"rbParam = get(rbCCDF {_q(name)})",
+                    f'unless(rbParam error("unknown CDF parameter: {escape_skill_string(name)}"))',
+                    f"rbParam~>value = {_q(value)}",
+                )
+            )
+        for name in mapped:
+            body.extend(
+                (
+                    f"rbParam = get(rbCCDF {_q(name)})",
+                    "rbCallback = rbParam~>callback",
+                    'when(rbCallback && rbCallback != "" '
+                    "rbCallbackResult = errset(evalstring(rbCallback) nil) "
+                    f'unless(rbCallbackResult error("CDF callback failed: {escape_skill_string(name)}")))',
+                )
+            )
+        body.extend(
+            (
+                "cdfUpdateInstParam(rbInst)",
+                "t)",
+                "foreach(rbParam rbCCDF~>parameters "
+                "putpropq(rbParam arrayref(rbSaved rbParam~>name) value))) nil)",
+                'unless(rbUpdateAttempt error("CDF parameter update failed"))',
+            )
+        )
+    for name, value in metadata.items():
+        body.append(f'dbReplaceProp(rbInst {_q(name)} "string" {_q(value)})')
+    body.append("rbInst)")
+    return " ".join(body)"""
+    new_manifest_block = """def _set_instance_properties(
+    item: Mapping[str, Any], device: Mapping[str, Any]
+) -> str | None:
+    mapped = _mapped_parameters(item, device)
+    metadata = {
+        "vbSourceId": str(item.get("id") or ""),
+        "vbSourceTarget": str(item.get("sourceTarget") or ""),
+    }
+    ref = str(item["reference"])
+    body = [
+        "let((rbInst)",
+        f'rbInst = car(setof(x cv~>instances x~>name == {_q(ref)}))',
+        'unless(rbInst error("instance not found for parameters"))',
+    ]
+    if mapped:
+        body.append(build_editor_cdf_skill(ref, mapped))
+    for name, value in metadata.items():
+        body.append(f'dbReplaceProp(rbInst {_q(name)} "string" {_q(value)})')
+    body.append("rbInst)")
+    return " ".join(body)"""
+    mtext = replace_once(mtext, old_manifest_block, new_manifest_block, "manifest.py:_set_instance_properties")
+    manifest_path.write_text(mtext, encoding="utf-8")
+    applied.append("patch:manifest.py")
+
+    # 6. Patch schematic/__init__.py to expose client.schematic.set_instance_params()
+    init_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "schematic" / "__init__.py"
+    itext = init_path.read_text(encoding="utf-8")
+    itext = replace_once(
+        itext,
+        "from virtuoso_bridge.virtuoso.schematic.editor import SchematicEditor\n",
+        "from virtuoso_bridge.virtuoso.schematic.editor import SchematicEditor\n"
+        "from virtuoso_bridge.virtuoso.schematic.novosense_cdf import CdfParamUpdateResult, apply_cdf_params_on_cellview\n",
+        "schematic/__init__.py:import_cdf",
+    )
+    itext = replace_once(
+        itext,
+        """    def edit(
+        self,
+        lib: str,
+        cell: str,
+        view: str = "schematic",
+        mode: Literal["a", "w"] = "a",
+        timeout: int = 60,
+        keep_open: bool = False,
+    ) -> SchematicEditor:""",
+        """    def set_instance_params(
+        self,
+        lib: str,
+        cell: str,
+        inst_name: str,
+        params: dict[str, Any] | list[tuple[str, Any]] | None = None,
+        *,
+        view: str = "schematic",
+        save: bool = True,
+        timeout: int = 30,
+        **kwargs: Any,
+    ) -> CdfParamUpdateResult:
+        \"\"\"Apply ordered CDF parameters on a specific schematic cellview instance via the shared engine.\"\"\"
+        ordered: list[tuple[str, Any]] = []
+        if params is not None:
+            ordered.extend(params.items() if isinstance(params, dict) else params)
+        ordered.extend(kwargs.items())
+        return apply_cdf_params_on_cellview(
+            self._owner,
+            lib,
+            cell,
+            inst_name,
+            ordered,
+            view=view,
+            do_check_save=save,
+            timeout=timeout,
+        )
+
+    def edit(
+        self,
+        lib: str,
+        cell: str,
+        view: str = "schematic",
+        mode: Literal["a", "w"] = "a",
+        timeout: int = 60,
+        keep_open: bool = False,
+    ) -> SchematicEditor:""",
+        "schematic/__init__.py:set_instance_params",
+    )
+    itext = replace_once(
+        itext,
+        '    "SchematicEditor",\n',
+        '    "SchematicEditor",\n    "CdfParamUpdateResult",\n',
+        "schematic/__init__.py:__all__",
+    )
+    init_path.write_text(itext, encoding="utf-8")
+    applied.append("patch:schematic/__init__.py")
+
+    return applied
+
+
+def pack_wheel(pkg_root: Path, out_wheel: Path) -> tuple[int, str]:
+    out_wheel.parent.mkdir(parents=True, exist_ok=True)
+    metadata = "\n".join([
+        "Metadata-Version: 2.1",
+        "Name: virtuoso-bridge",
+        f"Version: {WHEEL_VERSION}",
+        "Summary: Lightweight Python bridge for Cadence Virtuoso SKILL execution and Spectre simulation (Novosense patched CDF engine)",
+        "Requires-Python: >=3.9",
+        "Requires-Dist: python-dotenv>=1.0",
+        "Requires-Dist: pydantic>=2.0",
+        "Requires-Dist: pyyaml>=6.0",
+        "Requires-Dist: markdownify>=1.2",
+        "",
+    ]).encode("utf-8")
+    wheel_meta = "\n".join([
+        "Wheel-Version: 1.0",
+        "Generator: novosense-offline-wheel-builder",
+        "Root-Is-Purelib: true",
+        "Tag: py3-none-any",
+        "",
+    ]).encode("utf-8")
+    entry_points = "[console_scripts]\nvirtuoso-bridge = virtuoso_bridge.cli:main\n".encode("utf-8")
+
+    records: list[tuple[str, str, int]] = []
+
+    def add_bytes(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
+        info = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = 0o644 << 16
+        zf.writestr(info, data)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+        records.append((arcname, f"sha256={digest}", len(data)))
+
+    tmp_wheel = out_wheel.with_suffix(".whl.tmp")
+    file_count = 0
+    with zipfile.ZipFile(tmp_wheel, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted((pkg_root / "virtuoso_bridge").rglob("*")):
+            if not file_path.is_file():
+                continue
+            if "__pycache__" in file_path.parts or file_path.suffix in (".pyc", ".pyo"):
+                continue
+            arcname = file_path.relative_to(pkg_root).as_posix()
+            add_bytes(zf, arcname, file_path.read_bytes())
+            file_count += 1
+
+        add_bytes(zf, f"{DIST_INFO}/METADATA", metadata)
+        add_bytes(zf, f"{DIST_INFO}/WHEEL", wheel_meta)
+        add_bytes(zf, f"{DIST_INFO}/entry_points.txt", entry_points)
+
+        record_name = f"{DIST_INFO}/RECORD"
+        record_lines = [f"{n},{h},{s}" for n, h, s in records]
+        record_lines.append(f"{record_name},,")
+        info = zipfile.ZipInfo(record_name, date_time=(2026, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = 0o644 << 16
+        zf.writestr(info, ("\n".join(record_lines) + "\n").encode("utf-8"))
+
+    tmp_wheel.replace(out_wheel)
+    return file_count, sha256_file(out_wheel)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Build offline patched virtuoso_bridge wheel")
+    ap.add_argument(
+        "--cache-src",
+        type=Path,
+        default=REPO_ROOT / ".runtime" / "cache" / "virtuoso-bridge-src",
+        help="Offline cached upstream source snapshot directory",
+    )
+    ap.add_argument(
+        "--host-src",
+        type=Path,
+        default=Path("/opt/virtuoso-bridge-lite/src"),
+        help="Read-only host upstream source used only to seed --cache-src if missing",
+    )
+    ap.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+        help="Directory where the patched .whl will be written",
+    )
+    args = ap.parse_args()
+
+    src_root = seed_upstream_snapshot(args.cache_src, args.host_src)
+    with tempfile.TemporaryDirectory(prefix="vb-stage-") as stage_str:
+        stage = Path(stage_str)
+        shutil.copytree(src_root / "src" / "virtuoso_bridge", stage / "virtuoso_bridge")
+        patches = apply_patches(stage)
+        out_wheel = args.output_dir / WHEEL_NAME
+        file_count, wheel_sha = pack_wheel(stage, out_wheel)
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "wheel": str(out_wheel),
+                "version": WHEEL_VERSION,
+                "fileCount": file_count,
+                "sha256": wheel_sha,
+                "patches": patches,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
