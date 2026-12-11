@@ -5,7 +5,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { buildEdaCommand } from './paths.ts'
+import { buildEdaCommand, buildScrubbedEdaEnv, resolvePdkHostDir } from './paths.ts'
 import { BoundedTail, killProcessGroup, Semaphore } from './process.ts'
 
 const DEFAULT_CDF_ENGINE_IL = fileURLToPath(new URL('../templates/novosense_cdf_engine.il', import.meta.url))
@@ -13,6 +13,7 @@ const DEFAULT_HELPER_IL = fileURLToPath(new URL('../templates/pdk-netlist.il', i
 
 export interface OceanPoolOptions {
   userSimDir: string
+  pdkHostDir?: string
   /** Shared cap across top-level OCEAN + si processes (default 5). */
   maxEdaProcs?: number
   /** Idle TTL in seconds before OCEAN exits to release 111 license (default 3600; 0 = one-shot). */
@@ -34,6 +35,7 @@ interface OceanWorker {
   destroyed: boolean
   lastUsedMs: number
   idleTimer?: ReturnType<typeof setTimeout>
+  closing?: Promise<void>
   readonly outputTail: BoundedTail
   onLine?: (line: string) => void
   onExit?: (err: Error) => void
@@ -60,6 +62,9 @@ export function resolveIdleTtlSec(env: NodeJS.ProcessEnv = process.env): number 
 }
 
 export class OceanPool {
+  readonly pdkHostDir: string
+  private startingWorkers = 0
+  private readonly oceanSlots: Semaphore
   private readonly maxEdaProcs: number
   private readonly maxWarmWorkers: number
   private readonly idleTtlSec: number
@@ -73,15 +78,17 @@ export class OceanPool {
   private readonly activeJobPromises = new Set<Promise<void>>()
   private disposed = false
 
-  constructor(private readonly opts: OceanPoolOptions) {
+  constructor(opts: OceanPoolOptions) {
+    this.pdkHostDir = resolvePdkHostDir(opts.userSimDir, opts.pdkHostDir)
     this.maxEdaProcs = opts.maxEdaProcs ?? 5
-    this.idleTtlSec = opts.idleTtlSec ?? resolveIdleTtlSec()
-    this.maxWarmWorkers = this.idleTtlSec > 0 ? Math.max(1, this.maxEdaProcs - 1) : this.maxEdaProcs
+    this.idleTtlSec = this.maxEdaProcs === 1 ? 0 : opts.idleTtlSec ?? resolveIdleTtlSec()
+    this.maxWarmWorkers = Math.max(1, this.maxEdaProcs - 1)
     this.oceanBin = opts.oceanBin ?? 'ocean'
     this.cdfEngineIlPath = opts.cdfEngineIlPath ?? DEFAULT_CDF_ENGINE_IL
     this.helperIlPath = opts.helperIlPath ?? DEFAULT_HELPER_IL
     this.graceMs = opts.graceMs ?? 2000
     this.edaSlots = new Semaphore(this.maxEdaProcs)
+    this.oceanSlots = new Semaphore(this.maxWarmWorkers)
   }
 
   get workerCount(): number {
@@ -94,9 +101,6 @@ export class OceanPool {
 
   async acquireSiSlot(signal?: AbortSignal): Promise<() => void> {
     if (this.disposed) throw new Error('OceanPool is shutting down')
-    if (this.edaSlots.inUse >= this.maxEdaProcs) {
-      await this.evictOneIdleWorker()
-    }
     return await this.edaSlots.acquire(signal)
   }
 
@@ -115,6 +119,8 @@ export class OceanPool {
     try { canonicalCds = realpathSync(params.cdsLibPath) } catch { /* keep given path */ }
     const key = `${canonicalCds}::${params.edaEnvScript ?? ''}`
 
+    const deadlineMs = performance.now() + params.timeoutMs
+    const timeoutSignal = AbortSignal.timeout(Math.ceil(params.timeoutMs))
     const jobController = new AbortController()
     const onParentAbort = () => jobController.abort(params.signal?.reason)
     if (params.signal?.aborted) jobController.abort(params.signal.reason)
@@ -132,12 +138,14 @@ export class OceanPool {
     const tracked = new Promise<void>(r => { resolveTracked = r })
     this.activeJobPromises.add(tracked)
 
-    const deadlineMs = performance.now() + params.timeoutMs
+    const jobSignal = AbortSignal.any([jobController.signal, timeoutSignal])
+    let releaseOcean: (() => void) | undefined
     let worker: OceanWorker | undefined
     let destroyOnFinally = false
 
     try {
-      worker = await this.checkoutWorker(key, canonicalCds, params.edaEnvScript, deadlineMs, jobController.signal)
+      releaseOcean = await this.oceanSlots.acquire(jobSignal)
+      worker = await this.checkoutWorker(key, canonicalCds, params.edaEnvScript, deadlineMs, jobSignal)
       const jobCtx: OceanJobContext = {
         workerDir: worker.workerDir,
         cdsLibPath: worker.cdsLibPath,
@@ -151,22 +159,16 @@ export class OceanPool {
         `load("${escapeSkillString(jobIlPath)}")\n`,
         token,
         deadlineMs,
-        jobController.signal,
+        jobSignal,
       )
 
-      if (this.idleTtlSec <= 0) {
-        await this.gracefulCloseWorker(worker, false)
-        const remaining = Math.max(1000, Math.floor(deadlineMs - performance.now()))
-        const result = await params.afterOcean(jobCtx, remaining, jobController.signal)
-        await rm(worker.workerDir, { recursive: true, force: true }).catch(() => undefined)
-        worker = undefined
-        return result
-      }
-
-      const remaining = Math.max(1000, Math.floor(deadlineMs - performance.now()))
-      return await params.afterOcean(jobCtx, remaining, jobController.signal)
+      if (this.idleTtlSec === 0) await this.gracefulCloseWorker(worker, false)
+      const remaining = Math.floor(deadlineMs - performance.now())
+      if (remaining <= 0) throw new Error('PDK job deadline expired before si netlisting')
+      return await params.afterOcean(jobCtx, remaining, jobSignal)
     } catch (err) {
       destroyOnFinally = true
+      if (timeoutSignal.aborted) throw new Error('PDK netlisting timed out', { cause: err })
       throw err
     } finally {
       params.signal?.removeEventListener('abort', onParentAbort)
@@ -174,12 +176,13 @@ export class OceanPool {
       if (sessionSet.size === 0) this.inFlightBySession.delete(params.sessionId)
 
       if (worker) {
-        if (destroyOnFinally || this.disposed || jobController.signal.aborted) {
+        if (destroyOnFinally || this.idleTtlSec === 0 || this.disposed || jobSignal.aborted) {
           await this.destroyWorker(worker)
         } else {
           this.returnWorkerToIdle(worker)
         }
       }
+      releaseOcean?.()
       this.activeJobPromises.delete(tracked)
       resolveTracked()
     }
@@ -192,42 +195,34 @@ export class OceanPool {
     deadlineMs: number,
     signal: AbortSignal,
   ): Promise<OceanWorker> {
-    for (const w of this.workers) {
-      if (!w.busy && !w.destroyed && w.key === key) {
-        this.claimIdleWorker(w)
-        return w
+    for (;;) {
+      signal.throwIfAborted()
+      for (const w of this.workers) {
+        if (!w.busy && !w.destroyed && w.key === key) {
+          this.claimIdleWorker(w)
+          return w
+        }
       }
+      // Count reservations as soon as a checkout starts, including cold boots.
+      if (this.workers.size + this.startingWorkers < this.maxWarmWorkers) break
+      const retiring = this.evictOneIdleWorker() ?? [...this.workers].find(w => w.closing)?.closing
+      if (!retiring) throw new Error('OCEAN pool capacity accounting mismatch')
+      await retiring
     }
 
-    if (this.workers.size >= this.maxWarmWorkers) {
-      await this.evictOneIdleWorker(key)
-    }
-
-    const remainingForAcquire = deadlineMs - performance.now()
-    if (remainingForAcquire <= 0) throw new Error('Timed out waiting for an available OCEAN slot')
-    const slotTimeout = new AbortController()
-    const waitTimer = setTimeout(() => slotTimeout.abort(new Error('Timed out waiting for an OCEAN slot')), remainingForAcquire)
-    waitTimer.unref?.()
-    let releaseSlot: () => void
+    this.startingWorkers++
     try {
-      releaseSlot = await this.edaSlots.acquire(AbortSignal.any([signal, slotTimeout.signal]))
-    } finally {
-      clearTimeout(waitTimer)
-    }
-
-    for (const w of this.workers) {
-      if (!w.busy && !w.destroyed && w.key === key) {
+      const releaseSlot = await this.edaSlots.acquire(signal)
+      try {
+        const worker = await this.spawnWorker(key, sourceCdsLib, edaEnvScript, deadlineMs, signal, releaseSlot)
+        this.workers.add(worker)
+        return worker
+      } catch (err) {
         releaseSlot()
-        this.claimIdleWorker(w)
-        return w
+        throw err
       }
-    }
-
-    try {
-      return await this.spawnWorker(key, sourceCdsLib, edaEnvScript, deadlineMs, signal, releaseSlot)
-    } catch (err) {
-      releaseSlot()
-      throw err
+    } finally {
+      this.startingWorkers--
     }
   }
 
@@ -240,28 +235,13 @@ export class OceanPool {
     w.lastUsedMs = performance.now()
   }
 
-  private async evictOneIdleWorker(preferNotKey?: string): Promise<boolean> {
-    let candidate: OceanWorker | undefined
-    for (const w of this.workers) {
-      if (w.busy || w.destroyed) continue
-      const betterKey = preferNotKey && w.key !== preferNotKey
-      const candBetterKey = preferNotKey && candidate && candidate.key !== preferNotKey
-      if (
-        !candidate ||
-        (betterKey && !candBetterKey) ||
-        (Boolean(betterKey) === Boolean(candBetterKey) && w.lastUsedMs < candidate.lastUsedMs)
-      ) {
-        candidate = w
-      }
-    }
-    if (!candidate) return false
-    candidate.busy = true
-    if (candidate.idleTimer) {
-      clearTimeout(candidate.idleTimer)
-      candidate.idleTimer = undefined
-    }
-    await this.gracefulCloseWorker(candidate, true)
-    return true
+  private evictOneIdleWorker(): Promise<void> | undefined {
+    const idle = [...this.workers].filter(w => !w.busy && !w.destroyed)
+    const oldest = idle.sort((a, b) => a.lastUsedMs - b.lastUsedMs)[0]
+    if (!oldest) return undefined
+    oldest.busy = true
+    oldest.closing = this.gracefulCloseWorker(oldest, true)
+    return oldest.closing
   }
 
   private async spawnWorker(
@@ -273,7 +253,7 @@ export class OceanPool {
     releaseSlot: () => void,
   ): Promise<OceanWorker> {
     const id = `w-${randomBytes(6).toString('hex')}`
-    const workerDir = join(this.opts.userSimDir, 'pdk_netlist', 'workers', id)
+    const workerDir = join(this.pdkHostDir, 'workers', id)
     const scratchLibPath = join(workerDir, 'AI_SCRATCH_LIB')
     const cdsLibPath = join(workerDir, 'cds.lib')
     await mkdir(scratchLibPath, { recursive: true, mode: 0o700 })
@@ -288,6 +268,7 @@ export class OceanPool {
     const { cmd, args } = buildEdaCommand(this.oceanBin, ['-nograph'], edaEnvScript)
     const child = spawn(cmd, args, {
       cwd: workerDir,
+      env: buildScrubbedEdaEnv(),
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -338,7 +319,6 @@ export class OceanPool {
       resolveExit()
     })
 
-    this.workers.add(worker)
     try {
       const readyToken = randomBytes(6).toString('hex')
       const bootSkill =
@@ -426,7 +406,7 @@ export class OceanPool {
     worker.idleTimer = setTimeout(() => {
       if (!worker.busy && !worker.destroyed) {
         worker.busy = true
-        void this.gracefulCloseWorker(worker, true)
+        worker.closing = this.gracefulCloseWorker(worker, true)
       }
     }, this.idleTtlSec * 1000)
     worker.idleTimer.unref?.()
@@ -484,6 +464,6 @@ export class OceanPool {
       for (const fn of [...cancels]) fn()
     }
     await Promise.allSettled([...this.activeJobPromises])
-    await Promise.allSettled([...this.workers].map(w => this.gracefulCloseWorker(w, true)))
+    await Promise.allSettled([...this.workers].map(w => w.closing ?? this.gracefulCloseWorker(w, true)))
   }
 }

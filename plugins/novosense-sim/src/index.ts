@@ -1,11 +1,11 @@
-import { mkdirSync } from 'node:fs'
+import { lstatSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { PreToolDecision, ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
 import { OceanPool } from './ocean-pool.ts'
-import { resolveUserSimDir } from './paths.ts'
+import { projectKey, resolveUserSimDir } from './paths.ts'
 import { createPdkNetlistTool, PdkNetlistService, type ClvCatalogLike } from './pdk-netlist.ts'
-import { createSpectreTool, SpectreService } from './spectre.ts'
+import { createSpectreTool, resolveSpectreLimits, SpectreService } from './spectre.ts'
 import {
   createVirtuosoCheckTool,
   detectDirectVirtuosoCommand,
@@ -76,7 +76,7 @@ export function apply(context: Context): void {
     process.env.VB_CACHE_DIR = vbCacheDir
   }
 
-  const spectre = new SpectreService({ userSimDir })
+  const spectre = new SpectreService({ userSimDir, ...resolveSpectreLimits() })
   const oceanPool = new OceanPool({ userSimDir })
   const pdkNetlist = new PdkNetlistService({ userSimDir, oceanPool })
 
@@ -91,11 +91,24 @@ export function apply(context: Context): void {
   const grantSession = (session: SessionLike): void => {
     sessionsById.set(session.id, session)
     if (process.platform === 'win32' || grants.has(session)) return
+    const roots = [join(userSimDir, 'scratch'), vbCacheDir]
     try {
-      grants.set(session, ctx.sandboxPolicy.registerWritableRoot(session, userSimDir))
+      const workspace = ctx.workingDirectory.get(session)
+      if (workspace) roots.push(join(userSimDir, projectKey(workspace)))
     } catch (err) {
-      ctx.logger.warn(`${name}: could not register writable sim root ${userSimDir}: ${String(err)}`)
+      ctx.logger.warn(`${name}: could not resolve workspace for simulation access: ${String(err)}`)
     }
+    const revokers: Array<() => void> = []
+    for (const root of roots) {
+      try {
+        mkdirSync(root, { recursive: true, mode: 0o700 })
+        if (!lstatSync(root).isDirectory()) throw new Error('Expected a real directory')
+        revokers.push(ctx.sandboxPolicy.registerWritableRoot(session, root))
+      } catch (err) {
+        ctx.logger.warn(`${name}: could not register writable sim directory ${root}: ${String(err)}`)
+      }
+    }
+    grants.set(session, () => { for (const revoke of revokers) revoke() })
   }
 
   const revokeSession = (session: SessionLike): void => {
@@ -149,7 +162,7 @@ export function apply(context: Context): void {
       `- Before writing netlists or running Spectre, load skill \`ns-spectre-run\` (keeps exploratory runs in single-point \`scratch\` mode without cluttering the workspace).`,
       `- For PDK transistors, call \`pdk_netlist_gen\` first to obtain CDF-computed \`as/ad/ps/pd\` and clamp checks instead of hand-writing bare MOS \`w/l\` lines.`,
       `- Before the first live Cadence Virtuoso GUI operation (schematic/symbol/layout/Maestro/SOS), call \`virtuoso_check_connection\` once; while subsequent GUI operations on the same instance succeed, do not re-check on every step. Re-check only on port/instance switch, disconnect/CIW timeout, or after the user fixes Virtuoso and says continue. Never bypass a disconnected Bridge with raw \`virtuoso -nograph\`.`,
-      `- External writable hot-disk root: \`${userSimDir}\` (persists across bash commands; \`VB_CACHE_DIR\` is preconfigured there; default \`python3\` includes \`numpy\`, \`matplotlib\`, \`Pillow\`, and \`virtuoso_bridge\`).`,
+      `- External simulation storage (scratch, VB cache and the current project's directory are writable): \`${userSimDir}\` (persists across bash commands; \`VB_CACHE_DIR\` is preconfigured there; default \`python3\` includes \`numpy\`, \`matplotlib\`, \`Pillow\`, and \`virtuoso_bridge\`).`,
     ].join('\n'),
   }))
 

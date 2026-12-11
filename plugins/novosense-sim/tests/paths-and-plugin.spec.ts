@@ -2,6 +2,8 @@ import { mkdtempSync, rmSync, symlinkSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { buildScrubbedEdaEnv, resolvePdkHostDir } from '../src/paths.ts'
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { apply, allocateRunDir, buildEdaCommand, generateRunId, projectKey, resolveUserSimDir } from '../src/index.ts'
 
 const temps: string[] = []
@@ -26,6 +28,22 @@ describe('paths and plugin lifecycle', () => {
     const link = join(base, 'bad-link')
     symlinkSync(target, link)
     expect(() => resolveUserSimDir({ NOVOSENSE_SIM_SCRATCH: link, USER: 'tester' })).toThrow(/real directory/)
+  })
+
+  it('separates the host directory and filters credentials while keeping EDA settings', () => {
+    const base = makeTemp()
+    const simDir = resolveUserSimDir({ NOVOSENSE_SIM_SCRATCH: join(base, 'sim') })
+    const hostDir = resolvePdkHostDir(simDir, join(base, 'host'))
+    expect(statSync(hostDir).mode & 0o777).toBe(0o700)
+    expect(() => resolvePdkHostDir(simDir, join(simDir, 'host'))).toThrow(/separate/)
+    const keep = {
+      USER: 'test', PATH: '/bin', HOME: base, TMPDIR: base, DISPLAY: ':0', CDS_LIC_FILE: 'license',
+      LM_LICENSE_FILE: 'license', OA_HOME: '/oa', SPECTRE_HOME: '/cad', NOVOSENSE_SIM_SCRATCH: simDir,
+      VB_CACHE_DIR: 'cache', RB_PORT: '1234',
+    }
+    const secrets = Object.fromEntries(['DSH_HOME', 'dsh_other', 'api_key', 'ACCESS_KEY', 'SVC_SECRET',
+      'NOVOSENSE_GATEWAY_KEY', 'VB_TOKEN', 'SVC_PASSWORD', 'USER_PASSWD'].map(k => [k, 'sensitive']))
+    expect(buildScrubbedEdaEnv({ ...keep, ...secrets })).toEqual(keep)
   })
 
   it('generates UTC + 16 hex run_id and allocates atomically', async () => {
@@ -59,9 +77,12 @@ describe('paths and plugin lifecycle', () => {
     try {
       const listeners = new Map<string, Array<(payload: unknown) => void>>()
       const effects: Array<() => void | Promise<void>> = []
-      const registeredTools: string[] = []
+      const registeredTools: ToolDefinition[] = []
       const revokeMock = vi.fn()
-      const registerWritableRoot = vi.fn(() => revokeMock)
+      const registerWritableRoot = vi.fn((_session: unknown, dir: string) => {
+        expect(statSync(dir).isDirectory()).toBe(true)
+        return revokeMock
+      })
       const promptSections: string[] = []
 
       const fakeCtx = {
@@ -69,8 +90,8 @@ describe('paths and plugin lifecycle', () => {
         provide: vi.fn(),
         get: vi.fn(() => undefined),
         tools: {
-          register: vi.fn((tool: { name: string }) => {
-            registeredTools.push(tool.name)
+          register: vi.fn((tool: ToolDefinition) => {
+            registeredTools.push(tool)
             return () => undefined
           }),
         },
@@ -95,15 +116,23 @@ describe('paths and plugin lifecycle', () => {
       }
 
       apply(fakeCtx as never)
-      expect(registeredTools).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection'])
+      expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection'])
       expect(promptSections[0]).toContain(join(base, 'sim'))
 
       const session = { id: 'sess-1' }
       for (const fn of listeners.get('agent/created') ?? []) fn({ agent: { session } })
-      expect(registerWritableRoot).toHaveBeenCalledWith(session, join(base, 'sim'))
+      expect(registerWritableRoot.mock.calls.map(([, dir]) => dir).sort()).toEqual(
+        ['scratch', 'vb-cache', projectKey(base)].map(dir => join(base, 'sim', dir)).sort(),
+      )
+      for (const tool of registeredTools.slice(0, 2)) {
+        expect(tool.parameters.properties).not.toHaveProperty('eda_env_script')
+        const args = { eda_env_script: 'ignored.sh', devices: [{ instance_name: 'M1', lib: 'lib', cell: 'mos' }] }
+        await expect(tool.execute(args, { signal: new AbortController().signal } as ToolRunContext))
+          .rejects.toThrow(/configured by the host/)
+      }
 
       for (const fn of listeners.get('agent/disposed') ?? []) fn({ agent: { session } })
-      expect(revokeMock).toHaveBeenCalledTimes(1)
+      expect(revokeMock).toHaveBeenCalledTimes(3)
 
       for (const d of effects) await d()
     } finally {

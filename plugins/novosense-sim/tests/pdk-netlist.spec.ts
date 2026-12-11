@@ -1,9 +1,10 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { dirname, join } from 'node:path'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { OceanPool } from '../src/ocean-pool.ts'
-import { detectClampedParams, extractInstanceLines, parseSpiceNumber, PdkNetlistService } from '../src/pdk-netlist.ts'
+import { createPdkNetlistTool, type PdkNetlistResult, detectClampedParams, extractInstanceLines, parseSpiceNumber, PdkNetlistService } from '../src/pdk-netlist.ts'
 
 const temps: string[] = []
 function makeTemp(): string {
@@ -13,10 +14,11 @@ function makeTemp(): string {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   for (const d of temps.splice(0)) rmSync(d, { recursive: true, force: true })
 })
 
-function makeFakeOceanAndSi(dir: string, opts?: { sleepMs?: number }): { oceanBin: string; siBin: string; pidLog: string } {
+function makeFakeOceanAndSi(dir: string, opts?: { sleepMs?: number; omitReport?: boolean; emptyReport?: boolean }): { oceanBin: string; siBin: string; pidLog: string } {
   const pidLog = join(dir, 'ocean.pids')
   const oceanBin = join(dir, 'fake-ocean.mjs')
   const sleepMs = opts?.sleepMs ?? 0
@@ -25,6 +27,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
+if (process.env.DSH_PDK_TEST || process.env.PDK_TEST_TOKEN) process.exit(2)
 appendFileSync(${JSON.stringify(pidLog)}, process.pid + '\\n')
 const rl = createInterface({ input: process.stdin })
 for await (const raw of rl) {
@@ -48,7 +51,8 @@ for await (const raw of rl) {
     mkdirSync(join(libPath, cellName), { recursive: true })
     // Simulate SMIC18 clamping w=100n -> 220n, keeping 2u as 2u
     const clampedW = text.includes('"100n"') ? '220n' : '2u'
-    writeFileSync(reportFile, [
+    if (${Boolean(opts?.emptyReport)}) writeFileSync(reportFile, '')
+    else if (!${Boolean(opts?.omitReport)}) writeFileSync(reportFile, [
       'DEV\\tMN0\\tw\\tstring\\t' + clampedW,
       'DEV\\tMN0\\tl\\tstring\\t180n',
       'DEV\\tMN0\\tfw\\tstring\\t' + clampedW,
@@ -70,6 +74,7 @@ for await (const raw of rl) {
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+if (process.env.DSH_PDK_TEST || process.env.PDK_TEST_TOKEN) process.exit(2)
 const args = process.argv.slice(2)
 const cdsIdx = args.indexOf('-cdslib')
 const cdsLib = readFileSync(args[cdsIdx + 1], 'utf8')
@@ -119,7 +124,7 @@ describe('pdk-netlist helpers and OceanPool', () => {
     writeFileSync(cdsLib, 'DEFINE smic18mmrf /fake/pdk\n')
     const { oceanBin, siBin, pidLog } = makeFakeOceanAndSi(dir)
 
-    const pool = new OceanPool({ userSimDir: simDir, oceanBin, idleTtlSec: 3600, maxEdaProcs: 5 })
+    const pool = new OceanPool({ userSimDir: simDir, pdkHostDir: join(dir, 'host'), oceanBin, idleTtlSec: 3600, maxEdaProcs: 5 })
     const svc = new PdkNetlistService({ userSimDir: simDir, oceanPool: pool, siBin })
 
     try {
@@ -131,6 +136,11 @@ describe('pdk-netlist helpers and OceanPool', () => {
         { sessionId: 's1', workspaceDir: dir },
       )
       expect(r1.ok).toBe(true)
+      expect(readFileSync(r1.report_path, 'utf8')).toContain('DEV\tMN0\tw\t')
+      expect(readFileSync(r1.netlist_path, 'utf8')).toContain(r1.devices[0].netlist_line)
+      expect(r1.report_path.startsWith(simDir + '/')).toBe(true)
+      expect(readdirSync(dirname(r1.report_path)).sort()).toEqual(['cdf_report.tsv', 'netlist.scs'])
+      expect(existsSync(join(simDir, 'pdk_netlist'))).toBe(false)
       expect(r1.clamped_params).toHaveLength(1)
       expect(r1.clamped_params[0].actual).toBe('220n')
       expect(r1.devices[0].netlist_line).toContain('as=4.8e-13')
@@ -159,6 +169,68 @@ describe('pdk-netlist helpers and OceanPool', () => {
     expect(pool.workerCount).toBe(0)
   })
 
+  it.each([5, 1])('finishes five concurrent tool calls with %i EDA slots and a warm TTL', async maxEdaProcs => {
+    const dir = makeTemp()
+    writeFileSync(join(dir, 'cds.lib'), 'DEFINE pdk /fake\n')
+    vi.stubEnv('DSH_PDK_TEST', 'private')
+    vi.stubEnv('PDK_TEST_TOKEN', 'private')
+    const { oceanBin, siBin, pidLog } = makeFakeOceanAndSi(dir, { sleepMs: 75 })
+    const userSimDir = join(dir, 'sim')
+    const pool = new OceanPool({ userSimDir, pdkHostDir: join(dir, 'host'), oceanBin, maxEdaProcs, idleTtlSec: 3600 })
+    const svc = new PdkNetlistService({ userSimDir, oceanPool: pool, siBin })
+    const tool = createPdkNetlistTool(svc, () => ({ workspaceDir: dir }))
+    const exec = { signal: new AbortController().signal } as ToolRunContext
+    const input = { timeout_sec: 4, devices: [{ instance_name: 'MN0', lib: 'pdk', cell: 'n18', params: { w: '2u' } }] }
+    try {
+      const results = await Promise.all(Array.from({ length: 5 }, () => tool.execute(input, exec) as Promise<PdkNetlistResult>))
+      expect(new Set(results.map(r => r.run_id)).size).toBe(5)
+      expect(results.every(r => r.ok && r.devices[0].readback_params.w === '2u')).toBe(true)
+      expect(pool.workerCount).toBe(maxEdaProcs === 1 ? 0 : 4)
+      expect(readFileSync(pidLog, 'utf8').trim().split('\n')).toHaveLength(maxEdaProcs === 1 ? 5 : 4)
+    } finally {
+      await pool.dispose()
+    }
+  }, 7000)
+
+  it('times out in the si queue and releases capacity for the next job', async () => {
+    const dir = makeTemp()
+    writeFileSync(join(dir, 'cds.lib'), 'DEFINE pdk /fake\n')
+    const userSimDir = join(dir, 'sim')
+    const { oceanBin, siBin } = makeFakeOceanAndSi(dir)
+    const pool = new OceanPool({ userSimDir, pdkHostDir: join(dir, 'host'), oceanBin, maxEdaProcs: 2, graceMs: 50 })
+    const svc = new PdkNetlistService({ userSimDir, oceanPool: pool, siBin })
+    const release = await pool.acquireSiSlot()
+    const acquire = vi.spyOn(pool, 'acquireSiSlot')
+    const devices = [{ instance_name: 'MN0', lib: 'pdk', cell: 'n18', params: { w: '2u' } }]
+    const ctx = { sessionId: 'queue', workspaceDir: dir }
+    try {
+      await expect(svc.generate({ devices, timeout_sec: 0.5 }, ctx)).rejects.toThrow(/timed out|cancelled while waiting/i)
+      expect(acquire).toHaveBeenCalledTimes(1)
+      expect(acquire.mock.calls[0][0]?.aborted).toBe(true)
+      release()
+      expect((await svc.generate({ devices, timeout_sec: 3 }, ctx)).ok).toBe(true)
+    } finally {
+      release()
+      await pool.dispose()
+    }
+  })
+
+  it.each([true, false])('fails with a missing or incomplete CDF report, missing = %s', async omitReport => {
+    const dir = makeTemp()
+    writeFileSync(join(dir, 'cds.lib'), 'DEFINE pdk /fake\n')
+    const userSimDir = join(dir, 'sim')
+    const { oceanBin, siBin } = makeFakeOceanAndSi(dir, { omitReport })
+    const pool = new OceanPool({ userSimDir, pdkHostDir: join(dir, 'host'), oceanBin, graceMs: 50 })
+    const svc = new PdkNetlistService({ userSimDir, oceanPool: pool, siBin })
+    try {
+      const result = svc.generate({ devices: [{ instance_name: 'MN0', lib: 'pdk', cell: 'n18', params: { nf: 2 } }] },
+        { sessionId: 'report', workspaceDir: dir })
+      await expect(result).rejects.toThrow(omitReport ? /CDF readback report missing or unreadable/ : /CDF readback incomplete for MN0: missing nf/)
+    } finally {
+      await pool.dispose()
+    }
+  })
+
   it('supports one-shot mode (idleTtlSec=0) and isolates concurrent cancellation from neighbor job', async () => {
     const dir = makeTemp()
     const simDir = join(dir, 'sim')
@@ -166,7 +238,7 @@ describe('pdk-netlist helpers and OceanPool', () => {
     writeFileSync(cdsLib, 'DEFINE smic18mmrf /fake/pdk\n')
     const { oceanBin, siBin } = makeFakeOceanAndSi(dir, { sleepMs: 250 })
 
-    const pool = new OceanPool({ userSimDir: simDir, oceanBin, idleTtlSec: 0, maxEdaProcs: 5, graceMs: 200 })
+    const pool = new OceanPool({ userSimDir: simDir, pdkHostDir: join(dir, 'host'), oceanBin, idleTtlSec: 0, maxEdaProcs: 5, graceMs: 200 })
     const svc = new PdkNetlistService({ userSimDir: simDir, oceanPool: pool, siBin })
 
     try {
@@ -194,10 +266,26 @@ describe('pdk-netlist helpers and OceanPool', () => {
     }
   })
 
+  it('fails loudly when cdf_report.tsv is empty even if params is omitted', async () => {
+    const dir = makeTemp()
+    writeFileSync(join(dir, 'cds.lib'), 'DEFINE pdk /fake\n')
+    const userSimDir = join(dir, 'sim')
+    const { oceanBin, siBin } = makeFakeOceanAndSi(dir, { emptyReport: true })
+    const pool = new OceanPool({ userSimDir, pdkHostDir: join(dir, 'host'), oceanBin, graceMs: 50 })
+    const svc = new PdkNetlistService({ userSimDir, oceanPool: pool, siBin })
+    try {
+      await expect(
+        svc.generate({ devices: [{ instance_name: 'MN0', lib: 'pdk', cell: 'n18' }] }, { sessionId: 'empty-rep', workspaceDir: dir }),
+      ).rejects.toThrow(/CDF readback report is empty/)
+    } finally {
+      await pool.dispose()
+    }
+  })
+
   it('fails loudly when bound cds.lib is missing instead of silently falling back to workspace cds.lib', async () => {
     const dir = makeTemp()
     writeFileSync(join(dir, 'cds.lib'), 'DEFINE fallback /fake\n')
-    const pool = new OceanPool({ userSimDir: join(dir, 'sim') })
+    const pool = new OceanPool({ userSimDir: join(dir, 'sim'), pdkHostDir: join(dir, 'host') })
     const svc = new PdkNetlistService({ userSimDir: join(dir, 'sim'), oceanPool: pool })
     await expect(
       svc.resolveCdsLib(undefined, {

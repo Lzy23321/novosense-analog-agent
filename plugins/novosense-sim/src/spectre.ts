@@ -1,21 +1,21 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { copyFile, mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { allocateRunDir, buildEdaCommand, projectKey, resolveEdaEnvScript } from './paths.ts'
+import { allocateRunDir, buildEdaCommand, buildScrubbedEdaEnv, projectKey, resolveEdaEnvScript, withRunDirectory } from './paths.ts'
 import { Semaphore, spawnManaged, type StopReason } from './process.ts'
 
 export type SimMode = 'scratch' | 'experiment'
 export type SolverMode = 'spectre' | 'aps' | 'ax' | 'cx' | 'mx'
-export type RunStatus = 'running' | 'ok' | 'failed' | 'stalled' | 'cancelled' | 'timed_out'
-export type PointState = 'ok' | 'non_converged' | 'measure_invalid' | 'spec_fail' | 'not_run'
+export type RunStatus = 'running' | 'ok' | 'error' | 'failed' | 'stalled' | 'cancelled' | 'timed_out'
+export type PointState = 'ok' | 'unverified' | 'non_converged' | 'measure_invalid' | 'spec_fail' | 'not_run'
 
 export interface ExpectedPoint {
   point_id: string
-  params?: Record<string, string>
+  params?: Record<string, string | number>
   seed?: number
   spec_criteria?: string
 }
@@ -47,6 +47,7 @@ export interface RunRecord {
     run_json: string
   }
   expected_points: ExpectedPoint[]
+  verification_note?: string
   point_states: Record<string, PointState>
   errors: string[]
   pdk_warnings: string[]
@@ -64,7 +65,6 @@ export interface SpectreRunInput {
   timeout_sec?: number
   retry_of?: string
   expected_points?: ExpectedPoint[]
-  eda_env_script?: string
 }
 
 export interface SpectreRunResult {
@@ -81,6 +81,8 @@ export interface SpectreRunResult {
   raw_dir: string
   log_path: string
   run_json_path: string
+  point_states: Record<string, PointState>
+  verification_note?: string
   error_count: number
   errors: string[]
   pdk_warning_count: number
@@ -110,8 +112,35 @@ const VERSION_RE = /\bVersion\s+([0-9][^\s,;]+)/
 export async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`
   const payload = JSON.stringify(data, null, 2) + '\n'
-  await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 })
+  await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
   await rename(tmpPath, filePath)
+}
+
+function validateExtraArgs(args: readonly string[]): void {
+  const outputFlag = /^(=l(?:og)?|[+-]l(?:og)?|--log|[+-]r(?:aw)?|--raw|-o|[+-]outdir|--outdir|[+-](?:checkpoint|cp|savestate|ss|pbsr_checkpoint|pcp)|--checkpoint|[+-]ahdllibdir|-ahdlshipdbdir|-ahdllint_log|-checklimitfile|-cl|\+sensdata|[+-]?(?:python|py)|--python|-slave|-uwilib|-clearcache|-cc)(?:[=:]|$)/i
+  for (const arg of args) {
+    if (arg.includes('\0')) throw new Error('Spectre extra_args cannot contain NUL bytes')
+    const match = outputFlag.exec(arg)
+    if (match) throw new Error(`Spectre output flag ${match[1]} is blocked in extra_args`)
+  }
+}
+
+async function hasNonEmptyRawOutput(dir: string): Promise<boolean> {
+  try {
+    if (!(await lstat(dir)).isDirectory()) return false
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name)
+      if (entry.isDirectory() && await hasNonEmptyRawOutput(path)) return true
+      if (entry.isFile()) {
+        const info = await lstat(path)
+        if (info.isFile() && info.size > 0) return true
+      }
+    }
+    return false
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw err
+  }
 }
 
 export async function scanSpectreLog(logPath: string, maxItems = 20): Promise<LogScanResult> {
@@ -222,8 +251,21 @@ async function sha256File(filePath: string): Promise<string> {
   return hash.digest('hex')
 }
 
+const DEFAULT_SPECTRE_LIMITS = { maxConcurrent: 8, maxTimeoutSec: 0 }
+
+export function resolveSpectreLimits(env: NodeJS.ProcessEnv = process.env) {
+  const concurrency = Number(env.NOVOSENSE_SPECTRE_MAX_CONCURRENCY)
+  const ceiling = Number(env.NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC)
+  return {
+    maxConcurrent: Number.isSafeInteger(concurrency) && concurrency > 0 ? concurrency : DEFAULT_SPECTRE_LIMITS.maxConcurrent,
+    maxTimeoutSec: Number.isFinite(ceiling) && ceiling > 0 ? ceiling : DEFAULT_SPECTRE_LIMITS.maxTimeoutSec,
+  }
+}
+
 export interface SpectreServiceOptions {
   userSimDir: string
+  edaEnvScript?: string
+  maxTimeoutSec?: number
   maxConcurrent?: number
   spectreBin?: string
   defaultStallTimeoutSec?: number
@@ -239,6 +281,7 @@ interface ActiveRun {
 
 export class SpectreService {
   private readonly semaphore: Semaphore
+  private readonly maxTimeoutSec: number
   private readonly activeRuns = new Map<string, ActiveRun>()
   private readonly spectreBin: string
   private readonly defaultStallTimeoutSec: number
@@ -247,7 +290,8 @@ export class SpectreService {
   private disposed = false
 
   constructor(private readonly opts: SpectreServiceOptions) {
-    this.semaphore = new Semaphore(opts.maxConcurrent ?? 10)
+    this.semaphore = new Semaphore(opts.maxConcurrent ?? DEFAULT_SPECTRE_LIMITS.maxConcurrent)
+    this.maxTimeoutSec = opts.maxTimeoutSec ?? DEFAULT_SPECTRE_LIMITS.maxTimeoutSec
     this.spectreBin = opts.spectreBin ?? 'spectre'
     this.defaultStallTimeoutSec = opts.defaultStallTimeoutSec ?? 600
     this.pollIntervalMs = opts.pollIntervalMs ?? 2000
@@ -269,11 +313,22 @@ export class SpectreService {
     const solverMode: SolverMode = input.solver_mode ?? 'spectre'
     const outputFormat = (input.output_format?.trim() || 'psfascii')
     const stallSec = input.stall_timeout_sec ?? this.defaultStallTimeoutSec
-    const maxWallSec = input.timeout_sec ?? 0
+    let maxWallSec = input.timeout_sec ?? 0
     if (stallSec < 0 || !Number.isFinite(stallSec)) throw new Error('stall_timeout_sec must be >= 0')
     if (maxWallSec < 0 || !Number.isFinite(maxWallSec)) throw new Error('timeout_sec must be >= 0')
 
-    const edaEnvScript = resolveEdaEnvScript(input.eda_env_script)
+    if (this.maxTimeoutSec > 0 && (maxWallSec === 0 || maxWallSec > this.maxTimeoutSec)) maxWallSec = this.maxTimeoutSec
+    validateExtraArgs(input.extra_args ?? [])
+    const expectedPoints = input.expected_points ?? [{ point_id: 'default' }]
+    const pointIds = new Set<string>()
+    for (const pt of expectedPoints) {
+      if (pointIds.has(pt.point_id)) throw new Error(`Duplicate point_id in expected_points: ${pt.point_id}`)
+      pointIds.add(pt.point_id)
+      if (pt.params && Object.values(pt.params).some(v => typeof v !== 'string' && !Number.isFinite(v))) {
+        throw new Error(`Expected string or number parameter values for point ${pt.point_id}`)
+      }
+    }
+    const edaEnvScript = resolveEdaEnvScript(this.opts.edaEnvScript)
     const heavyParent = mode === 'scratch'
       ? join(this.opts.userSimDir, 'scratch')
       : join(this.opts.userSimDir, projectKey(ctx.workspaceDir))
@@ -282,10 +337,9 @@ export class SpectreService {
     const recordDir = mode === 'scratch'
       ? heavyDir
       : join(ctx.workspaceDir, 'ai_sim', 'runs', runId)
-    if (mode === 'experiment') {
-      await mkdir(recordDir, { recursive: true })
-    }
+    if (mode === 'experiment') await mkdir(ctx.workspaceDir, { recursive: true, mode: 0o700 })
 
+    const recordRoot = mode === 'experiment' ? await realpath(ctx.workspaceDir) : undefined
     const inputScs = join(heavyDir, 'input.scs')
     const rawDir = join(heavyDir, 'spectre.raw')
     const logPath = join(heavyDir, 'spectre.out')
@@ -300,9 +354,6 @@ export class SpectreService {
     }
 
     const inputSha = await sha256File(inputScs)
-    const expectedPoints: ExpectedPoint[] = input.expected_points?.length
-      ? input.expected_points
-      : [{ point_id: 'default' }]
     const initialPointStates: Record<string, PointState> = Object.fromEntries(
       expectedPoints.map(pt => [pt.point_id, 'not_run' as const]),
     )
@@ -337,8 +388,11 @@ export class SpectreService {
       pdk_warnings: [],
     }
 
+    const writeRecord = (record: RunRecord) => recordRoot
+      ? withRunDirectory(recordRoot, ['ai_sim', 'runs'], runId, record.status === 'running', dir => writeJsonAtomic(join(dir, 'run.json'), record))
+      : writeJsonAtomic(runJsonPath, record)
+    await writeRecord(baseRecord)
     await writeFile(activeMarker, `${runId}\n${startedAt}\n`, { encoding: 'utf8', mode: 0o600 })
-    await writeJsonAtomic(runJsonPath, baseRecord)
 
     let release: (() => void) | undefined
     let resolveDone!: () => void
@@ -358,13 +412,21 @@ export class SpectreService {
         errors.push(stderrTail.trim().split('\n').slice(-3).join(' | ').slice(0, 320))
       }
 
-      const finalStatus: Exclude<RunStatus, 'running'> =
+      let finalStatus: Exclude<RunStatus, 'running'> =
         status === 'ok' && (errors.length > 0 || scan.nonConverged) ? 'failed' : status
-      const finalPointState: PointState = finalStatus === 'ok'
-        ? 'ok'
-        : scan.nonConverged
-          ? 'non_converged'
-          : 'not_run'
+      let finalPointState: PointState = scan.nonConverged ? 'non_converged' : 'not_run'
+      let verificationNote: string | undefined
+      if (finalStatus === 'ok') {
+        if (!await hasNonEmptyRawOutput(rawDir)) {
+          finalStatus = 'error'
+          errors.push('Spectre exited 0 but produced no non-empty waveform files in spectre.raw')
+        } else if (expectedPoints.length > 1) {
+          finalPointState = 'unverified'
+          verificationNote = 'Spectre exited 0 with non-empty spectre.raw. Confirm each point from its PSF waveforms and measurement results.'
+        } else {
+          finalPointState = 'ok'
+        }
+      }
       const pointStates: Record<string, PointState> = Object.fromEntries(
         expectedPoints.map(pt => [pt.point_id, finalPointState]),
       )
@@ -378,10 +440,11 @@ export class SpectreService {
         simulator_version: scan.simulatorVersion,
         exit_code: exitCode,
         point_states: pointStates,
+        verification_note: verificationNote,
         errors,
         pdk_warnings: scan.pdkWarnings,
       }
-      await writeJsonAtomic(runJsonPath, finalRecord)
+      await writeRecord(finalRecord)
       await unlink(activeMarker).catch(() => undefined)
 
       return {
@@ -398,6 +461,8 @@ export class SpectreService {
         raw_dir: rawDir,
         log_path: logPath,
         run_json_path: runJsonPath,
+        point_states: pointStates,
+        ...(verificationNote ? { verification_note: verificationNote } : {}),
         error_count: errors.length,
         errors,
         pdk_warning_count: scan.pdkWarnings.length,
@@ -428,10 +493,10 @@ export class SpectreService {
 
       const spectreArgs = [
         ...SOLVER_FLAGS[solverMode],
+        ...(input.extra_args ?? []),
         '-format', outputFormat,
         '-raw', rawDir,
         '=log', logPath,
-        ...(input.extra_args ?? []),
         inputScs,
       ]
       const { cmd, args } = buildEdaCommand(this.spectreBin, spectreArgs, edaEnvScript)
@@ -439,6 +504,7 @@ export class SpectreService {
       let prevActivity = await scanTreeActivity(logPath, rawDir)
       const handle = spawnManaged(cmd, args, {
         cwd: heavyDir,
+        env: buildScrubbedEdaEnv(),
         signal: combinedSignal,
         maxWallTimeoutMs: maxWallSec * 1000,
         stallTimeoutMs: stallSec * 1000,
@@ -558,7 +624,7 @@ export function createSpectreTool(
       timeout_sec: {
         type: 'number',
         default: 0,
-        description: 'Optional absolute wall-clock ceiling in seconds. Default 0 means unlimited total runtime while simulation stays active.',
+        description: 'Optional absolute wall-clock ceiling in seconds. Default 0 means unlimited unless the site configures a ceiling.',
       },
       retry_of: {
         type: 'string',
@@ -572,14 +638,11 @@ export function createSpectreTool(
           additionalProperties: false,
           properties: {
             point_id: { type: 'string', required: true },
+            params: { type: 'object', additionalProperties: true, description: 'Point parameter values (strings or numbers).' },
             seed: { type: 'integer' },
             spec_criteria: { type: 'string' },
           },
         },
-      },
-      eda_env_script: {
-        type: 'string',
-        description: 'Optional Cadence environment script path override.',
       },
     },
     output: {
@@ -590,7 +653,7 @@ export function createSpectreTool(
           ok: { type: 'boolean', required: true },
           run_id: { type: 'string', required: true },
           mode: { type: 'string', enum: ['scratch', 'experiment'], required: true },
-          status: { type: 'string', enum: ['ok', 'failed', 'stalled', 'cancelled', 'timed_out'], required: true },
+          status: { type: 'string', enum: ['ok', 'error', 'failed', 'stalled', 'cancelled', 'timed_out'], required: true },
           termination_reason: { type: 'string' },
           exit_code: { type: 'integer' },
           elapsed_ms: { type: 'integer', required: true },
@@ -600,6 +663,8 @@ export function createSpectreTool(
           raw_dir: { type: 'string', required: true },
           log_path: { type: 'string', required: true },
           run_json_path: { type: 'string', required: true },
+          point_states: { type: 'object', additionalProperties: true, required: true },
+          verification_note: { type: 'string' },
           error_count: { type: 'integer', required: true },
           errors: { type: 'array', items: { type: 'string' }, required: true },
           pdk_warning_count: { type: 'integer', required: true },
@@ -614,6 +679,12 @@ export function createSpectreTool(
           `log_path: ${value.log_path}`,
           `run_json: ${value.run_json_path}`,
         ]
+        const points = Object.entries(value.point_states)
+        if (points.length) {
+          const sample = points.slice(0, 8).map(([id, state]) => `${id.slice(0, 80)}=${state}`)
+          lines.push(`points (${points.length}): ${sample.join(', ')}${points.length > sample.length ? ', …' : ''}`)
+        }
+        if (value.verification_note) lines.push(value.verification_note)
         if (value.termination_reason) lines.push(`termination: ${value.termination_reason}`)
         if (value.errors.length > 0) {
           lines.push(`errors (${value.error_count}):`)
@@ -628,6 +699,7 @@ export function createSpectreTool(
     },
     async execute(args, exec) {
       exec.signal.throwIfAborted()
+      if (Object.hasOwn(args, 'eda_env_script')) throw new Error('EDA environment scripts are configured by the host')
       const sessionId = exec.agent?.session.id ?? 'default'
       const workspaceDir = getWorkspaceDir(sessionId)
       return await service.run(args as SpectreRunInput, { sessionId, workspaceDir, signal: exec.signal })

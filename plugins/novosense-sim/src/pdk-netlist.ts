@@ -1,9 +1,9 @@
-import { access, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { OceanPool } from './ocean-pool.ts'
-import { allocateRunDir, buildEdaCommand, resolveEdaEnvScript } from './paths.ts'
+import { buildEdaCommand, buildScrubbedEdaEnv, generateRunId, projectKey, resolveEdaEnvScript, withRunDirectory } from './paths.ts'
 import { spawnManaged } from './process.ts'
 
 export interface PdkDeviceInput {
@@ -20,7 +20,6 @@ export interface PdkNetlistInput {
   devices: PdkDeviceInput[]
   timeout_sec?: number
   keep_scratch_lib?: boolean
-  eda_env_script?: string
 }
 
 export interface ClampedParam {
@@ -225,17 +224,17 @@ function parseCdfReport(text: string): {
   readback: Record<string, Record<string, string>>
   changed: Record<string, Record<string, { before: string; after: string }>>
 } {
-  const readback: Record<string, Record<string, string>> = {}
-  const changed: Record<string, Record<string, { before: string; after: string }>> = {}
+  const readback: Record<string, Record<string, string>> = Object.create(null)
+  const changed: Record<string, Record<string, { before: string; after: string }>> = Object.create(null)
   for (const line of text.split(/\r?\n/)) {
     const parts = line.split('\t')
     if (line.startsWith('DEV\t') && parts.length >= 5) {
       const [, instName, paramName, , value] = parts
-      if (!readback[instName]) readback[instName] = {}
+      if (!readback[instName]) readback[instName] = Object.create(null)
       readback[instName][paramName] = value
     } else if (line.startsWith('CHG\t') && parts.length >= 5) {
       const [, instName, paramName, before, after] = parts
-      if (!changed[instName]) changed[instName] = {}
+      if (!changed[instName]) changed[instName] = Object.create(null)
       changed[instName][paramName] = { before, after }
     }
   }
@@ -255,6 +254,7 @@ export interface PdkNetlistServiceOptions {
   userSimDir: string
   oceanPool: OceanPool
   siBin?: string
+  edaEnvScript?: string
   defaultTimeoutSec?: number
 }
 
@@ -320,37 +320,54 @@ export class PdkNetlistService {
     }
 
     const cdsLibPath = await this.resolveCdsLib(input.cds_lib, ctx)
-    const edaEnvScript = resolveEdaEnvScript(input.eda_env_script)
-    const { runId, dir: jobDir } = await allocateRunDir(join(this.opts.userSimDir, 'pdk_netlist'))
+    const edaEnvScript = resolveEdaEnvScript(this.opts.edaEnvScript)
+    const runId = generateRunId()
+    const project = projectKey(ctx.workspaceDir)
+    const resultDir = join(this.opts.userSimDir, project, runId)
     const cellName = `sch_${runId.replace(/[^A-Za-z0-9]/g, '_')}`
-    const reportPath = join(jobDir, 'cdf_report.tsv')
-    const outNetlistPath = join(jobDir, 'netlist.scs')
+    const reportPath = join(resultDir, 'cdf_report.tsv')
+    const outNetlistPath = join(resultDir, 'netlist.scs')
 
-    const siResult = await this.opts.oceanPool.runJob({
+    const { netlist, reportText } = await this.opts.oceanPool.runJob({
       sessionId: ctx.sessionId,
       cdsLibPath,
       edaEnvScript,
       timeoutMs: timeoutSec * 1000,
       signal: ctx.signal,
       buildJobSkill: async (workerCtx, token) => {
+        const jobDir = join(workerCtx.workerDir, runId)
+        await mkdir(jobDir, { mode: 0o700 })
         const jobIlPath = join(jobDir, 'job.il')
         const skill = renderSkillJobFile({
           libName: 'AI_SCRATCH_LIB',
           libPath: workerCtx.scratchLibPath,
           cellName,
           devices: input.devices,
-          reportFile: reportPath,
+          reportFile: join(jobDir, 'cdf_report.tsv'),
           token,
         })
         await writeFile(jobIlPath, skill, { encoding: 'utf8', mode: 0o600 })
         return { jobIlPath }
       },
       afterOcean: async (workerCtx, remainingMs, signal) => {
+        if (remainingMs <= 0) throw new Error('PDK job deadline expired before si netlisting')
+        const siSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, remainingMs))])
+        const jobDir = join(workerCtx.workerDir, runId)
+        const reportFile = join(jobDir, 'cdf_report.tsv')
+        let reportText: string
+        try {
+          reportText = await readFile(reportFile, 'utf8')
+        } catch (err) {
+          throw new Error(`CDF readback report missing or unreadable: ${String(err)}`, { cause: err })
+        }
+        if (!reportText.trim()) {
+          throw new Error('CDF readback report is empty')
+        }
         const siDir = join(jobDir, 'si_run')
         await mkdir(siDir, { recursive: true, mode: 0o700 })
         await writeFile(join(siDir, 'si.env'), renderSiEnv('AI_SCRATCH_LIB', cellName), { encoding: 'utf8', mode: 0o600 })
 
-        const releaseSi = await this.opts.oceanPool.acquireSiSlot(signal)
+        const releaseSi = await this.opts.oceanPool.acquireSiSlot(siSignal)
         try {
           const { cmd, args } = buildEdaCommand(
             this.siBin,
@@ -359,9 +376,8 @@ export class PdkNetlistService {
           )
           const handle = spawnManaged(cmd, args, {
             cwd: siDir,
-            signal,
-            maxWallTimeoutMs: remainingMs,
-            pollIntervalMs: 200,
+            signal: siSignal,
+            env: buildScrubbedEdaEnv(),
           })
           const res = await handle.promise
           if (res.stopReason) {
@@ -370,11 +386,10 @@ export class PdkNetlistService {
           if (res.exitCode !== 0) {
             throw new Error(`si netlister failed (exit=${res.exitCode}): ${(res.stderrTail || res.stdoutTail).slice(-500)}`)
           }
-          const rawNetlist = join(siDir, 'netlist')
-          await copyFile(rawNetlist, outNetlistPath)
-          return await readFile(outNetlistPath, 'utf8')
+          return { netlist: await readFile(join(siDir, 'netlist'), 'utf8'), reportText }
         } finally {
           releaseSi()
+          await rm(jobDir, { recursive: true, force: true })
           if (!input.keep_scratch_lib) {
             await rm(join(workerCtx.scratchLibPath, cellName), { recursive: true, force: true }).catch(() => undefined)
           }
@@ -382,10 +397,9 @@ export class PdkNetlistService {
       },
     })
 
-    const reportText = await readFile(reportPath, 'utf8').catch(() => '')
     const parsedReport = parseCdfReport(reportText)
     const instNames = input.devices.map(d => d.instance_name)
-    const extracted = extractInstanceLines(siResult, instNames)
+    const extracted = extractInstanceLines(netlist, instNames)
 
     const devices: DeviceNetlistSummary[] = []
     const clampedParams: ClampedParam[] = []
@@ -395,6 +409,13 @@ export class PdkNetlistService {
       const requestedStrings = Object.fromEntries(
         Object.entries(dev.params ?? {}).map(([k, v]) => [k, String(v)]),
       )
+      if (!Object.keys(readback).length) {
+        throw new Error(`CDF readback missing for ${dev.instance_name}`)
+      }
+      const missingParams = Object.keys(requestedStrings).filter(k => !Object.hasOwn(readback, k) || !readback[k].trim())
+      if (missingParams.length) {
+        throw new Error(`CDF readback incomplete for ${dev.instance_name}: missing ${missingParams.join(', ')}`)
+      }
       clampedParams.push(...detectClampedParams(dev.instance_name, requestedStrings, readback))
       devices.push({
         instance_name: dev.instance_name,
@@ -412,7 +433,13 @@ export class PdkNetlistService {
       throw new Error(`si succeeded but did not emit instance line(s) for: ${missing.join(', ')}`)
     }
 
-    const excerptLines = siResult.split(/\r?\n/).slice(0, 60).join('\n').slice(0, 6000)
+    // Only completed output data is published to the session's project directory.
+    await mkdir(this.opts.userSimDir, { recursive: true, mode: 0o700 })
+    await withRunDirectory(await realpath(this.opts.userSimDir), [project], runId, true, async dir => {
+      await writeFile(join(dir, 'netlist.scs'), netlist, { flag: 'wx', mode: 0o600 })
+      await writeFile(join(dir, 'cdf_report.tsv'), reportText, { flag: 'wx', mode: 0o600 })
+    })
+    const excerptLines = netlist.split(/\r?\n/).slice(0, 60).join('\n').slice(0, 6000)
     return {
       ok: true,
       run_id: runId,
@@ -476,10 +503,6 @@ export function createPdkNetlistTool(
         default: false,
         description: 'Keep the temporary cell inside AI_SCRATCH_LIB for debugging (default false).',
       },
-      eda_env_script: {
-        type: 'string',
-        description: 'Optional Cadence environment script path override.',
-      },
     },
     output: {
       schema: {
@@ -505,6 +528,7 @@ export function createPdkNetlistTool(
                 view: { type: 'string', required: true },
                 netlist_line: { type: 'string', required: true },
                 readback_params: { type: 'object', additionalProperties: true, required: true },
+                changed_params: { type: 'object', additionalProperties: true, required: true },
               },
             },
           },
@@ -544,6 +568,7 @@ export function createPdkNetlistTool(
     },
     async execute(args, exec) {
       exec.signal.throwIfAborted()
+      if (Object.hasOwn(args, 'eda_env_script')) throw new Error('EDA environment scripts are configured by the host')
       const sessionId = exec.agent?.session.id ?? 'default'
       const { workspaceDir, clvCatalog } = resolveContext(sessionId)
       return await service.generate(args as unknown as PdkNetlistInput, {

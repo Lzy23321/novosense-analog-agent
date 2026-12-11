@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { accessSync, constants, lstatSync, mkdirSync, realpathSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
+import { accessSync, chmodSync, constants, lstatSync, mkdirSync, realpathSync } from 'node:fs'
+import { lstat, mkdir, open, realpath } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 
 const DEFAULT_EDA_SCRIPTS = [
   '/opt/virtuoso-bridge-lite/cadence-env.sh',
@@ -87,6 +87,28 @@ export function resolveUserSimDir(env: NodeJS.ProcessEnv = process.env): string 
   return ensurePrivateDir(join(verifiedParent, 'sim'), uid)
 }
 
+export function resolvePdkHostDir(userSimDir: string, override?: string): string {
+  const uid = userInfo().uid
+  const target = override ? resolve(override) : join('/tmp', `novosense-analog-agent-${sanitizeUserKey(userInfo().username)}`, 'pdk-host-internal')
+  const parent = ensurePrivateDir(dirname(target), uid)
+  if (!override && (lstatSync(parent).mode & 0o077)) chmodSync(parent, 0o700)
+  if (lstatSync(parent).mode & 0o022) throw new Error(`PDK host parent must not be writable by other users: ${parent}`)
+  const hostDir = join(parent, basename(target))
+  const simDir = resolve(userSimDir)
+  if (hostDir === simDir || hostDir.startsWith(simDir + sep) || simDir.startsWith(hostDir + sep)) {
+    throw new Error('PDK host directory and simulation scratch must be separate directories')
+  }
+  const canonical = ensurePrivateDir(hostDir, uid)
+  if (lstatSync(canonical).mode & 0o077) chmodSync(canonical, 0o700)
+  if (lstatSync(canonical).mode & 0o077) throw new Error(`PDK host directory must be private (0700): ${canonical}`)
+  return canonical
+}
+
+export function buildScrubbedEdaEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const sensitive = /^(?:DSH_.*|NOVOSENSE_GATEWAY_KEY|.*(?:API_KEY|ACCESS_KEY|SECRET|TOKEN|PASSWORD|PASSWD))/i
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !sensitive.test(key)))
+}
+
 export function projectKey(workspaceDir: string): string {
   let canonical = resolve(workspaceDir)
   try {
@@ -116,6 +138,47 @@ export async function allocateRunDir(parentDir: string): Promise<{ runId: string
     }
   }
   throw new Error(`Failed to allocate unique run_id directory in ${parentDir}`)
+}
+
+// Pin each Linux directory while resolving its child. An exchanged symlink
+// cannot redirect a write through the file descriptor.
+export async function withRunDirectory(
+  canonicalRoot: string,
+  parents: readonly string[],
+  runId: string,
+  createRun: boolean,
+  write: (directory: string) => Promise<void>,
+): Promise<void> {
+  const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
+  let expected = canonicalRoot
+  let current = await open(expected, flags)
+  try {
+    for (const component of [...parents, runId]) {
+      const pinned = `/proc/self/fd/${current.fd}`
+      if (await realpath(pinned) !== expected) throw new Error(`Run directory moved: ${expected}`)
+      const child = join(pinned, component)
+      let existed = false
+      if (createRun) {
+        try {
+          await mkdir(child, { mode: 0o700 })
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+          existed = true
+        }
+      }
+      if (!(await lstat(child)).isDirectory()) throw new Error(`Refusing symlink or non-directory in run path: ${component}`)
+      if (existed && component === runId) throw new Error(`Run directory already exists: ${join(expected, component)}`)
+      const next = await open(child, flags)
+      await current.close()
+      current = next
+      expected = join(expected, component)
+    }
+    const pinned = `/proc/self/fd/${current.fd}`
+    if (await realpath(pinned) !== expected) throw new Error(`Run directory moved: ${expected}`)
+    await write(pinned)
+  } finally {
+    await current.close()
+  }
 }
 
 function isReadableFile(filePath: string): boolean {
