@@ -131,19 +131,16 @@ elif [[ $MODE == legacy-ime-dir ]]; then
   [[ -z $EXTRA_LD ]] || FF_ENV+=("LD_LIBRARY_PATH=$EXTRA_LD")
 fi
 FF_CMD=("$FIREFOX_BIN" --no-remote --profile "$PROFILE_DIR")
-REDIRECT_URLS=() REDIRECT_FILES=()
-add_redirect() {
-  local suffix= count=${#REDIRECT_FILES[@]}
-  ((count == 0)) || suffix="-$count"
-  local html="$RUN_ROOT/open-dsh-$$${suffix}.html"
-  REDIRECT_URLS+=("$1"); REDIRECT_FILES+=("$html"); FF_CMD+=("file://$html")
-}
+STARTUP_URLS=() EXTRA_FLAGS=() HAS_TOKEN_URL=0
 for arg in "${PASS_ARGS[@]}"; do
   if [[ $arg == *'?token='* || $arg == *'&token='* ]]; then
     [[ $arg == http://* || $arg == https://* ]] || fail '带登录令牌的参数须为 HTTP(S) 地址'
-    add_redirect "$arg"
+    HAS_TOKEN_URL=1
+    STARTUP_URLS+=("$arg")
+  elif [[ $arg == http://* || $arg == https://* ]]; then
+    STARTUP_URLS+=("$arg")
   else
-    FF_CMD+=("$arg")
+    EXTRA_FLAGS+=("$arg")
   fi
 done
 if ((OPEN_DSH)) || ((${#PASS_ARGS[@]} == 0)); then
@@ -151,17 +148,30 @@ if ((OPEN_DSH)) || ((${#PASS_ARGS[@]} == 0)); then
   [[ -x $DSH_CLI ]] || DSH_CLI=$SELF_DIR/novosense-dsh
   if [[ -x $DSH_CLI ]]; then
     if ((DRY_RUN)); then
-      add_redirect ''
+      HAS_TOKEN_URL=1
+      STARTUP_URLS+=('')
     else
       DSH_URL=$("$DSH_CLI" url 2>/dev/null || true)
-      if [[ $DSH_URL == http://* || $DSH_URL == https://* ]]; then add_redirect "$DSH_URL"
-      elif ((OPEN_DSH)); then fail "当前用户尚未启动 DSH，请先运行 $DSH_CLI start"; fi
+      if [[ $DSH_URL == http://* || $DSH_URL == https://* ]]; then
+        HAS_TOKEN_URL=1
+        STARTUP_URLS+=("$DSH_URL")
+      elif ((OPEN_DSH)); then
+        fail "当前用户尚未启动 DSH，请先运行 $DSH_CLI start"
+      fi
     fi
   elif ((OPEN_DSH)); then fail "未找到 novosense-dsh：$BASE_DIR/bin/novosense-dsh"; fi
+fi
+# 含登录令牌时改经 0600 私有 profile/user.js 的 browser.startup.homepage 启动，
+# 既不在进程命令行暴露令牌，又保持浏览器原生顶级导航，避免 file:// 中转触发 Firefox 丢弃 SameSite=Strict Cookie。
+if ((HAS_TOKEN_URL)); then
+  FF_CMD+=("${EXTRA_FLAGS[@]}")
+else
+  FF_CMD+=("${PASS_ARGS[@]}")
 fi
 print_command() { printf ' %q' "$@"; printf '\n'; }
 if ((DRY_RUN)); then
   printf 'MODE=%s\nBASE_DIR=%s\nIME_DIR=%s\nFIREFOX_BIN=%s\nFIREFOX_SOURCE=%s\nFIREFOX_PROFILE_DIR=%s\nIME_RUN_DIR=%s\nRIME_USER_DIR=%s\n' "$MODE" "$BASE_DIR" "${IME_DIR:-<system>}" "$FIREFOX_BIN" "$FIREFOX_SOURCE" "$PROFILE_DIR" "$IME_RUN_DIR" "$RIME_USER_DIR"
+  ((HAS_TOKEN_URL)) && printf 'FIREFOX_LOGIN_PREFS=%s/user.js\n' "$PROFILE_DIR"
   printf 'UNSET LD_LIBRARY_PATH LD_PRELOAD QT_IM_MODULE XMODIFIERS\n'
   if [[ $MODE == portable ]]; then
     printf 'UNSET IBUS_ADDRESS IBUS_USE_PORTAL\nDBUS:'; print_command env "${DAEMON_ENV[@]}" "${DBUS_CMD[@]}"
@@ -218,39 +228,126 @@ check_x11_display() {
     exit 3
   fi
 }
-# 跳转文件用独占创建的描述符写入，先登记清理路径，再把登录地址从标准输入送给编码器。
-OPEN_FILES=()
+# 私有 profile/user.js 传递启动登录地址：不落入命令行参数，且退出后从 user.js 与 prefs.js 清除令牌。
 FF_PID=
+LOGIN_PREFS_ACTIVE=0
+resolve_node_bin() {
+  local candidate=$BASE_DIR/runtime/node/bin/node
+  if [[ -x $candidate ]]; then printf '%s' "$candidate"; return 0; fi
+  command -v node
+}
+scrub_login_prefs() {
+  local node_bin
+  node_bin=$(resolve_node_bin 2>/dev/null) || return 0
+  "$node_bin" - "$PROFILE_DIR" <<'JS' 2>/dev/null || true
+const fs = require("node:fs");
+const path = require("node:path");
+const profileDir = process.argv[2];
+const startMark = "// BEGIN novosense-firefox-login";
+const endMark = "// END novosense-firefox-login";
+const stripBlock = (text) => {
+  const lines = text.split(/\r?\n/);
+  const out = [];
+  let skipping = false;
+  for (const line of lines) {
+    if (line === startMark) { skipping = true; continue; }
+    if (skipping) { if (line === endMark) skipping = false; continue; }
+    out.push(line);
+  }
+  return out.join("\n").replace(/^\n+|\n+$/g, "");
+};
+const writeAtomic = (target, content) => {
+  const tmp = path.join(profileDir, `.${path.basename(target)}.tmp.${process.pid}`);
+  fs.writeFileSync(tmp, content, { mode: 0o600 });
+  fs.renameSync(tmp, target);
+};
+const userJs = path.join(profileDir, "user.js");
+try {
+  const st = fs.lstatSync(userJs);
+  if (st.isFile() && !st.isSymbolicLink()) {
+    const cleaned = stripBlock(fs.readFileSync(userJs, "utf8"));
+    if (!cleaned) fs.unlinkSync(userJs);
+    else writeAtomic(userJs, cleaned + "\n");
+  }
+} catch {}
+const prefsJs = path.join(profileDir, "prefs.js");
+try {
+  const st = fs.lstatSync(prefsJs);
+  if (st.isFile() && !st.isSymbolicLink()) {
+    const raw = fs.readFileSync(prefsJs, "utf8");
+    const lines = raw.split(/\r?\n/).filter((line) => {
+      if (!/^\s*user_pref\("browser\.startup\.homepage",/.test(line)) return true;
+      return !/[?&]token=/.test(line);
+    });
+    const next = lines.join("\n");
+    if (next !== raw) writeAtomic(prefsJs, next);
+  }
+} catch {}
+JS
+}
+write_login_prefs() {
+  local node_bin
+  [[ ! -L $PROFILE_DIR/user.js ]] || fail "拒绝软链配置文件：$PROFILE_DIR/user.js"
+  node_bin=$(resolve_node_bin) || fail '登录配置需要底座 Node'
+  LOGIN_PREFS_ACTIVE=1
+  printf '%s\0' "${STARTUP_URLS[@]}" | "$node_bin" -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const profileDir = process.argv[1];
+    const urls = fs.readFileSync(0, "utf8").split("\0").filter(Boolean);
+    const homepage = urls.map((u) => u.replaceAll("|", "%7C")).join("|");
+    const startMark = "// BEGIN novosense-firefox-login";
+    const endMark = "// END novosense-firefox-login";
+    const userJs = path.join(profileDir, "user.js");
+    let existing = "";
+    try {
+      const st = fs.lstatSync(userJs);
+      if (!st.isFile() || st.isSymbolicLink()) throw new Error("user.js is not a regular file");
+      existing = fs.readFileSync(userJs, "utf8");
+    } catch (err) {
+      if (err && err.code !== "ENOENT") throw err;
+    }
+    const lines = existing ? existing.split(/\r?\n/) : [];
+    const kept = [];
+    let skipping = false;
+    for (const line of lines) {
+      if (line === startMark) { skipping = true; continue; }
+      if (skipping) { if (line === endMark) skipping = false; continue; }
+      kept.push(line);
+    }
+    const prefix = kept.join("\n").replace(/\n+$/g, "");
+    const block = [
+      startMark,
+      "user_pref(\"browser.startup.page\", 1);",
+      `user_pref("browser.startup.homepage", ${JSON.stringify(homepage)});`,
+      "user_pref(\"browser.sessionstore.resume_from_crash\", false);",
+      endMark,
+    ].join("\n");
+    const content = (prefix ? prefix + "\n" : "") + block + "\n";
+    const tmp = path.join(profileDir, `.user.js.tmp.${process.pid}`);
+    fs.writeFileSync(tmp, content, { mode: 0o600 });
+    fs.renameSync(tmp, userJs);
+  ' "$PROFILE_DIR" || fail '无法写入 Firefox 登录启动配置'
+}
 cleanup_firefox() {
-  local html deadline
-  for html in "${OPEN_FILES[@]}"; do rm -f -- "$html"; done
+  local deadline
   if [[ -n $FF_PID ]] && kill -0 "$FF_PID" 2>/dev/null; then
     kill -TERM "$FF_PID" 2>/dev/null || true
     deadline=$((SECONDS+5))
     while kill -0 "$FF_PID" 2>/dev/null && ((SECONDS < deadline)); do sleep 0.1; done
     kill -KILL "$FF_PID" 2>/dev/null || true; wait "$FF_PID" 2>/dev/null || true
   fi
+  if ((LOGIN_PREFS_ACTIVE)); then
+    scrub_login_prefs
+    LOGIN_PREFS_ACTIVE=0
+  fi
 }
 launch_firefox() {
-  local i html fd node_bin status=0
-  if ((${#REDIRECT_FILES[@]})); then
-    secure_dir "$RUN_ROOT"
-    node_bin=$BASE_DIR/runtime/node/bin/node
-    [[ -x $node_bin ]] || node_bin=$(command -v node) || fail '登录跳转需要底座 Node'
-    for i in "${!REDIRECT_FILES[@]}"; do
-      html=${REDIRECT_FILES[i]}
-      set -C
-      [[ ! -e $html && ! -L $html ]] && exec {fd}>"$html" || fail "无法创建私有登录跳转文件：$html"
-      set +C
-      OPEN_FILES+=("$html")
-      printf '%s' "${REDIRECT_URLS[i]}" | "$node_bin" -e '
-        const url = require("node:fs").readFileSync(0, "utf8");
-        const html = url.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("\"", "&quot;");
-        const js = JSON.stringify(url).replaceAll("<", "\\u003c");
-        process.stdout.write(`<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0; url=${html}"><script>window.location.replace(${js});</script>\n`);
-      ' >&"$fd"
-      exec {fd}>&-
-    done
+  local status=0
+  if ((HAS_TOKEN_URL)); then
+    write_login_prefs
+  else
+    scrub_login_prefs
   fi
   env "${FF_ENV[@]}" "${FF_CMD[@]}" 9>&- &
   FF_PID=$!

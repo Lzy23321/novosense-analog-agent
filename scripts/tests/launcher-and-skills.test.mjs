@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomInt } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
@@ -53,26 +54,40 @@ if [ "$1" = -un ]; then echo "${runtime.slice(prefix.length)}"; else exec /usr/b
   return { base, bin, env, home, runtime };
 }
 
-test('Firefox dry-run and launches use the local profile and a private, temporary login page', t => {
+test('Firefox dry-run and launches use private user.js startup prefs and scrub tokens on exit', t => {
   const { home, base, bin, env, runtime } = launcherFixture(t);
   const firefox = path.join(bin, 'firefox');
-  const url = 'http://127.0.0.1:8123/?page=one&token=fixture-secret&value="</script>';
+  const url = 'http://127.0.0.1:8123/?page=one&token=fixture-secret&pipe=a|b';
   const query = path.join(home, 'url');
   write(query, url + '\n');
   write(path.join(base, 'bin/novosense-dsh'), `#!/bin/sh
 touch "$HOME/looked-up"
 cat "$HOME/url"
 `, 0o700);
+  fs.mkdirSync(path.join(base, 'runtime/node/bin'), { recursive: true });
+  fs.symlinkSync(process.execPath, path.join(base, 'runtime/node/bin/node'));
   // The browser double doesn't need an X server.
   write(path.join(bin, 'python3.11'), '#!/bin/sh\nexit 0\n', 0o700);
   write(firefox, `#!${process.execPath}
 const fs = require('node:fs');
+const path = require('node:path');
 const args = process.argv.slice(2);
-const pages = args.filter(a => a.startsWith('file:')).map(a => {
-  const file = require('node:url').fileURLToPath(a);
-  return { file, mode: fs.statSync(file).mode & 0o777, html: fs.readFileSync(file, 'utf8') };
-});
-console.log(JSON.stringify({ args, pages }));
+const profIdx = args.indexOf('--profile');
+const profileDir = profIdx >= 0 ? args[profIdx + 1] : '';
+const userJsPath = path.join(profileDir, 'user.js');
+const userJs = fs.existsSync(userJsPath)
+  ? { mode: fs.statSync(userJsPath).mode & 0o777, text: fs.readFileSync(userJsPath, 'utf8') }
+  : null;
+// Simulate Firefox persisting user.js preferences into prefs.js before exit.
+if (userJs) {
+  const match = userJs.text.match(/user_pref\("browser\.startup\.homepage", (".*")\);/);
+  fs.writeFileSync(
+    path.join(profileDir, 'prefs.js'),
+    ['user_pref("intl.locale.requested", "zh-CN");', ...(match ? [match[0]] : []), ''].join(String.fromCharCode(10)),
+    { mode: 0o600 },
+  );
+}
+console.log(JSON.stringify({ args, userJs }));
 process.exitCode = Number(process.env.FF_STATUS || 0);
 `, 0o700);
   const cli = script('novosense-firefox');
@@ -81,8 +96,8 @@ process.exitCode = Number(process.env.FF_STATUS || 0);
   fs.chmodSync(runtime, 0o750);
   const dry = run(cli, [...flags, '--dry-run', '--dsh', url], env).stdout;
   assert.ok(dry.includes('FIREFOX_PROFILE_DIR=' + profile + '\n'));
-  assert.match(dry, /^FIREFOX: .*file:\/\//m);
-  assert.doesNotMatch(dry, /token=|fixture-secret/);
+  assert.ok(dry.includes('FIREFOX_LOGIN_PREFS=' + path.join(profile, 'user.js') + '\n'));
+  assert.doesNotMatch(dry, /token=|fixture-secret|file:\/\//);
   assert.equal(fs.existsSync(path.join(home, 'looked-up')), false);
   assert.deepEqual(fs.readdirSync(runtime), []);
   assert.equal(fs.statSync(runtime).mode & 0o777, 0o750);
@@ -90,35 +105,118 @@ process.exitCode = Number(process.env.FF_STATUS || 0);
   const legacy = path.join(home, 'legacy');
   write(path.join(legacy, 'im-ibus.so'), '');
   const override = path.join(home, 'custom profile');
+  write(path.join(override, 'user.js'), 'user_pref("custom.keep", true);\n', 0o600);
   for (const options of [
-    { args: [], urls: [url], profile },
-    { args: ['--ime-dir', legacy, '--profile', override, '--dsh', 'https://example.invalid/?token=second'], urls: ['https://example.invalid/?token=second', url], profile: override },
+    { args: [], urls: [url], profile, keepCustom: false },
+    {
+      args: ['--ime-dir', legacy, '--profile', override, '--dsh', 'https://example.invalid/?token=second', 'http://127.0.0.1:9999/plain'],
+      urls: ['https://example.invalid/?token=second', 'http://127.0.0.1:9999/plain', url],
+      profile: override,
+      keepCustom: true,
+    },
   ]) {
     const result = run(cli, [...flags, ...options.args], { ...env, DISPLAY: ':0', FF_STATUS: '7' }, 7);
-    const { args, pages } = JSON.parse(result.stdout);
-    assert.deepEqual(args.slice(0, 3), ['--no-remote', '--profile', options.profile]);
+    const { args, userJs } = JSON.parse(result.stdout);
+    assert.deepEqual(args, ['--no-remote', '--profile', options.profile]);
     assert.doesNotMatch(JSON.stringify(args), /token=|fixture-secret/);
-    assert.equal(pages.length, options.urls.length);
-    for (const [i, { file, mode, html }] of pages.entries()) {
-      assert.equal(mode, 0o600);
-      assert.equal(path.dirname(file), runtime);
-      assert.equal(fs.existsSync(file), false, 'launcher must remove redirect on Firefox exit');
-      const meta = html.match(/<meta http-equiv="refresh" content="0; url=([^"]+)">/)[1];
-      const decoded = meta.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&amp;', '&');
-      assert.equal(decoded, options.urls[i]);
-      const js = html.match(/<script>window\.location\.replace\(([^<]+)\);<\/script>/)[1];
-      assert.equal(JSON.parse(js), options.urls[i]);
+    assert.ok(userJs, 'user.js must exist while Firefox is running');
+    assert.equal(userJs.mode, 0o600);
+    const hp = userJs.text.match(/user_pref\("browser\.startup\.homepage", (".*")\);/);
+    assert.ok(hp);
+    const expectedHomepage = options.urls.map(u => u.replaceAll('|', '%7C')).join('|');
+    assert.equal(JSON.parse(hp[1]), expectedHomepage);
+    assert.match(userJs.text, /user_pref\("browser\.startup\.page", 1\);/);
+    assert.match(userJs.text, /user_pref\("browser\.sessionstore\.resume_from_crash", false\);/);
+
+    const userJsPath = path.join(options.profile, 'user.js');
+    if (options.keepCustom) {
+      assert.equal(fs.readFileSync(userJsPath, 'utf8'), 'user_pref("custom.keep", true);\n');
+    } else {
+      assert.equal(fs.existsSync(userJsPath), false, 'launcher must remove temporary user.js on Firefox exit');
     }
+    const prefsText = fs.readFileSync(path.join(options.profile, 'prefs.js'), 'utf8');
+    assert.match(prefsText, /intl\.locale\.requested/);
+    assert.doesNotMatch(prefsText, /token=|fixture-secret/);
     assert.equal(fs.statSync(options.profile).mode & 0o777, 0o700);
     assert.equal(fs.statSync(runtime).mode & 0o777, 0o700);
   }
 
   const target = path.join(home, 'untouched');
   write(target, 'original');
-  const rejected = run('bash', ['-c', 'ln -s "$TARGET" "$RUN/open-dsh-$$.html" && exec "$@"', 'bash', cli, ...flags, '--dsh'],
-    { ...env, DISPLAY: ':0', TARGET: target, RUN: runtime }, 3);
-  assert.match(rejected.stderr, /无法创建私有登录跳转文件/);
+  fs.rmSync(path.join(profile, 'user.js'), { force: true });
+  fs.symlinkSync(target, path.join(profile, 'user.js'));
+  const rejected = run(cli, [...flags, '--dsh'], { ...env, DISPLAY: ':0' }, 3);
+  assert.match(rejected.stderr, /拒绝软链配置文件/);
   assert.equal(fs.readFileSync(target, 'utf8'), 'original');
+});
+
+test('Real bundled Firefox preserves SameSite=Strict cookie on first DSH login without CLI token', async t => {
+  const bundled = [
+    path.join(repo, '.runtime/base-dist/runtime/firefox/firefox'),
+    '/var/tmp/novosense-analog-agent-base/runtime/firefox/firefox',
+  ].find(candidate => fs.existsSync(candidate));
+  if (!bundled) return;
+
+  const { home, base, bin, env, runtime } = launcherFixture(t);
+  fs.mkdirSync(path.join(base, 'runtime/node/bin'), { recursive: true });
+  fs.symlinkSync(process.execPath, path.join(base, 'runtime/node/bin/node'));
+  write(path.join(bin, 'python3.11'), '#!/bin/sh\nexit 0\n', 0o700);
+  const hits = [];
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const cookie = req.headers.cookie || '';
+    if (u.pathname !== '/favicon.ico') hits.push({ url: req.url, cookie });
+    if (u.searchParams.get('token') === 'real-ff-samesite-secret') {
+      res.writeHead(303, {
+        Location: './',
+        'Set-Cookie': 'dsh-auth=ok; Max-Age=3600; Path=/; HttpOnly; SameSite=Strict',
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer',
+      });
+      res.end();
+      return;
+    }
+    res.writeHead(cookie.includes('dsh-auth=ok') ? 200 : 401, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(cookie.includes('dsh-auth=ok') ? '<h1>OK</h1>' : '<h1>401</h1>');
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const port = server.address().port;
+  const loginUrl = `http://127.0.0.1:${port}/?token=real-ff-samesite-secret`;
+  write(path.join(base, 'bin/novosense-dsh'), `#!/bin/sh\necho '${loginUrl}'\n`, 0o700);
+
+  const child = spawn(script('novosense-firefox'), [
+    '--base', base, '--firefox', bundled, '--system-ime', '--dsh', '--headless',
+  ], { env: { ...env, DISPLAY: ':0' }, stdio: 'pipe' });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  t.after(() => { try { child.kill('SIGTERM'); } catch {} });
+
+  const deadline = Date.now() + 12_000;
+  while (
+    Date.now() < deadline
+    && child.exitCode === null
+    && child.signalCode === null
+    && !hits.some(h => h.url === '/' && h.cookie.includes('dsh-auth=ok'))
+  ) {
+    await new Promise(r => setTimeout(r, 150));
+  }
+  if (child.exitCode === null && child.signalCode === null) {
+    child.kill('SIGTERM');
+    await once(child, 'exit');
+  }
+
+  assert.ok(hits.some(h => h.url === '/?token=real-ff-samesite-secret'), stderr || JSON.stringify(hits));
+  const rootHit = hits.find(h => h.url === '/');
+  assert.ok(rootHit, JSON.stringify(hits));
+  assert.match(rootHit.cookie, /dsh-auth=ok/, 'SameSite=Strict cookie must be sent on the initial 303 redirect');
+
+  const profile = path.join(runtime, 'firefox-profile');
+  assert.equal(fs.existsSync(path.join(profile, 'user.js')), false, 'user.js must be scrubbed on exit');
+  const prefsPath = path.join(profile, 'prefs.js');
+  if (fs.existsSync(prefsPath)) {
+    assert.doesNotMatch(fs.readFileSync(prefsPath, 'utf8'), /real-ff-samesite-secret/);
+  }
 });
 
 function prepareDsh(base, web = 'env > "$HOME/child.env"\nsleep 0.2') {
