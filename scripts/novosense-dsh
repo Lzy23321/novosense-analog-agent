@@ -511,6 +511,10 @@ export_bridge_env() {
     secure_dir "$sim_root/vb-cache"
     export VB_CACHE_DIR="$sim_root/vb-cache"
   fi
+  if [[ -z ${VB_REMOTE_SCRATCH_ROOT:-} && -n ${VB_CACHE_DIR:-} ]]; then
+    secure_dir "$VB_CACHE_DIR/ipc-tmp"
+    export VB_REMOTE_SCRATCH_ROOT="$VB_CACHE_DIR/ipc-tmp"
+  fi
 }
 read_port() {
   PORT=

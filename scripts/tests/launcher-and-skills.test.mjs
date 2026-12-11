@@ -260,6 +260,9 @@ test('DSH foreground child inherits site limits and scratch, and resolves bundle
     const lines = fs.readFileSync(path.join(home, 'child.env'), 'utf8').split('\n');
     for (const [i, key] of keys.entries()) assert.ok(lines.includes(key + '=' + values[i]), key);
     assert.ok(lines.includes('NOVOSENSE_SHARED_SKILLS_DIR=' + shared));
+    const expectedIpcTmp = path.join(scratch, 'vb-cache', 'ipc-tmp');
+    assert.ok(lines.includes('VB_REMOTE_SCRATCH_ROOT=' + expectedIpcTmp), 'VB_REMOTE_SCRATCH_ROOT must live inside vb-cache');
+    assert.equal(fs.statSync(expectedIpcTmp).mode & 0o777, 0o700);
     assert.ok(lines.includes('VB_CACHE_DIR=' + path.join(scratch, 'vb-cache')));
     for (const dir of [scratch, path.join(scratch, 'vb-cache')]) assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
   }

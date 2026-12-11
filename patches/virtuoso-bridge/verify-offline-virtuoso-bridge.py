@@ -80,7 +80,32 @@ def main() -> int:
     )
     assert isinstance(r, dict) and r["w"] == "2u" and r.status == "verified"
 
-    print(f"OK: verified patched virtuoso_bridge at {vb_file} with shared CDF engine ({packaged_il.name})")
+    # Verify VB_REMOTE_SCRATCH_ROOT overrides all IPC temp paths (bwrap --tmpfs /tmp fix)
+    import inspect, tempfile
+    from virtuoso_bridge.transport.remote_paths import default_virtuoso_bridge_dir, remote_scratch_root
+    from virtuoso_bridge.virtuoso.maestro import writer as maestro_writer
+    from virtuoso_bridge.virtuoso.maestro.reader import _skill as maestro_rskill, runs as maestro_runs
+    from virtuoso_bridge.virtuoso.schematic import netlist as sch_netlist
+    from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
+
+    with tempfile.TemporaryDirectory(prefix="vb-scratch-test-") as custom_root:
+        prev = os.environ.get("VB_REMOTE_SCRATCH_ROOT")
+        os.environ["VB_REMOTE_SCRATCH_ROOT"] = custom_root
+        try:
+            assert remote_scratch_root() == custom_root
+            assert default_virtuoso_bridge_dir("u1", "screenshots", "c1").startswith(custom_root + "/")
+            assert maestro_rskill._unique_remote_wave_path("Interactive.0").startswith(custom_root + "/vb_wave_")
+            assert sch_netlist._resolve_run_dir(None, "libA", "cellB").startswith(custom_root + "/virtuoso_bridge_netlist_")
+            assert "remote_scratch_root()" in inspect.getsource(maestro_writer.run_and_wait)
+            assert "remote_scratch_root()" in inspect.getsource(maestro_runs.read_results)
+            assert "Path(screenshot_dir).mkdir" in inspect.getsource(VirtuosoClient.screenshot)
+        finally:
+            if prev is None:
+                os.environ.pop("VB_REMOTE_SCRATCH_ROOT", None)
+            else:
+                os.environ["VB_REMOTE_SCRATCH_ROOT"] = prev
+
+    print(f"OK: verified patched virtuoso_bridge at {vb_file} with shared CDF engine ({packaged_il.name}) & VB_REMOTE_SCRATCH_ROOT")
     return 0
 
 

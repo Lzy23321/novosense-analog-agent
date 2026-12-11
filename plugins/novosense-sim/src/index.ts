@@ -71,10 +71,15 @@ declare module '@deepseek-ai/cordis' {
 export function apply(context: Context): void {
   const ctx = context as HostContext
   const userSimDir = resolveUserSimDir()
-  const vbCacheDir = join(userSimDir, 'vb-cache')
+  const vbCacheDir = process.env.VB_CACHE_DIR?.trim() || join(userSimDir, 'vb-cache')
   mkdirSync(vbCacheDir, { recursive: true, mode: 0o700 })
   if (!process.env.VB_CACHE_DIR?.trim()) {
     process.env.VB_CACHE_DIR = vbCacheDir
+  }
+  const vbIpcTmpDir = join(vbCacheDir, 'ipc-tmp')
+  mkdirSync(vbIpcTmpDir, { recursive: true, mode: 0o700 })
+  if (!process.env.VB_REMOTE_SCRATCH_ROOT?.trim()) {
+    process.env.VB_REMOTE_SCRATCH_ROOT = vbIpcTmpDir
   }
 
   const spectre = new SpectreService({ userSimDir, ...resolveSpectreLimits() })

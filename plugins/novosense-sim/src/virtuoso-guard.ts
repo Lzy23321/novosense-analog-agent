@@ -296,6 +296,11 @@ export type VirtuosoProbeStatus =
   | 'auth_error'
   | 'runtime_error'
 
+export interface VirtuosoDialogInfo {
+  readonly window_id?: string
+  readonly title?: string
+}
+
 export interface VirtuosoProbeResult {
   readonly connected: boolean
   readonly status: VirtuosoProbeStatus
@@ -306,6 +311,8 @@ export interface VirtuosoProbeResult {
   readonly setup_path: string
   readonly setup_exists: boolean
   readonly launch_dir?: string
+  readonly dialog_status?: 'clear' | 'blocked' | 'indeterminate'
+  readonly dialogs?: readonly VirtuosoDialogInfo[]
   readonly detail: string
 }
 
@@ -394,46 +401,113 @@ function resolveStandalonePython(env: NodeJS.ProcessEnv): string {
 }
 
 const PY_PROBE_SCRIPT = [
-  'import json, socket, sys, time',
+  'import getpass, json, os, socket, sys, time',
+  'from pathlib import Path',
   'timeout = float(sys.argv[1])',
   't0 = time.monotonic()',
   'out = {"connected": False, "status": "runtime_error", "host": "127.0.0.1", "port": 0, "virtuoso_pid": None, "detail": ""}',
+  'def _read_proc_env(pid, key):',
+  '    try:',
+  '        prefix = (key + "=").encode()',
+  '        for item in Path(f"/proc/{pid}/environ").read_bytes().split(b"\\0"):',
+  '            if item.startswith(prefix):',
+  '                return item[len(prefix):].decode("utf-8", "ignore")',
+  '    except Exception:',
+  '        pass',
+  '    return None',
+  'def _resolve_local_vpid(target_port):',
+  '    if isinstance(out.get("virtuoso_pid"), int) and out["virtuoso_pid"] > 0:',
+  '        return out["virtuoso_pid"]',
+  '    state_root = os.environ.get("VB_STATE_DIR", "").strip() or os.path.join(os.environ.get("XDG_STATE_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".local", "state"), "virtuoso_bridge")',
+  '    ident = Path(state_root) / "local" / "daemon_identity.txt"',
+  '    try:',
+  '        kv = dict(line.split("=", 1) for line in ident.read_text(encoding="utf-8", errors="ignore").splitlines() if "=" in line)',
+  '        bind = kv.get("bind", "")',
+  '        if target_port and bind and not bind.endswith(f":{target_port}"):',
+  '            return None',
+  '        dpid = int(kv.get("pid", "0"))',
+  '        if dpid <= 0:',
+  '            return None',
+  '        raw_vpid = _read_proc_env(dpid, "RB_VIRTUOSO_PID")',
+  '        if raw_vpid and raw_vpid.isdigit():',
+  '            return int(raw_vpid)',
+  '        cur = dpid',
+  '        for _ in range(3):',
+  '            status = Path(f"/proc/{cur}/status").read_text(encoding="utf-8", errors="ignore")',
+  '            ppid = next((int(l.split()[1]) for l in status.splitlines() if l.startswith("PPid:")), 0)',
+  '            if ppid <= 1: break',
+  '            comm = Path(f"/proc/{ppid}/comm").read_text(encoding="utf-8", errors="ignore").strip()',
+  '            if comm == "virtuoso": return ppid',
+  '            cur = ppid',
+  '    except Exception:',
+  '        pass',
+  '    return None',
+  'def _inspect_blocking_dialogs():',
+  '    vpid = _resolve_local_vpid(out.get("port") or 0)',
+  '    if not vpid:',
+  '        return',
+  '    out["virtuoso_pid"] = vpid',
+  '    try:',
+  '        from virtuoso_bridge.virtuoso import x11',
+  '        from virtuoso_bridge.virtuoso.dialogs import DialogTarget, parse_inspection',
+  '        disp = os.environ.get("DISPLAY", "").strip() or _read_proc_env(vpid, "DISPLAY")',
+  '        payload = x11.inspect_dialogs(None, getpass.getuser(), pid=vpid, display=disp, timeout=2.5, deploy_helper=False)',
+  '        report = parse_inspection(payload, DialogTarget(pid=vpid, display=disp))',
+  '        out["dialog_status"] = report.status',
+  '        dialogs = [{"window_id": str(d.get("window_id") or ""), "title": str(d.get("title") or "(untitled)")} for d in (report.dialogs or [])[:8]]',
+  '        out["dialogs"] = dialogs',
+  '        if dialogs:',
+  '            titles = ", ".join(d["title"] for d in dialogs)',
+  '            out["detail"] = (out["detail"] + f" | 检测到阻塞弹窗: {titles}").strip(" |")',
+  '    except Exception:',
+  '        pass',
   'try:',
   '    from virtuoso_bridge import VirtuosoClient',
   '    from virtuoso_bridge import daemon_auth',
   '    from virtuoso_bridge.models import ExecutionStatus',
-  '    client = VirtuosoClient.from_env(timeout=timeout)',
-  '    out["host"] = str(client.host)',
-  '    out["port"] = int(client.port)',
   '    try:',
-  '        caps = client._ensure_daemon_capabilities(time.monotonic() + timeout)',
-  '        pid = caps.get("virtuoso_pid") if isinstance(caps, dict) else None',
-  '        if isinstance(pid, int): out["virtuoso_pid"] = pid',
-  '    except daemon_auth.DaemonAuthError as exc:',
-  '        out["status"] = "auth_error"',
-  '        out["detail"] = str(exc)',
-  '    except (ConnectionRefusedError, FileNotFoundError) as exc:',
-  '        out["status"] = "not_running"',
-  '        out["detail"] = str(exc)',
-  '    except (TimeoutError, socket.timeout) as exc:',
-  '        out["status"] = "ciw_busy"',
-  '        out["detail"] = f"Bridge handshake timed out after {timeout:.1f}s: {exc}"',
-  '    except OSError as exc:',
-  '        out["status"] = "not_running"',
-  '        out["detail"] = str(exc)',
-  '    else:',
-  '        res = client.execute_skill("1+1", timeout=timeout, retry_connect=False)',
-  '        if res.status == ExecutionStatus.SUCCESS:',
-  '            out["connected"] = True',
-  '            out["status"] = "connected"',
-  '            out["detail"] = "ok"',
-  '        else:',
+  '        client = VirtuosoClient.from_env(timeout=timeout)',
+  '    except Exception as exc:',
+  '        msg = str(exc)',
+  '        if "IPC lane is busy" in msg or "BusyError" in msg or "daemon is busy" in msg:',
   '            out["status"] = "ciw_busy"',
-  '            errs = "; ".join(res.errors) if res.errors else str(res.status)',
-  '            out["detail"] = f"Bridge reachable, but CIW did not answer 1+1 within {timeout:.1f}s: {errs}"',
+  '            out["detail"] = msg',
+  '        else:',
+  '            raise',
+  '    else:',
+  '        out["host"] = str(client.host)',
+  '        out["port"] = int(client.port)',
+  '        try:',
+  '            caps = client._ensure_daemon_capabilities(time.monotonic() + timeout)',
+  '            pid = caps.get("virtuoso_pid") if isinstance(caps, dict) else None',
+  '            if isinstance(pid, int): out["virtuoso_pid"] = pid',
+  '        except daemon_auth.DaemonAuthError as exc:',
+  '            out["status"] = "auth_error"',
+  '            out["detail"] = str(exc)',
+  '        except (ConnectionRefusedError, FileNotFoundError) as exc:',
+  '            out["status"] = "not_running"',
+  '            out["detail"] = str(exc)',
+  '        except (TimeoutError, socket.timeout) as exc:',
+  '            out["status"] = "ciw_busy"',
+  '            out["detail"] = f"Bridge handshake timed out after {timeout:.1f}s: {exc}"',
+  '        except OSError as exc:',
+  '            out["status"] = "not_running"',
+  '            out["detail"] = str(exc)',
+  '        else:',
+  '            res = client.execute_skill("1+1", timeout=timeout, retry_connect=False)',
+  '            if res.status == ExecutionStatus.SUCCESS:',
+  '                out["connected"] = True',
+  '                out["status"] = "connected"',
+  '                out["detail"] = "ok"',
+  '            else:',
+  '                out["status"] = "ciw_busy"',
+  '                errs = "; ".join(res.errors) if res.errors else str(res.status)',
+  '                out["detail"] = f"Bridge reachable, but CIW did not answer 1+1 within {timeout:.1f}s: {errs}"',
   'except Exception as exc:',
   '    out["status"] = "runtime_error"',
   '    out["detail"] = f"{type(exc).__name__}: {exc}"',
+  'if out["status"] == "ciw_busy":',
+  '    _inspect_blocking_dialogs()',
   'out["elapsed_ms"] = int((time.monotonic() - t0) * 1000)',
   'print(json.dumps(out, ensure_ascii=False))',
 ].join('\n')
@@ -457,7 +531,7 @@ export async function probeVirtuosoConnection(
     cwd: process.cwd(),
     env: childEnv,
     signal: options.signal,
-    maxWallTimeoutMs: Math.round(timeoutSec * 1000) + 2500,
+    maxWallTimeoutMs: Math.round(timeoutSec * 1000) + 5500,
     stallTimeoutMs: 0,
     graceMs: 500,
   })
@@ -484,6 +558,17 @@ export async function probeVirtuosoConnection(
     try {
       const parsed = JSON.parse(lastLine) as Partial<VirtuosoProbeResult>
       const port = typeof parsed.port === 'number' && parsed.port > 0 ? parsed.port : fallbackPort
+      const dialogs = Array.isArray(parsed.dialogs)
+        ? parsed.dialogs
+            .filter((d): d is VirtuosoDialogInfo => Boolean(d && typeof d === 'object'))
+            .map(d => ({
+              ...(typeof d.window_id === 'string' && d.window_id ? { window_id: d.window_id } : {}),
+              ...(typeof d.title === 'string' && d.title ? { title: d.title } : {}),
+            }))
+        : undefined
+      const dialogStatus = parsed.dialog_status === 'clear' || parsed.dialog_status === 'blocked' || parsed.dialog_status === 'indeterminate'
+        ? parsed.dialog_status
+        : undefined
       return {
         connected: parsed.connected === true,
         status: parsed.status ?? 'runtime_error',
@@ -493,6 +578,8 @@ export async function probeVirtuosoConnection(
         elapsed_ms: typeof parsed.elapsed_ms === 'number' ? parsed.elapsed_ms : elapsedMs,
         setup_path: setupPath,
         setup_exists: setupExists,
+        ...(dialogStatus ? { dialog_status: dialogStatus } : {}),
+        ...(dialogs ? { dialogs } : {}),
         detail: typeof parsed.detail === 'string' ? parsed.detail : '',
       }
     } catch {
@@ -573,11 +660,23 @@ export function formatVirtuosoProbeMessage(result: VirtuosoProbeResult, actionSu
   }
 
   if (result.status === 'ciw_busy') {
+    const dialogLines: string[] = []
+    if (result.dialogs && result.dialogs.length > 0) {
+      dialogLines.push('宿主机侧检测到当前阻塞弹窗：')
+      for (const dlg of result.dialogs) {
+        const title = dlg.title || '(未命名弹窗)'
+        const wid = dlg.window_id ? ` (${dlg.window_id})` : ''
+        dialogLines.push(`- ${title}${wid}`)
+      }
+    }
     return [
       `Virtuoso Bridge 端口（${result.host}:${result.port}）已连通，但 CIW 在限定时间内未响应${actionNote}，已结束本轮避免盲目重试。`,
       `原因：${result.detail || 'CIW 繁忙或被弹窗阻塞'}`,
+      ...dialogLines,
       '',
-      '请切回已打开的 Virtuoso 窗口（不要再新开一个 Virtuoso），检查是否有未关闭的弹窗（如 Next License 确认框、PDK 首次初始化表单）或正在执行的任务；处理完毕后直接在本对话回复“继续”。',
+      result.dialogs && result.dialogs.length > 0
+        ? '请切回已打开的 Virtuoso 窗口（不要再新开一个 Virtuoso），处理上述未关闭的弹窗后直接在本对话回复“继续”。'
+        : '请切回已打开的 Virtuoso 窗口（不要再新开一个 Virtuoso），检查是否有未关闭的弹窗（如 Next License 确认框、PDK 首次初始化表单）或正在执行的任务；处理完毕后直接在本对话回复“继续”。',
     ].join('\n')
   }
 
@@ -612,7 +711,7 @@ export function createVirtuosoCheckTool(
   return defineTool({
     name: 'virtuoso_check_connection',
     description:
-      'Check whether the user\'s live Cadence Virtuoso GUI and RAMIC Bridge are reachable and responsive (fast bounded ~2s handshake + CIW 1+1 probe). Call this ONCE before the first live Virtuoso GUI operation in a conversation; while subsequent GUI operations on the same instance succeed, do not re-check on every step. Re-check only when switching instances/ports, after a disconnect or CIW timeout, or after the user fixes Virtuoso and says continue. If disconnected or blocked, this tool concludes the turn and surfaces an uncollapsed guidance card directly to the user.',
+      'Check whether the user\'s live Cadence Virtuoso GUI and RAMIC Bridge are reachable and responsive (fast bounded ~2s handshake + CIW 1+1 probe). Runs on the host outside the bash sandbox: when CIW is busy or blocked by a modal dialog, it also inspects host X11 dialogs read-only and returns blocking dialog titles. Call this ONCE before the first live Virtuoso GUI operation in a conversation, or immediately when CIW times out / reports IPC lane is busy. If disconnected or blocked, this tool concludes the turn and surfaces an uncollapsed guidance card directly to the user.',
     isConcurrencySafe: () => true,
     parameters: {
       timeout_sec: {

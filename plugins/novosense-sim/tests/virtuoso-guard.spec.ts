@@ -14,6 +14,7 @@ import {
   detectDirectVirtuosoCommand,
   installVirtuosoBashApprovalHook,
   probeVirtuosoConnection,
+  formatVirtuosoProbeMessage,
   resolveBridgePortFromEnv,
   VIRTUOSO_CHECK_META_KIND,
   type BashApprovalHookContext,
@@ -386,5 +387,23 @@ describe('probeVirtuosoConnection (live socket checks)', () => {
     const uid = process.getuid ? process.getuid() : 1000
     expect(resolveBridgePortFromEnv({ USER: 'colleague1' })).toBe(26000 + (uid % 6000))
     expect(resolveBridgePortFromEnv({ USER: 'ns503', RB_PORT_OVERRIDE: '28888' })).toBe(28888)
+  })
+
+  it('formatVirtuosoProbeMessage includes host-detected blocking dialog titles when ciw_busy', () => {
+    const msg = formatVirtuosoProbeMessage({
+      connected: false,
+      status: 'ciw_busy',
+      host: '127.0.0.1',
+      port: 27000,
+      virtuoso_pid: 226477,
+      elapsed_ms: 420,
+      setup_path: '/home/u/.local/state/virtuoso_bridge/local/virtuoso_setup.il',
+      setup_exists: true,
+      dialog_status: 'blocked',
+      dialogs: [{ window_id: '0x2801234', title: 'ADE Explorer Message 2310' }],
+      detail: 'IPC lane is busy | 检测到阻塞弹窗: ADE Explorer Message 2310',
+    })
+    expect(msg).toContain('宿主机侧检测到当前阻塞弹窗')
+    expect(msg).toContain('ADE Explorer Message 2310 (0x2801234)')
   })
 })

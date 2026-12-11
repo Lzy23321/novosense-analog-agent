@@ -22,7 +22,7 @@ import shutil
 import tempfile
 import zipfile
 
-WHEEL_VERSION = "1.0.0+ns1"
+WHEEL_VERSION = "1.0.0+ns2"
 WHEEL_NAME = f"virtuoso_bridge-{WHEEL_VERSION}-py3-none-any.whl"
 DIST_INFO = f"virtuoso_bridge-{WHEEL_VERSION}.dist-info"
 
@@ -516,6 +516,138 @@ def apply_patches(pkg_root: Path) -> list[str]:
     )
     init_path.write_text(itext, encoding="utf-8")
     applied.append("patch:schematic/__init__.py")
+
+    # 7. Route all Virtuoso <-> Python IPC temp files through VB_REMOTE_SCRATCH_ROOT
+    #    (remote_scratch_root()) instead of hardcoded /tmp so bwrap --tmpfs /tmp
+    #    sandboxes share a private 0700 directory with host Virtuoso.
+    writer_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "maestro" / "writer.py"
+    wtext = writer_path.read_text(encoding="utf-8")
+    wtext = replace_once(
+        wtext,
+        "import logging\nimport time\nimport uuid\n",
+        "import logging\nimport os\nimport time\nimport uuid\n",
+        "maestro/writer.py:import_os",
+    )
+    wtext = replace_once(
+        wtext,
+        "from virtuoso_bridge.virtuoso.ops import escape_skill_string\n",
+        "from virtuoso_bridge.transport.remote_paths import remote_scratch_root\n"
+        "from virtuoso_bridge.virtuoso.ops import escape_skill_string\n",
+        "maestro/writer.py:import_scratch_root",
+    )
+    wtext = replace_once(
+        wtext,
+        '    nonce = uuid.uuid4().hex[:8]\n    marker = f"/tmp/vb_sim_done_{nonce}"\n',
+        '    nonce = uuid.uuid4().hex[:8]\n'
+        '    scratch_root = remote_scratch_root()\n'
+        '    if runner is None:\n'
+        '        os.makedirs(scratch_root, mode=0o700, exist_ok=True)\n'
+        '    marker = f"{scratch_root}/vb_sim_done_{nonce}"\n',
+        "maestro/writer.py:run_and_wait_marker",
+    )
+    writer_path.write_text(wtext, encoding="utf-8")
+    applied.append("patch:maestro/writer.py:remote_scratch_root")
+
+    runs_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "maestro" / "reader" / "runs.py"
+    rtext = runs_path.read_text(encoding="utf-8")
+    rtext = replace_once(
+        rtext,
+        "import csv\nimport logging\n",
+        "import csv\nimport logging\nimport os\n",
+        "maestro/reader/runs.py:import_os",
+    )
+    rtext = replace_once(
+        rtext,
+        "from virtuoso_bridge import VirtuosoClient\n",
+        "from virtuoso_bridge import VirtuosoClient\n"
+        "from virtuoso_bridge.transport.remote_paths import remote_scratch_root\n",
+        "maestro/reader/runs.py:import_scratch_root",
+    )
+    rtext = replace_once(
+        rtext,
+        '    remote_csv = f"/tmp/vb_results_{uuid.uuid4().hex}.csv"\n',
+        '    scratch_root = remote_scratch_root()\n'
+        '    if client.ssh_runner is None:\n'
+        '        os.makedirs(scratch_root, mode=0o700, exist_ok=True)\n'
+        '    remote_csv = f"{scratch_root}/vb_results_{uuid.uuid4().hex}.csv"\n',
+        "maestro/reader/runs.py:remote_csv",
+    )
+    runs_path.write_text(rtext, encoding="utf-8")
+    applied.append("patch:maestro/reader/runs.py:remote_scratch_root")
+
+    snap_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "maestro" / "reader" / "snapshot.py"
+    stext = snap_path.read_text(encoding="utf-8")
+    stext = replace_once(
+        stext,
+        "from virtuoso_bridge import VirtuosoClient\n",
+        "from virtuoso_bridge import VirtuosoClient\n"
+        "from virtuoso_bridge.transport.remote_paths import remote_scratch_root\n",
+        "maestro/reader/snapshot.py:import_scratch_root",
+    )
+    stext = replace_once(
+        stext,
+        '    remote_tar = f"/tmp/vb_snap_{uuid.uuid4().hex}.tar"\n',
+        '    remote_tar = f"{remote_scratch_root()}/vb_snap_{uuid.uuid4().hex}.tar"\n',
+        "maestro/reader/snapshot.py:remote_tar",
+    )
+    snap_path.write_text(stext, encoding="utf-8")
+    applied.append("patch:maestro/reader/snapshot.py:remote_scratch_root")
+
+    rskill_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "maestro" / "reader" / "_skill.py"
+    ktext = rskill_path.read_text(encoding="utf-8")
+    ktext = replace_once(
+        ktext,
+        "from virtuoso_bridge import VirtuosoClient\n",
+        "import os\nfrom virtuoso_bridge import VirtuosoClient\n"
+        "from virtuoso_bridge.transport.remote_paths import remote_scratch_root\n",
+        "maestro/reader/_skill.py:import_scratch_root",
+    )
+    ktext = replace_once(
+        ktext,
+        '    return f"/tmp/vb_wave_{_history_token(history)}_{ts_ms}_{nonce}.txt"\n',
+        '    scratch_root = remote_scratch_root()\n'
+        '    try:\n'
+        '        os.makedirs(scratch_root, mode=0o700, exist_ok=True)\n'
+        '    except OSError:\n'
+        '        pass\n'
+        '    return f"{scratch_root}/vb_wave_{_history_token(history)}_{ts_ms}_{nonce}.txt"\n',
+        "maestro/reader/_skill.py:wave_path",
+    )
+    rskill_path.write_text(ktext, encoding="utf-8")
+    applied.append("patch:maestro/reader/_skill.py:remote_scratch_root")
+
+    netlist_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "schematic" / "netlist.py"
+    ntext = netlist_path.read_text(encoding="utf-8")
+    ntext = replace_once(
+        ntext,
+        '    return (\n        f"/tmp/virtuoso_bridge_netlist_{purpose}_"\n',
+        '    from virtuoso_bridge.transport.remote_paths import remote_scratch_root\n'
+        '    return (\n        f"{remote_scratch_root()}/virtuoso_bridge_netlist_{purpose}_"\n',
+        "schematic/netlist.py:resolve_run_dir",
+    )
+    ntext = replace_once(
+        ntext,
+        '    if runner is None:\n        if owned:\n            os.mkdir(run_dir, 0o700)\n',
+        '    if runner is None:\n        if owned:\n            parent_dir = os.path.dirname(run_dir)\n            if parent_dir:\n                os.makedirs(parent_dir, mode=0o700, exist_ok=True)\n            os.mkdir(run_dir, 0o700)\n',
+        "schematic/netlist.py:create_run_dir_parent",
+    )
+    netlist_path.write_text(ntext, encoding="utf-8")
+    applied.append("patch:schematic/netlist.py:remote_scratch_root")
+
+    bridge_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "basic" / "bridge.py"
+    btext = bridge_path.read_text(encoding="utf-8")
+    btext = replace_once(
+        btext,
+        '        if self._tunnel and self._tunnel._ssh_runner:\n'
+        '            self._tunnel._ssh_runner.run_command(f"mkdir -p {screenshot_dir}")\n',
+        '        if self._tunnel and self._tunnel._ssh_runner:\n'
+        '            self._tunnel._ssh_runner.run_command(f"mkdir -p {screenshot_dir}")\n'
+        '        else:\n'
+        '            Path(screenshot_dir).mkdir(parents=True, exist_ok=True)\n',
+        "basic/bridge.py:screenshot_local_mkdir",
+    )
+    bridge_path.write_text(btext, encoding="utf-8")
+    applied.append("patch:basic/bridge.py:screenshot_local_mkdir")
 
     return applied
 
