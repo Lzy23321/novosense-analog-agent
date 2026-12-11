@@ -1,9 +1,11 @@
 import { dirname, extname, posix } from 'node:path'
-import { ALLOWED_SCRIPT_EXTENSIONS, CATEGORY_SET, CORPORATE_PREFIX, MAX_BODY_CHARS, MAX_DESCRIPTION_CHARS, SKILL_NAME_RE, SOFT_REF_WARN_CHARS } from '../shared/constants'
+import { ALLOWED_SCRIPT_EXTENSIONS, CATEGORY_SET, CORPORATE_PREFIX, MAX_BODY_CHARS, MAX_DESCRIPTION_CHARS, SKILL_NAME_RE, SOFT_REF_WARN_CHARS } from '../shared/constants.ts'
 import type { LintReport, SkillFileEntry, SkillScope } from '../shared/types'
-import { HubError, readTree, type Tree } from './files'
-import { parseFrontmatter } from './frontmatter'
+import { HubError, readTree, type Tree } from './files.ts'
+import { parseFrontmatter } from './frontmatter.ts'
+import pattern from '../../skills-builtin/ns-skill-creator/assets/secret-pattern.json' with { type: 'json' }
 
+const secretPattern = new RegExp(pattern, 'i')
 export const lengthOf = (s: string) => Array.from(s).length
 export function scriptPath(path: string, content = '') {
   return path.startsWith('scripts/') || (ALLOWED_SCRIPT_EXTENSIONS as readonly string[]).includes(extname(path).toLowerCase()) || content.startsWith('#!')
@@ -54,7 +56,7 @@ export function lintTree(tree: Tree, scope: SkillScope, expectedName?: string): 
       }
     }
     if (/\/home\/ns\d+\b/i.test(content)) issue('personal-path', '建议把个人家目录替换为工作区占位符', path, 'warning')
-    if (/(?:\b(?:sk-(?:fh-oat-)?[\w-]{14,}|gh[pousr]_[\w]{20,}|AKIA[A-Z\d]{16})\b|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|(?:api[_-]?key|password|access[_-]?token)\s*[:=]\s*["']?[A-Za-z\d_+/=-]{12,})/i.test(content))
+    if (secretPattern.test(content))
       issue('secret', '疑似密钥或密码，请脱敏后再提交', path)
   }
   return report

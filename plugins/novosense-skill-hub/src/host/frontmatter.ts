@@ -1,5 +1,5 @@
 import { CORE_SCHEMA, dump, load } from './yaml.mjs'
-import { HubError, requireValue } from './files'
+import { HubError, requireValue } from './files.ts'
 
 function mapping(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)

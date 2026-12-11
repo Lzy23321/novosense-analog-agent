@@ -49,7 +49,7 @@ async function manage<T>(p: Paths, actor: SkillHubIdentity, scope: SharedTargetS
 }
 async function saveDecision(tx: Publication, p: Paths, scope: SharedTargetScope, s: Proposal) {
   const path = receiptPath(p, scope, s.id)
-  await dir(dirname(path), 0o775)
+  await dir(dirname(path), 0o731, true)
   await tx.replaceText(path, JSON.stringify(s))
 }
 async function updateRegistry(tx: Publication, p: Paths, scope: SharedTargetScope, row: RegistryRow) {
@@ -185,7 +185,7 @@ export class SkillHub {
         reviewedBy: actor.username, updatedAt: new Date().toISOString() }
       tree.set('SKILL.md', rewrite(raw, name, { category: row.category, tier, version, author: row.author }))
       const stage = join(tx.temp, 'next')
-      await writeTree(stage, tree, true, 0o775)
+      await writeTree(stage, tree, 0o775)
       const live = join(p.current(scope)!, name), backup = join(p.backup(scope)!, name + '.prev')
       if (await info(live)) {
         requireValue(prev && !prev.builtin, '现有技能目录无效，请先核对', 409)
@@ -194,7 +194,7 @@ export class SkillHub {
         await tx.replaceText(backup + '.json', JSON.stringify(toRow(prev)))
       } else if (prev?.builtin) {
         const baseline = join(tx.temp, 'baseline')
-        await writeTree(baseline, await skillTree(p, prev), true, 0o775)
+        await writeTree(baseline, await skillTree(p, prev), 0o775)
         await tx.stash(backup)
         await tx.move(baseline, backup)
         await tx.replaceText(backup + '.json', JSON.stringify(toRow(prev)))
@@ -287,7 +287,7 @@ export class SkillHub {
       await exclusive(dirname(root), async () => {
         requireValue(!await info(join(root, name)) && !await info(join(p.personal(target, false), name)), '个人目录中已有同名技能', 409)
         const tmp = temporary(root)
-        try { await writeTree(tmp, tree, false); await rename(tmp, join(root, name)) }
+        try { await writeTree(tmp, tree, 0o700); await rename(tmp, join(root, name)) }
         finally { await rm(tmp, { recursive: true, force: true }) }
       })
     }

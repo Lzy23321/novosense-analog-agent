@@ -118,13 +118,6 @@ function Hub({ ctx, scope, visible, subscribe, toast }: PanelProps) {
   const filtered = !!query.trim() || !!category
   const drawerOpen = selected?.view === 'skill' && !!skill && !!data
 
-  useEffect(() => {
-    if (!drawerOpen) return
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') back() }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [drawerOpen, back])
-
   return <section className="nsh-panel" aria-label={t('hub')}>
     <div className="nsh-panel-scroll">
       <Notice error={snapshot.error} retry={snapshot.retry}/>

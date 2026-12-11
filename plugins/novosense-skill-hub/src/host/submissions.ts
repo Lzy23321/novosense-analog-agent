@@ -87,15 +87,15 @@ export async function createProposal(p: Paths, actor: SkillHubIdentity, original
   await dir(root, 0o775)
   await assertQueueDir(root)
   const user = join(root, actor.username)
-  await dir(user, 0o755)
+  await dir(user, 0o750, true)
   await pinnedDir(user, async (base, owner) => {
     requireValue(owner === actor.uid, '提交人目录属主不匹配', 403)
     const tmp = temporary(base)
     await mkdir(tmp, { mode: 0o700 })
     try {
-      await writeTree(join(tmp, 'payload'), tree, true)
-      await atomicText(join(tmp, 'submission.json'), JSON.stringify(s), 0o644)
-      await chmod(tmp, 0o775)
+      await writeTree(join(tmp, 'payload'), tree, 0o750)
+      await atomicText(join(tmp, 'submission.json'), JSON.stringify(s), 0o640)
+      await chmod(tmp, 0o750)
       await rename(tmp, join(base, folder))
     } finally { await rm(tmp, { recursive: true, force: true }) }
   })
@@ -113,7 +113,7 @@ export async function readProposal(p: Paths, actor: SkillHubIdentity, scope: Sha
       if (actor.uid === uid && !await info(join(p.shared(scope)!, '.skill-hub-publication'))) {
         const local = await readJson<Proposal>(join(path, 'submission.json'))
         if (local.status !== s.status || local.reviewedAt !== s.reviewedAt)
-          await atomicText(join(path, 'submission.json'), JSON.stringify(s), 0o644)
+          await atomicText(join(path, 'submission.json'), JSON.stringify(s), 0o640)
       }
     } else {
       s = JSON.parse(await readText(join(path, 'submission.json'), undefined, uid))
@@ -139,12 +139,12 @@ export async function readProposal(p: Paths, actor: SkillHubIdentity, scope: Sha
     return { submission: s, tree }
   })
 }
-// The administrator-owned receipt is authoritative where the reviewer's OS
-// account cannot replace an employee's inbox file. The submitter also syncs it
-// on their next read after approval or rejection.
+// Only the submitter writes their inbox, including older group-writable queues.
+// For cross-account reviews readProposal syncs the receipt on the next read.
 export async function mirrorReview(p: Paths, scope: SharedTargetScope, s: Proposal) {
+  if (s.reviewer !== s.submitter) return
   try {
-    await atProposal(p, scope, s.id, path => atomicText(join(path, 'submission.json'), JSON.stringify(s), 0o644))
+    await atProposal(p, scope, s.id, path => atomicText(join(path, 'submission.json'), JSON.stringify(s), 0o640))
   } catch (e) {
     if (!codeIs(e, 'EACCES', 'EPERM', 'EROFS', 'ENOENT', 'ENOTDIR', 'ELOOP')) {
       process.emitWarning('审核决定已保存，共享目录中的审核回执为准', { code: 'NS_SKILL_REVIEW_MIRROR' })

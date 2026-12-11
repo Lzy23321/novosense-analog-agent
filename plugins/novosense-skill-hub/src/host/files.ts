@@ -2,10 +2,14 @@ import { constants as F } from 'node:fs'
 import { chmod, lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { MAX_PACKAGE_BYTES, SKILL_NAME_RE } from '../shared/constants'
+import { MAX_PACKAGE_BYTES, SKILL_NAME_RE } from '../shared/constants.ts'
 
 export class HubError extends Error {
-  constructor(message: string, readonly status = 400) { super(message) }
+  readonly status: number
+  constructor(message: string, status = 400) {
+    super(message)
+    this.status = status
+  }
 }
 export function requireValue(condition: unknown, message: string, status = 400): asserts condition {
   if (!condition) throw new HubError(message, status)
@@ -25,12 +29,18 @@ export function relativeFile(path: string) {
 export async function info(path: string) {
   try { return await lstat(path) } catch (error) { if (codeIs(error, 'ENOENT')) return undefined; throw error }
 }
-export async function dir(path: string, mode = 0o700) {
+export async function dir(path: string, mode = 0o700, enforceMode = false) {
   const created = await mkdir(path, { recursive: true, mode })
-  requireValue((await lstat(path)).isDirectory(), '目录无效或包含符号链接')
-  if (created && mode !== 0o700) {
+  const st = await lstat(path)
+  requireValue(st.isDirectory(), '目录无效或包含符号链接')
+  const uid = process.getuid?.()
+  const owned = uid === undefined || st.uid === uid
+  if ((enforceMode || (created && mode !== 0o700)) && (st.mode & 0o777) !== mode && (created || owned)) {
     const h = await open(path, F.O_NOFOLLOW | F.O_DIRECTORY | F.O_RDONLY)
-    try { await h.chmod(((await h.stat()).mode & 0o2000) | mode) } finally { await h.close() }
+    try {
+      const current = (await h.stat()).mode
+      if ((current & 0o777) !== mode) await h.chmod((current & 0o2000) | mode)
+    } finally { await h.close() }
   }
 }
 export async function entries(path?: string) {
@@ -114,8 +124,9 @@ export async function readTree(root: string, expectedUid?: number, report?: (fil
   await walk(root, '')
   return files
 }
-export async function writeTree(root: string, tree: Tree, shared: boolean, sharedMode = 0o755) {
-  const mode = shared ? sharedMode : 0o700
+export async function writeTree(root: string, tree: Tree, mode: 0o700 | 0o750 | 0o775) {
+  const shared = mode !== 0o700
+  const fileMode = mode & 0o644
   await mkdir(root, { mode })
   for (const [path, content] of tree) {
     const target = join(root, relativeFile(path))
@@ -126,7 +137,6 @@ export async function writeTree(root: string, tree: Tree, shared: boolean, share
       await mkdir(parent, { recursive: true, mode })
       if (shared) await chmod(parent, ((await lstat(parent)).mode & 0o2000) | mode)
     }
-    const fileMode = shared ? 0o644 : 0o600
     await writeFile(target, content, { flag: 'wx', mode: fileMode })
     if (shared) await chmod(target, fileMode)
   }

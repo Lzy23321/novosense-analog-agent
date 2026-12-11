@@ -39,7 +39,9 @@
     "locale/*.json",
     "docs/DETAIL.md",
     "skills-builtin/ns-skill-creator-lite/**/*",
-    "skills-builtin/ns-skill-creator/**/*"
+    "skills-builtin/ns-skill-creator/**/*",
+    "!**/__pycache__/**",
+    "!**/*.pyc"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",

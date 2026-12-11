@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { tmpdir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
 import { SkillHub } from '../src/host/workflow'
@@ -47,6 +48,29 @@ describe('分层目录和审核发布', () => {
     await mkdir(project)
     expect((await scoped.snapshot(root, 'active-session')).identity.isProjectAdmin).toBe(true)
     expect((await resolvePaths({ ...hub.options, projectSkillsDir: root }, cwd)).project).toBe(root)
+  })
+  it('只向审核组开放提报，已存在的收件目录和回执目录也收紧权限', async () => {
+    const userDir = join(queue, userInfo().username)
+    const reviews = join(company, '.reviews')
+    await mkdir(userDir, { recursive: true })
+    await chmod(userDir, 0o755)
+    await mkdir(reviews, { recursive: true })
+    await chmod(reviews, 0o775)
+    await source(raw())
+    const { submission } = await submit()
+    const dir = join(queue, submission.id.split('#')[0])
+    const mode = async (path: string) => (await lstat(path)).mode & 0o777
+    for (const path of [userDir, dir, join(dir, 'payload'), join(dir, 'payload/scripts')])
+      expect(await mode(path)).toBe(0o750)
+    for (const file of ['submission.json', 'payload/SKILL.md', 'payload/scripts/check.py'])
+      expect(await mode(join(dir, file))).toBe(0o640)
+
+    await approve(submission)
+    expect(await mode(reviews)).toBe(0o731)
+    const receipt = join(reviews, createHash('sha256').update(submission.id).digest('hex') + '.json')
+    expect(await mode(receipt)).toBe(0o644)
+    expect(JSON.parse(await readFile(receipt, 'utf8')).status).toBe('approved')
+    expect(await mode(join(dir, 'submission.json'))).toBe(0o640)
   })
   it('公司权限同时检查名单与目录写权限，普通账号不能审核、切层或恢复', async () => {
     await source(raw())
