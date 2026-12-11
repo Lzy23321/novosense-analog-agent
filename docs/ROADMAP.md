@@ -35,7 +35,7 @@ Phase 2（中长期战略演进）：
 |---|---|---|---|
 | **M1** | 底座与多用户隔离脚手架 | 跑通零 `sudo` 只读底座：Node 26 + DSH + 侧栏 + 离线商城 + 绿色中文 Firefox + 便携雾凇拼音 + 双用户并发验收 | ✅ 已完成（`v0.1.0`） |
 | **M2** | 设计库侧边栏与工作区 `cds.lib` 绑定插件 | 工作区可选自动扫描绑定区内 `cds.lib`，右侧 `DSH-better-sidebar` 提供 Library Manager 风格浏览、聊天框电路快捷引用与复制路径 | ✅ 已完成（`v0.2.0`） |
-| **M3** | Virtuoso 仿真闭环、Skill 分层治理与品牌/账号/Token 配套 | **M3a 已验收**：`NovaLab / 纳芯智研` 品牌化、速石 fastHub 首次绑定与全公司用量总览、`dsh-context@0.90.1` 离线净化与速石余额融合、生产端口规范；**M3b 待推进**：Virtuoso Bridge 仿真闭环与公司级 Skill 治理架构 | 🚧 M3a 已验收，M3b 待推进 |
+| **M3** | Virtuoso 仿真闭环、Skill 分层治理与品牌/账号/Token 配套 | **M3a 已验收**（`v0.3.0-m3a`）：`NovaLab / 纳芯智研` 品牌化、速石 fastHub 首次绑定与全公司用量总览、`dsh-context@0.90.1` 离线净化与速石余额融合；**M3b 核心已落地收尾中**：`novosense-skill-hub`、`novosense-sim`、离线 Python 3.11 与 Cadence 索引、3 套公司级 Skill（余 CDF 修正、安全加固与全量 UAT 收尾） | 🚧 M3a 已验收，M3b 核心已落地收尾中 |
 | **M4** | DSH Workflow Canvas 与标准化工程报告自动生成 | 配置并离线接入 DSH Workflow Canvas，构建模拟研发自定义 Flow，实现 Agent 自主产出固定高质量格式的架构 Review / 前仿最终 / Spec 定义等报告 | ⏳ 待开始 |
 | **M5** | Analog Canvas 内网适配与 DSH 深度集成 | 落地 Canvas 最小补丁与自研 Cordis 插件，实现侧栏内打开/管理本地原理图工程与每用户独立令牌隔离 | ⏳ 待开始 |
 | **M6** | 全离线自包含打包与多用户全量验收 | 产出无外网/无 `sudo` 完整离线交付包（含全部插件/共享 Skill/Workflow/浏览器/输入法/`workerd`），完成多账号并发与浏览器全量验收 | ⏳ 待开始 |
@@ -74,15 +74,17 @@ Phase 2（中长期战略演进）：
 
 ---
 
-### 里程碑 3（M3）：Virtuoso 仿真闭环、Skill 分层治理与品牌/账号/Token 配套（🚧 下一步优先）
+### 里程碑 3（M3）：Virtuoso 仿真闭环、Skill 分层治理与品牌/账号/Token 配套（🚧 M3a 已验收，M3b 收尾中）
 
 **目标**：优先攻克模拟电路 Agent 最核心的实战闭环（调 Virtuoso 跑仿真 + 沉淀团队/个人分层 Skill 记忆），同步补齐面向公司团队试运行的品牌化、账号/API Key 绑定与个人 Token 消耗可观测能力。
 
 **交付物**：
-- [ ] **1. Virtuoso Bridge 配置与多用户仿真闭环**：
+- [x] **1. Virtuoso Bridge 配置与多用户仿真闭环（核心代码已落地，收尾加固中）**：
+  - *已落地*：`plugins/novosense-sim`（`spectre_run`、`pdk_netlist_gen`、`virtuoso_check_connection` + `turnTail` 断连引导卡 + Bash 拦截钩子）、统一离线 Python `3.11.18`（`build-python-runtime.sh`）、离线 Cadence SQLite FTS5 文档索引（`build-cadence-index.sh`）与 `26000–29999` Bridge 隔离端口；*待收尾*：合并 CDF 回调与离线 Bridge 打包修正、补齐逐点验收与安全护栏、完成 `colleague1`/`colleague2` 仿真验收。
   - 配置并对接 `/opt/virtuoso-bridge-lite`（严禁改动 `/eda` 与 Bridge 本体），打通 M2 工作区绑定的 `cds.lib` / PDK，支持按 UID 隔离 Bridge 端口（不写死 `65476`）；
   - 提供确定性 Agent Tool / MCP / Skill 组合，支持网表导出/回读、Spectre / Virtuoso 仿真触发与有界波形/指标摘要；具备严格参数校验、超时控制与子进程回收；高风险写库/放宽权限操作保留人工审批，严格区分 **拓扑展示验证** 与 **电气网表/仿真验证**。
-- [ ] **2. Virtuoso Bridge Skill 盘点、定制与 DSH 实测验证**：
+- [x] **2. Virtuoso Bridge Skill 盘点、定制与 DSH 实测验证（3 套公司级 Skill 已入库打包，待默认开箱种子化与 B3/B4 全量验收）**：
+  - *已落地*：`skills/corporate/{ns-spectre-run,ns-virtuoso-gui,ns-circuit-optimize}` 与 `scripts/pack-corporate-skills.mjs`、`docs/engineering/release-benchmark.md` 及 `scripts/bench-session-report.mjs`。
   - 盘点 `/opt/virtuoso-bridge-lite/src/skills/` 现有内置 Skill 的覆盖范围与质量；
   - 评估并补充面向纳芯微常用仿真场景的 Virtuoso Bridge 专用 Skill（渐进式披露：`SKILL.md` + `references/`）；
   - 在真实 DSH 运行态实测验证原生 `skill` / `skill-filesystem` / `tool-skill` 服务能否有效扫描、识别、展示并在对话中稳定触发这些 Skill。

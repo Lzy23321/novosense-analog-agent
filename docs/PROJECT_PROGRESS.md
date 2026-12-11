@@ -6,9 +6,9 @@
 | **面向群体** | 模拟电路设计工程师、EDA / IT 运维支持团队、研发管理层 |
 | **整体健康度** | 🟢 **正常推进（On Track）** |
 | **当前阶段与目标周期** | **第一阶段（Phase 1｜目标周期：1 ～ 1.5 个月）**：核心闭环落地与内网灰度 |
-| **第一阶段里程碑进度** | **M1、M2 已验收 + M3a 已验收**（品牌 `NovaLab`、速石绑定与全公司用量、离线 `dsh-context` 已集成底座验收；M3b 仿真与公司级 Skill 治理待专题推进） |
-| **当前可部署基线** | `v0.2.0`（支持随时回退至 `v0.1.0` / `v0.2.0`） |
-| **报告更新日期** | 2026-12-07 |
+| **第一阶段里程碑进度** | **M1、M2、M3a 已验收 + M3b 核心代码已落地（约 85%–90%）**（已完成 `NovaLab` 品牌、速石绑定/全员用量、离线 `dsh-context`、`novosense-skill-hub`、`novosense-sim`、统一离线 Python 3.11、离线 Cadence 索引与 3 套公司级 Skill；当前正在推进 CDF 修正、安全护栏与 M3b 全量 UAT 收尾） |
+| **当前可部署基线** | `v0.3.0-m3a`（支持随时回退至 `v0.1.0` / `v0.2.0` / `v0.3.0-m3a`） |
+| **报告更新日期** | 2026-12-11 |
 
 ---
 
@@ -21,15 +21,14 @@
 - **第二阶段（Phase 2｜中长期能力深化）**：构建模拟电路**企业级知识库**（论文 / IP 库 / Datasheet）、**电路设计与信息检索双领域 Benchmark**，并探索结合 **Cadence 工具链 + Agent 代码与 AI 的工艺迁移（Porting）自动化**。
 
 ### 2. 当前已达到的“开箱可用”状态
-目前 **M1 与 M2 已形成可直接拷贝部署的只读共享底座**，满足公司内网严苛的生产红线（**无外网、无 npm 源、无 Git、无 `sudo`、NFS 家目录、不干扰 Cadence/EDA 环境**）：
-- **一键零配置启动**：工程师在任意目录敲一句 `novosense-dsh open`，即可在隔离端口拉起个人工作台，并自动打开底座自带的绿色中文 Firefox（含独立便携雾凇拼音输入法，不改动系统桌面、不影响 Cadence）；
-- **Virtuoso 设计库原生融入对话**：在工作台右侧栏按「Library / Cell / View」三级浏览和搜索工程电路、一键复制绝对路径，并可通过右侧 `+`、聊天框「引用电路」按钮或输入 `@` 将电路以行内标签引用给 AI，AI 同步具备只读精准查库能力。
+目前 **M1、M2、M3a 已验收封版，M3b 核心模块已合入 `main` 进入收尾加固**，满足公司内网严苛的生产红线（**无外网、无 npm 源、无 Git、无 `sudo`、NFS 家目录、不干扰 Cadence/EDA 环境**）：
+- **一键零配置启动与品牌/账号闭环**：工程师敲 `novosense-dsh open` 即可在隔离端口拉起 `NovaLab / 纳芯智研` 工作台及底座绿色中文 Firefox（含便携雾凇拼音）；首次打开自动引导绑定个人速石 API Key、实时展示额度余额，管理员可查看全公司脱敏用量总览；
+- **Virtuoso 设计库 + 分层 Skill + 受控仿真骨架齐备**：右侧栏同时承载「设计库（`@clv[...]` 引用）」与「技能中心（4 层 Skill 启停与审核发布）」；底座已集成统一离线 Python 3.11、离线 Cadence 文档 SQLite 索引、`novosense-sim`（Spectre / PDK 网表 / Virtuoso 断连护栏卡片）及 3 套公司级 Skill。
 
 ### 3. 本期进展与近期规划重点
-- **已完成（M1 + M2）**：零 `sudo` 只读共享底座、内置绿色中文 Firefox 与便携输入法、自研「设计库」插件上架离线商城，完成双同事并发隔离与真实 Firefox 实机验收。
-- **近期主攻（M3 → M4）**：
-  1. **M3 优先**：打通 `virtuoso-bridge-lite` 仿真闭环与 Skill 分层治理（管理员只读共享 Skill + 员工个人自建 Skill），同步完成公司品牌 Logo 改造、账号-用户-API Key 绑定与全员 Token 消耗统计插件配置；
-  2. **M4 紧接**：配置 DSH Workflow Canvas，落地自定义 Flow 自动生成高质量固定格式工程报告（电路架构 Review 报告、前仿最终报告、Spec 定义报告等）。
+- **已完成（M1 + M2 + M3a）**：零 `sudo` 只读共享底座、设计库侧栏、NovaLab 品牌与底座插件隐藏、速石 Key 绑定与全公司用量看板、离线 `dsh-context` 余额融合，已打标签 `v0.3.0-m3a`。
+- **M3b 核心已落地、正在收尾**：交付了 `novosense-skill-hub` + NFS 轮询补丁、`novosense-sim`、离线 Python/Cadence 索引、3 套公司级 Skill 与 UAT Benchmark 规范/统计脚本；当前正集中完成 CDF 回调与离线 Bridge 打包修正、Code Review 查出的安全/可靠性加固项与双账号仿真验收，完成后封版 `v0.3.0`。
+- **近期主攻（M3b 封版 → M4）**：封版 `v0.3.0` 后紧接推进 M4（DSH Workflow Canvas 自定义 Flow 自动产出固定格式工程报告）。
 
 ---
 
@@ -41,7 +40,7 @@
 |---|---|---|---|---|---|
 | **M1** | 底座与多用户隔离脚手架 | 🟢 **已完成** | `v0.1.0` (`b979ea4`) | 零 `sudo` 只读共享底座：Node 26 + DSH 0.2.3 + 侧栏/离线商城 + 绿色中文 Firefox 153.8.0esr + 便携雾凇拼音 | ✅ 双同事并发隔离 + `bwrap` 裸机沙箱通过 |
 | **M2** | Virtuoso 设计库侧栏与电路快捷引用插件 | 🟢 **已完成** | `v0.2.0` (`4ced1d1`) | 自研 `novosense-design-library` 插件：工作区扫描绑定 `cds.lib`、右侧栏三级浏览与复制路径、聊天框快捷引用、只读 Agent 工具、`novosense-dsh open` | ✅ 27 项单测全绿、27 库与 `cdsLibDebug` 100% 一致、真实 Firefox + 双同事通过 |
-| **M3** | **Virtuoso 仿真闭环、Skill 分层治理与品牌/账号/Token 配套** | 🟡 **M3a 已验收 / M3b 待推进** | 规划 `v0.3.0` | 对接 `virtuoso-bridge-lite` 跑通仿真；核查/定制 Virtuoso Skill 并实测 DSH 识别；调研并落地管理员只读共享 Skill + 员工个人自建 Skill；公司 Logo 品牌改造与账号-用户-API Key 绑定；全员预配 Token 消耗统计插件 | ⏳ 待启动 |
+| **M3** | **Virtuoso 仿真闭环、Skill 分层治理与品牌/账号/Token 配套** | 🟡 **M3a 已验收 / M3b 收尾中（~90%）** | `v0.3.0-m3a`（封版目标 `v0.3.0`） | **M3a 已验收**：品牌、速石绑定/全员用量、离线 `dsh-context`；**M3b 核心已落地**：`novosense-skill-hub` 4 层治理、`novosense-sim`、离线 Python 3.11 与 Cadence 索引、3 套公司级 Skill、UAT 基准工具 | ✅ M3a & Skill Hub 双人验收通过；⏳ M3b 仿真加固与全量 UAT 收尾中 |
 | **M4** | **DSH Workflow Canvas 与标准化工程报告自动生成** | ⚪ **待开始** | 规划 `v0.4.0` | 配置并离线接入 DSH Workflow Canvas 插件；构建模拟研发自定义 Flow；验证 Agent 自主产出高质量固定格式的电路架构 Review 报告、前仿最终报告、Spec 定义报告等 | ⏳ 待启动 |
 | **M5** | Analog Canvas 内网适配与 DSH 深度集成 | ⚪ **待开始** | 规划 `v0.5.0` | Analog Canvas 0.9.2 离线/内网最小化补丁（`patches/`）、匹配 `glibc 2.28` 的 `workerd` 封装、侧栏原理图工程管理与每用户令牌隔离 | ⏳ 待启动 |
 | **M6** | 全离线自包含交付包与多用户全量验收 | ⚪ **待开始** | 规划 `v0.6.0` | 汇总全部插件 `.tgz`、共享 Skill/Workflow、Python 离线 wheel、浏览器/输入法/`workerd` 的整包离线构建与断网全量回归 | ⏳ 待启动 |
@@ -66,6 +65,14 @@
 ### 里程碑 2（M2）：Virtuoso 设计库侧栏与电路快捷引用插件（✅ `v0.2.0`）
 - **交付内容**：自研 `plugins/novosense-design-library`（完整 `cds.lib` 静态解析、工作区可选自动扫描绑定、大 PDK 分页与 `/tmp` 隔离索引、右侧栏分组置顶与 Library/Cell/View 三级一键复制路径、聊天框「引用电路」浮层 + `@` 行内芯片、只读 Agent 工具 `virtuoso_design_library` + 精简库级摘要）；新增 `novosense-dsh open` 一键入口、修复便携雾凇拼音候选窗 `ibus-ui-gtk3` 与左右 Shift 切换、离线商城热挂载与启动自动同步插件。
 - **验收证据**：7 个测试文件共 **27 项单测全绿**；真实 IC26.1 工程 **27 个库路径与 Cadence 官方 `cdsLibDebug` 100% 一致**；真实 `Firefox 153.8.0esr` 明暗主题/390px 窄屏 0 报错 0 溢出；`bwrap` 沙箱候选窗存活与 `colleague1` / `colleague2` 双人隔离（54,809 路径只读零变更）全通过。
+
+### 里程碑 3a（M3a）：NovaLab 品牌、速石账号绑定与离线用量融合（✅ `v0.3.0-m3a`）
+- **交付内容**：自研 `novosense-brand` 与 `novosense-account-admin`，完成 DSH 0.2.3-alpha.3 与离线商城品牌补丁、核心平台插件三层隐藏保护、`dsh-context@0.90.1` 离线净化与速石实时余额融合、本地模拟网关 `novosense-mock-fasthub`（`/balance` 与 `/admin`）及 `shns186` 生产端口规范。
+- **验收证据**：完成 `scripts/acceptance/account.mjs`、`colleague1` / `colleague2` 双账号绑定与遥测 ACL 隔离验收，并打版 `v0.3.0-m3a`。
+
+### 里程碑 3b（M3b）：分层 Skill 治理、受控仿真引擎与离线 EDA 工具链（🚧 核心已落地，收尾中）
+- **已落地内容**：自研 `novosense-skill-hub`（4 层目录、审核发布与 `.prev` 回滚、双内置 Skill 创作器）与 `patches/dsh-nfs-skill-watch` NFS 轮询补丁；自研 `novosense-sim`（`spectre_run`、`pdk_netlist_gen`、`virtuoso_check_connection` + `turnTail` 引导卡 + Bash 拦截）；统一离线 Python `3.11.18` 与离线 Cadence FTS5 文档索引；首批 3 套公司级 Skill（`ns-spectre-run`、`ns-virtuoso-gui`、`ns-circuit-optimize`）及发版 UAT Benchmark 规范与统计脚本。
+- **待收尾项**：合并 CDF 回调与离线 Bridge 打包修正、修复全仓多代理 Code Review 查出的安全/逐点状态/开箱配置 P1-P2 问题、补齐 `novosense-sim` 双人验收后封版 `v0.3.0`。
 
 ---
 
@@ -126,6 +133,7 @@
 |---|---|---|---|
 | `v0.1.0` | `b979ea4` | M1 基线版：零 `sudo` 只读共享底座、绿色中文 Firefox、便携雾凇拼音、双人隔离 | `git checkout v0.1.0` |
 | `v0.2.0` | `4ced1d1` | M2 基线版：新增 Virtuoso 设计库侧栏与电路快捷引用、`novosense-dsh open`、候选窗修复 | `git checkout v0.2.0` |
-| `main`（最新） | 持续更新 | 已同步优化离线商城文案并完成 Phase 1 (M1～M7) + Phase 2 (M8～M10) 路线图与进度报告 | `git checkout main` |
+| `v0.3.0-m3a` | `bb77abe` | M3a 基线版：NovaLab 品牌化、速石账号绑定与全员用量、离线 `dsh-context` 余额融合、`shns186` 基线 | `git checkout v0.3.0-m3a` |
+| `main`（最新） | 持续更新 | 已合入 M3b 核心模块（Skill Hub、受控仿真、离线 Python/Cadence 索引、3 套公司级 Skill、UAT 基准工具），正在收尾封版 `v0.3.0` | `git checkout main` |
 
 > 本文档随每个里程碑交付同步更新，详细工程红线与技术路线参见仓库内 [docs/ROADMAP.md](ROADMAP.md) 及 `docs/engineering/` 目录。

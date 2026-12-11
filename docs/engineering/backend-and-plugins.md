@@ -47,7 +47,7 @@
      ```
    - 需就地热更新不重启插件的配置项声明 `.volatile()`；保存被上层配置拒绝时必须明确报错，不得假装保存成功。
 2. **密钥与凭证隔离**
-   - API Key、登录令牌、本地工程 Token 等敏感信息**严禁写入插件 Config、日志或 Git**，必须通过 `ctx.credentials.modifyRecord()` 存进凭证服务。
+   - API Key、登录令牌、本地工程 Token 等敏感信息**严禁写入插件 Config、日志或 Git**，必须通过宿主凭证服务存储：环境变量型 `CredentialRef`（如对接 `apiKeyEnv: NOVOSENSE_GATEWAY_KEY`）使用 `ctx.credentials.set()` / `unset()`；插件自有结构化 `<scope>/<id>` 凭证记录使用 `ctx.credentials.modifyRecord()`。
 3. **一个操作，两个调用方（UI 与 Agent 共享逻辑）**
    - 插件 UI 上能做的数据/配置修改操作，在 Host Service 中**只实现一遍**：
      - 前端按钮通过远端命令（如 `ctx.remote.commands.execute()`）调用并展示错误；

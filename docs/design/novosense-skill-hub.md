@@ -8,7 +8,7 @@
 - **明确不做**：
   - 不新增 `skill_search` / `skill_read_resource` 等额外检索工具；
   - 不修改 DSH 核心源码（零侵入上游，原生 `/` 菜单不打补丁）；
-  - 不修改 `/opt/virtuoso-bridge-lite/`，暂缓封装其 5 个上游 Skill（待人工审阅后再决定入库项）；
+  - 不修改 `/opt/virtuoso-bridge-lite/` 本体（后续已独立审阅并本地化封装 `skills/corporate/{ns-spectre-run,ns-virtuoso-gui,ns-circuit-optimize}` 三套公司级 Skill）；
   - 不做手填新建表单、不做 Fork 按钮（99% 由 AI 通过 `ns-skill-creator-lite`（日常快速版）或 `ns-skill-creator`（完整评测版）完成）；
   - 不做复杂字符级 Diff 算法和多版本归档树（仅保留上一版 `.prev` 极简备份，等公司引入 Git 后统一接管完整版本史）。
 

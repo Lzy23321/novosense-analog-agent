@@ -41,7 +41,7 @@
 
 - **前端禁导内部包与外部 UI 库**：**严禁 `require('@deepseek-ai/dsh-client-ui-primitives')` 或导入任何 DSH Client 内部包**（防升级崩槽）；**严禁引入第三方 UI 组件库或 Tailwind**；统一样式用 `--dsw-alias-*` + `light-dark()` + 插件前缀 CSS，兼容明暗主题与 390px 窄屏。
 - **前端禁 iframe 包装普通插件页**：普通插件页面必须写成 React 组件挂到 Slot（`ctx.slots.inject` + `ctx.slots.register`），新侧栏面板优先挂到 `DSH-better-sidebar`；严禁向 `document.body` 挂第二应用或偷读别的插件 DOM。
-- **配置与密钥分离**：插件改自己配置必须走 `configEditor.edit()`，**严禁直接读写用户的 `cordis.patch.yml`**；密钥/Token 必须走 `ctx.credentials.modifyRecord()`。
+- **配置与密钥分离**：插件改自己配置必须走 `configEditor.edit()`，**严禁直接读写用户的 `cordis.patch.yml`**；密钥/Token 必须走宿主凭证服务（环境变量型 `CredentialRef` 如 `NOVOSENSE_GATEWAY_KEY` 用 `ctx.credentials.set/unset()`，插件结构化 `<scope>/<id>` 记录用 `ctx.credentials.modifyRecord()`）。
 - **一处逻辑两方复用**：数据与配置操作在 Host Service 只写一遍，前端按钮和 Agent 工具共同调用；审批/授权/放宽策略类敏感操作只留给用户，不暴露给 Agent。
 - **事件驱动、可逆副作用与市场兼容**：用生命周期事件和 `ctx.sessionProjections`（禁轮询 `agent/status`，禁往 Session 写自定义新 `type` 事件）；`engines.dsh` 必须带预发布后缀（如 `^0.2.3-alpha.3`）；上架 `dshmarket` 的插件禁声明 `cordis` 依赖、禁含 `postinstall` 等安装脚本。
 
