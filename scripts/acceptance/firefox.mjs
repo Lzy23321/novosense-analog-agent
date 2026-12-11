@@ -198,7 +198,8 @@ try {
     return true
   })()`))
   await visibleText('默认对 AI 可见')
-  await visibleText('ns skill author')
+  await visibleText('ns skill creator lite')
+  await visibleText('ns skill creator')
   await screenshot('skill-hub-light')
   await click('button[aria-label="创建 Skill"]')
   await until('点击创建 Skill 插入引导句', () => evaluate(`document.body.innerText.includes('/ns-skill-creator-lite')`))
