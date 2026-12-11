@@ -1,5 +1,7 @@
 # Maestro 配置写入（Test / 分析 / 变量 / Corner，Python API）
 
+> **动手前先看清现有配置**：接手已有 Maestro 时，先用 `client.maestro.open_gui_session(lib, cell)` 打开图形会话，再调用一次 `client.maestro.snapshot()` 一把看清现有 Test/DUT/变量/分析/输出/Corner（详见 [maestro-snapshot-and-results.md](maestro-snapshot-and-results.md)），不要 `cat active.state` 或盲猜 `maeGetTests`。
+
 ## 写入设置：测试
 
 `maestro/writer.py`
@@ -63,9 +65,14 @@ client.maestro.set_spec("BW", "AC", gt="1G")
 client.maestro.set_var("vdd", "1.35")
 client.maestro.get_var("vdd")  # => '"1.35"'
 
+# 测试级变量（ADE Explorer 单测试防 EXPLORER-1610 弹窗）
+client.maestro.set_var("vdd", "1.8", type_name="test", type_value="MY_TEST", session=session)
+
 # Corner sweep
 client.maestro.set_var("vdd", "1.2 1.4", type_name="corner", type_value='("myCorner")')
 ```
+
+> **变量作用域避坑（`EXPLORER-1610`）**：在 ADE Explorer 单测试场景下，只设全局变量 `set_var("vdd", "1.8")` 时，点运行可能弹 `EXPLORER-1610: variables were found which are not set` 模态框并导致网表漏掉 `parameters vdd=...`。若存在明确测试名，请同步写入测试级变量（`type_name="test", type_value=test_name`）。
 
 ## 写入设置：参数（参数扫描）
 
@@ -117,6 +124,8 @@ client.maestro.set_corner("myCorner", disable_tests='("AC" "TRAN")')
 # Load corners from CSV
 client.maestro.load_corners("my_corners.csv")
 ```
+
+> **模型段命名避坑（`EXPLORER-2310`）**：部分 PDK（如 SMIC18 `ms018_rf_v1p9_spe.lib`）包含以**数字开头**的特殊模型段（如 `3tdiffind_tt`）。直接将其作为裸字符串写入 Maestro Corner 会被 ADE 当成非法数值表达式报错，并弹出 `EXPLORER-2310` 模态框锁死 CIW！配置 Corner 时请**只切换本电路实际用到的器件模型段**（如 `tt/ff/ss`、`bjt_*`、`res_*`、`mim_*`、`var_*`），跳过不相关或数字开头的电感/特殊段。
 
 ## 写入设置：运行模式与作业控制
 

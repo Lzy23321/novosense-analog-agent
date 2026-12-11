@@ -15,6 +15,8 @@ client = VirtuosoClient.from_env()
 
 负责收集 SKILL 命令，在 `__exit__` 时批量执行，随后自动运行 `schCheck` 与 `dbSave`。
 
+> **两条硬红线**：① **接地必须实例化 `analogLib/gnd`**（连到全局 `gnd!`），禁止仅把普通线网命名为 `"0"` 当地（网表器会重命名为浮空网络 `_net0`）；② 用 `create()` 重建/覆盖原理图会清空器件参数，务必一并重设全部电源/无源器件参数再保存。
+
 ```python
 from virtuoso_bridge.virtuoso.schematic import (
     schematic_create_inst_by_master_name as inst,

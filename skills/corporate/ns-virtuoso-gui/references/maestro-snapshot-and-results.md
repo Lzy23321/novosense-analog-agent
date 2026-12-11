@@ -25,7 +25,7 @@ d = client.maestro.snapshot()
 
 ``raw_sections`` 中的每个元组都是**（实际执行的 SKILL 字符串，原始输出）**。标签就是 SKILL 语句本身，没有另外的“函数名”或“说明”。
 
-`client.maestro.snapshot()` 始终读取**当前获得焦点**的 maestro 窗口（``hiGetCurrentWindow()``）。请先单击目标窗口，或者调用 `client.maestro.open_session` / `client.maestro.open_gui_session` 打开会话。
+`client.maestro.snapshot()` 始终读取**当前获得焦点**的 GUI maestro 窗口（``hiGetCurrentWindow()``，不接收 `session` 参数）。请先调用 `client.maestro.open_gui_session(lib, cell)` 在桌面上打开并聚焦目标窗口（注意：后台无窗口的 `open_session()` 不会产生焦点窗口，无法直接用 `snapshot()` 读取）。
 
 ### 将快照写入磁盘：`client.maestro.snapshot(output_root="...")`
 

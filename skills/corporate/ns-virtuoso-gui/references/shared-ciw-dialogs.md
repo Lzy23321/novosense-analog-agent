@@ -6,6 +6,8 @@
 
 ## 1. 本机 X11 带外只读检查
 
+> **DSH 沙箱提示**：在 DSH 内执行 `bash` 启用了 `--unshare-pid`，沙箱内无法看到宿主机 Virtuoso PID。遇到 `IPC lane is busy` 或怀疑被模态弹窗阻塞时，**优先直接调用 DSH 工具 `virtuoso_check_connection`**（跑在宿主机侧，会自动执行只读 X11 弹窗探测并返回弹窗标题）。以下命令行仅在宿主机非沙箱终端使用：
+
 当怀疑 CIW 被模态弹窗卡住时，不要再往 SKILL 通道里塞命令，而是直接走本机 X11 带外只读检查：
 
 ```bash
