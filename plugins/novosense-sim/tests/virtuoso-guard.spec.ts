@@ -11,6 +11,8 @@ vi.mock('react', () => ({
 }))
 import {
   createVirtuosoCheckTool,
+  createVirtuosoDismissDialogTool,
+  dismissVirtuosoDialog,
   detectDirectVirtuosoCommand,
   installVirtuosoBashApprovalHook,
   probeVirtuosoConnection,
@@ -138,7 +140,7 @@ describe('createVirtuosoCheckTool', () => {
     expect(String(res.message)).toContain(`load("${SETUP_PATH}")`)
   })
 
-  it('concludes turn on CIW busy and advises checking open window instead of launching a second Virtuoso', async () => {
+  it('does NOT concludeTurn on CIW busy so the agent can read dialogs/CDS.log and self-heal via virtuoso_dismiss_dialog', async () => {
     const tool = createVirtuosoCheckTool({
       probeFn: async () => ({
         connected: false,
@@ -146,17 +148,22 @@ describe('createVirtuosoCheckTool', () => {
         host: '127.0.0.1',
         port: 27000,
         virtuoso_pid: 12345,
-        elapsed_ms: 2001,
+        elapsed_ms: 420,
         setup_path: SETUP_PATH,
         setup_exists: true,
-        detail: 'timeout',
+        dialog_status: 'blocked',
+        dialogs: [{ window_id: '0x280472a', title: 'Not Found', suggested_action: 'enter' }],
+        cds_log_tail: '\\# Displaying modal dbox "deDBox", title "Not Found"',
+        detail: 'IPC lane is busy | 检测到阻塞弹窗: Not Found',
       }),
     })
     const { exec, concludeTurn } = makeExec()
     const res = await tool.execute({}, exec) as Record<string, unknown>
-    expect(concludeTurn).toHaveBeenCalledTimes(1)
+    expect(concludeTurn).not.toHaveBeenCalled()
     expect(res.connected).toBe(false)
-    expect(String(res.message)).toContain('未关闭的弹窗')
+    expect(res.cds_log_tail).toContain('Not Found')
+    expect(String(res.message)).toContain('virtuoso_dismiss_dialog')
+    expect(String(res.message)).toContain('Not Found (0x280472a)')
     expect(String(res.message)).not.toContain('RB_PORT=27000 virtuoso &')
   })
 
@@ -405,5 +412,35 @@ describe('probeVirtuosoConnection (live socket checks)', () => {
     })
     expect(msg).toContain('宿主机侧检测到当前阻塞弹窗')
     expect(msg).toContain('ADE Explorer Message 2310 (0x2801234)')
+  })
+
+  it('virtuoso_dismiss_dialog rejects invalid window_id/empty title and reports recovery cleanly', async () => {
+    const bad = await dismissVirtuosoDialog({ windowId: 'not-hex', expectedTitle: 'Not Found' })
+    expect(bad.dismissed).toBe(false)
+    expect(bad.detail).toContain('window_id')
+
+    const emptyTitle = await dismissVirtuosoDialog({ windowId: '0x280472a', expectedTitle: '   ' })
+    expect(emptyTitle.dismissed).toBe(false)
+    expect(emptyTitle.detail).toContain('expected_title')
+
+    const tool = createVirtuosoDismissDialogTool({
+      dismissFn: async opts => ({
+        dismissed: true,
+        ciw_recovered: true,
+        window_id: opts.windowId,
+        expected_title: opts.expectedTitle,
+        matched_title: opts.expectedTitle,
+        action: opts.action ?? 'escape',
+        virtuoso_pid: 226477,
+        host: 'localhost',
+        port: 27000,
+        detail: 'ok',
+      }),
+    })
+    const exec = { signal: new AbortController().signal, concludeTurn: vi.fn() } as unknown as ToolRunContext
+    const out = await tool.execute({ window_id: '0x280472a', expected_title: 'Not Found', action: 'enter' }, exec) as Record<string, unknown>
+    expect(out.dismissed).toBe(true)
+    expect(out.ciw_recovered).toBe(true)
+    expect(String(out.message)).toContain('CIW 已恢复响应')
   })
 })

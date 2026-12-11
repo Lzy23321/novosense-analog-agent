@@ -22,7 +22,7 @@ import shutil
 import tempfile
 import zipfile
 
-WHEEL_VERSION = "1.0.0+ns2"
+WHEEL_VERSION = "1.0.0+ns3"
 WHEEL_NAME = f"virtuoso_bridge-{WHEEL_VERSION}-py3-none-any.whl"
 DIST_INFO = f"virtuoso_bridge-{WHEEL_VERSION}.dist-info"
 
@@ -648,6 +648,45 @@ def apply_patches(pkg_root: Path) -> list[str]:
     )
     bridge_path.write_text(btext, encoding="utf-8")
     applied.append("patch:basic/bridge.py:screenshot_local_mkdir")
+
+    # 8. Guard open_gui_session() against nonexistent maestro views:
+    #    Cadence deOpenCellView(..., "a") pops a blocking modal "Not Found"
+    #    dialog that freezes CIW when lib/cell/maestro does not exist yet.
+    #    Pre-create an empty saved maestro view via maeOpenSetup first.
+    lifecycle_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "maestro" / "lifecycle.py"
+    ltext = lifecycle_path.read_text(encoding="utf-8")
+    ltext = replace_once(
+        ltext,
+        '    logger.info("Opening GUI (editable): %s/%s/maestro", lib, cell)\n'
+        '    r = client.execute_skill(\n'
+        '        f\'deOpenCellView("{lib}" "{cell}" "maestro" "maestro" nil "a")\',\n'
+        '        timeout=timeout)\n',
+        '    # Ensure the maestro view exists before deOpenCellView so Cadence never\n'
+        '    # pops a blocking modal "Not Found" dialog that locks CIW.\n'
+        '    exists_r = client.execute_skill(\n'
+        '        f\'if(ddGetObj("{lib}" "{cell}" "maestro") then "yes" else "no")\',\n'
+        '        timeout=min(timeout, 30),\n'
+        '    )\n'
+        '    if (exists_r.output or "").strip().strip(\'"\') != "yes":\n'
+        '        logger.info("Creating empty maestro view before GUI open: %s/%s/maestro", lib, cell)\n'
+        '        seed_r = client.execute_skill(\n'
+        '            f\'let((s) s = maeOpenSetup("{lib}" "{cell}" "maestro") \'\n'
+        '            \'when(s maeSaveSetup(?session s) maeCloseSession(?session s ?forceClose t)) s)\',\n'
+        '            timeout=min(timeout, 60),\n'
+        '        )\n'
+        '        seed_out = (seed_r.output or "").strip().strip(\'"\')\n'
+        '        if seed_r.errors or not seed_out or seed_out == "nil":\n'
+        '            raise RuntimeError(\n'
+        '                f"Failed to create empty maestro view {lib}/{cell}/maestro: {seed_r.errors or seed_r.output}"\n'
+        '            )\n'
+        '    logger.info("Opening GUI (editable): %s/%s/maestro", lib, cell)\n'
+        '    r = client.execute_skill(\n'
+        '        f\'deOpenCellView("{lib}" "{cell}" "maestro" "maestro" nil "a")\',\n'
+        '        timeout=timeout)\n',
+        "maestro/lifecycle.py:open_gui_session_create_missing",
+    )
+    lifecycle_path.write_text(ltext, encoding="utf-8")
+    applied.append("patch:maestro/lifecycle.py:open_gui_session_create_missing")
 
     return applied
 

@@ -83,7 +83,7 @@ def main() -> int:
     # Verify VB_REMOTE_SCRATCH_ROOT overrides all IPC temp paths (bwrap --tmpfs /tmp fix)
     import inspect, tempfile
     from virtuoso_bridge.transport.remote_paths import default_virtuoso_bridge_dir, remote_scratch_root
-    from virtuoso_bridge.virtuoso.maestro import writer as maestro_writer
+    from virtuoso_bridge.virtuoso.maestro import lifecycle as maestro_lifecycle, writer as maestro_writer
     from virtuoso_bridge.virtuoso.maestro.reader import _skill as maestro_rskill, runs as maestro_runs
     from virtuoso_bridge.virtuoso.schematic import netlist as sch_netlist
     from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
@@ -99,6 +99,7 @@ def main() -> int:
             assert "remote_scratch_root()" in inspect.getsource(maestro_writer.run_and_wait)
             assert "remote_scratch_root()" in inspect.getsource(maestro_runs.read_results)
             assert "Path(screenshot_dir).mkdir" in inspect.getsource(VirtuosoClient.screenshot)
+            assert "ddGetObj" in inspect.getsource(maestro_lifecycle.open_gui_session)
         finally:
             if prev is None:
                 os.environ.pop("VB_REMOTE_SCRATCH_ROOT", None)

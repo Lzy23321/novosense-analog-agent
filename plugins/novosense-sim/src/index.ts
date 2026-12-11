@@ -8,7 +8,9 @@ import { createPdkNetlistTool, PdkNetlistService, type ClvCatalogLike } from './
 import { createSpectreTool, resolveSpectreLimits, SpectreService } from './spectre.ts'
 import {
   createVirtuosoCheckTool,
+  createVirtuosoDismissDialogTool,
   detectDirectVirtuosoCommand,
+  dismissVirtuosoDialog,
   formatVirtuosoProbeMessage,
   installVirtuosoBashApprovalHook,
   probeVirtuosoConnection,
@@ -164,6 +166,7 @@ export function apply(context: Context): void {
       }
     },
   })))
+  ctx.effect(() => ctx.tools.register(createVirtuosoDismissDialogTool()))
 
   ctx.effect(() => ctx.systemPrompt.section({
     name,
@@ -173,8 +176,10 @@ export function apply(context: Context): void {
       `## Simulation Runtime (novosense-sim)`,
       `- Before writing netlists or running Spectre, load skill \`ns-spectre-run\` (keeps exploratory runs in single-point \`scratch\` mode without cluttering the workspace).`,
       `- For PDK transistors, call \`pdk_netlist_gen\` first to obtain CDF-computed \`as/ad/ps/pd\` and clamp checks instead of hand-writing bare MOS \`w/l\` lines.`,
-      `- Before the first live Cadence Virtuoso GUI operation (schematic/symbol/layout/Maestro/SOS), call \`virtuoso_check_connection\` once; while subsequent GUI operations on the same instance succeed, do not re-check on every step. Re-check only on port/instance switch, disconnect/CIW timeout, or after the user fixes Virtuoso and says continue. Never bypass a disconnected Bridge with raw \`virtuoso -nograph\`.`,
-      `- External simulation storage (scratch, VB cache and the current project's directory are writable): \`${userSimDir}\` (persists across bash commands; \`VB_CACHE_DIR\` is preconfigured there; default \`python3\` includes \`numpy\`, \`matplotlib\`, \`Pillow\`, and \`virtuoso_bridge\`).`,
+      `- Before the first live Cadence Virtuoso GUI operation (schematic/symbol/layout/Maestro/SOS), call \`virtuoso_check_connection\` once; while subsequent GUI operations on the same instance succeed, do not re-check on every step. Never bypass a disconnected Bridge with raw \`virtuoso -nograph\`.`,
+      `- Sandbox vs. Host boundary: \`bash\` runs inside an isolated \`bwrap\` sandbox with a per-command ephemeral \`/tmp\` (\`--tmpfs /tmp\`) and isolated \`/proc\` (\`--unshare-pid\`, so host Virtuoso PIDs are NOT visible to \`ps\` or \`virtuoso-bridge inspect-dialogs\`).`,
+      `- Shared file exchange with host Virtuoso: store cross-command files or files written by raw SKILL (\`execute_skill\`) in the current workspace or \`$VB_REMOTE_SCRATCH_ROOT\` (\`${vbIpcTmpDir}\`), never in \`/tmp\`. External writable storage: \`${userSimDir}\` (\`VB_CACHE_DIR\` and \`VB_REMOTE_SCRATCH_ROOT\` are preconfigured; default \`python3\` includes \`numpy\`, \`matplotlib\`, \`Pillow\`, and \`virtuoso_bridge\`).`,
+      `- Host-side dialog self-healing: when CIW times out or reports \`IPC lane is busy\`, call \`virtuoso_check_connection\` (runs on the host to read blocking X11 dialogs + recent \`~/CDS.log\`), then call \`virtuoso_dismiss_dialog(window_id, expected_title, action)\` to close the blocking Virtuoso dialog, fix the root cause, and continue autonomously.`,
     ].join('\n'),
   }))
 
@@ -197,7 +202,9 @@ export { OceanPool, resolveIdleTtlSec } from './ocean-pool.ts'
 export { PdkNetlistService, parseSpiceNumber, detectClampedParams, extractInstanceLines } from './pdk-netlist.ts'
 export {
   createVirtuosoCheckTool,
+  createVirtuosoDismissDialogTool,
   detectDirectVirtuosoCommand,
+  dismissVirtuosoDialog,
   formatVirtuosoProbeMessage,
   installVirtuosoBashApprovalHook,
   probeVirtuosoConnection,

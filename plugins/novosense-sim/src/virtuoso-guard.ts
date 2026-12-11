@@ -299,6 +299,7 @@ export type VirtuosoProbeStatus =
 export interface VirtuosoDialogInfo {
   readonly window_id?: string
   readonly title?: string
+  readonly suggested_action?: string | null
 }
 
 export interface VirtuosoProbeResult {
@@ -313,6 +314,34 @@ export interface VirtuosoProbeResult {
   readonly launch_dir?: string
   readonly dialog_status?: 'clear' | 'blocked' | 'indeterminate'
   readonly dialogs?: readonly VirtuosoDialogInfo[]
+  readonly cds_log_tail?: string
+  readonly detail: string
+}
+
+export type VirtuosoDialogAction = 'escape' | 'enter' | 'ok' | 'yes' | 'no'
+
+export interface VirtuosoDismissOptions {
+  readonly windowId: string
+  readonly expectedTitle: string
+  readonly action?: VirtuosoDialogAction
+  readonly timeoutSec?: number
+  readonly pythonBin?: string
+  readonly env?: NodeJS.ProcessEnv
+  readonly signal?: AbortSignal
+}
+
+export interface VirtuosoDismissResult {
+  readonly dismissed: boolean
+  readonly ciw_recovered: boolean
+  readonly window_id: string
+  readonly expected_title: string
+  readonly matched_title?: string
+  readonly action: VirtuosoDialogAction
+  readonly virtuoso_pid: number | null
+  readonly host: string
+  readonly port: number
+  readonly remaining_dialogs?: readonly VirtuosoDialogInfo[]
+  readonly cds_log_tail?: string
   readonly detail: string
 }
 
@@ -442,7 +471,28 @@ const PY_PROBE_SCRIPT = [
   '    except Exception:',
   '        pass',
   '    return None',
+  'def _read_cds_log_tail(max_lines=30, max_chars=2400):',
+  '    candidates = []',
+  '    for p in (os.environ.get("CDS_LOG", "").strip(), os.path.join(os.path.expanduser("~"), "CDS.log")):',
+  '        if p and p not in candidates: candidates.append(p)',
+  '    for p in candidates:',
+  '        try:',
+  '            path = Path(p)',
+  '            if not path.is_file(): continue',
+  '            size = path.stat().st_size',
+  '            with path.open("rb") as fh:',
+  '                if size > 32768: fh.seek(size - 32768)',
+  '                chunk = fh.read().decode("utf-8", "replace")',
+  '            lines = [ln for ln in chunk.splitlines() if ln.strip()][-max_lines:]',
+  '            tail = "\\n".join(lines)',
+  '            return tail[-max_chars:] if len(tail) > max_chars else tail',
+  '        except Exception:',
+  '            continue',
+  '    return ""',
   'def _inspect_blocking_dialogs():',
+  '    tail = _read_cds_log_tail()',
+  '    if tail:',
+  '        out["cds_log_tail"] = tail',
   '    vpid = _resolve_local_vpid(out.get("port") or 0)',
   '    if not vpid:',
   '        return',
@@ -454,7 +504,7 @@ const PY_PROBE_SCRIPT = [
   '        payload = x11.inspect_dialogs(None, getpass.getuser(), pid=vpid, display=disp, timeout=2.5, deploy_helper=False)',
   '        report = parse_inspection(payload, DialogTarget(pid=vpid, display=disp))',
   '        out["dialog_status"] = report.status',
-  '        dialogs = [{"window_id": str(d.get("window_id") or ""), "title": str(d.get("title") or "(untitled)")} for d in (report.dialogs or [])[:8]]',
+  '        dialogs = [{"window_id": str(d.get("window_id") or ""), "title": str(d.get("title") or "(untitled)"), "suggested_action": d.get("suggested_action")} for d in (report.dialogs or [])[:8]]',
   '        out["dialogs"] = dialogs',
   '        if dialogs:',
   '            titles = ", ".join(d["title"] for d in dialogs)',
@@ -564,10 +614,14 @@ export async function probeVirtuosoConnection(
             .map(d => ({
               ...(typeof d.window_id === 'string' && d.window_id ? { window_id: d.window_id } : {}),
               ...(typeof d.title === 'string' && d.title ? { title: d.title } : {}),
+              ...(typeof d.suggested_action === 'string' || d.suggested_action === null ? { suggested_action: d.suggested_action } : {}),
             }))
         : undefined
       const dialogStatus = parsed.dialog_status === 'clear' || parsed.dialog_status === 'blocked' || parsed.dialog_status === 'indeterminate'
         ? parsed.dialog_status
+        : undefined
+      const cdsLogTail = typeof parsed.cds_log_tail === 'string' && parsed.cds_log_tail.trim()
+        ? parsed.cds_log_tail
         : undefined
       return {
         connected: parsed.connected === true,
@@ -580,6 +634,7 @@ export async function probeVirtuosoConnection(
         setup_exists: setupExists,
         ...(dialogStatus ? { dialog_status: dialogStatus } : {}),
         ...(dialogs ? { dialogs } : {}),
+        ...(cdsLogTail ? { cds_log_tail: cdsLogTail } : {}),
         detail: typeof parsed.detail === 'string' ? parsed.detail : '',
       }
     } catch {
@@ -660,24 +715,32 @@ export function formatVirtuosoProbeMessage(result: VirtuosoProbeResult, actionSu
   }
 
   if (result.status === 'ciw_busy') {
-    const dialogLines: string[] = []
+    const lines = [
+      `Virtuoso Bridge 端口（${result.host}:${result.port}）已连通，但 CIW 当前繁忙或被弹窗阻塞${actionNote}。`,
+      `原因：${result.detail || 'CIW 繁忙或被弹窗阻塞'}`,
+    ]
     if (result.dialogs && result.dialogs.length > 0) {
-      dialogLines.push('宿主机侧检测到当前阻塞弹窗：')
+      lines.push('', '宿主机侧检测到当前阻塞弹窗：')
       for (const dlg of result.dialogs) {
         const title = dlg.title || '(未命名弹窗)'
         const wid = dlg.window_id ? ` (${dlg.window_id})` : ''
-        dialogLines.push(`- ${title}${wid}`)
+        const act = dlg.suggested_action ? ` [建议动作: ${dlg.suggested_action}]` : ''
+        lines.push(`- ${title}${wid}${act}`)
       }
+      lines.push(
+        '',
+        '可结合下方 CDS.log 上下文判断原因后，直接调用 `virtuoso_dismiss_dialog(window_id, expected_title, action)` 精准关闭该弹窗解锁 CIW，再修正触发原因继续执行。',
+      )
+    } else {
+      lines.push(
+        '',
+        '宿主机侧未检测到明确的模态阻塞弹窗（可能正在执行长耗时任务，或窗口尚未映射到 X11）。请先结合下方 CDS.log 判断状态；若确认被未关闭的弹窗或人工任务阻挡，再请用户切回已打开的 Virtuoso 窗口处理（不要新开第二个 Virtuoso）。',
+      )
     }
-    return [
-      `Virtuoso Bridge 端口（${result.host}:${result.port}）已连通，但 CIW 在限定时间内未响应${actionNote}，已结束本轮避免盲目重试。`,
-      `原因：${result.detail || 'CIW 繁忙或被弹窗阻塞'}`,
-      ...dialogLines,
-      '',
-      result.dialogs && result.dialogs.length > 0
-        ? '请切回已打开的 Virtuoso 窗口（不要再新开一个 Virtuoso），处理上述未关闭的弹窗后直接在本对话回复“继续”。'
-        : '请切回已打开的 Virtuoso 窗口（不要再新开一个 Virtuoso），检查是否有未关闭的弹窗（如 Next License 确认框、PDK 首次初始化表单）或正在执行的任务；处理完毕后直接在本对话回复“继续”。',
-    ].join('\n')
+    if (result.cds_log_tail) {
+      lines.push('', '最近 ~/CDS.log 上下文：', '```text', result.cds_log_tail, '```')
+    }
+    return lines.join('\n')
   }
 
   if (result.status === 'auth_error') {
@@ -711,7 +774,7 @@ export function createVirtuosoCheckTool(
   return defineTool({
     name: 'virtuoso_check_connection',
     description:
-      'Check whether the user\'s live Cadence Virtuoso GUI and RAMIC Bridge are reachable and responsive (fast bounded ~2s handshake + CIW 1+1 probe). Runs on the host outside the bash sandbox: when CIW is busy or blocked by a modal dialog, it also inspects host X11 dialogs read-only and returns blocking dialog titles. Call this ONCE before the first live Virtuoso GUI operation in a conversation, or immediately when CIW times out / reports IPC lane is busy. If disconnected or blocked, this tool concludes the turn and surfaces an uncollapsed guidance card directly to the user.',
+      'Check whether the user\'s live Cadence Virtuoso GUI and RAMIC Bridge are reachable and responsive (fast bounded ~2s handshake + CIW 1+1 probe). Runs on the host outside the bash sandbox: when CIW is busy or blocked by a modal dialog, it also inspects host X11 dialogs read-only and returns blocking dialog titles. Call this ONCE before the first live Virtuoso GUI operation in a conversation, or immediately when CIW times out / reports IPC lane is busy. When CIW is busy or blocked by a modal dialog, it also attaches the recent ~/CDS.log tail and returns without ending the turn so you can diagnose and dismiss the dialog via virtuoso_dismiss_dialog. If Virtuoso is not running, this tool concludes the turn and surfaces an uncollapsed startup card.',
     isConcurrencySafe: () => true,
     parameters: {
       timeout_sec: {
@@ -737,6 +800,20 @@ export function createVirtuosoCheckTool(
           setup_path: { type: 'string', required: true },
           setup_exists: { type: 'boolean', required: true },
           launch_dir: { type: 'string' },
+          dialog_status: { type: 'string' },
+          dialogs: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                window_id: { type: 'string' },
+                title: { type: 'string' },
+                suggested_action: { type: 'string' },
+              },
+            },
+          },
+          cds_log_tail: { type: 'string' },
           detail: { type: 'string', required: true },
           message: { type: 'string', required: true },
         },
@@ -775,7 +852,7 @@ export function createVirtuosoCheckTool(
       }
       const probe: VirtuosoProbeResult = launchDir ? { ...rawProbe, launch_dir: launchDir } : rawProbe
       const message = formatVirtuosoProbeMessage(probe, args.action_summary)
-      if (!probe.connected) {
+      if (!probe.connected && probe.status !== 'ciw_busy') {
         exec.concludeTurn()
       }
       return {
@@ -788,6 +865,15 @@ export function createVirtuosoCheckTool(
         setup_path: probe.setup_path,
         setup_exists: probe.setup_exists,
         ...(probe.launch_dir ? { launch_dir: probe.launch_dir } : {}),
+        ...(probe.dialog_status ? { dialog_status: probe.dialog_status } : {}),
+        ...(probe.dialogs ? {
+          dialogs: probe.dialogs.map(d => ({
+            ...(d.window_id ? { window_id: d.window_id } : {}),
+            ...(d.title ? { title: d.title } : {}),
+            ...(typeof d.suggested_action === 'string' ? { suggested_action: d.suggested_action } : {}),
+          })),
+        } : {}),
+        ...(probe.cds_log_tail ? { cds_log_tail: probe.cds_log_tail } : {}),
         detail: probe.detail,
         message,
       }
@@ -802,7 +888,7 @@ export function createVirtuosoCheckTool(
       const text = firstBlock && firstBlock.type === 'text' ? firstBlock.text : ''
       const title = text.includes('已连通（')
         ? 'Virtuoso Bridge 已连通'
-        : text.includes('CIW 在限定时间内未响应')
+        : text.includes('CIW 当前繁忙或被弹窗阻塞')
           ? 'Virtuoso CIW 阻塞或繁忙'
           : 'Virtuoso 未连接'
       return {
@@ -810,6 +896,283 @@ export function createVirtuosoCheckTool(
         title,
         content: result.content,
       }
+    },
+  })
+}
+
+
+const VALID_DIALOG_ACTIONS = new Set<VirtuosoDialogAction>(['escape', 'enter', 'ok', 'yes', 'no'])
+
+const PY_DISMISS_DIALOG_SCRIPT = [
+  'import getpass, json, os, sys, time',
+  'from pathlib import Path',
+  'window_id = sys.argv[1].strip()',
+  'expected_title = sys.argv[2].strip()',
+  'action = sys.argv[3].strip().lower()',
+  'timeout = float(sys.argv[4])',
+  'target_port = int(sys.argv[5])',
+  'out = {"dismissed": False, "ciw_recovered": False, "window_id": window_id, "expected_title": expected_title, "action": action, "virtuoso_pid": None, "detail": ""}',
+  'def _read_proc_env(pid, key):',
+  '    try:',
+  '        prefix = (key + "=").encode()',
+  '        for item in Path(f"/proc/{pid}/environ").read_bytes().split(b"\\0"):',
+  '            if item.startswith(prefix):',
+  '                return item[len(prefix):].decode("utf-8", "ignore")',
+  '    except Exception:',
+  '        pass',
+  '    return None',
+  'def _read_cds_log_tail(max_lines=25, max_chars=2000):',
+  '    for p in (os.environ.get("CDS_LOG", "").strip(), os.path.join(os.path.expanduser("~"), "CDS.log")):',
+  '        if not p: continue',
+  '        try:',
+  '            path = Path(p)',
+  '            if not path.is_file(): continue',
+  '            size = path.stat().st_size',
+  '            with path.open("rb") as fh:',
+  '                if size > 32768: fh.seek(size - 32768)',
+  '                chunk = fh.read().decode("utf-8", "replace")',
+  '            lines = [ln for ln in chunk.splitlines() if ln.strip()][-max_lines:]',
+  '            tail = "\\n".join(lines)',
+  '            return tail[-max_chars:] if len(tail) > max_chars else tail',
+  '        except Exception:',
+  '            continue',
+  '    return ""',
+  'def _resolve_local_vpid():',
+  '    state_root = os.environ.get("VB_STATE_DIR", "").strip() or os.path.join(os.environ.get("XDG_STATE_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".local", "state"), "virtuoso_bridge")',
+  '    ident = Path(state_root) / "local" / "daemon_identity.txt"',
+  '    try:',
+  '        kv = dict(line.split("=", 1) for line in ident.read_text(encoding="utf-8", errors="ignore").splitlines() if "=" in line)',
+  '        bind = kv.get("bind", "")',
+  '        if target_port and bind and not bind.endswith(f":{target_port}"):',
+  '            return None',
+  '        dpid = int(kv.get("pid", "0"))',
+  '        if dpid <= 0: return None',
+  '        raw_vpid = _read_proc_env(dpid, "RB_VIRTUOSO_PID")',
+  '        if raw_vpid and raw_vpid.isdigit(): return int(raw_vpid)',
+  '        cur = dpid',
+  '        for _ in range(3):',
+  '            status = Path(f"/proc/{cur}/status").read_text(encoding="utf-8", errors="ignore")',
+  '            ppid = next((int(l.split()[1]) for l in status.splitlines() if l.startswith("PPid:")), 0)',
+  '            if ppid <= 1: break',
+  '            comm = Path(f"/proc/{ppid}/comm").read_text(encoding="utf-8", errors="ignore").strip()',
+  '            if comm == "virtuoso": return ppid',
+  '            cur = ppid',
+  '    except Exception:',
+  '        pass',
+  '    return None',
+  'try:',
+  '    from virtuoso_bridge import VirtuosoClient',
+  '    from virtuoso_bridge.models import ExecutionStatus',
+  '    from virtuoso_bridge.virtuoso import x11',
+  '    from virtuoso_bridge.virtuoso.dialogs import DialogTarget, parse_inspection',
+  '    vpid = _resolve_local_vpid()',
+  '    if not vpid:',
+  '        out["detail"] = f"无法定位端口 {target_port} 对应的本机 Virtuoso 进程"',
+  '    else:',
+  '        out["virtuoso_pid"] = vpid',
+  '        user = getpass.getuser()',
+  '        disp = os.environ.get("DISPLAY", "").strip() or _read_proc_env(vpid, "DISPLAY")',
+  '        payload = x11.inspect_dialogs(None, user, pid=vpid, display=disp, timeout=min(timeout, 3.0), deploy_helper=False)',
+  '        report = parse_inspection(payload, DialogTarget(pid=vpid, display=disp))',
+  '        matched = next((d for d in (report.dialogs or []) if str(d.get("window_id") or "").strip().lower() == window_id.lower()), None)',
+  '        if matched is None:',
+  '            out["remaining_dialogs"] = [{"window_id": str(d.get("window_id") or ""), "title": str(d.get("title") or "(untitled)"), "suggested_action": d.get("suggested_action")} for d in (report.dialogs or [])[:8]]',
+  '            out["detail"] = f"未在 Virtuoso (PID={vpid}) 下找到窗口 {window_id}（可能已被关闭或不属于当前 Virtuoso）"',
+  '        else:',
+  '            actual_title = str(matched.get("title") or "").strip()',
+  '            out["matched_title"] = actual_title',
+  '            if expected_title and actual_title != expected_title:',
+  '                out["detail"] = f"窗口标题不匹配，已拒绝关闭：期望 {expected_title!r}，实际 {actual_title!r}"',
+  '            else:',
+  '                results = x11.dismiss_window(None, user, str(matched.get("window_id")), action=action, display=disp, pid=vpid)',
+  '                closed = any((r.get("status") == "closed" and r.get("closure_confirmed") is True and r.get("still_mapped") is False) for r in (results or []) if isinstance(r, dict))',
+  '                out["dismissed"] = closed',
+  '                if not closed:',
+  '                    out["detail"] = f"已发送按键 {action} 但窗口尚未确认关闭: {results}"',
+  '                time.sleep(0.3)',
+  '                post = parse_inspection(x11.inspect_dialogs(None, user, pid=vpid, display=disp, timeout=2.0, deploy_helper=False), DialogTarget(pid=vpid, display=disp))',
+  '                out["remaining_dialogs"] = [{"window_id": str(d.get("window_id") or ""), "title": str(d.get("title") or "(untitled)"), "suggested_action": d.get("suggested_action")} for d in (post.dialogs or [])[:8]]',
+  '                try:',
+  '                    client = VirtuosoClient.from_env(timeout=min(timeout, 2.5))',
+  '                    res = client.execute_skill("1+1", timeout=min(timeout, 2.5), retry_connect=False)',
+  '                    if res.status == ExecutionStatus.SUCCESS:',
+  '                        out["ciw_recovered"] = True',
+  '                        if closed: out["detail"] = "ok"',
+  '                except Exception as exc:',
+  '                    if not out["detail"]:',
+  '                        out["detail"] = f"弹窗已处理，但 CIW 尚未恢复响应: {exc}"',
+  'except Exception as exc:',
+  '    out["detail"] = f"{type(exc).__name__}: {exc}"',
+  'if not out["ciw_recovered"]:',
+  '    tail = _read_cds_log_tail()',
+  '    if tail: out["cds_log_tail"] = tail',
+  'print(json.dumps(out, ensure_ascii=False))',
+].join('\n')
+
+export async function dismissVirtuosoDialog(
+  options: VirtuosoDismissOptions,
+): Promise<VirtuosoDismissResult> {
+  const env = options.env ?? process.env
+  const host = env.VB_REMOTE_HOST?.trim() || 'localhost'
+  const port = resolveBridgePortFromEnv(env)
+  const windowId = options.windowId.trim()
+  const expectedTitle = options.expectedTitle.trim()
+  const action: VirtuosoDialogAction = options.action && VALID_DIALOG_ACTIONS.has(options.action)
+    ? options.action
+    : 'escape'
+  const timeoutSec = Math.min(Math.max(options.timeoutSec ?? 5, 1), 15)
+
+  if (!/^0x[0-9a-fA-F]+$/.test(windowId)) {
+    return {
+      dismissed: false, ciw_recovered: false, window_id: windowId, expected_title: expectedTitle,
+      action, virtuoso_pid: null, host, port,
+      detail: `window_id 格式无效（应为十六进制 X11 窗口 ID，例如 0x280472a）：${windowId}`,
+    }
+  }
+  if (!expectedTitle) {
+    return {
+      dismissed: false, ciw_recovered: false, window_id: windowId, expected_title: expectedTitle,
+      action, virtuoso_pid: null, host, port,
+      detail: '必须提供 expected_title 以精确核对要关闭的 Virtuoso 弹窗标题',
+    }
+  }
+
+  const pythonBin = options.pythonBin ?? resolveStandalonePython(env)
+  const childEnv: NodeJS.ProcessEnv = { ...env }
+  delete childEnv.LD_LIBRARY_PATH
+  delete childEnv.LD_PRELOAD
+
+  const handle = spawnManaged(
+    pythonBin,
+    ['-c', PY_DISMISS_DIALOG_SCRIPT, windowId, expectedTitle, action, String(timeoutSec), String(port)],
+    {
+      cwd: process.cwd(), env: childEnv, signal: options.signal,
+      maxWallTimeoutMs: Math.round(timeoutSec * 1000) + 6000, stallTimeoutMs: 0, graceMs: 500,
+    },
+  )
+  const res = await handle.promise
+  const lastLine = res.stdoutTail.trim().split(/\r?\n/).filter(Boolean).at(-1)
+  if (lastLine) {
+    try {
+      const parsed = JSON.parse(lastLine) as Partial<VirtuosoDismissResult>
+      const remaining = Array.isArray(parsed.remaining_dialogs)
+        ? parsed.remaining_dialogs
+            .filter((d): d is VirtuosoDialogInfo => Boolean(d && typeof d === 'object'))
+            .map(d => ({
+              ...(typeof d.window_id === 'string' && d.window_id ? { window_id: d.window_id } : {}),
+              ...(typeof d.title === 'string' && d.title ? { title: d.title } : {}),
+              ...(typeof d.suggested_action === 'string' || d.suggested_action === null ? { suggested_action: d.suggested_action } : {}),
+            }))
+        : undefined
+      return {
+        dismissed: parsed.dismissed === true,
+        ciw_recovered: parsed.ciw_recovered === true,
+        window_id: windowId, expected_title: expectedTitle,
+        ...(typeof parsed.matched_title === 'string' ? { matched_title: parsed.matched_title } : {}),
+        action,
+        virtuoso_pid: typeof parsed.virtuoso_pid === 'number' ? parsed.virtuoso_pid : null,
+        host, port,
+        ...(remaining ? { remaining_dialogs: remaining } : {}),
+        ...(typeof parsed.cds_log_tail === 'string' && parsed.cds_log_tail ? { cds_log_tail: parsed.cds_log_tail } : {}),
+        detail: typeof parsed.detail === 'string' ? parsed.detail : '',
+      }
+    } catch { /* fall through */ }
+  }
+  return {
+    dismissed: false, ciw_recovered: false, window_id: windowId, expected_title: expectedTitle,
+    action, virtuoso_pid: null, host, port,
+    detail: (res.stderrTail || res.stdoutTail || `dismiss helper exited with code ${res.exitCode ?? 'null'}`).trim(),
+  }
+}
+
+export function createVirtuosoDismissDialogTool(
+  options: { dismissFn?: (options: VirtuosoDismissOptions) => Promise<VirtuosoDismissResult> } = {},
+): ToolDefinition {
+  const dismissFn = options.dismissFn ?? dismissVirtuosoDialog
+  return defineTool({
+    name: 'virtuoso_dismiss_dialog',
+    description:
+      'Dismiss one specific blocking modal dialog belonging to the user\'s Virtuoso process via host-side X11 (outside the bash sandbox). Always inspect first via virtuoso_check_connection to obtain the exact window_id and title, then pass window_id and expected_title here so only the verified Virtuoso dialog is closed. Automatically probes CIW 1+1 afterward to confirm recovery.',
+    isConcurrencySafe: () => false,
+    parameters: {
+      window_id: { type: 'string', required: true, description: 'Exact hexadecimal X11 window ID from virtuoso_check_connection (e.g. "0x280472a").' },
+      expected_title: { type: 'string', required: true, description: 'Exact dialog title from virtuoso_check_connection.' },
+      action: { type: 'string', enum: ['escape', 'enter', 'ok', 'yes', 'no'], description: 'Key action to send (default "escape").' },
+      timeout_sec: { type: 'number', description: 'Optional timeout in seconds (1 to 15, default 5).' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          dismissed: { type: 'boolean', required: true },
+          ciw_recovered: { type: 'boolean', required: true },
+          window_id: { type: 'string', required: true },
+          expected_title: { type: 'string', required: true },
+          matched_title: { type: 'string' },
+          action: { type: 'string', required: true },
+          virtuoso_pid: { type: 'integer' },
+          remaining_dialogs: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: { window_id: { type: 'string' }, title: { type: 'string' }, suggested_action: { type: 'string' } },
+            },
+          },
+          cds_log_tail: { type: 'string' },
+          detail: { type: 'string', required: true },
+          message: { type: 'string', required: true },
+        },
+      },
+      render(_args, value) { return [{ type: 'text', text: value.message }] },
+      presentationMeta(_args, value) {
+        if (!value.ciw_recovered) return null
+        return {
+          kind: VIRTUOSO_CHECK_META_KIND, connected: true, status: 'connected',
+          host: 'localhost', port: 0, setupPath: '', setupExists: true, launchDir: '', actionSummary: '', detail: 'ok',
+        }
+      },
+    },
+    async execute(args, exec: ToolRunContext) {
+      exec.signal.throwIfAborted()
+      const res = await dismissFn({
+        windowId: args.window_id, expectedTitle: args.expected_title,
+        action: args.action as VirtuosoDialogAction | undefined, timeoutSec: args.timeout_sec, signal: exec.signal,
+      })
+      const lines: string[] = []
+      if (res.dismissed && res.ciw_recovered) {
+        lines.push(`已关闭 Virtuoso 弹窗「${res.matched_title || res.expected_title}」（${res.window_id}，动作：${res.action}），CIW 已恢复响应，可修正触发原因后继续。`)
+      } else if (res.dismissed) {
+        lines.push(`弹窗「${res.matched_title || res.expected_title}」（${res.window_id}）已关闭，但 CIW 尚未完全恢复空闲。详情：${res.detail || '请检查是否还有其他弹窗或长任务'}`)
+      } else {
+        lines.push(`未能关闭弹窗「${res.expected_title}」（${res.window_id}）。原因：${res.detail || '未知原因'}`)
+      }
+      if (res.remaining_dialogs && res.remaining_dialogs.length > 0) {
+        lines.push('当前剩余阻塞弹窗：')
+        for (const d of res.remaining_dialogs) {
+          const act = d.suggested_action ? ` [建议动作: ${d.suggested_action}]` : ''
+          lines.push(`- ${d.title || '(未命名弹窗)'} (${d.window_id || '?'})${act}`)
+        }
+      }
+      if (res.cds_log_tail && !res.ciw_recovered) {
+        lines.push('', '最近 ~/CDS.log 上下文：', '```text', res.cds_log_tail, '```')
+      }
+      return {
+        dismissed: res.dismissed, ciw_recovered: res.ciw_recovered, window_id: res.window_id,
+        expected_title: res.expected_title, ...(res.matched_title ? { matched_title: res.matched_title } : {}),
+        action: res.action, ...(res.virtuoso_pid !== null ? { virtuoso_pid: res.virtuoso_pid } : {}),
+        ...(res.remaining_dialogs ? { remaining_dialogs: res.remaining_dialogs.map(d => ({ ...(d.window_id ? { window_id: d.window_id } : {}), ...(d.title ? { title: d.title } : {}), ...(typeof d.suggested_action === 'string' ? { suggested_action: d.suggested_action } : {}) })) } : {}),
+        ...(res.cds_log_tail ? { cds_log_tail: res.cds_log_tail } : {}),
+        detail: res.detail, message: lines.join('\n'),
+      }
+    },
+    presentCall: args => ({ card: 'generic', title: `关闭 Virtuoso 弹窗：${args.expected_title} (${args.action || 'escape'})`, kind: 'other' }),
+    presentResult: (_args, result) => {
+      const firstBlock = result.content[0]
+      const text = firstBlock && firstBlock.type === 'text' ? firstBlock.text : ''
+      const title = text.includes('CIW 已恢复响应') ? '已关闭弹窗并恢复 CIW' : text.includes('已关闭，但 CIW') ? '弹窗已关闭（CIW 仍繁忙）' : '关闭弹窗失败'
+      return { card: 'generic', title, content: result.content }
     },
   })
 }

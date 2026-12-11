@@ -47,7 +47,7 @@ client = VirtuosoClient.from_env()  # 自动读取本机隔离端口
 
 1. **改现有图用 `modify()`，建新图才用 `create()`**：`create()` 会覆盖已有视图并重置参数，绝不擅自删除已有 Cell；画原理图/测试台接地**必须放 `analogLib/gnd`（连全局 `gnd!`）**，禁止只把线网命名为 `"0"` 当地（网表器会重命名成浮空网络 `_net0`）；改完务必回读并 `check_and_save`。
 2. **接手 Maestro 先 `open_gui_session()` 再 `snapshot()`**：不要手写 `cat active.state` 读大 XML 或盲猜 `maeGetTests`，用 GUI 打开并拍一次快照就能一把看清全部 Test/DUT/变量/分析/输出/Corner。
-3. **遇到 CIW 卡死或 `IPC lane is busy`**：不要在沙箱 `bash` 里调 `inspect-dialogs`（沙箱看不见宿主机 PID），直接重新调用 DSH 工具 **`virtuoso_check_connection`**——它跑在宿主机侧，会自动探测并返回阻塞弹窗标题；绝不自动点掉未知弹窗，也不要擅自重启忙碌的 daemon。
+3. **遇到 CIW 卡死或 `IPC lane is busy`**：不要在沙箱 `bash` 里调 `inspect-dialogs`（沙箱看不见宿主机 PID），直接调用宿主机工具 **`virtuoso_check_connection`** 读取阻塞弹窗 `window_id`、标题和最近 `~/CDS.log` 报错上下文；看清原因后调用 **`virtuoso_dismiss_dialog(window_id, expected_title, action)`** 精准关窗解锁 CIW，再修正根因继续执行（不要擅自重启忙碌的 daemon）。
 4. **二进制文件禁止用文本工具修改**：`sch.oa`、`symbol.oa`、`layout.oa` 和 `data.dm` 均为二进制（用 `sed` 改 `data.dm` 会直接损坏属性包）；跨目录复制库时排除 `*.cdslck*`，避免带入旧锁。
 
 ## 3. 按当前任务只读对应分册（不要一次全读）
