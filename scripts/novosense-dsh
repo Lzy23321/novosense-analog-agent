@@ -229,8 +229,10 @@ read_env() {
     if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:${#value}-2}; else value=${value%%[[:space:]]#*}; fi
     value=$(expand_value "$value")
     case $key in
-      NOVOSENSE_FASTHUB_URL|NOVOSENSE_ADMIN_USERS|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_SHARED_SKILLS_DIR|NOVOSENSE_SKILL_SUBMISSIONS_DIR|NOVOSENSE_PROJECT_SKILLS_DIR|NOVOSENSE_NFS_POLLING|NOVOSENSE_CHOKIDAR_INTERVAL|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN|NOVOSENSE_BRIDGE_PORT_BASE|NOVOSENSE_BRIDGE_PORT_SPAN|NOVOSENSE_SIM_SCRATCH|NOVOSENSE_EDA_ENV_SCRIPT|NOVOSENSE_OCEAN_IDLE_TTL_SEC)
-        file_env[$key]=$value ;;
+      NOVOSENSE_FASTHUB_URL|NOVOSENSE_ADMIN_USERS|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_SHARED_SKILLS_DIR|NOVOSENSE_SKILL_SUBMISSIONS_DIR|NOVOSENSE_PROJECT_SKILLS_DIR|NOVOSENSE_NFS_POLLING|NOVOSENSE_CHOKIDAR_INTERVAL|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN|NOVOSENSE_BRIDGE_PORT_BASE|NOVOSENSE_BRIDGE_PORT_SPAN|NOVOSENSE_SIM_SCRATCH|NOVOSENSE_EDA_ENV_SCRIPT|NOVOSENSE_OCEAN_IDLE_TTL_SEC|NOVOSENSE_SPECTRE_MAX_CONCURRENCY|NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC)
+        if [[ $prefix == SITE || -n $value || ! -v file_env[$key] ]]; then
+          file_env[$key]=$value
+        fi ;;
       NOVOSENSE_PORT) printf -v "${prefix}_PORT" '%s' "$value" ;;
       NOVOSENSE_BRIDGE_PORT) printf -v "${prefix}_BRIDGE_PORT" '%s' "$value" ;;
       NOVOSENSE_DSH_PORT) printf -v "${prefix}_LEGACY_PORT" '%s' "$value" ;;
@@ -243,9 +245,15 @@ load_config() {
   read_env "$BASE_DIR/config/site.env" SITE
   read_env "$PERSONAL_DIR/user.env" USER
   local key
-  for key in NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SHARED_SKILLS_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN NOVOSENSE_BRIDGE_PORT_BASE NOVOSENSE_BRIDGE_PORT_SPAN NOVOSENSE_SIM_SCRATCH NOVOSENSE_EDA_ENV_SCRIPT NOVOSENSE_OCEAN_IDLE_TTL_SEC; do
+  for key in NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN NOVOSENSE_BRIDGE_PORT_BASE NOVOSENSE_BRIDGE_PORT_SPAN NOVOSENSE_SIM_SCRATCH NOVOSENSE_EDA_ENV_SCRIPT NOVOSENSE_OCEAN_IDLE_TTL_SEC NOVOSENSE_SPECTRE_MAX_CONCURRENCY NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC; do
     if [[ ! -v $key && -v file_env[$key] ]]; then export "$key=${file_env[$key]}"; fi
   done
+  local shared_skills=${NOVOSENSE_SHARED_SKILLS_DIR:-${file_env[NOVOSENSE_SHARED_SKILLS_DIR]:-}}
+  if [[ -n $shared_skills ]]; then
+    export NOVOSENSE_SHARED_SKILLS_DIR="$shared_skills"
+  elif [[ -d $BASE_DIR/skills-default/current ]]; then
+    export NOVOSENSE_SHARED_SKILLS_DIR="$BASE_DIR/skills-default"
+  fi
   [[ -z ${NOVOSENSE_NFS_POLLING:-} ]] || export CHOKIDAR_USEPOLLING="$NOVOSENSE_NFS_POLLING"
   [[ -z ${NOVOSENSE_CHOKIDAR_INTERVAL:-} ]] || export CHOKIDAR_INTERVAL="$NOVOSENSE_CHOKIDAR_INTERVAL"
   PATCH_FILE=${NOVOSENSE_SITE_MODELS_PATCH:-${USER_PATCH:-${SITE_PATCH:-config/site-models.patch.yml.example}}}
@@ -456,15 +464,21 @@ export_bridge_env() {
     export NOVOSENSE_CADENCE_INDEX_DIR="$BASE_DIR/cadence-index"
   fi
   if [[ -z ${VB_CACHE_DIR:-} ]]; then
-    local sim_root=
+    local sim_root mount_user="/simulation/$USER_KEY"
     if [[ -n ${NOVOSENSE_SIM_SCRATCH:-} ]]; then
-      sim_root=$NOVOSENSE_SIM_SCRATCH
-    elif [[ -d /simulation && -w /simulation ]]; then
-      sim_root="/simulation/$USER_KEY/ai_sim"
+      sim_root=$(realpath -ms -- "$NOVOSENSE_SIM_SCRATCH")
+      case $sim_root in
+        /|/tmp|/var/tmp|/simulation|"$HOME") die 3 "仿真热盘须指向个人子目录：$sim_root" ;;
+      esac
+      [[ ! -L $(dirname -- "$sim_root") ]] || die 3 '仿真热盘父目录不可为符号链接'
+    elif [[ -d /simulation && ! -L /simulation && ! -L $mount_user ]] &&
+         mkdir -p -- "$mount_user" 2>/dev/null &&
+         [[ -O $mount_user && -w $mount_user && -x $mount_user ]]; then
+      sim_root="$mount_user/ai_sim"
     else
+      secure_dir "/var/tmp/novosense-analog-agent-$USER_KEY"
       sim_root="/var/tmp/novosense-analog-agent-$USER_KEY/sim"
     fi
-    secure_dir "${sim_root%/*}"
     secure_dir "$sim_root"
     secure_dir "$sim_root/vb-cache"
     export VB_CACHE_DIR="$sim_root/vb-cache"

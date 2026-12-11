@@ -574,7 +574,21 @@ if [[ -f $repo/scripts/check-env.sh ]]; then
 fi
 if [[ -f $repo/scripts/pack-corporate-skills.mjs && -d $repo/skills/corporate ]]; then
   log 'linting and packing corporate skills into offline base'
-  bounded node "$repo/scripts/pack-corporate-skills.mjs"     --src "$repo/skills/corporate" --out "$dist/skills-packages"
+  bounded node "$repo/scripts/pack-corporate-skills.mjs" --src "$repo/skills/corporate" --out "$dist/skills-packages"
+  mkdir -p -- "$dist/skills-default/current"
+  for archive in "$dist/skills-packages/"*.novosense-skill.tgz; do
+    tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$dist/skills-default/current"
+  done
+  node - "$dist" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const dist = process.argv[2];
+const { skills } = JSON.parse(fs.readFileSync(path.join(dist, 'skills-packages', 'manifest.json'), 'utf8'));
+const registry = skills.map(({ name, title, category, tier }) => ({
+  name, title, category, tier, version: '1', author: 'Novosense',
+}));
+fs.writeFileSync(path.join(dist, 'skills-default', 'registry.json'), JSON.stringify(registry, null, 2) + '\n');
+NODE
 fi
 shopt -s nullglob
 config_files=("$repo"/config/*)
