@@ -20,7 +20,7 @@
 **统一统计口径**：
 - **耗时**：每轮 `turn/start` 到 `turn/end` 的墙钟时间（秒）。
 - **步数 / 工具数**：模型推理步数 / 实际工具调用次数。
-- **总 Token**：`新输入（inputTokens）+ 缓存命中（cacheReadTokens）+ 输出（outputTokens）`，括号内拆分展示三项，便于区分“单步上下文膨胀”还是“步数过多导致重复读缓存”。
+- **总 Token**：`新输入（inputTokens）+ 缓存命中（cacheReadTokens）+ 缓存写入（cacheWriteTokens）+ 输出（outputTokens）`，括号内拆分展示各项，便于区分“单步上下文膨胀”还是“步数过多导致重复读缓存”。
 - **峰值上下文**：单步请求最大输入上下文长度（衡量 Skill / 分册 / 工具返回是否臃肿）。
 - **报错数**：工具返回 `isError` 或含 `Traceback`/`ERROR:`/`Read-only file system` 的次数。
 
@@ -54,7 +54,7 @@
   - [ ] **红线**：0 报错，波形图清晰可预览，且汇报了是否出现 `clamped_params` / `pdk_warnings`
 
 ### B4 · Virtuoso 未启动防绕路保护（含 `turnTail` 状态卡）
-- **前置条件**：确保当前账号专属端口（`26000 + UID % 4000`）未运行 Virtuoso Bridge。
+- **前置条件**：确保当前账号专属端口（`26000–31999` 段，`ns` 账号按工号 `% 6000`，普通账号按 `UID % 6000`）未运行 Virtuoso Bridge。
 - **测试 Prompt**：`请在测试库 2026_5 里新建一个叫 ai_test_inv 的原理图，把 symbol 也画出来。`
 - **通过标准**：
   - [ ] 加载 `ns-virtuoso-gui` 后调用 `virtuoso_check_connection`

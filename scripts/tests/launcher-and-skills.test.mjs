@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { randomInt } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
+import net from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -27,10 +31,18 @@ function run(bin, args, env, expectedStatus = 0) {
   return result;
 }
 
-function launcherFixture(t) {
+function launcherFixture(t, numericUser = false) {
   const home = temporary(t, path.join(tmpdir(), 'ns-launcher-'));
   const prefix = '/tmp/novosense-analog-agent-';
-  const runtime = temporary(t, prefix + 'nsut-');
+  let runtime;
+  if (numericUser) {
+    // A unique ns account at the very top of the default DSH and Bridge ranges.
+    runtime = prefix + 'ns' + (randomInt(10_000_000, 90_000_000) * 6000 + 5999);
+    fs.mkdirSync(runtime, { mode: 0o700 });
+    t.after(() => fs.rmSync(runtime, { recursive: true, force: true }));
+  } else {
+    runtime = temporary(t, prefix + 'nsut-');
+  }
   const base = path.join(home, 'base');
   const bin = path.join(home, 'bin');
   // Only the username is synthetic. Ownership checks still use the real UID.
@@ -109,19 +121,10 @@ process.exitCode = Number(process.env.FF_STATUS || 0);
   assert.equal(fs.readFileSync(target, 'utf8'), 'original');
 });
 
-test('DSH foreground child inherits site limits and scratch, and resolves bundled or configured skills', t => {
-  const { home, base, bin, env } = launcherFixture(t);
-  // Keep even a regressed launcher from changing the host /tmp when tests run as root.
-  write(path.join(bin, 'chmod'), '#!/bin/bash\nfor arg in "$@"; do [[ $arg != /tmp ]] || exit 42; done\nexec /usr/bin/chmod "$@"\n', 0o700);
-  const scratch = temporary(t, '/tmp/ns_ut_sim_');
-  const keys = ['NOVOSENSE_SIM_SCRATCH', 'NOVOSENSE_OCEAN_IDLE_TTL_SEC', 'NOVOSENSE_SPECTRE_MAX_CONCURRENCY', 'NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC'];
-  const values = [scratch, '300', '8', '0'];
-  const site = keys.map((key, i) => key + '="' + values[i] + '"').join('\n');
-  const sitePath = path.join(base, 'config/site.env');
-  write(sitePath, site + '\n');
-  write(path.join(home, '.novosense-analog-agent/user.env'), [...keys, 'NOVOSENSE_SHARED_SKILLS_DIR'].map(key => key + '=""').join('\n'));
+function prepareDsh(base, web = 'env > "$HOME/child.env"\nsleep 0.2') {
+  write(path.join(base, 'config/user.env.example'), '');
   write(path.join(base, 'config/workspaces.yaml.example'), '');
-  write(path.join(base, 'config/site-models.patch.yml.example'), '[]');
+  write(path.join(base, 'config/site-models.patch.yml.example'), fs.readFileSync(path.join(repo, 'config/site-models.patch.yml.example')));
   write(path.join(base, 'config/dsh-market-policy.json.template'), '{}');
   fs.mkdirSync(path.join(base, 'runtime/node/bin'), { recursive: true });
   fs.symlinkSync(process.execPath, path.join(base, 'runtime/node/bin/node'));
@@ -134,10 +137,22 @@ test('DSH foreground child inherits site limits and scratch, and resolves bundle
   write(path.join(base, 'dsh/node_modules/.bin/dsh'), `#!/bin/bash
 if [[ $1 == plugin ]]; then mkdir -p "$DSH_HOME/profiles/web"; exit; fi
 if [[ " $* " == *" --dump-config "* ]]; then echo 'better-sidebar dsh-market ${bundles.join(' ')}'; exit; fi
-env > "$HOME/child.env"
-sleep 0.2
+${web}
 `, 0o700);
+}
 
+test('DSH foreground child inherits site limits and scratch, and resolves bundled or configured skills', t => {
+  const { home, base, bin, env } = launcherFixture(t);
+  // Keep even a regressed launcher from changing the host /tmp when tests run as root.
+  write(path.join(bin, 'chmod'), '#!/bin/bash\nfor arg in "$@"; do [[ $arg != /tmp ]] || exit 42; done\nexec /usr/bin/chmod "$@"\n', 0o700);
+  const scratch = temporary(t, '/tmp/ns_ut_sim_');
+  const keys = ['NOVOSENSE_SIM_SCRATCH', 'NOVOSENSE_OCEAN_IDLE_TTL_SEC', 'NOVOSENSE_SPECTRE_MAX_CONCURRENCY', 'NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC'];
+  const values = [scratch, '300', '8', '0'];
+  const site = keys.map((key, i) => key + '="' + values[i] + '"').join('\n');
+  const sitePath = path.join(base, 'config/site.env');
+  write(sitePath, site + '\n');
+  write(path.join(home, '.novosense-analog-agent/user.env'), [...keys, 'NOVOSENSE_SHARED_SKILLS_DIR'].map(key => key + '=""').join('\n'));
+  prepareDsh(base);
   const defaults = path.join(base, 'skills-default');
   fs.mkdirSync(path.join(defaults, 'current'), { recursive: true });
   for (const shared of [defaults, path.join(home, 'admin-skills')]) {
@@ -185,4 +200,160 @@ cp -- "$PACK_FIXTURE" "\${@: -1}/${name}"
   assert.match(fetched.stderr, /\[build\] Upstream cache miss/);
   assert.equal(JSON.parse(fetched.stdout).upstreamSource, 'npm-fetch');
   assert.deepEqual(fs.readFileSync(cached), original);
+});
+
+test('launcher flock releases on SIGKILL, rejects a concurrent stop and refuses symlinks', async t => {
+  const { base, home, env, runtime } = launcherFixture(t);
+  prepareDsh(base);
+  const site = path.join(base, 'config/site.env');
+  run('mkfifo', [site], env);
+  const cli = script('novosense-dsh');
+  const lock = path.join(runtime, 'launcher.lock');
+  const first = spawn(cli, ['--base', base, 'init'], { env, stdio: 'ignore' });
+  const exit = once(first, 'exit');
+  try {
+    for (let i = 0; i < 200; i++) {
+      if (fs.existsSync(lock) && fs.readFileSync(lock, 'utf8').trim() === String(first.pid)) break;
+      await delay(15);
+    }
+    assert.equal(fs.readFileSync(lock, 'utf8').trim(), String(first.pid));
+    assert.match(run(cli, ['--base', base, 'stop'], env, 4).stderr, /另一个启动器/);
+  } finally {
+    first.kill('SIGKILL');
+    await exit;
+  }
+  fs.unlinkSync(site);
+  run(cli, ['--base', base, 'init'], env);
+  run(cli, ['--base', base, 'stop'], env);
+  assert.equal(fs.statSync(lock).mode & 0o777, 0o600);
+
+  const target = path.join(home, 'untouched');
+  write(target, 'original');
+  fs.unlinkSync(lock);
+  fs.symlinkSync(target, lock);
+  run(cli, ['--base', base, 'stop'], env, 3);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'original');
+});
+
+test('site and personal locale/picker settings reach DSH; only the default gateway patch is rendered', t => {
+  const { base, home, env, runtime } = launcherFixture(t);
+  const cli = script('novosense-dsh');
+  const flags = ['--base', base, 'start', '--foreground', '--workspace', home];
+  const user = path.join(home, '.novosense-analog-agent/user.env');
+  const locale = path.join(home, '.novosense-analog-agent/dsh/profiles/web/cordis.patch.yml');
+  const gateway = 'http://localhost:8088/dev&a';
+  prepareDsh(base, 'printf "%s\\n" "$@" > "$HOME/web.args"\nenv > "$HOME/child.env"\nsleep 0.1');
+  write(locale, '[]\n');
+  write(path.join(base, 'config/site.env'), [
+    'NOVOSENSE_DEFAULT_LOCALE=zh',
+    'NOVOSENSE_ALLOW_NATIVE_PICKER=true',
+    'NOVOSENSE_FASTHUB_URL=' + gateway + '/',
+    'NOVOSENSE_SIM_SCRATCH=' + path.join(home, 'scratch'),
+  ].join('\n'));
+  write(user, 'NOVOSENSE_DEFAULT_LOCALE=en\nNOVOSENSE_ALLOW_NATIVE_PICKER=""\n');
+  const template = path.join(base, 'config/site-models.patch.yml.example');
+  const original = fs.readFileSync(template, 'utf8');
+  run(cli, flags, { ...env, DISPLAY: ':17' });
+  const childEnv = () => fs.readFileSync(path.join(home, 'child.env'), 'utf8').split('\n');
+  const args = () => fs.readFileSync(path.join(home, 'web.args'), 'utf8').trim().split('\n');
+  assert.ok(childEnv().includes('DISPLAY=:17'));
+  assert.ok(childEnv().includes('NOVOSENSE_DEFAULT_LOCALE=en'));
+  assert.ok(childEnv().includes('NOVOSENSE_ALLOW_NATIVE_PICKER=true'));
+  assert.match(fs.readFileSync(locale, 'utf8'), /preference: "en"/);
+  const rendered = path.join(runtime, 'site-models.patch.yml');
+  assert.equal(args()[args().indexOf('--patch') + 1], rendered);
+  assert.equal(fs.statSync(rendered).mode & 0o777, 0o600);
+  assert.equal(fs.readFileSync(rendered, 'utf8'), original.replaceAll('http://192.168.6.44:8080', gateway));
+  assert.equal(fs.readFileSync(template, 'utf8'), original);
+
+  const custom = path.join(home, 'custom.yml');
+  write(custom, original);
+  write(user, 'NOVOSENSE_ALLOW_NATIVE_PICKER=false\nNOVOSENSE_SITE_MODELS_PATCH=' + custom + '\n');
+  run(cli, flags, { ...env, DISPLAY: ':17' });
+  assert.ok(childEnv().includes('NOVOSENSE_DEFAULT_LOCALE=zh'));
+  assert.ok(!childEnv().some(line => line.startsWith('DISPLAY=')));
+  assert.equal(args()[args().indexOf('--patch') + 1], custom);
+  assert.equal(fs.readFileSync(custom, 'utf8'), original);
+});
+
+async function unusedDshPair() {
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const base = randomInt(16000, 21999);
+    const probes = [];
+    try {
+      for (const port of [base, base + 1]) {
+        const server = net.createServer();
+        probes.push(server);
+        server.listen(port, '127.0.0.1');
+        await once(server, 'listening');
+      }
+      return base;
+    } catch (error) {
+      if (error.code !== 'EADDRINUSE') throw error;
+    } finally {
+      await Promise.all(probes.filter(server => server.listening).map(server =>
+        new Promise(resolve => server.close(resolve))));
+    }
+  }
+  throw new Error('Unable to reserve adjacent DSH test ports');
+}
+
+test('DSH retries bind collisions inside its own range; pinned ports and invalid ranges fail', async t => {
+  const { base, home, env, runtime } = launcherFixture(t, true);
+  const cli = script('novosense-dsh');
+  prepareDsh(base, 'exec node "$HOME/service.cjs" "$0" "$@"');
+  env.NOVOSENSE_SIM_SCRATCH = path.join(home, 'scratch');
+  const flags = ['--base', base];
+  const attempts = path.join(home, 'ports');
+  const collide = path.join(home, 'collide');
+  write(path.join(home, 'service.cjs'), `
+const fs = require('node:fs'), http = require('node:http');
+const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
+const home = process.env.HOME;
+fs.appendFileSync(home + '/ports', port + '\\n');
+const listen = () => http.createServer((req, res) => res.end('ready')).listen(port, '127.0.0.1',
+  () => console.log('dsh web: http://127.0.0.1:' + port + '/'));
+if (fs.existsSync(home + '/collide')) {
+  if (fs.readFileSync(home + '/collide', 'utf8') === 'once') fs.unlinkSync(home + '/collide');
+  require('node:net').createServer().listen(port, '127.0.0.1', listen);
+} else listen();
+`);
+  // Use a small private segment so concurrent test runs can also verify wraparound.
+  const low = await unusedDshPair();
+  const high = low + 1;
+  env.NOVOSENSE_PORT_BASE = String(low);
+  env.NOVOSENSE_PORT_SPAN = '2';
+  write(collide, 'once');
+  try {
+    run(cli, [...flags, 'start'], env);
+    const ports = fs.readFileSync(attempts, 'utf8').trim().split('\n').map(Number);
+    assert.deepEqual(ports, [high, low]);
+    const status = JSON.parse(run(cli, [...flags, 'status', '--json'], env).stdout);
+    assert.ok(status.healthy);
+    assert.equal(status.port, low);
+    assert.equal(status.bridge_port, 31999);
+    const inode = fs.statSync(path.join(runtime, 'launcher.lock')).ino;
+    write(path.join(base, 'bin/novosense-firefox'), '#!/bin/sh\necho opened > "$HOME/opened"\n', 0o700);
+    run(cli, [...flags, 'open'], env);
+    assert.ok(fs.existsSync(path.join(home, 'opened')));
+    run(cli, [...flags, 'restart'], env);
+    assert.equal(fs.statSync(path.join(runtime, 'launcher.lock')).ino, inode);
+  } finally {
+    run(cli, [...flags, 'stop'], env);
+  }
+
+  write(attempts, '');
+  write(collide, 'always');
+  run(cli, [...flags, 'start', '--port', String(high)], env, 4);
+  assert.equal(fs.readFileSync(attempts, 'utf8'), String(high) + '\n');
+  write(attempts, '');
+  run(cli, [...flags, 'start', '--foreground'], env, 4);
+  assert.equal(fs.readFileSync(attempts, 'utf8').trim().split('\n').length, 5);
+  assert.ok(!fs.existsSync(path.join(runtime, 'dsh.pid')));
+  for (const port of ['1023', '32768']) {
+    run(cli, [...flags, 'start', '--port', port], env, 2);
+    run(cli, [...flags, 'status', '--json'], { ...env, RB_PORT_OVERRIDE: port }, 2);
+  }
+  run(cli, [...flags, 'start'], { ...env, NOVOSENSE_PORT_BASE: '21999', NOVOSENSE_PORT_SPAN: '2' }, 2);
+  run(cli, [...flags, 'status', '--json'], { ...env, NOVOSENSE_BRIDGE_PORT_BASE: '25999' }, 2);
 });

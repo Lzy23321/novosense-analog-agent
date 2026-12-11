@@ -42,6 +42,7 @@ function startMockFastHub(stateDir, extraArgs = []) {
         const info = JSON.parse(m[1]);
         resolve({
           ...info,
+          adminToken: fs.readFileSync(path.join(stateDir, 'admin.token'), 'utf8').trim(),
           child,
           getOutput: () => ({ stdout, stderr }),
           stop: () =>
@@ -188,8 +189,8 @@ function startFakeUpstream(expectedSecret) {
   });
 }
 
-async function adminApi(origin, p, method = 'GET', body) {
-  const headers = { ...CSRF_HEADER };
+async function adminApi({ origin, adminToken }, p, method = 'GET', body) {
+  const headers = { ...CSRF_HEADER, 'X-Admin-Token': adminToken };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const res = await fetch(`${origin}${p}`, {
     method,
@@ -214,8 +215,19 @@ test('1. 预置账号、模型清单、余额契约、鉴权拒绝与安全文�
   const fileMode = fs.statSync(path.join(stateDir, 'state.json')).mode & 0o777;
   assert.equal(dirMode, 0o700);
   assert.equal(fileMode, 0o600);
+  assert.equal(fs.statSync(path.join(stateDir, 'admin.token')).mode & 0o777, 0o600);
+  const anonymous = await fetch(gw.origin + '/admin/api/state');
+  assert.equal(anonymous.status, 401);
+  assert.equal((await anonymous.json()).accounts, undefined);
+  const denied = await adminApi({ ...gw, adminToken: 'incorrect' }, '/admin/api/logs/clear', 'POST', {});
+  assert.equal(denied.status, 401);
+  const page = await fetch(gw.origin + '/admin');
+  assert.equal(page.status, 401);
+  assert.match(page.headers.get('www-authenticate'), /^Basic /);
+  assert.ok(!(await page.text()).includes(gw.adminToken));
+  assert.ok(!gw.getOutput().stdout.includes(gw.adminToken));
 
-  const { status: stStatus, json: state } = await adminApi(gw.origin, '/admin/api/state');
+  const { status: stStatus, json: state } = await adminApi(gw, '/admin/api/state');
   assert.equal(stStatus, 200);
   assert.deepEqual(
     state.accounts.map((a) => a.username),
@@ -286,7 +298,7 @@ test('1. 预置账号、模型清单、余额契约、鉴权拒绝与安全文�
   assert.equal((await badRes.json()).error.type, 'authentication');
 
   // Disabled key -> 401, re-enable -> 200
-  const tog1 = await adminApi(gw.origin, '/admin/api/accounts/mortal/toggle', 'POST', {});
+  const tog1 = await adminApi(gw, '/admin/api/accounts/mortal/toggle', 'POST', {});
   assert.equal(tog1.status, 200);
   assert.equal(tog1.json.account.enabled, false);
   const disabledRes = await fetch(`${gw.origin}/api/v1/balances/current`, {
@@ -294,7 +306,7 @@ test('1. 预置账号、模型清单、余额契约、鉴权拒绝与安全文�
   });
   assert.equal(disabledRes.status, 401);
 
-  await adminApi(gw.origin, '/admin/api/accounts/mortal/toggle', 'POST', {});
+  await adminApi(gw, '/admin/api/accounts/mortal/toggle', 'POST', {});
   const reenabledRes = await fetch(`${gw.origin}/api/v1/balances/current`, {
     headers: { Authorization: `Bearer ${mortalKey}` },
   });
@@ -309,7 +321,7 @@ test('2. 本地模拟模式：三协议流式与非流式回复、标准缓存 u
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const state0 = (await adminApi(gw.origin, '/admin/api/state')).json;
+  const state0 = (await adminApi(gw, '/admin/api/state')).json;
   const key = state0.accounts[0].apiKey;
 
   const getCredits = async () => {
@@ -453,11 +465,11 @@ test('3. 余额清零返 429、充值立即恢复 200、新增员工与自定义
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const state0 = (await adminApi(gw.origin, '/admin/api/state')).json;
+  const state0 = (await adminApi(gw, '/admin/api/state')).json;
   const col1Key = state0.accounts.find((a) => a.username === 'colleague1').apiKey;
 
   // Zero credits
-  const zRes = await adminApi(gw.origin, '/admin/api/accounts/colleague1/zero', 'POST', {});
+  const zRes = await adminApi(gw, '/admin/api/accounts/colleague1/zero', 'POST', {});
   assert.equal(zRes.status, 200);
   assert.equal(zRes.json.account.credits, 0);
 
@@ -479,7 +491,7 @@ test('3. 余额清零返 429、充值立即恢复 200、新增员工与自定义
   assert.equal(err429.error.message, 'insufficient credits');
 
   // Recharge +100 CNY -> immediately returns 200
-  const rRes = await adminApi(gw.origin, '/admin/api/accounts/colleague1/recharge', 'POST', { amountCny: 100 });
+  const rRes = await adminApi(gw, '/admin/api/accounts/colleague1/recharge', 'POST', { amountCny: 100 });
   assert.equal(rRes.status, 200);
   assert.equal(rRes.json.account.credits, 1000000);
 
@@ -491,12 +503,12 @@ test('3. 余额清零返 429、充值立即恢复 200、新增员工与自定义
   assert.equal(res200.status, 200);
 
   // Add new employee and custom model
-  const addAcc = await adminApi(gw.origin, '/admin/api/accounts', 'POST', { username: 'ns888', balanceCny: 50 });
+  const addAcc = await adminApi(gw, '/admin/api/accounts', 'POST', { username: 'ns888', balanceCny: 50 });
   assert.equal(addAcc.status, 201);
   assert.match(addAcc.json.account.apiKey, /^sk-fh-oat-ns888-/);
   assert.equal(addAcc.json.account.credits, 500000);
 
-  const addModel = await adminApi(gw.origin, '/admin/api/models', 'POST', { id: 'novosense/analog-expert-1' });
+  const addModel = await adminApi(gw, '/admin/api/models', 'POST', { id: 'novosense/analog-expert-1' });
   assert.equal(addModel.status, 201);
   const modelsRes = await (await fetch(`${gw.origin}/v1/models`, {
     headers: { Authorization: `Bearer ${addAcc.json.account.apiKey}` },
@@ -518,20 +530,20 @@ test('4. 真实上游代理模式（非流式/流式 SSE/跨协议/真实 usage 
   // CSRF check: missing X-Requested-With or cross-site origin must be rejected (403)
   const noCsrf = await fetch(`${gw.origin}/admin/api/upstream`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Admin-Token': gw.adminToken },
     body: JSON.stringify({ mode: 'proxy' }),
   });
   assert.equal(noCsrf.status, 403);
 
   const evilOrigin = await fetch(`${gw.origin}/admin/api/upstream`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example', ...CSRF_HEADER },
+    headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example', ...CSRF_HEADER, 'X-Admin-Token': gw.adminToken },
     body: JSON.stringify({ mode: 'proxy' }),
   });
   assert.equal(evilOrigin.status, 403);
 
   // Configure real upstream proxy
-  const saveRes = await adminApi(gw.origin, '/admin/api/upstream', 'POST', {
+  const saveRes = await adminApi(gw, '/admin/api/upstream', 'POST', {
     mode: 'proxy',
     protocol: 'openai-completions',
     baseUrl: `${upstream.origin}/v1`,
@@ -545,14 +557,27 @@ test('4. 真实上游代理模式（非流式/流式 SSE/跨协议/真实 usage 
   assert.equal('apiKey' in saveRes.json.upstream, false);
   assert.equal(JSON.stringify(saveRes.json).includes(REAL_UPSTREAM_SECRET), false);
 
+  // A saved key is bound to its exact upstream URL, including its path.
+  const previousCalls = upstream.recorded.length;
+  for (const route of ['/admin/api/upstream/test', '/admin/api/upstream']) {
+    const changed = await adminApi(gw, route, 'POST', { baseUrl: upstream.origin + '/different', apiKey: ' ' });
+    assert.equal(changed.status, 400);
+    assert.match(changed.json.error.message, /重新填写 API Key/);
+  }
+  assert.equal(upstream.recorded.length, previousCalls);
+  const explicitKey = await adminApi(gw, '/admin/api/upstream/test', 'POST', {
+    baseUrl: upstream.origin + '/v1/models', apiKey: REAL_UPSTREAM_SECRET,
+  });
+  assert.equal(explicitKey.json.ok, true);
+
   // Test connectivity endpoint
-  const testConn = await adminApi(gw.origin, '/admin/api/upstream/test', 'POST', {});
+  const testConn = await adminApi(gw, '/admin/api/upstream/test', 'POST', {});
   assert.equal(testConn.status, 200);
   assert.equal(testConn.json.ok, true);
   assert.equal(testConn.json.modelsCount, 2);
   assert.equal(JSON.stringify(testConn.json).includes(REAL_UPSTREAM_SECRET), false);
 
-  const stateBefore = (await adminApi(gw.origin, '/admin/api/state')).json;
+  const stateBefore = (await adminApi(gw, '/admin/api/state')).json;
   assert.equal(JSON.stringify(stateBefore).includes(REAL_UPSTREAM_SECRET), false);
   const empKey = stateBefore.accounts[0].apiKey;
   const credits0 = stateBefore.accounts[0].credits;
@@ -635,12 +660,12 @@ test('4. 真实上游代理模式（非流式/流式 SSE/跨协议/真实 usage 
   assert.ok(errBody.includes('[REDACTED]'));
 
   // 4.5 Final leak audit across state API, portal HTML, and process stdout/stderr
-  const stateAfter = (await adminApi(gw.origin, '/admin/api/state')).json;
+  const stateAfter = (await adminApi(gw, '/admin/api/state')).json;
   assert.equal(JSON.stringify(stateAfter).includes(REAL_UPSTREAM_SECRET), false);
   assert.equal(stateAfter.logs.some((l) => l.mode === 'proxy' && l.upstreamModel === 'real-deepseek-chat'), true);
   const htmlBalance = await (await fetch(`${gw.origin}/balance`)).text();
   assert.equal(htmlBalance.includes(REAL_UPSTREAM_SECRET), false);
-  const htmlAdmin = await (await fetch(`${gw.origin}/admin`)).text();
+  const htmlAdmin = await (await fetch(`${gw.origin}/admin`, { headers: { Authorization: 'Basic ' + Buffer.from('admin:' + gw.adminToken).toString('base64') } })).text();
   assert.equal(htmlAdmin.includes(REAL_UPSTREAM_SECRET), false);
   const { stdout, stderr } = gw.getOutput();
   assert.equal(stdout.includes(REAL_UPSTREAM_SECRET), false);
@@ -705,7 +730,7 @@ test('5. 页面角色彻底拆分：GET / 重定向 /balance，/balance 纯员�
   }
 
   // 5.3 GET /admin has full admin controls and quick copy buttons
-  const adminRes = await fetch(`${gw.origin}/admin`);
+  const adminRes = await fetch(`${gw.origin}/admin`, { headers: { Authorization: 'Basic ' + Buffer.from('admin:' + gw.adminToken).toString('base64') } });
   assert.equal(adminRes.status, 200);
   assert.match(adminRes.headers.get('content-type') || '', /text\/html/);
   const adminHtml = await adminRes.text();
@@ -738,7 +763,7 @@ test('6. /api/v1/self/usage 严格按个人 API Key 隔离，仅返回本人流�
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const state0 = (await adminApi(gw.origin, '/admin/api/state')).json;
+  const state0 = (await adminApi(gw, '/admin/api/state')).json;
   const mortalKey = state0.accounts.find((a) => a.username === 'mortal').apiKey;
   const col1Key = state0.accounts.find((a) => a.username === 'colleague1').apiKey;
   const col2Key = state0.accounts.find((a) => a.username === 'colleague2').apiKey;
@@ -813,7 +838,7 @@ test('6. /api/v1/self/usage 严格按个人 API Key 隔离，仅返回本人流�
   assert.equal(c2Json.logs.length, 0);
 
   // Disabled account gets 401 on /api/v1/self/usage
-  await adminApi(gw.origin, '/admin/api/accounts/colleague1/toggle', 'POST', {});
+  await adminApi(gw, '/admin/api/accounts/colleague1/toggle', 'POST', {});
   const disabledRes = await fetch(`${gw.origin}/api/v1/self/usage`, {
     headers: { Authorization: `Bearer ${col1Key}` },
   });
@@ -872,7 +897,7 @@ test('7. --write-dev-config 生成共享测试目录与默认模型补丁，并�
   assert.ok(stdout.includes('wsl -d Rocky-8.10 -u colleague1 -- env NOVOSENSE_FASTHUB_URL='));
   assert.ok(stdout.includes('novosense-dsh url'));
 
-  const stateJson = (await adminApi(gw.origin, '/admin/api/state')).json;
+  const stateJson = (await adminApi(gw, '/admin/api/state')).json;
   assert.equal(stateJson.server.balanceUrl, `${gw.origin}/balance`);
   assert.equal(stateJson.server.adminUrl, `${gw.origin}/admin`);
   assert.equal(stateJson.server.sharedDir, sharedDir);

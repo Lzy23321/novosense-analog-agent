@@ -81,7 +81,7 @@ PID_FILE="$RUNTIME_DIR/dsh.pid"
 PORT_FILE="$RUNTIME_DIR/dsh.port"
 META_FILE="$RUNTIME_DIR/dsh.meta"
 LOG_FILE="$RUNTIME_DIR/dsh.log"
-LOCK_DIR="$RUNTIME_DIR/start.lock"
+LOCK_FILE="$RUNTIME_DIR/launcher.lock"
 LOCK_HELD=0 FOREGROUND_PID= STARTING_PID=
 for private_path in "$PERSONAL_DIR" "$DSH_HOME" "$RUNTIME_DIR"; do
   resolved=$(readlink -m -- "$private_path") || die 3 '无法解析个人目录'
@@ -150,35 +150,26 @@ is_our_process() {
 }
 lock_release() {
   if ((LOCK_HELD)); then
-    rm -f -- "$LOCK_DIR/pid" "$LOCK_DIR/ticks"
-    rmdir -- "$LOCK_DIR" 2>/dev/null || true
+    exec 9>&-
     LOCK_HELD=0
   fi
 }
+try_lock() {
+  command -v flock >/dev/null || die 3 '启动器需要系统自带的 util-linux flock'
+  secure_file "$LOCK_FILE"
+  exec 9<>"$LOCK_FILE"
+  if flock -n 9; then
+    LOCK_HELD=1
+    # Keep the inode for future callers. Only the kernel lock denotes ownership.
+    printf '%s\n' "$$" > "$LOCK_FILE"
+    return 0
+  fi
+  exec 9>&-
+  return 1
+}
 lock_acquire() {
   runtime_setup
-  local owner= ticks= actual= attempt
-  for attempt in 1 2 3; do
-    if mkdir -- "$LOCK_DIR" 2>/dev/null; then
-      LOCK_HELD=1
-      printf '%s\n' "$$" > "$LOCK_DIR/pid"
-      proc_ticks "$$" > "$LOCK_DIR/ticks"
-      return
-    fi
-    [[ ! -L $LOCK_DIR && -d $LOCK_DIR && $(stat -c %u -- "$LOCK_DIR") == "$USER_UID" ]] || die 4 '启动锁不可用'
-    sleep 0.2
-    owner= ticks=
-    [[ ! -f $LOCK_DIR/pid ]] || IFS= read -r owner < "$LOCK_DIR/pid" || true
-    [[ ! -f $LOCK_DIR/ticks ]] || IFS= read -r ticks < "$LOCK_DIR/ticks" || true
-    if [[ -n $owner ]] && owned_pid "$owner"; then
-      actual=$(proc_ticks "$owner") || actual=
-      [[ -z $ticks || $actual != "$ticks" ]] || die 4 "本用户另一个操作正在执行（PID $owner）"
-    fi
-    [[ -n $owner && -n $ticks ]] || die 4 '启动锁正在建立或已损坏，请稍后重试'
-    rm -f -- "$LOCK_DIR/pid" "$LOCK_DIR/ticks"
-    rmdir -- "$LOCK_DIR" 2>/dev/null || die 4 '无法清理失效启动锁'
-  done
-  die 4 '启动锁冲突，请重试'
+  try_lock || die 4 '本用户另一个启动器操作正在执行，请稍后重试'
 }
 clear_state() { rm -f -- "$PID_FILE" "$PORT_FILE" "$META_FILE"; }
 cleanup() {
@@ -192,7 +183,7 @@ cleanup() {
     if is_our_process "$child"; then kill -KILL "$child" 2>/dev/null || true; fi
     wait "$child" 2>/dev/null || true
   fi
-  if [[ -n $FOREGROUND_PID ]]; then
+  if [[ -n $FOREGROUND_PID ]] && { ((LOCK_HELD)) || try_lock; }; then
     if read_pid && [[ $PID == "$FOREGROUND_PID" ]]; then clear_state; fi
   fi
   if [[ -n $STARTING_PID ]] && read_pid && [[ $PID == "$STARTING_PID" ]]; then clear_state; fi
@@ -229,7 +220,7 @@ read_env() {
     if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:${#value}-2}; else value=${value%%[[:space:]]#*}; fi
     value=$(expand_value "$value")
     case $key in
-      NOVOSENSE_FASTHUB_URL|NOVOSENSE_ADMIN_USERS|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_SHARED_SKILLS_DIR|NOVOSENSE_SKILL_SUBMISSIONS_DIR|NOVOSENSE_PROJECT_SKILLS_DIR|NOVOSENSE_NFS_POLLING|NOVOSENSE_CHOKIDAR_INTERVAL|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN|NOVOSENSE_BRIDGE_PORT_BASE|NOVOSENSE_BRIDGE_PORT_SPAN|NOVOSENSE_SIM_SCRATCH|NOVOSENSE_EDA_ENV_SCRIPT|NOVOSENSE_OCEAN_IDLE_TTL_SEC|NOVOSENSE_SPECTRE_MAX_CONCURRENCY|NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC)
+      NOVOSENSE_DEFAULT_LOCALE|NOVOSENSE_ALLOW_NATIVE_PICKER|NOVOSENSE_FASTHUB_URL|NOVOSENSE_ADMIN_USERS|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_SHARED_SKILLS_DIR|NOVOSENSE_SKILL_SUBMISSIONS_DIR|NOVOSENSE_PROJECT_SKILLS_DIR|NOVOSENSE_NFS_POLLING|NOVOSENSE_CHOKIDAR_INTERVAL|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN|NOVOSENSE_BRIDGE_PORT_BASE|NOVOSENSE_BRIDGE_PORT_SPAN|NOVOSENSE_SIM_SCRATCH|NOVOSENSE_EDA_ENV_SCRIPT|NOVOSENSE_OCEAN_IDLE_TTL_SEC|NOVOSENSE_SPECTRE_MAX_CONCURRENCY|NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC)
         if [[ $prefix == SITE || -n $value || ! -v file_env[$key] ]]; then
           file_env[$key]=$value
         fi ;;
@@ -245,7 +236,7 @@ load_config() {
   read_env "$BASE_DIR/config/site.env" SITE
   read_env "$PERSONAL_DIR/user.env" USER
   local key
-  for key in NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN NOVOSENSE_BRIDGE_PORT_BASE NOVOSENSE_BRIDGE_PORT_SPAN NOVOSENSE_SIM_SCRATCH NOVOSENSE_EDA_ENV_SCRIPT NOVOSENSE_OCEAN_IDLE_TTL_SEC NOVOSENSE_SPECTRE_MAX_CONCURRENCY NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC; do
+  for key in NOVOSENSE_DEFAULT_LOCALE NOVOSENSE_ALLOW_NATIVE_PICKER NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN NOVOSENSE_BRIDGE_PORT_BASE NOVOSENSE_BRIDGE_PORT_SPAN NOVOSENSE_SIM_SCRATCH NOVOSENSE_EDA_ENV_SCRIPT NOVOSENSE_OCEAN_IDLE_TTL_SEC NOVOSENSE_SPECTRE_MAX_CONCURRENCY NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC; do
     if [[ ! -v $key && -v file_env[$key] ]]; then export "$key=${file_env[$key]}"; fi
   done
   local shared_skills=${NOVOSENSE_SHARED_SKILLS_DIR:-${file_env[NOVOSENSE_SHARED_SKILLS_DIR]:-}}
@@ -256,10 +247,31 @@ load_config() {
   fi
   [[ -z ${NOVOSENSE_NFS_POLLING:-} ]] || export CHOKIDAR_USEPOLLING="$NOVOSENSE_NFS_POLLING"
   [[ -z ${NOVOSENSE_CHOKIDAR_INTERVAL:-} ]] || export CHOKIDAR_INTERVAL="$NOVOSENSE_CHOKIDAR_INTERVAL"
+  [[ $COMMAND != status ]] || return 0
   PATCH_FILE=${NOVOSENSE_SITE_MODELS_PATCH:-${USER_PATCH:-${SITE_PATCH:-config/site-models.patch.yml.example}}}
   if [[ -n $PATCH_FILE ]]; then
     [[ $PATCH_FILE == /* ]] || PATCH_FILE="$BASE_DIR/$PATCH_FILE"
     [[ -f $PATCH_FILE && -r $PATCH_FILE ]] || die 2 "模型补丁不存在或不可读：$PATCH_FILE"
+    local default_patch="$BASE_DIR/config/site-models.patch.yml.example"
+    local default_url=http://192.168.6.44:8080
+    if [[ $PATCH_FILE -ef $default_patch && -n ${NOVOSENSE_FASTHUB_URL:-} && ${NOVOSENSE_FASTHUB_URL%/} != "$default_url" ]]; then
+      local rendered="$RUNTIME_DIR/site-models.patch.yml" temporary
+      secure_file "$rendered"
+      temporary=$(mktemp "$RUNTIME_DIR/.site-models.XXXXXX")
+      if ! "$NODE" - "$default_patch" "$temporary" "$default_url" <<'JS'
+const fs = require('node:fs');
+const [template, output, original] = process.argv.slice(2);
+const gateway = process.env.NOVOSENSE_FASTHUB_URL.replace(/\/+$/, '');
+const url = new URL(gateway);
+if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+    url.search || url.hash || /[\s\\]/.test(gateway)) throw new Error('fastHub 地址须为 HTTP(S) 服务地址');
+const text = fs.readFileSync(template, 'utf8');
+fs.writeFileSync(output, text.replaceAll(original, () => gateway));
+JS
+      then rm -f -- "$temporary"; die 2 '无法生成 fastHub 站点模型补丁'; fi
+      mv -fT -- "$temporary" "$rendered"
+      PATCH_FILE=$rendered
+    fi
   fi
 }
 generate_policy() {
@@ -350,7 +362,7 @@ const fs = require('node:fs');
 const [patchPath, locale] = process.argv.slice(2);
 const raw = fs.readFileSync(patchPath, 'utf8');
 if (/^[ \t]*-?[ \t]*id:[ \t]*['"]?locale['"]?[ \t]*$/m.test(raw)) process.exit(0);
-const block = `- id: locale\n  name: "@deepseek-ai/dsh-client-locale"\n  config:\n    preference: ${locale}\n`;
+const block = `- id: locale\n  name: "@deepseek-ai/dsh-client-locale"\n  config:\n    preference: ${JSON.stringify(locale)}\n`;
 const nonComment = raw.split(/\r?\n/).filter(l => !/^[ \t]*(#.*)?$/.test(l));
 let next;
 if (nonComment.length === 0) {
@@ -417,27 +429,43 @@ JS
   sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS" > "$DSH_HOME/profiles/web/.novosense-plugins"
   printf '个人初始化完成：%s（八个标配插件已校验）\n' "$DSH_HOME"
 }
-valid_port() { [[ $1 =~ ^[0-9]+$ && ${#1} -le 5 ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
+valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1024 && 10#$1 < 32768)); }
+check_range() {
+  local base=$1 span=$2 low=$3 high=$4
+  [[ $base =~ ^[0-9]{1,5}$ && $span =~ ^[0-9]{1,5}$ ]] &&
+    ((10#$base >= low && 10#$span > 0 && 10#$base + 10#$span - 1 <= high)) ||
+    die 2 "自动端口段必须位于 $low 至 $high 之间（base=$base, span=$span）"
+}
+user_offset() {
+  local span=$1 digits digit offset=0
+  if [[ $USER_KEY =~ ^ns([0-9]+)$ ]]; then
+    digits=${BASH_REMATCH[1]}
+    while [[ -n $digits ]]; do
+      digit=${digits:0:1}; digits=${digits:1}
+      offset=$(((offset * 10 + digit) % span))
+    done
+  else
+    offset=$((USER_UID % span))
+  fi
+  printf '%s' "$offset"
+}
 resolve_bridge_port() {
   local explicit=${NOVOSENSE_BRIDGE_PORT:-${USER_BRIDGE_PORT:-${SITE_BRIDGE_PORT:-}}}
-  BRIDGE_PORT=
-  BRIDGE_PORT_SOURCE=derived
-  if [[ -n ${RB_PORT_OVERRIDE:-} ]] && valid_port "$RB_PORT_OVERRIDE"; then
-    BRIDGE_PORT=$RB_PORT_OVERRIDE; BRIDGE_PORT_SOURCE=env_override
-  elif [[ -n ${RB_PORT:-} ]] && valid_port "$RB_PORT"; then
-    BRIDGE_PORT=$RB_PORT; BRIDGE_PORT_SOURCE=env_rb_port
-  elif [[ -n $explicit ]]; then
-    valid_port "$explicit" || die 2 "Bridge 端口须为 1 至 65535 的整数：$explicit"
-    BRIDGE_PORT=$explicit; BRIDGE_PORT_SOURCE=configured
+  if [[ -n ${RB_PORT_OVERRIDE:-} ]]; then
+    explicit=$RB_PORT_OVERRIDE; BRIDGE_PORT_SOURCE=env_override
+  elif [[ -n ${RB_PORT:-} ]]; then
+    explicit=$RB_PORT; BRIDGE_PORT_SOURCE=env_rb_port
   else
-    local bbase=${NOVOSENSE_BRIDGE_PORT_BASE:-26000} bspan=${NOVOSENSE_BRIDGE_PORT_SPAN:-4000}
-    valid_port "$bbase" && valid_port "$bspan" && ((10#$bbase + 10#$bspan <= 32768)) ||
-      die 2 'Bridge 自动端口段必须在 1 至 32767 之间'
-    if [[ $USER_KEY =~ ^ns([0-9]+)$ ]]; then
-      BRIDGE_PORT=$((10#$bbase + 10#${BASH_REMATCH[1]} % 10#$bspan))
-    else
-      BRIDGE_PORT=$((10#$bbase + USER_UID % 10#$bspan))
-    fi
+    BRIDGE_PORT_SOURCE=configured
+  fi
+  if [[ -n $explicit ]]; then
+    valid_port "$explicit" || die 2 "Bridge 端口须为 1024 至 32767 的整数：$explicit"
+    BRIDGE_PORT=$((10#$explicit))
+  else
+    local base=${NOVOSENSE_BRIDGE_PORT_BASE:-26000} span=${NOVOSENSE_BRIDGE_PORT_SPAN:-6000}
+    check_range "$base" "$span" 26000 31999
+    BRIDGE_PORT=$((10#$base + $(user_offset "$((10#$span))")))
+    BRIDGE_PORT_SOURCE=derived
   fi
 }
 export_bridge_env() {
@@ -512,28 +540,33 @@ server.listen({ host: '127.0.0.1', port: Number(process.argv[2]), exclusive: tru
 JS
 }
 choose_port() {
-  local requested=$1
-  valid_port "$requested" || die 2 "端口须为 1 至 65535 的整数：$requested"
-  PORT=$("$NODE" - "$requested" <<'JS'
+  local requested=$1 base=$2 span=$3
+  valid_port "$requested" || die 2 "端口须为 1024 至 32767 的整数：$requested"
+  PORT=$("$NODE" - "$requested" "$base" "$span" "$PORT_ARG" <<'JS'
 const net = require('node:net');
-const first = Number(process.argv[2]);
-// Honor the first choice even when explicit. Keep all fallback probes below 32768.
+const [first, base, span] = process.argv.slice(2, 5).map(Number);
+const pinned = Boolean(process.argv[5]);
+const end = base + span;
 function tryPort(port, remaining) {
-  if (remaining === 0) { process.exitCode = 4; return; }
   const server = net.createServer();
   server.once('error', error => {
-    if (['EADDRINUSE', 'EACCES'].includes(error.code)) tryPort(port >= 32767 ? 16000 : port + 1, remaining - 1);
-    else { console.error(error.message); process.exitCode = 4; }
+    if (!pinned && remaining > 1 && ['EADDRINUSE', 'EACCES'].includes(error.code)) {
+      const next = port >= base && port < end - 1 ? port + 1 : base;
+      tryPort(next, remaining - 1);
+    } else {
+      console.error('端口 ' + port + ' 不可用：' + error.code);
+      process.exitCode = 4;
+    }
   });
   server.listen({ host: '127.0.0.1', port, exclusive: true }, () => server.close(() => console.log(port)));
 }
-tryPort(first, 200);
+tryPort(first, Math.min(200, span + Number(first < base || first >= end)));
 JS
-  ) || die 4 '首选端口和安全范围内的候选端口均不可用'
+  ) || die 4 '无法取得可用的 DSH 端口'
 }
 record_process() {
   local pid=$1 ticks state_file
-  ticks=$(proc_ticks "$pid") || die 5 '启动进程已经退出'
+  ticks=$(proc_ticks "$pid") || return 1
   for state_file in "$PID_FILE" "$PORT_FILE" "$META_FILE"; do secure_file "$state_file"; done
   printf 'pid=%s\nuid=%s\nproc_start=%s\nstarted=%s\nworkspace=%s\ncmdline=' \
     "$pid" "$USER_UID" "$ticks" "$(date -u +%FT%TZ)" "$WORKSPACE" > "$META_FILE"
@@ -593,65 +626,85 @@ start_user() {
     fi
   fi
   clear_state
-  if [[ ! -f $DSH_HOME/profiles/web/package.json ]] || ((REINIT)) || ! plugins_installed; then init_user; fi
-  load_config
-  generate_policy
+  if [[ ! -f $DSH_HOME/profiles/web/package.json ]] || ((REINIT)) || ! plugins_installed; then
+    init_user 9>&-
+  else
+    load_config
+    generate_policy
+  fi
   WORKSPACE=${WORKSPACE_ARG:-${NOVOSENSE_DEFAULT_WORKSPACE:-${USER_WORKSPACE:-${SITE_WORKSPACE:-$PWD}}}}
   [[ -d $WORKSPACE && -r $WORKSPACE && -x $WORKSPACE ]] || die 2 "工作区不存在或不可进入：$WORKSPACE"
   WORKSPACE=$(cd -- "$WORKSPACE" && pwd -P) || die 3 '无法进入工作区'
   local configured=${USER_PORT:-${USER_LEGACY_PORT:-${SITE_PORT:-$SITE_LEGACY_PORT}}}
   local requested=${PORT_ARG:-${NOVOSENSE_PORT:-${NOVOSENSE_DSH_PORT:-$configured}}}
-  if [[ -z $requested ]]; then
-    if [[ $USER_KEY =~ ^ns([0-9]+)$ ]]; then
-      local suffix=${BASH_REMATCH[1]}
-      suffix="0000$suffix"
-      requested=$((16000 + 10#${suffix: -4}))
-    else
-      local base=${NOVOSENSE_PORT_BASE:-16000} span=${NOVOSENSE_PORT_SPAN:-10000}
-      valid_port "$base" && valid_port "$span" && ((10#$base + 10#$span <= 32768)) ||
-        die 2 '自动端口段必须在 1 至 32767 之间'
-      requested=$((10#$base + USER_UID % 10#$span))
-    fi
-  fi
-  choose_port "$requested"
-  [[ $PORT == "$requested" ]] || printf '端口 %s 已占用，自动选择 %s。\n' "$requested" "$PORT"
+  local base=${NOVOSENSE_PORT_BASE:-16000} span=${NOVOSENSE_PORT_SPAN:-6000}
+  check_range "$base" "$span" 16000 21999
+  base=$((10#$base)); span=$((10#$span))
+  [[ -n $requested ]] || requested=$((base + $(user_offset "$span")))
   export_bridge_env
-  local -a WEB_ARGS=("$DSH_BIN" web)
-  [[ -z $PATCH_FILE ]] || WEB_ARGS+=(--patch "$PATCH_FILE")
-  WEB_ARGS+=(--host 127.0.0.1 --port "$PORT" --no-open)
+  local -a web=("$DSH_BIN" web) WEB_ARGS
+  [[ -z $PATCH_FILE ]] || web+=(--patch "$PATCH_FILE")
   secure_file "$LOG_FILE"
   touch -- "$LOG_FILE"; chmod 0600 -- "$LOG_FILE"
-  printf '\n--- novosense-dsh start %s ---\n' "$(date -u +%FT%TZ)" >> "$LOG_FILE"
-  local offset pid deadline ready=0
-  offset=$(wc -c < "$LOG_FILE")
-  if ((FOREGROUND)); then
-    (cd -- "$WORKSPACE" && if [[ ${NOVOSENSE_ALLOW_NATIVE_PICKER:-false} != true ]]; then unset DISPLAY WAYLAND_DISPLAY XAUTHORITY; fi && exec "${WEB_ARGS[@]}") &
-    pid=$!; FOREGROUND_PID=$pid
-    record_process "$pid"
-    lock_release
-    printf '正在前台运行，端口 %s；按 Ctrl+C 停止。\n' "$PORT"
-    local rc=0
+  if ((!FOREGROUND)); then
+    command -v nohup >/dev/null && command -v setsid >/dev/null || die 3 '后台启动需要系统自带 nohup 和 setsid'
+  fi
+  local offset pid deadline ready attempt rc tail_pid
+  for attempt in {1..5}; do
+    choose_port "$requested" "$base" "$span"
+    [[ $PORT == "$requested" ]] || printf '端口 %s 已占用，自动选择 %s。\n' "$requested" "$PORT"
+    WEB_ARGS=("${web[@]}" --host 127.0.0.1 --port "$PORT" --no-open)
+    printf '\n--- novosense-dsh start %s ---\n' "$(date -u +%FT%TZ)" >> "$LOG_FILE"
+    offset=$(wc -c < "$LOG_FILE")
+    (
+      exec 9>&-
+      cd -- "$WORKSPACE"
+      if [[ ${NOVOSENSE_ALLOW_NATIVE_PICKER:-false} != true ]]; then unset DISPLAY WAYLAND_DISPLAY XAUTHORITY; fi
+      if ((FOREGROUND)); then exec "${WEB_ARGS[@]}"; fi
+      exec nohup setsid "${WEB_ARGS[@]}" </dev/null
+    ) >> "$LOG_FILE" 2>&1 &
+    pid=$!; STARTING_PID=$pid
+    ready=0; rc=0; tail_pid=
+    if ((FOREGROUND)); then
+      tail -c "+$((offset + 1))" -f --pid="$pid" -s 0.2 -- "$LOG_FILE" 9>&- &
+      tail_pid=$!
+    fi
+    if record_process "$pid"; then
+      deadline=$((SECONDS + 30))
+      while ((SECONDS < deadline)) && proc_ticks "$pid" >/dev/null; do
+        if is_our_process "$pid" &&
+           tail -c "+$((offset + 1))" -- "$LOG_FILE" | grep -F "dsh web: http://127.0.0.1:$PORT/" >/dev/null &&
+           http_ready "$PORT" && proc_ticks "$pid" >/dev/null; then ready=1; break; fi
+        sleep 0.25
+      done
+    fi
+    # A slow foreground boot can still be followed directly in the terminal.
+    if ((ready)) || { ((FOREGROUND)) && proc_ticks "$pid" >/dev/null; }; then
+      if ((!FOREGROUND)); then break; fi
+      FOREGROUND_PID=$pid; STARTING_PID=
+      lock_release
+      printf '正在前台运行，端口 %s；按 Ctrl+C 停止。\n' "$PORT"
+      wait "$pid" || rc=$?
+      wait "$tail_pid" || true
+      ((rc == 0)) || die 5 "前台 DSH 已退出（原退出码 $rc）"
+      return 0
+    fi
+    if proc_ticks "$pid" >/dev/null; then
+      die 5 "DSH 未在 30 秒内就绪，请运行 novosense-dsh logs 排查（$LOG_FILE）"
+    fi
     wait "$pid" || rc=$?
-    clear_state; FOREGROUND_PID=
-    ((rc == 0)) || die 5 "前台 DSH 已退出（原退出码 $rc）"
-    return
-  fi
-  command -v nohup >/dev/null && command -v setsid >/dev/null || die 3 '后台启动需要系统自带 nohup 和 setsid'
-  (cd -- "$WORKSPACE" && if [[ ${NOVOSENSE_ALLOW_NATIVE_PICKER:-false} != true ]]; then unset DISPLAY WAYLAND_DISPLAY XAUTHORITY; fi && exec nohup setsid "${WEB_ARGS[@]}") </dev/null >> "$LOG_FILE" 2>&1 &
-  pid=$!; STARTING_PID=$pid
-  record_process "$pid"
-  deadline=$((SECONDS + 30))
-  while ((SECONDS < deadline)); do
-    owned_pid "$pid" && proc_ticks "$pid" >/dev/null || break
-    if is_our_process "$pid" &&
-      tail -c "+$((offset + 1))" -- "$LOG_FILE" | grep -F "dsh web: http://127.0.0.1:$PORT/" >/dev/null &&
-      http_ready "$PORT"; then ready=1; break; fi
-    sleep 0.25
+    [[ -z $tail_pid ]] || wait "$tail_pid" || true
+    STARTING_PID=
+    clear_state
+    if tail -c "+$((offset + 1))" -- "$LOG_FILE" | grep -F EADDRINUSE >/dev/null; then
+      [[ -z $PORT_ARG && $attempt -lt 5 ]] || die 4 "端口 $PORT 在启动时被占用（EADDRINUSE）"
+      if ((PORT >= base && PORT < base + span - 1)); then requested=$((PORT + 1)); else requested=$base; fi
+      printf '端口 %s 在启动时被占用，将从 %s 重试。\n' "$PORT" "$requested" >&2
+      continue
+    fi
+    if ((FOREGROUND && rc == 0)); then return 0; fi
+    die 5 "DSH 在就绪前退出（退出码 $rc），请查看 $LOG_FILE"
   done
-  if ((!ready)); then
-    stop_user >/dev/null || true
-    die 5 "DSH 未在 30 秒内就绪，请运行 novosense-dsh logs 排查（$LOG_FILE）"
-  fi
   STARTING_PID=
   show_address
 }
@@ -670,9 +723,9 @@ status_user() {
     if read_port; then port=$PORT; http_ready "$port" && healthy=true || true; fi
     [[ $healthy != true ]] || rc=0
   elif [[ -d $RUNTIME_DIR && ! -L $RUNTIME_DIR && $(stat -c %u -- "$RUNTIME_DIR") == "$USER_UID" ]]; then
-    if [[ ! -d $LOCK_DIR && ( -e $PID_FILE || -e $PORT_FILE || -e $META_FILE ) ]]; then
-      stale=1
-      clear_state
+    if [[ -e $PID_FILE || -e $PORT_FILE || -e $META_FILE ]] && try_lock; then
+      if ! read_pid || ! is_our_process "$PID"; then stale=1; clear_state; fi
+      lock_release
     fi
   fi
   if ((JSON)); then
@@ -707,8 +760,8 @@ open_user() {
 }
 case $COMMAND in
   open) open_user ;;
-  sync-plugins) REINIT=1; lock_acquire; init_user ;;
-  init) lock_acquire; init_user ;;
+  sync-plugins) REINIT=1; lock_acquire; init_user 9>&- ;;
+  init) lock_acquire; init_user 9>&- ;;
   start) lock_acquire; start_user ;;
   stop) lock_acquire; stop_user ;;
   restart) lock_acquire; stop_user; start_user ;;

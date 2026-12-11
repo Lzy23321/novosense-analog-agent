@@ -59,10 +59,9 @@ worker_setup() {
   # Override inherited per-user runtime settings, never the user's env files.
   unset NOVOSENSE_DSH_PORT NOVOSENSE_DEFAULT_WORKSPACE
   export NOVOSENSE_BASE_DIR="$BASE_DIR"
-  EXPECT_PORT=$((16000 + $(id -u) % 10000))
+  EXPECT_PORT=$((16000 + $(id -u) % 6000))
   if [[ $CURRENT_USER =~ ^ns([0-9]+)$ ]]; then
-    local digits="0000${BASH_REMATCH[1]}"
-    EXPECT_PORT=$((16000 + 10#${digits: -4}))
+    EXPECT_PORT=$((16000 + 10#${BASH_REMATCH[1]} % 6000))
   fi
   export HOME="$TEST_ROOT/home"
 }
@@ -119,7 +118,7 @@ try {
     const evil = await postProbe('evil.example:3080', '{}');
     assert(evil.status === 403, '设计库 API 未拦截非法 Host：HTTP ' + evil.status);
     const local = await postProbe('127.0.0.1:' + s.port, JSON.stringify({ sessionId: 'accept-probe', cwd: process.env.HOME }));
-    assert(local.status === 200 || local.status === 403, '设计库 API 异常状态码：HTTP ' + local.status);
+    assert(local.status === 403, '设计库 API 应拒绝未登录请求：HTTP ' + local.status);
     const parsed = JSON.parse(local.body);
     assert(typeof parsed === 'object' && parsed !== null && typeof parsed.ok === 'boolean', '设计库 API 未返回规范 JSON');
     console.log('PASS：' + s.user + ' 进程、HTTP 200、端口 ' + s.port + '、个人权限、市场路径和设计库路由守卫正常');
@@ -127,10 +126,14 @@ try {
 } catch (error) { console.error('FAIL：' + error.message); process.exitCode = 1; }
 JS
 }
+launcher_idle() {
+  local file="$RUNTIME/launcher.lock"
+  [[ ! -L $file && ! -e $file ]] || { [[ ! -L $file && -f $file ]] && flock -n "$file" true; }
+}
 worker_init() {
   # With a different DSH_HOME, CLI status deliberately rejects an older instance.
   # Also refuse an existing PID file so that we cannot orphan a real user service.
-  if [[ -e $RUNTIME/dsh.pid || -d $RUNTIME/start.lock ]]; then
+  if [[ -e $RUNTIME/dsh.pid ]] || ! launcher_idle; then
     fail "$CURRENT_USER 已有服务记录或锁，请先用原 DSH_HOME 执行 stop"
   fi
   [[ ! -e $TEST_ROOT ]] || fail "验收目录已存在：$TEST_ROOT"
@@ -170,7 +173,7 @@ worker_stop() {
     fi
   fi
   worker_cli stop || fail "$CURRENT_USER 停止失败"
-  [[ ! -e $RUNTIME/dsh.pid && ! -e $RUNTIME/dsh.port && ! -e $RUNTIME/start.lock ]] ||
+  [[ ! -e $RUNTIME/dsh.pid && ! -e $RUNTIME/dsh.port ]] && launcher_idle ||
     fail "$CURRENT_USER 停止后仍有 PID、端口记录或锁"
   local stopped rc=0
   stopped=$(worker_cli status --json) || rc=$?

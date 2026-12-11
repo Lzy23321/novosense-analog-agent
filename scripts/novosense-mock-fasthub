@@ -118,7 +118,7 @@ function printHelp() {
       '选项：',
       `  --host <host>          监听地址，仅允许本机回环（默认 ${DEFAULT_HOST}）`,
       `  --port <port>          监听端口（默认 ${DEFAULT_PORT}，0 为随机端口）`,
-      '  --state-dir <dir>      私密状态目录，仅存 state.json（默认 ~/.novosense-analog-agent/mock-fasthub）',
+      '  --state-dir <dir>      私密状态目录，存放 state.json 与每次启动更新的 admin.token（默认 ~/.novosense-analog-agent/mock-fasthub）',
       `  --shared-dir <dir>     双用户共享测试目录，存放零密钥模型补丁与遥测目录（默认 ${DEFAULT_SHARED_DIR}）`,
       '  --write-dev-config     在共享测试目录生成 dev-models.patch.yml 与 telemetry 目录并打印联调命令',
       '  -h, --help             显示帮助信息',
@@ -1360,6 +1360,7 @@ async function handleProxyInference(incomingProtocol, body, requestedModel, upst
   let upstreamRes;
   try {
     upstreamRes = await fetch(targetUrl, {
+      redirect: 'error',
       method: 'POST',
       headers: buildUpstreamHeaders(upstreamProtocol, upstream.apiKey, reqHeaders),
       body: JSON.stringify(outgoingBody),
@@ -1586,12 +1587,18 @@ async function handleProxyInference(incomingProtocol, body, requestedModel, upst
   return { status: 200, usage: normUsage, mappedModel };
 }
 
+function upstreamKeyFor(baseUrl, suppliedKey, stored) {
+  const fresh = typeof suppliedKey === 'string' ? suppliedKey.trim() : '';
+  if (!fresh && stored.apiKey && baseUrl !== stored.baseUrl) {
+    throw Object.assign(new Error('更换上游 Base URL 时须重新填写 API Key'), { status: 400 });
+  }
+  return fresh || stored.apiKey;
+}
+
 async function testUpstreamConnection(upstreamInput, storedUpstream) {
   const protocol = upstreamInput.protocol || storedUpstream.protocol;
   const baseUrl = (upstreamInput.baseUrl ?? storedUpstream.baseUrl ?? '').trim();
-  const apiKey = (upstreamInput.apiKey && upstreamInput.apiKey.trim())
-    ? upstreamInput.apiKey.trim()
-    : storedUpstream.apiKey;
+  const apiKey = upstreamKeyFor(baseUrl, upstreamInput.apiKey, storedUpstream);
   const defaultModel = (upstreamInput.defaultModel ?? storedUpstream.defaultModel ?? '').trim();
 
   if (!baseUrl) {
@@ -1606,6 +1613,7 @@ async function testUpstreamConnection(upstreamInput, storedUpstream) {
     if (protocol !== 'anthropic-messages') {
       const modelsUrl = buildUpstreamModelsUrl(baseUrl);
       const res = await fetch(modelsUrl, {
+        redirect: 'error',
         method: 'GET',
         headers: buildUpstreamHeaders(protocol, apiKey),
         signal: AbortSignal.timeout(15000),
@@ -1640,6 +1648,7 @@ async function testUpstreamConnection(upstreamInput, storedUpstream) {
         ? { model: probeModel, input: 'ping', max_output_tokens: 16 }
         : { model: probeModel, max_tokens: 8, messages: [{ role: 'user', content: 'ping' }] };
     const res = await fetch(probeUrl, {
+      redirect: 'error',
       method: 'POST',
       headers: buildUpstreamHeaders(protocol, apiKey),
       body: JSON.stringify(probeBody),
@@ -3667,6 +3676,9 @@ tbody tr:last-child td {
 
 function createMockFastHubServer(opts) {
   const store = new StateStore(opts.stateDir);
+  const adminToken = process.env.MOCK_FASTHUB_ADMIN_TOKEN || crypto.randomBytes(32).toString('hex');
+  if (!/^[!-~]+$/.test(adminToken)) throw new Error('管理员令牌须为可打印的非空 ASCII 字符');
+  const expectedToken = Buffer.from(adminToken);
   const rateTracker = { recentRequests: 0, recentTokens: 0 };
   const balanceHtml = renderBalanceHtml();
   const adminHtml = renderAdminHtml();
@@ -3752,7 +3764,28 @@ function createMockFastHubServer(opts) {
       res.end(balanceHtml);
       return;
     }
-    if (method === 'GET' && (pathname === '/admin' || pathname === '/admin/')) {
+    // Scope the browser's HTTP Basic credentials to the /admin/ path.
+    if (method === 'GET' && pathname === '/admin') {
+      res.writeHead(302, { Location: '/admin/', 'Cache-Control': 'no-store' });
+      res.end();
+      return;
+    }
+    if (pathname.startsWith('/admin/')) {
+      if (!isAllowedAdminOrigin(req, boundPort)) {
+        sendJson(res, 403, { error: { message: '拒绝跨站或缺少校验头的管理请求', type: 'forbidden' } });
+        return;
+      }
+      const auth = req.headers.authorization || '';
+      const basic = auth.startsWith('Basic ') ? Buffer.from(auth.slice(6), 'base64').toString() : '';
+      const token = req.headers['x-admin-token'] || (basic.startsWith('admin:') ? basic.slice(6) : '');
+      const supplied = Buffer.from(token);
+      if (supplied.length !== expectedToken.length || !crypto.timingSafeEqual(supplied, expectedToken)) {
+        sendJson(res, 401, { error: { message: '请输入用户名 admin，密码见私有状态目录的 admin.token', type: 'authentication' } },
+          { 'WWW-Authenticate': 'Basic realm="mock fastHub admin"', 'Cache-Control': 'no-store' });
+        return;
+      }
+    }
+    if (method === 'GET' && pathname === '/admin/') {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -3763,12 +3796,7 @@ function createMockFastHubServer(opts) {
       return;
     }
 
-    // Admin API routes (strictly loopback + same-origin + CSRF header)
     if (pathname.startsWith('/admin/api/')) {
-      if (!isAllowedAdminOrigin(req, boundPort)) {
-        sendJson(res, 403, { error: { message: '拒绝跨站或缺少校验头的管理请求', type: 'forbidden' } });
-        return;
-      }
       try {
         if (method === 'GET' && pathname === '/admin/api/state') {
           sendJson(res, 200, renderAdminState(store, getServerInfo()), { 'Cache-Control': 'no-store' });
@@ -3876,7 +3904,7 @@ function createMockFastHubServer(opts) {
         }
         if (method === 'POST' && pathname === '/admin/api/upstream') {
           const body = await readJsonBody(req, 256 * 1024);
-          const up = store.state.upstream;
+          const up = { ...store.state.upstream };
           if (body.mode === 'mock' || body.mode === 'proxy') up.mode = body.mode;
           if (['openai-completions', 'openai-responses', 'anthropic-messages'].includes(body.protocol)) {
             up.protocol = body.protocol;
@@ -3898,11 +3926,7 @@ function createMockFastHubServer(opts) {
             }
             up.baseUrl = trimmed;
           }
-          if (body.clearApiKey === true) {
-            up.apiKey = '';
-          } else if (typeof body.apiKey === 'string' && body.apiKey.trim()) {
-            up.apiKey = body.apiKey.trim();
-          }
+          up.apiKey = body.clearApiKey === true ? '' : upstreamKeyFor(up.baseUrl, body.apiKey, store.state.upstream);
           if (typeof body.defaultModel === 'string') {
             up.defaultModel = body.defaultModel.trim();
           }
@@ -3921,6 +3945,7 @@ function createMockFastHubServer(opts) {
             }
             up.priceMultiplier = mult;
           }
+          store.state.upstream = up;
           store.save();
           sendJson(res, 200, { ok: true, upstream: renderSanitizedUpstream(up) });
           return;
@@ -4136,6 +4161,15 @@ function createMockFastHubServer(opts) {
           boundPort = typeof addr === 'object' && addr ? addr.port : opts.port;
           const hostDisplay = opts.host.includes(':') ? `[${opts.host}]` : opts.host;
           baseOrigin = `http://${hostDisplay}:${boundPort}`;
+          try {
+            const temp = path.join(opts.stateDir, `.admin-token.${crypto.randomUUID()}`);
+            fs.writeFileSync(temp, adminToken + '\n', { mode: 0o600, flag: 'wx' });
+            fs.renameSync(temp, path.join(opts.stateDir, 'admin.token'));
+          } catch (error) {
+            server.close();
+            reject(error);
+            return;
+          }
           resolve({ host: opts.host, port: boundPort, origin: baseOrigin });
         });
       });
@@ -4172,7 +4206,7 @@ async function main() {
       '============================================================',
       `模拟速石 fastHub 已启动（${modeLabel}）`,
       `  员工余额页：${origin}/balance`,
-      `  管理员后台：${origin}/admin`,
+      `  管理员后台：${origin}/admin（用户名 admin，密码见私有文件 ${path.join(opts.stateDir, 'admin.token')}）`,
       `  私密状态目录：${opts.stateDir} (0700)`,
       `  共享测试目录：${opts.sharedDir} (0755)`,
       `  预置员工账号：${instance.store.state.accounts.map((a) => a.username).join(', ')}`,
