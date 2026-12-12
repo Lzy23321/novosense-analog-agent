@@ -215,7 +215,7 @@ export function getActiveLocale(): 'zh' | 'en' {
     const active = localeService?.getSnapshot()?.active
     if (typeof active === 'string' && active !== '') return normalizeLocale(active)
   } catch {
-    // Fall back to navigator language.
+    // allow-silent-catch: An unavailable host locale snapshot leaves navigator.language as the next language source.
   }
   if (typeof navigator !== 'undefined' && typeof navigator.language === 'string') {
     return normalizeLocale(navigator.language)

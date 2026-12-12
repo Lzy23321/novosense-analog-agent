@@ -3,7 +3,7 @@ import { constants } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { OceanPool } from './ocean-pool.ts'
-import { buildEdaCommand, buildScrubbedEdaEnv, generateRunId, projectKey, resolveEdaEnvScript, withRunDirectory } from './paths.ts'
+import { buildEdaCommand, buildScrubbedEdaEnv, generateRunId, projectKey, removeScratchDirectory, resolveEdaEnvScript, withRunDirectory } from './paths.ts'
 import { spawnManaged } from './process.ts'
 
 export interface PdkDeviceInput {
@@ -411,7 +411,7 @@ export class PdkNetlistService {
           releaseSi()
           await rm(jobDir, { recursive: true, force: true })
           if (!input.keep_scratch_lib) {
-            await rm(join(workerCtx.scratchLibPath, cellName), { recursive: true, force: true }).catch(() => undefined)
+            await removeScratchDirectory(join(workerCtx.scratchLibPath, cellName))
           }
         }
       },
@@ -477,6 +477,13 @@ export class PdkNetlistService {
       netlist_excerpt: excerptLines,
     }
   }
+}
+
+function hasOnlyValues<T>(
+  record: Record<string, unknown>,
+  accepts: (value: unknown) => value is T,
+): record is Record<string, T> {
+  return Object.values(record).every(accepts)
 }
 
 export function createPdkNetlistTool(
@@ -605,7 +612,16 @@ export function createPdkNetlistTool(
       if (Object.hasOwn(args, 'eda_env_script')) throw new Error('EDA environment scripts are configured by the host')
       const sessionId = exec.agent?.session.id ?? 'default'
       const { workspaceDir, clvCatalog } = resolveContext(sessionId, exec.agent?.session)
-      return await service.generate(args as unknown as PdkNetlistInput, {
+      const devices = args.devices.map(({ params, pin_nets, ...device }): PdkDeviceInput => {
+        if (params && !hasOnlyValues(params, v => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')) {
+          throw new Error(`${device.instance_name}.params values must be strings, numbers, or booleans`)
+        }
+        if (pin_nets && !hasOnlyValues(pin_nets, v => typeof v === 'string')) {
+          throw new Error(`${device.instance_name}.pin_nets values must be strings`)
+        }
+        return { ...device, params, pin_nets }
+      })
+      return await service.generate({ ...args, devices }, {
         sessionId,
         workspaceDir,
         clvCatalog,

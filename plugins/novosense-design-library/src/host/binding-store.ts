@@ -67,7 +67,12 @@ export function createBindingStore(domain?: StorageDomain | (() => StorageDomain
       async get(id) { return (await open()).table('bindings').get(id) },
       async put(record) { await (await open()).table('bindings').put(record.workspaceId, record) },
       async delete(id) { await (await open()).table('bindings').delete(id) },
-      async close() { await (await opening?.catch(() => undefined))?.close() },
+      async close() {
+        const opened = await opening?.catch(() => {
+          // allow-silent-catch: The caller of open receives the failure. A failed open leaves no domain to close.
+        })
+        await opened?.close()
+      },
     }
   }
 

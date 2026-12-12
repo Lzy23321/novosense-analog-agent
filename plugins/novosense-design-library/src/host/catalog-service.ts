@@ -216,7 +216,9 @@ export class ClvCatalog {
   private async mutate<T>(request: WorkspaceRequest, operation: (workspace: WorkspaceAddress) => Promise<T>): Promise<T> {
     const workspace = await this.resolveWorkspace(request)
     const id = workspace.workspaceId
-    const pending = (this.writes.get(id) ?? Promise.resolve()).catch(() => undefined).then(() => {
+    const pending = (this.writes.get(id) ?? Promise.resolve()).catch(() => {
+      // allow-silent-catch: The previous writer receives its own error. Allow the next workspace write to run.
+    }).then(() => {
       this.requestSignal(request.signal).throwIfAborted()
       return operation(workspace)
     })

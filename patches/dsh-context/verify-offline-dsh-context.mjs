@@ -112,7 +112,7 @@ function startMockFastHubServer(expectedKey) {
         setMode(next) { mode = next; },
         stats() { return { requestCount, lastAuth }; },
         close() {
-          return new Promise((done) => server.close(() => done()));
+          return new Promise((done, fail) => server.close(error => error ? fail(error) : done()));
         },
       });
     });
@@ -559,21 +559,24 @@ async function main() {
     assert.equal(externalFetchAttempts, 0, `Expected 0 external fetches overall, got: ${blockedUrls.join(', ')}`);
     console.log(`      PASS: unbound clean, active=${activeJson.value.formatted} (${activeJson.value.status}), 401 clean, keyLeak=false, externalFetches=0`);
 
-    const totalMs = Date.now() - startedAt;
-    console.log(`\nALL 5/5 VERIFICATION CHECKS PASSED in ${totalMs}ms.`);
   } finally {
     globalThis.fetch = originalFetch;
     if (originalFastHubUrl === undefined) delete process.env.NOVOSENSE_FASTHUB_URL;
     else process.env.NOVOSENSE_FASTHUB_URL = originalFastHubUrl;
 
-    for (const dispose of disposers.reverse()) {
-      try { dispose(); } catch {}
+    const cleanup = disposers.reverse();
+    if (mockServer) cleanup.push(() => mockServer.close());
+    cleanup.push(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+    for (const dispose of cleanup) {
+      try {
+        await dispose();
+      } catch (error) {
+        console.error('[verify] Cleanup failed:', error);
+        process.exitCode = 1;
+      }
     }
-    if (mockServer) {
-      await mockServer.close();
-    }
-    fs.rmSync(sandbox, { recursive: true, force: true });
   }
+  if (!process.exitCode) console.log(`\nALL 5/5 VERIFICATION CHECKS PASSED in ${Date.now() - startedAt}ms.`);
 }
 
 main().catch((err) => {

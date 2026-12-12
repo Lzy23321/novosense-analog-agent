@@ -105,8 +105,15 @@ for (const e of events) {
     if (t) t.tools += 1
     if (e.data.name === 'read' && e.data.callId) readCalls.add(e.data.callId)
     let args = e.data.arguments
-    try { args = JSON.parse(args) } catch {}
-    if (e.data.name === 'skill' && args?.name) skills.add(args.name)
+    if (typeof args === 'string') {
+      try {
+        args = JSON.parse(args)
+      } catch {
+        // The call has already been counted. Malformed arguments cannot identify a skill or reference.
+        continue
+      }
+    }
+    if (e.data.name === 'skill' && typeof args?.name === 'string' && args.name) skills.add(args.name)
     if (e.data.name === 'read' && typeof args?.file_path === 'string' && args.file_path.includes('/references/')) {
       refs.add(path.basename(args.file_path))
     }

@@ -216,7 +216,7 @@ export function getService<T>(ctx: ClientContextLike | undefined, name: string):
       if (value !== undefined) return value as T
     }
   } catch {
-    // Cordis may guard uninjected getters; fall back to direct property probe below.
+    // allow-silent-catch: Cordis can guard uninjected getters. Read the optional service from the context property below.
   }
   const direct = (ctx as Record<string, unknown>)[name]
   return direct as T | undefined

@@ -562,8 +562,8 @@ function ScopedLibraryPanel({ ctx, scope: resolvedScope, visible }: LibraryPanel
         if (signal.aborted) return
         applyWorkspaceStatus(updated, false)
         notifyWorkspaceStatus(resolvedScope.sessionId, updated)
-      } catch {
-        // Best-effort; continue reveal in the same scope.
+      } catch (error) {
+        if (!signal.aborted) console.warn('[novosense-design-library] Could not enable hidden libraries while revealing a reference:', error)
       }
       if (signal.aborted) return
     }

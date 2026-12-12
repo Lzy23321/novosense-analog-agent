@@ -1,11 +1,11 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { buildEdaCommand, buildScrubbedEdaEnv, resolvePdkHostDir } from './paths.ts'
+import { buildEdaCommand, buildScrubbedEdaEnv, removeScratchDirectory, resolvePdkHostDir } from './paths.ts'
 import { BoundedTail, killProcessGroup, Semaphore } from './process.ts'
 
 const DEFAULT_CDF_ENGINE_IL = fileURLToPath(new URL('../templates/novosense_cdf_engine.il', import.meta.url))
@@ -116,7 +116,11 @@ export class OceanPool {
     if (this.disposed) throw new Error('OceanPool is shutting down')
 
     let canonicalCds = params.cdsLibPath
-    try { canonicalCds = realpathSync(params.cdsLibPath) } catch { /* keep given path */ }
+    try {
+      canonicalCds = realpathSync(params.cdsLibPath)
+    } catch {
+      // allow-silent-catch: Canonicalization is optional for worker reuse. The overlay can reference the supplied cds.lib path.
+    }
     const key = `${canonicalCds}::${params.edaEnvScript ?? ''}`
 
     const deadlineMs = performance.now() + params.timeoutMs
@@ -422,7 +426,7 @@ export class OceanPool {
         worker.child.stdin.write('exit()\n')
         worker.child.stdin.end()
       } catch {
-        // Ignore write error on closing stdin.
+        // allow-silent-catch: OCEAN may have already closed its input. The exit wait and process-group timeout still run.
       }
       const timedOut = await Promise.race([
         worker.exitPromise.then(() => false),
@@ -435,7 +439,7 @@ export class OceanPool {
     }
     this.workers.delete(worker)
     if (removeDir) {
-      await rm(worker.workerDir, { recursive: true, force: true }).catch(() => undefined)
+      await removeScratchDirectory(worker.workerDir)
     }
   }
 
@@ -449,7 +453,7 @@ export class OceanPool {
       await Promise.race([worker.exitPromise, new Promise<void>(r => setTimeout(r, 1500))])
     }
     this.workers.delete(worker)
-    await rm(worker.workerDir, { recursive: true, force: true }).catch(() => undefined)
+    await removeScratchDirectory(worker.workerDir)
   }
 
   cancelSession(sessionId: string): void {

@@ -49,12 +49,20 @@ type BindingProps = { status?: Status; error?: Key; refresh(): void; t: Translat
 export function Onboarding({ status, error, refresh, t, complete }: BindingProps & { complete(): void }) {
   const storageKey = 'novosense-account-admin:later:' + (status?.uid ?? '')
   let deferred = false
-  try { deferred = sessionStorage.getItem(storageKey) === '1' } catch { /* Optional tab preference. */ }
+  try {
+    deferred = sessionStorage.getItem(storageKey) === '1'
+  } catch {
+    // allow-silent-catch: If the tab cannot read storage, show onboarding using its default preference.
+  }
   const skip = !!error || (status && (status.bound || !status.onboardingEnabled || deferred))
   useEffect(() => { if (skip) complete() }, [skip, complete])
   if (!status || skip) return null
   return <BindingDialog status={status} t={t} close={() => {
-    try { sessionStorage.setItem(storageKey, '1') } catch { /* The coordinator still advances. */ }
+    try {
+      sessionStorage.setItem(storageKey, '1')
+    } catch {
+      // allow-silent-catch: If the tab cannot save the preference, dismissal still completes for this visit.
+    }
     complete()
   }} success={() => {
     refresh()

@@ -229,8 +229,8 @@ export async function scanTreeActivity(logPath: string, rawDir: string): Promise
     const st = await stat(logPath)
     logSize = st.size
     logMtimeMs = st.mtimeMs
-  } catch {
-    // Log not created yet.
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
 
   let rawBytes = 0
@@ -245,7 +245,8 @@ export async function scanTreeActivity(logPath: string, rawDir: string): Promise
       if (dir === rawDir) rawDirMtimeMs = dirStat.mtimeMs
       entries = await readdir(dir, { withFileTypes: true })
       rawEntries += entries.length
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       return
     }
     for (const entry of entries) {
@@ -258,8 +259,8 @@ export async function scanTreeActivity(logPath: string, rawDir: string): Promise
         } else {
           rawBytes += st.size
         }
-      } catch {
-        // File vanished or rotated mid-scan.
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       }
     }
   }
@@ -608,7 +609,13 @@ export class SpectreService {
         pdk_warnings: scan.pdkWarnings,
       }
       await writeRecord(finalRecord)
-      await unlink(activeMarker).catch(() => undefined)
+      try {
+        await unlink(activeMarker)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          console.warn(`[novosense-sim] Could not remove activity marker ${activeMarker}:`, error)
+        }
+      }
 
       return {
         ok: finalStatus === 'ok',

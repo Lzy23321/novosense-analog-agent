@@ -428,7 +428,7 @@ function resolveStandalonePython(env: NodeJS.ProcessEnv): string {
       accessSync(candidate, constants.X_OK)
       return candidate
     } catch {
-      // Fall through to PATH python3.
+      // allow-silent-catch: If the bundled interpreter cannot be executed, run python3 from PATH.
     }
   }
   return 'python3'
@@ -639,7 +639,7 @@ export async function probeVirtuosoConnection(
         detail: typeof parsed.detail === 'string' ? parsed.detail : '',
       }
     } catch {
-      // Fall through to runtime_error.
+      // allow-silent-catch: Malformed helper output yields the runtime_error result below with the original process diagnostics.
     }
   }
 
@@ -848,7 +848,7 @@ export function createVirtuosoCheckTool(
         try {
           launchDir = await resolveLaunchDir(exec.agent?.session?.id ?? 'default', exec.signal, exec.agent?.session)
         } catch {
-          // Best-effort cds.lib directory lookup; never fail the probe.
+          // allow-silent-catch: Without a cds.lib directory, the probe still reports connection status and offers the launch command without cd.
         }
       }
       const probe: VirtuosoProbeResult = launchDir ? { ...rawProbe, launch_dir: launchDir } : rawProbe
@@ -1073,7 +1073,9 @@ export async function dismissVirtuosoDialog(
         ...(typeof parsed.cds_log_tail === 'string' && parsed.cds_log_tail ? { cds_log_tail: parsed.cds_log_tail } : {}),
         detail: typeof parsed.detail === 'string' ? parsed.detail : '',
       }
-    } catch { /* fall through */ }
+    } catch {
+      // allow-silent-catch: Invalid helper output yields the dismissal failure below with the original process diagnostics.
+    }
   }
   return {
     dismissed: false, ciw_recovered: false, window_id: windowId, expected_title: expectedTitle,

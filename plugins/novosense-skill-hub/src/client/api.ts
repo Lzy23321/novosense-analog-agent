@@ -78,7 +78,11 @@ export function subscribeEvents(onChange: () => void, base?: string): () => void
         if (stream !== source) return
         delay = 1000
         let revision: number | undefined
-        try { revision = JSON.parse((event as MessageEvent<string>).data).revision } catch { /* still refresh */ }
+        try {
+          revision = JSON.parse((event as MessageEvent<string>).data).revision
+        } catch {
+          // allow-silent-catch: A change event without a readable revision still triggers a full refresh below.
+        }
         if (revision !== undefined && revision === lastRevision) return
         lastRevision = revision
         onChange()

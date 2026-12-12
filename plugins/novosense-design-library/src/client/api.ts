@@ -62,7 +62,7 @@ export function resolveSessionScope(
       return { sessionId, cwd }
     }
   } catch {
-    // Ignore snapshot errors; try workspaces next.
+    // allow-silent-catch: If the session snapshot is unavailable, the workspace list can still supply the session's cwd.
   }
   try {
     const workspaces = getService<ClientWorkspacesServiceLike>(ctx, 'workspaces')
@@ -72,7 +72,7 @@ export function resolveSessionScope(
       return { sessionId, cwd: match.path }
     }
   } catch {
-    // Host can still resolve from the attached session header.
+    // allow-silent-catch: With neither snapshot available, the host resolves the workspace from the session ID.
   }
   return { sessionId }
 }

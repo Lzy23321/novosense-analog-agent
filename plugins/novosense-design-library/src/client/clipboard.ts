@@ -10,7 +10,7 @@ export async function copyTextToClipboard(value: string, promptLabel: string): P
       await navigator.clipboard.writeText(value)
       return true
     } catch {
-      // Fall through to execCommand fallback (e.g. non-HTTPS HTTP LAN or Firefox ESR permission policy).
+      // allow-silent-catch: Browser permissions can deny clipboard access. Try copying the textarea selection below.
     }
   }
 
@@ -34,7 +34,7 @@ export async function copyTextToClipboard(value: string, promptLabel: string): P
       const copied = typeof document.execCommand === 'function' && document.execCommand('copy')
       if (copied) return true
     } catch {
-      // Fall through to prompt fallback.
+      // allow-silent-catch: If selection copying is blocked, offer the text in a manual-copy prompt.
     } finally {
       textarea.remove()
       previousFocus?.focus({ preventScroll: true })
@@ -45,7 +45,7 @@ export async function copyTextToClipboard(value: string, promptLabel: string): P
     try {
       window.prompt(promptLabel, value)
     } catch {
-      // Ignore blocked prompt dialogs.
+      // allow-silent-catch: Sandboxed frames can block the manual-copy prompt. Return false so the caller reports copy failure.
     }
   }
   return false

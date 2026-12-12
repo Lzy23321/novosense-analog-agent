@@ -55,7 +55,7 @@ export class Semaphore {
   }
 }
 
-export function signalProcessGroup(pid: number, sig: NodeJS.Signals): boolean {
+export function signalProcessGroup(pid: number, sig: NodeJS.Signals | 0): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(-pid, sig)
@@ -77,7 +77,7 @@ export async function killProcessGroup(pid: number, graceMs = 2000): Promise<voi
   if (!signalProcessGroup(pid, 'SIGTERM')) return
   const deadline = performance.now() + graceMs
   while (performance.now() < deadline) {
-    if (!signalProcessGroup(pid, 0 as unknown as NodeJS.Signals)) return
+    if (!signalProcessGroup(pid, 0)) return
     await new Promise(resolve => setTimeout(resolve, 50))
   }
   signalProcessGroup(pid, 'SIGKILL')
@@ -145,6 +145,7 @@ export function spawnManaged(
   let stopReason: StopReason | undefined
   let stopPromise: Promise<void> | undefined
   let checkingActivity = false
+  let activityErrorReported = false
 
   const stdoutTail = new BoundedTail()
   const stderrTail = new BoundedTail()
@@ -199,13 +200,16 @@ export function spawnManaged(
         checkingActivity = true
         void opts.checkExternalActivity()
           .then(active => {
+            activityErrorReported = false
             if (active) lastActivityMs = performance.now()
             else if (stopReason === undefined && performance.now() - lastActivityMs >= stallMs) {
               stop('stalled')
             }
           })
-          .catch(() => {
-            // Never falsely kill a healthy run when an activity check fails transiently.
+          .catch(error => {
+            // An unreadable activity signal cannot establish a stall. Retry on the next tick.
+            if (!activityErrorReported) console.warn('[novosense-sim] External activity check failed:', error)
+            activityErrorReported = true
           })
           .finally(() => { checkingActivity = false })
       }

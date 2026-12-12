@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { accessSync, chmodSync, constants, lstatSync, mkdirSync, realpathSync } from 'node:fs'
-import { lstat, mkdir, open, realpath } from 'node:fs/promises'
+import { lstat, mkdir, open, realpath, rm } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 
@@ -114,9 +114,18 @@ export function projectKey(workspaceDir: string): string {
   try {
     canonical = realpathSync(canonical)
   } catch {
-    // Keep resolved path when workspace is virtual or not yet created.
+    // allow-silent-catch: A virtual or not-yet-created workspace still needs a stable project key. Hash its resolved path.
   }
   return createHash('sha256').update(canonical).digest('hex').slice(0, 16)
+}
+
+export async function removeScratchDirectory(path: string): Promise<void> {
+  try {
+    // force makes an already removed directory a successful cleanup.
+    await rm(path, { recursive: true, force: true })
+  } catch (error) {
+    console.warn(`[novosense-sim] Could not remove scratch directory ${path}:`, error)
+  }
 }
 
 export function generateRunId(now: Date = new Date()): string {

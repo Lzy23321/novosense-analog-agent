@@ -290,7 +290,7 @@ export async function copyText(text: string, promptLabel: string): Promise<boole
       return true
     }
   } catch {
-    // The async clipboard may be denied in a restricted browser.
+    // allow-silent-catch: If clipboard permission is denied, try copying a textarea selection below.
   }
   if (typeof document !== 'undefined' && document.body) {
     const area = document.createElement('textarea')
@@ -303,7 +303,7 @@ export async function copyText(text: string, promptLabel: string): Promise<boole
       area.select()
       if (document.execCommand('copy')) return true
     } catch {
-      // Offer the command for manual copying below.
+      // allow-silent-catch: A blocked selection copy leaves the command available through the manual-copy prompt.
     } finally {
       area.remove()
       if (typeof HTMLElement !== 'undefined' && previousFocus instanceof HTMLElement) previousFocus.focus({ preventScroll: true })
@@ -312,7 +312,7 @@ export async function copyText(text: string, promptLabel: string): Promise<boole
   try {
     if (typeof window !== 'undefined') window.prompt(promptLabel, text)
   } catch {
-    // A sandboxed frame can also disable prompts.
+    // allow-silent-catch: A sandboxed frame can disable prompts. Return false so the UI reports that copying failed.
   }
   return false
 }

@@ -9,7 +9,9 @@ import { Code, IconButton, Notice, Skeleton } from './ui'
 async function copyText(text: string, container: HTMLElement) {
   try {
     if (navigator.clipboard) { await navigator.clipboard.writeText(text); return true }
-  } catch { /* A restricted clipboard can still support a local selection copy. */ }
+  } catch {
+    // allow-silent-catch: Browser permissions can deny clipboard access while allowing a local selection copy.
+  }
   const active = document.activeElement
   const field = document.createElement('textarea')
   field.className = 'nsh-copy-field'
@@ -29,7 +31,11 @@ export function MarkdownSection({ heading, body, source = body, toast, id, open 
   async function copy() {
     if (source === undefined || !section.current) return
     let copied = false
-    try { copied = await copyText(source, section.current) } catch { /* Show the manual-copy hint. */ }
+    try {
+      copied = await copyText(source, section.current)
+    } catch {
+      // allow-silent-catch: If selection copying also fails, the toast below tells the user to copy manually.
+    }
     toast(copied ? 'copied' : 'copyError', !copied)
   }
   return <section ref={section} className="nsh-reader">

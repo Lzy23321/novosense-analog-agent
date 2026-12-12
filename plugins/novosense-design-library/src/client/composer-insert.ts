@@ -97,7 +97,7 @@ export function focusComposer(ctx: ClientContextLike, sessionId: string): void {
   try {
     resolveSessionInput(ctx, sessionId)?.input.focus?.()
   } catch {
-    // Focus is strictly best-effort.
+    // allow-silent-catch: The composer may have unmounted. Focus is optional and does not change the draft.
   }
 }
 

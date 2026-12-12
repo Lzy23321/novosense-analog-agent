@@ -10,6 +10,8 @@ export async function currentIdentity(): Promise<Identity> {
     const passwd = await readFile('/etc/passwd', 'utf8')
     const record = passwd.split('\n').map(line => line.split(':')).find(f => f[0] === userId && Number(f[2]) === uid)
     displayName = record?.[4]?.split(',')[0]?.trim() || userId
-  } catch { /* NSS may resolve the current account without a local passwd entry. */ }
+  } catch {
+    // allow-silent-catch: When local passwd data is unreadable, use the account name already resolved by NSS.
+  }
   return { userId, displayName, uid }
 }
