@@ -13,8 +13,10 @@ const root = fileURLToPath(new URL('../../../', import.meta.url))
 const builtin = join(root, 'plugins/novosense-skill-hub/skills-builtin')
 const packer = join(root, 'scripts/pack-corporate-skills.mjs')
 const validator = join(builtin, 'ns-skill-creator/scripts/validate_skill.py')
-const bundledPython = join(root, '.runtime/base-dist/runtime/python/bin/python3.11')
+const bundledPython = join(process.env.NOVOSENSE_BASE_DIR || join(root, '.runtime/base-dist'), 'runtime/python/bin/python3.11')
 const python = existsSync(bundledPython) ? bundledPython : 'python3.11'
+const samples = ['ghp_' + 'x'.repeat(20), 'api_key=' + 'x'.repeat(12),
+  'password=' + 'x'.repeat(12), 'sk-' + 'x'.repeat(14)]
 const name = 'ns-test'
 const raw = ['---', 'name: ns-test', 'description: >', '  gain < 2', '  or > 10',
   'user-invocable: true', 'metadata: {title: "A: B", category: eda-tool}', '---', '正文'].join('\n')
@@ -97,7 +99,18 @@ describe('内置技能与离线打包', () => {
   })
 })
 
-describe('创作脚本与 Hub 的质检边界', () => {
+describe('创作脚本的质检边界', () => {
+  beforeEach(({ skip }) => {
+    if (python === bundledPython) return
+    if (process.env.NOVOSENSE_TEST_MODE === 'release') throw new Error(`缺少底座 Python：${bundledPython}`)
+    const check = spawnSync(python, ['-c', 'import yaml'], { encoding: 'utf8', timeout: 5000 })
+    if (check.error) throw check.error
+    if (check.stderr.includes("ModuleNotFoundError: No module named 'yaml'")) {
+      const reason = '缺少底座 Python 且开发机 python3.11 未安装 PyYAML'
+      console.warn(`SKIPPED(dev): ${reason}`)
+      skip(reason)
+    }
+  })
   const validate = () => {
     const result = spawnSync(python, [validator, skill, '--scope', 'corporate', '--json'], { encoding: 'utf8', timeout: 15000 })
     if (result.error) throw result.error
@@ -113,12 +126,15 @@ describe('创作脚本与 Hub 的质检边界', () => {
     expect(validate().errors.join(' ')).toContain('user-invocable')
   })
 
-  it.each([
-    'ghp_' + 'x'.repeat(20), 'api_key=' + 'x'.repeat(12),
-    'password=' + 'x'.repeat(12), 'sk-' + 'x'.repeat(14),
-  ])('Python 与 Hub 均能在附带文件中检出 %s', async sample => {
+  it.each(samples)('Python 在附带文件中检出 %s', async sample => {
     await writeFile(join(skill, 'example.txt'), sample)
     expect(validate().errors).toContain('Potential secret/key detected in example.txt')
+  })
+})
+
+describe('Hub 的质检边界', () => {
+  it.each(samples)('Hub 在附带文件中检出 %s', async sample => {
+    await writeFile(join(skill, 'example.txt'), sample)
     expect(lintTree(await readTree(skill), 'corporate', name).issues).toEqual([
       expect.objectContaining({ file: 'example.txt', code: 'secret' }),
     ])

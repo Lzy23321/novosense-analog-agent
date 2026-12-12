@@ -6,17 +6,19 @@ umask 022
 repo=$(cd -- "$(dirname -- "$(realpath -e -- "$0")")/.." && pwd -P)
 output="$repo/.runtime/base-dist"
 cache="$repo/.runtime/cache"
-node_version=26.13.1
-dsh_version=0.2.3-alpha.3
-pnpm_version=11.16.0
+source "$repo/scripts/version-lock.sh"
+lock="$repo/config/versions.lock.yaml"
+node_version=$(locked_value "$lock" node)
+dsh_version=$(locked_value "$lock" dsh)
+pnpm_version=$(locked_value "$lock" pnpm)
 locked_plugin_version() {
   local version
-  version=$(awk -F'"' -v key="  $1: " '$1 == key { print $2 }' "$repo/config/versions.lock.yaml")
+  version=$(locked_value "$lock" "$1" plugins) || return 1
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.-]+)?$ ]] || { echo "Invalid locked version for $1" >&2; return 1; }
   printf '%s' "$version"
 }
-firefox_version=153.8.0esr
-firefox_lang=zh-CN
+firefox_version=$(locked_value "$lock" firefox)
+firefox_lang=$(locked_value "$lock" firefoxLang)
 offline=false
 build_ime=true
 build_firefox=true
@@ -47,7 +49,7 @@ while (( $# )); do
       printf '%s\n' 'Usage: build-base.sh [--output DIR] [--cache DIR] [--offline]' \
         '                     [--node-version VER] [--dsh-version VER] [--skip-ime]' \
         '                     [--firefox-version VER] [--firefox-lang LANG] [--skip-firefox]' \
-        'Firefox defaults to 153.8.0esr (zh-CN).' \
+        "Firefox defaults to $firefox_version ($firefox_lang)." \
         'Offline builds require the Node archive, populated npm and pnpm caches,' \
         'and the Firefox archive and SHA-256 checksum unless --skip-firefox is set.'
       exit 0
@@ -57,6 +59,7 @@ while (( $# )); do
 done
 
 [[ $node_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid Node version: $node_version"
+[[ $pnpm_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid pnpm version: $pnpm_version"
 [[ $dsh_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] ||
   die "invalid DSH version: $dsh_version"
 [[ $firefox_version =~ ^[0-9]+(\.[0-9]+)+([a-z][a-z0-9]*)?$ ]] ||
@@ -237,7 +240,7 @@ if [[ $build_firefox == true ]]; then
 }
 POLICIES
   actual_firefox=$(timeout 30s "$firefox_dir/firefox" --version) || die 'Firefox --version failed'
-  [[ $actual_firefox == *"$firefox_version"* ]] || die "unexpected Firefox version: $actual_firefox"
+  [[ $actual_firefox == "Mozilla Firefox $firefox_version" ]] || die "unexpected Firefox version: $actual_firefox"
 fi
 
 archive_name="node-v$node_version-linux-x64.tar.xz"
@@ -571,6 +574,7 @@ if [[ -f $repo/scripts/novosense-firefox ]]; then
 fi
 if [[ -f $repo/scripts/check-env.sh ]]; then
   install -m 755 -- "$repo/scripts/check-env.sh" "$dist/scripts/check-env.sh"
+  install -m 644 -- "$repo/scripts/version-lock.sh" "$dist/scripts/version-lock.sh"
 fi
 if [[ -f $repo/scripts/pack-corporate-skills.mjs && -d $repo/skills/corporate ]]; then
   log 'linting and packing corporate skills into offline base'

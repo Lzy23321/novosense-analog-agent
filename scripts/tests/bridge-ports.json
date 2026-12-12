@@ -1,0 +1,20 @@
+[
+  { "env": {}, "port": 31999 },
+  { "env": { "NOVOSENSE_BRIDGE_PORT_BASE": "27000", "NOVOSENSE_BRIDGE_PORT_SPAN": "1000" }, "port": 27999 },
+  { "env": { "NOVOSENSE_BRIDGE_PORT_BASE": "31999", "NOVOSENSE_BRIDGE_PORT_SPAN": "1" }, "port": 31999 },
+  { "env": { "RB_PORT_OVERRIDE": "27001", "RB_PORT": "27002", "NOVOSENSE_BRIDGE_PORT": "28001" }, "port": 27001 },
+  { "env": { "RB_PORT": "27002", "NOVOSENSE_BRIDGE_PORT": "28001" }, "port": 27002 },
+  { "env": { "NOVOSENSE_BRIDGE_PORT": "28001", "VB_LOCAL_PORT": "28002" }, "port": 28001 },
+  { "env": { "VB_LOCAL_PORT": "28002", "VB_REMOTE_PORT": "28003" }, "port": 28002 },
+  { "env": { "VB_REMOTE_PORT": "28003" }, "port": 28003 },
+  { "env": { "RB_PORT": "01024" }, "port": 1024 },
+  { "env": { "RB_PORT_OVERRIDE": "", "RB_PORT": "32767" }, "port": 32767 },
+  { "env": { "RB_PORT_OVERRIDE": "1023", "RB_PORT": "27001" }, "port": null },
+  { "env": { "NOVOSENSE_BRIDGE_PORT": "32768" }, "port": null },
+  { "env": { "VB_REMOTE_HOST": "localhost", "VB_REMOTE_PORT": "65476" }, "port": null },
+  { "env": { "RB_PORT": "2e4" }, "port": null },
+  { "env": { "RB_PORT": " 27001" }, "port": null },
+  { "env": { "NOVOSENSE_BRIDGE_PORT_BASE": "25999" }, "port": null },
+  { "env": { "NOVOSENSE_BRIDGE_PORT_SPAN": "0" }, "port": null },
+  { "env": { "NOVOSENSE_BRIDGE_PORT_BASE": "31000", "NOVOSENSE_BRIDGE_PORT_SPAN": "1001" }, "port": null }
+]

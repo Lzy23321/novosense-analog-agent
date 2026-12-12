@@ -117,6 +117,14 @@
 5. **离线自包含**：插件以含运行依赖的 `.tgz` 交付并支持 `--offline --ignore-scripts` 验证；绝不依赖外网 CDN、在线图标、外网价格表或系统自带的旧版 Python 3.6。
 6. **开发机 Cadence 环境变量隔离**：在 Rocky 8.10 WSL 中运行非 EDA 的网络/Node/curl 命令时，隔离 Cadence 注入的 `LD_LIBRARY_PATH`（避免命中旧版 `libcurl`）。
 
+<a id="bridge-port"></a>
+
+### 本机 Bridge 端口与底座版本
+
+- 依次取第一个非空值：环境变量 `RB_PORT_OVERRIDE` → `RB_PORT` → `NOVOSENSE_BRIDGE_PORT` → `VB_LOCAL_PORT` → `VB_REMOTE_PORT` → 个人 `user.env` 中的 `NOVOSENSE_BRIDGE_PORT` → 站点 `site.env` 中的同名值 → 按用户派生。配置文件由启动器读取，插件不重复读文件。
+- 本机显式值限 1–5 位十进制数字且为 `1024–32767`，选中的值非法就报错，不回退。自动分配的 `NOVOSENSE_BRIDGE_PORT_BASE` 和 `NOVOSENSE_BRIDGE_PORT_SPAN` 默认分别为 `26000`、`6000`，区间必须完整落在 `26000–31999`。启动器和仿真插件将本机子进程的五个端口变量对齐；远程主机保留独立的隧道端口，不按本机规则改写 `VB_*`。
+- 默认版本以 `config/versions.lock.yaml` 为准，构建结果写入底座的 `manifest/versions.lock.yaml`。搬迁后用底座自带的 `scripts/check-env.sh --base <底座绝对路径>` 检查实际程序版本；在源码仓库另跑 `MODE=release`，核对交付清单与仓库锁定值。仅靠命令行覆盖版本的实验包不能当作锁定版本发布。
+
 ---
 
 ## 5. 待向公司管理员 / 速石确认的 7 项遗留事项

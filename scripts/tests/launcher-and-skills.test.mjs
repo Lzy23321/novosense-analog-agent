@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { randomInt } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { baseDir, hasFixtures, lockedValue } from './test-environment.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const script = name => path.join(repo, 'scripts', name);
@@ -151,11 +152,8 @@ process.exitCode = Number(process.env.FF_STATUS || 0);
 });
 
 test('Real bundled Firefox preserves SameSite=Strict cookie on first DSH login without CLI token', async t => {
-  const bundled = [
-    path.join(repo, '.runtime/base-dist/runtime/firefox/firefox'),
-    '/var/tmp/novosense-analog-agent-base/runtime/firefox/firefox',
-  ].find(candidate => fs.existsSync(candidate));
-  if (!bundled) return;
+  const bundled = path.join(baseDir, 'runtime/firefox/firefox');
+  if (!hasFixtures(t, bundled)) return;
 
   const { home, base, bin, env, runtime } = launcherFixture(t);
   fs.mkdirSync(path.join(base, 'runtime/node/bin'), { recursive: true });
@@ -239,6 +237,43 @@ ${web}
 `, 0o700);
 }
 
+test('E_PORT_CONTRACT: launcher matches the shared Bridge vectors and configuration precedence', t => {
+  const { home, base, env } = launcherFixture(t, true);
+  prepareDsh(base);
+  const cases = JSON.parse(fs.readFileSync(new URL('./bridge-ports.json', import.meta.url), 'utf8'));
+  const status = (input, code) => run(script('novosense-dsh'), ['--base', base, 'status', '--json'], { ...env, ...input }, code);
+  for (const entry of cases) {
+    const result = status(entry.env, entry.port === null ? 2 : 1);
+    if (entry.port === null) assert.match(result.stderr, /端口/);
+    else assert.equal(JSON.parse(result.stdout).bridge_port, entry.port, `E_PORT_CONTRACT: ${JSON.stringify(entry.env)}`);
+  }
+  write(path.join(base, 'config/site.env'), 'NOVOSENSE_BRIDGE_PORT=27010\n');
+  assert.equal(JSON.parse(status({}, 1).stdout).bridge_port, 27010);
+  write(path.join(home, '.novosense-analog-agent/user.env'), 'NOVOSENSE_BRIDGE_PORT=27011\n');
+  assert.equal(JSON.parse(status({}, 1).stdout).bridge_port, 27011);
+  assert.equal(JSON.parse(status({ RB_PORT: '27012' }, 1).stdout).bridge_port, 27012);
+});
+
+test('launcher normalizes the local child connection but preserves an SSH tunnel', t => {
+  const { home, base, env } = launcherFixture(t);
+  prepareDsh(base);
+  const launch = host => {
+    run(script('novosense-dsh'), ['--base', base, 'start', '--foreground', '--workspace', home], {
+      ...env, NOVOSENSE_SIM_SCRATCH: path.join(home, 'scratch'), RB_PORT_OVERRIDE: '27001',
+      RB_PORT: '27002', NOVOSENSE_BRIDGE_PORT: '28001', VB_REMOTE_HOST: host,
+      VB_LOCAL_PORT: '28002', VB_REMOTE_PORT: '65476',
+    });
+    return fs.readFileSync(path.join(home, 'child.env'), 'utf8').split('\n');
+  };
+  const local = launch('localhost');
+  for (const key of ['RB_PORT_OVERRIDE', 'RB_PORT', 'NOVOSENSE_BRIDGE_PORT', 'VB_LOCAL_PORT', 'VB_REMOTE_PORT']) {
+    assert.ok(local.includes(`${key}=27001`), key);
+  }
+  const remote = launch('example.invalid');
+  assert.ok(remote.includes('VB_LOCAL_PORT=28002'));
+  assert.ok(remote.includes('VB_REMOTE_PORT=65476'));
+});
+
 test('DSH foreground child inherits site limits and scratch, and resolves bundled or configured skills', t => {
   const { home, base, bin, env } = launcherFixture(t);
   // Keep even a regressed launcher from changing the host /tmp when tests run as root.
@@ -270,20 +305,20 @@ test('DSH foreground child inherits site limits and scratch, and resolves bundle
 
 test('dsh-context verifies identical pinned bytes on cache hits and npm fetches before extraction', t => {
   const dir = temporary(t, path.join(tmpdir(), 'ns-upstream-'));
-  const name = 'dsh-context-0.90.1.tgz';
+  const name = `dsh-context-${lockedValue('dsh-context', 'plugins')}.tgz`;
   const source = path.join(repo, 'upstream/dsh-context-cache', name);
+  if (!hasFixtures(t, source, path.join(baseDir, 'dsh/node_modules'))) return;
   const cache = path.join(dir, 'cache');
   const cached = path.join(cache, name);
   const bad = path.join(dir, 'tampered.tgz');
   const output = path.join(dir, 'offline.tgz');
   const original = fs.readFileSync(source);
+  assert.equal(createHash('sha256').update(original).digest('hex'), lockedValue('dshContextUpstreamSha256'));
   const changed = Buffer.from(original);
   changed[changed.length - 1] ^= 1;
   write(bad, changed);
   write(cached, original);
-  const localBase = path.join(repo, '.runtime/base-dist');
-  const base = process.env.NOVOSENSE_BASE_DIR || (fs.existsSync(localBase) ? localBase : '/var/tmp/novosense-analog-agent-base');
-  const args = [path.join(repo, 'patches/dsh-context/build-offline-dsh-context.mjs'), '--cache-dir', cache, '--base-dsh-dir', path.join(base, 'dsh'), '--out', output];
+  const args = [path.join(repo, 'patches/dsh-context/build-offline-dsh-context.mjs'), '--cache-dir', cache, '--base-dsh-dir', path.join(baseDir, 'dsh'), '--out', output];
   write(path.join(dir, 'npm'), `#!/bin/bash
 echo "npm pack stdout"
 cp -- "$PACK_FIXTURE" "\${@: -1}/${name}"

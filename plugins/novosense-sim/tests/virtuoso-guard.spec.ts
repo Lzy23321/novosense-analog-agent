@@ -1,4 +1,8 @@
 import { createServer } from 'node:net'
+import { existsSync, readFileSync } from 'node:fs'
+import { randomInt } from 'node:crypto'
+import { once } from 'node:events'
+import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PreToolDecision, ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools'
 
@@ -323,18 +327,33 @@ describe('turnTail client reducer and card model', () => {
   })
 })
 
-describe('probeVirtuosoConnection (live socket checks)', () => {
-  it('returns not_running rapidly when port is closed and ciw_busy when server hangs', async () => {
-    const pythonBin = '/var/tmp/novosense-analog-agent-base/runtime/python/bin/python3'
+async function listenInBridgeRange(server: ReturnType<typeof createServer>) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const port = randomInt(26000, 32000)
+    try {
+      server.listen(port, '127.0.0.1')
+      await once(server, 'listening')
+      return port
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error
+    }
+  }
+  throw new Error('没有找到空闲的 Bridge 测试端口')
+}
 
-    const unusedPort = await new Promise<number>((resolve, reject) => {
-      const s = createServer()
-      s.listen(0, '127.0.0.1', () => {
-        const addr = s.address()
-        const port = typeof addr === 'object' && addr ? addr.port : 0
-        s.close(err => (err ? reject(err) : resolve(port)))
-      })
-    })
+describe('probeVirtuosoConnection (live socket checks)', () => {
+  it('returns not_running rapidly when port is closed and ciw_busy when server hangs', async ({ skip }) => {
+    const pythonBin = resolve(process.env.NOVOSENSE_BASE_DIR || '../../.runtime/base-dist', 'runtime/python/bin/python3')
+    if (!existsSync(pythonBin)) {
+      const reason = `缺少 Bridge 测试所需的底座 Python：${pythonBin}`
+      if (process.env.NOVOSENSE_TEST_MODE === 'release') throw new Error(reason)
+      console.warn(`SKIPPED(dev): ${reason}`)
+      skip(reason)
+    }
+
+    const temporary = createServer()
+    const unusedPort = await listenInBridgeRange(temporary)
+    await new Promise<void>((resolve, reject) => temporary.close(error => error ? reject(error) : resolve()))
 
     const closed = await probeVirtuosoConnection({
       pythonBin,
@@ -342,11 +361,11 @@ describe('probeVirtuosoConnection (live socket checks)', () => {
       env: {
         ...process.env,
         VB_REMOTE_HOST: 'localhost',
-        VB_REMOTE_PORT: String(unusedPort),
-        VB_LOCAL_PORT: String(unusedPort),
-        RB_PORT: String(unusedPort),
+        VB_REMOTE_PORT: '65476',
+        VB_LOCAL_PORT: '65476',
+        RB_PORT: '65476',
         RB_PORT_OVERRIDE: String(unusedPort),
-        NOVOSENSE_BRIDGE_PORT: String(unusedPort),
+        NOVOSENSE_BRIDGE_PORT: '65476',
       },
     })
     expect(closed.connected).toBe(false)
@@ -357,13 +376,7 @@ describe('probeVirtuosoConnection (live socket checks)', () => {
     const hungServer = createServer(socket => {
       socket.on('error', () => {})
     })
-    const hungPort = await new Promise<number>((resolve, reject) => {
-      hungServer.listen(0, '127.0.0.1', () => {
-        const addr = hungServer.address()
-        if (typeof addr === 'object' && addr) resolve(addr.port)
-        else reject(new Error('no port'))
-      })
-    })
+    const hungPort = await listenInBridgeRange(hungServer)
     try {
       const hung = await probeVirtuosoConnection({
         pythonBin,
@@ -390,10 +403,26 @@ describe('probeVirtuosoConnection (live socket checks)', () => {
     expect(resolveBridgePortFromEnv({ USER: 'ns503' })).toBe(26503)
     expect(resolveBridgePortFromEnv({ USER: 'ns12503' })).toBe(26000 + (12503 % 6000))
     expect(resolveBridgePortFromEnv({ USER: 'ns503', NOVOSENSE_BRIDGE_PORT_BASE: '27000', NOVOSENSE_BRIDGE_PORT_SPAN: '2000' })).toBe(27503)
-    expect(resolveBridgePortFromEnv({ USER: 'ns503', NOVOSENSE_BRIDGE_PORT_BASE: '10000', NOVOSENSE_BRIDGE_PORT_SPAN: '99999' })).toBe(26503)
+    expect(() => resolveBridgePortFromEnv({ USER: 'ns503', NOVOSENSE_BRIDGE_PORT_BASE: '10000', NOVOSENSE_BRIDGE_PORT_SPAN: '99999' })).toThrow(/E_PORT_CONTRACT/)
     const uid = process.getuid ? process.getuid() : 1000
     expect(resolveBridgePortFromEnv({ USER: 'colleague1' })).toBe(26000 + (uid % 6000))
     expect(resolveBridgePortFromEnv({ USER: 'ns503', RB_PORT_OVERRIDE: '28888' })).toBe(28888)
+  })
+
+  const vectors: Array<{ env: NodeJS.ProcessEnv, port: number | null }> = JSON.parse(
+    readFileSync(new URL('../../../scripts/tests/bridge-ports.json', import.meta.url), 'utf8'),
+  )
+  it.each(vectors)('E_PORT_CONTRACT: shared local inputs $env', ({ env, port }) => {
+    const resolvePort = () => resolveBridgePortFromEnv({ USER: 'ns5999', ...env })
+    if (port === null) expect(resolvePort).toThrow(/E_PORT_CONTRACT/)
+    else expect(resolvePort()).toBe(port)
+  })
+
+  it('keeps remote tunnel ports independent from the local allocation', () => {
+    const env = { VB_DAEMON_HOST: 'example.invalid', VB_REMOTE_PORT: '65476', NOVOSENSE_BRIDGE_PORT: '27001' }
+    expect(resolveBridgePortFromEnv(env)).toBe(65476)
+    expect(resolveBridgePortFromEnv({ ...env, VB_LOCAL_PORT: '28002' })).toBe(28002)
+    expect(() => resolveBridgePortFromEnv({ ...env, VB_LOCAL_PORT: '65536' })).toThrow(/E_PORT_CONTRACT/)
   })
 
   it('formatVirtuosoProbeMessage includes host-detected blocking dialog titles when ciw_busy', () => {

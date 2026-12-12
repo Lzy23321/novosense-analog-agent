@@ -4,10 +4,16 @@ import { expect, it } from 'vitest'
 import { parseCdsLib } from '../src/host/cds-lib-parser.ts'
 import { listCells, listViews } from '../src/host/clv-index.ts'
 
-const workspaceRoot = '/home/mortal/Workspace_IC261/virtuoso_workspace'
+const workspaceRoot = process.env.NOVOSENSE_TEST_WORKSPACE || '/home/mortal/Workspace_IC261/virtuoso_workspace'
 const cdsLibPath = join(workspaceRoot, 'cds.lib')
 
-it.skipIf(!existsSync(cdsLibPath))('reads the real IC26.1 workspace, reference PDK, and OA views', async () => {
+it('reads the real IC26.1 workspace, reference PDK, and OA views', async ({ skip }) => {
+  if (!existsSync(cdsLibPath)) {
+    const reason = `缺少真实设计库样例：${cdsLibPath}`
+    if (process.env.NOVOSENSE_TEST_MODE === 'release') throw new Error(reason)
+    console.warn(`SKIPPED(dev): ${reason}`)
+    skip(reason)
+  }
   const result = await parseCdsLib(cdsLibPath, { workspaceRoot })
   expect(result.libraries).toEqual(expect.arrayContaining([
     expect.objectContaining({ name: 'test_prj', group: 'design', available: true }),

@@ -6,6 +6,8 @@
 
 ## 1. 测试前提与统计口径
 
+先在源码仓库执行 `MODE=release NOVOSENSE_BASE_DIR=<候选底座绝对路径> ./scripts/test-all.sh`（将占位符换成实际路径）。缺真实设计库样例、缺运行时、版本不符或关键产物过期时不得用 `dev` 的结果替代。自动测试通过后，B6 指向同一候选包的只读部署；这两步都不替代真实模型与 EDA 人工验收。
+
 每次发新版本或做完核心插件 / Skill / 离线底座大改后，在**干净新建对话**中逐项跑完下列基准用例，并用配套脚本自动提取 Token 效率数据：
 
 ```bash
@@ -71,7 +73,7 @@
   - [ ] 若模型尝试直接裸敲 `virtuoso -nograph`，触发原生人工确认弹窗并展示原始命令
 
 ### B6 · 只读共享底座与双同事并发验收（发版脚本）
-- **执行命令**：`./scripts/accept-colleagues.sh --base /var/tmp/novosense-analog-agent-base`
+- **执行命令**：`./scripts/accept-colleagues.sh --base /var/tmp/novosense-analog-agent-base --firefox`（按实际部署路径替换）
 - **通过标准**：
   - [ ] `colleague1` / `colleague2` 离线初始化、端口隔离、Skill 权限与重启清理全项 PASS
   - [ ] **红线**：共享只读底座（65,000+ 路径）清单、权限、时间戳、内容哈希零变更

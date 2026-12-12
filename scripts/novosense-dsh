@@ -449,12 +449,20 @@ user_offset() {
   fi
   printf '%s' "$offset"
 }
+local_bridge() {
+  case ${VB_DAEMON_HOST:-${VB_REMOTE_HOST:-localhost}} in
+    localhost|127.0.0.1|::1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 resolve_bridge_port() {
   local explicit=${NOVOSENSE_BRIDGE_PORT:-${USER_BRIDGE_PORT:-${SITE_BRIDGE_PORT:-}}}
   if [[ -n ${RB_PORT_OVERRIDE:-} ]]; then
     explicit=$RB_PORT_OVERRIDE; BRIDGE_PORT_SOURCE=env_override
   elif [[ -n ${RB_PORT:-} ]]; then
     explicit=$RB_PORT; BRIDGE_PORT_SOURCE=env_rb_port
+  elif local_bridge && [[ -n ${VB_LOCAL_PORT:-${VB_REMOTE_PORT:-}} && -z ${NOVOSENSE_BRIDGE_PORT:-} ]]; then
+    explicit=${VB_LOCAL_PORT:-$VB_REMOTE_PORT}; BRIDGE_PORT_SOURCE=env_vb_port
   else
     BRIDGE_PORT_SOURCE=configured
   fi
@@ -471,18 +479,13 @@ resolve_bridge_port() {
 export_bridge_env() {
   resolve_bridge_port
   export NOVOSENSE_BRIDGE_PORT="$BRIDGE_PORT"
-  # Respect explicit RB_PORT / RB_PORT_OVERRIDE so we never override a user's active local Virtuoso binding.
-  if [[ -z ${RB_PORT_OVERRIDE:-} && -z ${RB_PORT:-} ]]; then
+  if local_bridge; then
+    if [[ -z ${VB_REMOTE_HOST:-} && -z ${VB_DAEMON_HOST:-} ]]; then export VB_REMOTE_HOST=localhost; fi
+    export VB_REMOTE_PORT="$BRIDGE_PORT" VB_LOCAL_PORT="$BRIDGE_PORT"
+    export RB_PORT_OVERRIDE="$BRIDGE_PORT" RB_PORT="$BRIDGE_PORT"
+  elif [[ -z ${RB_PORT_OVERRIDE:-} && -z ${RB_PORT:-} ]]; then
     export RB_PORT_OVERRIDE="$BRIDGE_PORT"
     export RB_PORT="$BRIDGE_PORT"
-  fi
-  # Only fill local VB_* defaults when no remote SSH host is configured.
-  if [[ -z ${VB_REMOTE_HOST:-} && -z ${VB_DAEMON_HOST:-} ]]; then
-    export VB_REMOTE_HOST="localhost"
-    if [[ -z ${VB_REMOTE_PORT:-} && -z ${VB_LOCAL_PORT:-} ]]; then
-      export VB_REMOTE_PORT="$BRIDGE_PORT"
-      export VB_LOCAL_PORT="$BRIDGE_PORT"
-    fi
   fi
   # Local POSIX client + local Virtuoso CIW share the same filesystem; enable SOS local check unless overridden.
   if [[ ( -z ${VB_REMOTE_HOST:-} || ${VB_REMOTE_HOST:-} == localhost ) && -z ${VB_DAEMON_HOST:-} && -z ${VB_SOS_LOCAL_FILESYSTEM:-} ]]; then

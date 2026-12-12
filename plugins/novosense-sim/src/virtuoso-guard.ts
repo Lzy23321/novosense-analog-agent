@@ -352,12 +352,28 @@ export interface VirtuosoProbeOptions {
   readonly signal?: AbortSignal
 }
 
-function parsePositiveInt(raw: string | undefined, fallback: number): number {
-  if (!raw) return fallback
-  const trimmed = raw.trim()
-  if (!/^[0-9]{1,5}$/.test(trimmed)) return fallback
-  const n = Number.parseInt(trimmed, 10)
-  return Number.isInteger(n) ? n : fallback
+function isLocalBridge(env: NodeJS.ProcessEnv): boolean {
+  return ['localhost', '127.0.0.1', '::1'].includes(env.VB_DAEMON_HOST || env.VB_REMOTE_HOST || 'localhost')
+}
+
+function bridgeNumber(raw: string, min: number, max: number): number {
+  const value = Number(raw)
+  if (!/^[0-9]{1,5}$/.test(raw) || value < min || value > max) {
+    throw new RangeError(`E_PORT_CONTRACT: Bridge 端口或范围参数须为 ${min} 至 ${max} 的十进制整数`)
+  }
+  return value
+}
+
+function bridgeChildEnv(env: NodeJS.ProcessEnv, port: number): NodeJS.ProcessEnv {
+  const child = { ...env }
+  delete child.LD_LIBRARY_PATH
+  delete child.LD_PRELOAD
+  if (isLocalBridge(env)) {
+    if (!child.VB_DAEMON_HOST && !child.VB_REMOTE_HOST) child.VB_REMOTE_HOST = 'localhost'
+    child.VB_LOCAL_PORT = child.VB_REMOTE_PORT = String(port)
+    child.RB_PORT = child.RB_PORT_OVERRIDE = child.NOVOSENSE_BRIDGE_PORT = String(port)
+  }
+  return child
 }
 
 function safeUsername(): string {
@@ -369,24 +385,13 @@ function safeUsername(): string {
 }
 
 export function resolveBridgePortFromEnv(env: NodeJS.ProcessEnv = process.env): number {
-  const candidates = [
-    env.NOVOSENSE_BRIDGE_PORT,
-    env.RB_PORT_OVERRIDE,
-    env.RB_PORT,
-    env.VB_LOCAL_PORT,
-    env.VB_REMOTE_PORT,
-  ]
-  for (const raw of candidates) {
-    if (!raw) continue
-    const n = Number(raw.trim())
-    if (Number.isInteger(n) && n >= 1 && n <= 65535) return n
-  }
-  let base = parsePositiveInt(env.NOVOSENSE_BRIDGE_PORT_BASE, 26000)
-  let span = parsePositiveInt(env.NOVOSENSE_BRIDGE_PORT_SPAN, 6000)
-  if (base < 26000 || span <= 0 || base + span - 1 > 31999) {
-    base = 26000
-    span = 6000
-  }
+  const transportPort = env.VB_LOCAL_PORT || env.VB_REMOTE_PORT
+  if (!isLocalBridge(env) && transportPort) return bridgeNumber(transportPort, 1, 65535)
+  const explicit = env.RB_PORT_OVERRIDE || env.RB_PORT || env.NOVOSENSE_BRIDGE_PORT || transportPort
+  if (explicit) return bridgeNumber(explicit, 1024, 32767)
+  const base = bridgeNumber(env.NOVOSENSE_BRIDGE_PORT_BASE || '26000', 26000, 31999)
+  const span = bridgeNumber(env.NOVOSENSE_BRIDGE_PORT_SPAN || '6000', 1, 6000)
+  if (base + span - 1 > 31999) throw new RangeError('E_PORT_CONTRACT: Bridge 自动端口段必须位于 26000 至 31999 之间')
   const userKey = (env.USER !== undefined ? env.USER : safeUsername()).trim()
   const nsMatch = /^ns([0-9]+)$/.exec(userKey)
   if (nsMatch) {
@@ -567,19 +572,15 @@ export async function probeVirtuosoConnection(
 ): Promise<VirtuosoProbeResult> {
   const env = options.env ?? process.env
   const timeoutSec = Math.min(Math.max(options.timeoutSec ?? 2, 0.5), 10)
-  const fallbackHost = env.VB_REMOTE_HOST?.trim() || 'localhost'
+  const fallbackHost = env.VB_DAEMON_HOST?.trim() || env.VB_REMOTE_HOST?.trim() || 'localhost'
   const fallbackPort = resolveBridgePortFromEnv(env)
   const { setupPath, setupExists } = resolveLocalSetupIlPath(env)
   const pythonBin = options.pythonBin ?? resolveStandalonePython(env)
 
-  const childEnv: NodeJS.ProcessEnv = { ...env }
-  delete childEnv.LD_LIBRARY_PATH
-  delete childEnv.LD_PRELOAD
-
   const started = Date.now()
   const handle = spawnManaged(pythonBin, ['-c', PY_PROBE_SCRIPT, String(timeoutSec)], {
     cwd: process.cwd(),
-    env: childEnv,
+    env: bridgeChildEnv(env, fallbackPort),
     signal: options.signal,
     maxWallTimeoutMs: Math.round(timeoutSec * 1000) + 5500,
     stallTimeoutMs: 0,
@@ -1013,7 +1014,7 @@ export async function dismissVirtuosoDialog(
   options: VirtuosoDismissOptions,
 ): Promise<VirtuosoDismissResult> {
   const env = options.env ?? process.env
-  const host = env.VB_REMOTE_HOST?.trim() || 'localhost'
+  const host = env.VB_DAEMON_HOST?.trim() || env.VB_REMOTE_HOST?.trim() || 'localhost'
   const port = resolveBridgePortFromEnv(env)
   const windowId = options.windowId.trim()
   const expectedTitle = options.expectedTitle.trim()
@@ -1038,15 +1039,11 @@ export async function dismissVirtuosoDialog(
   }
 
   const pythonBin = options.pythonBin ?? resolveStandalonePython(env)
-  const childEnv: NodeJS.ProcessEnv = { ...env }
-  delete childEnv.LD_LIBRARY_PATH
-  delete childEnv.LD_PRELOAD
-
   const handle = spawnManaged(
     pythonBin,
     ['-c', PY_DISMISS_DIALOG_SCRIPT, windowId, expectedTitle, action, String(timeoutSec), String(port)],
     {
-      cwd: process.cwd(), env: childEnv, signal: options.signal,
+      cwd: process.cwd(), env: bridgeChildEnv(env, port), signal: options.signal,
       maxWallTimeoutMs: Math.round(timeoutSec * 1000) + 6000, stallTimeoutMs: 0, graceMs: 500,
     },
   )

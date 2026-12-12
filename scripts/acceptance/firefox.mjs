@@ -9,8 +9,11 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 const [base, output, ...users] = process.argv.slice(2)
 const binary = join(base, 'runtime/firefox/firefox')
-const release = execFileSync(binary, ['--version'], { encoding: 'utf8' }).trim()
-assert.equal(release, 'Mozilla Firefox 153.8.0esr')
+const manifest = await readFile(join(base, 'manifest/versions.lock.yaml'), 'utf8')
+const versions = [...manifest.matchAll(/^firefox: "([^"\n]+)"$/gm)]
+assert.equal(versions.length, 1, '交付清单必须声明唯一的 Firefox 版本')
+const release = execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 30000 }).trim()
+assert.equal(release, `Mozilla Firefox ${versions[0][1]}`)
 const profile = await mkdtemp(join(process.env.TMPDIR || '/tmp', 'novalab-firefox-'))
 await mkdir(output, { recursive: true })
 const project = 'NovaLab-acceptance'
@@ -145,8 +148,8 @@ try {
   await button('插件市场')
   await visibleText('发现适用于 纳芯智研 · NovaLab 的离线插件')
   await click('button,[role="tab"]', '发现')
-  await visibleText('全部 (5)')
-  const cards = await until('发现页的三张中文插件卡片', async () => {
+  await visibleText(`全部 (${count})`)
+  const cards = await until(`发现页的 ${count} 张中文插件卡片`, async () => {
     const visible = await evaluate(`[...document.querySelectorAll('div[class$="_card"]')].filter(el => el.offsetWidth)
       .map(el => ({ name: el.querySelector('button[title]')?.title, text: el.innerText }))`)
     return visible.length && plugins.every(p => visible.some(card => card.name === p.name && card.text.includes(p.description.zh))) && visible
@@ -154,7 +157,7 @@ try {
   assert.deepEqual(cards.map(card => card.name).sort(), names)
   assert.doesNotMatch(await evaluate('document.body.innerText'), /没能加载|没有可用的插件|novosense-brand|novosense-account-admin|dshmarket|DeepSeek Harness|dsh-market|v1\.86\.0/)
   await screenshot('market-light')
-  await click('button,[role="tab"]', '已安装 (5)')
+  await click('button,[role="tab"]', `已安装 (${count})`)
   await visibleText('更新检查')
   const marketInstalledText = await evaluate('document.body.innerText')
   for (const visible of names) assert.ok(marketInstalledText.includes(visible), '插件市场已安装页缺少：' + visible)
@@ -294,7 +297,7 @@ try {
   await screenshot('skill-hub-dark-390')
   assert.deepEqual(errors, [], 'Firefox 控制台错误')
   assert.deepEqual([...external], [], '页面尝试外联')
-  console.log('PASS：' + release + ' 品牌与双主题、首次绑定、fastHub 默认模型、刷新、换绑弹窗、侧栏设计库、四张离线市场卡片与四个可见已装插件、技能中心双分区/审核台/创建 Skill 按钮（隐藏三个核心底座插件）、全公司用量；390px 无横向溢出，控制台错误 0，页面外联 0')
+  console.log(`PASS：${release} 品牌与双主题、首次绑定、fastHub 默认模型、刷新、换绑弹窗、侧栏设计库、${cards.length} 张离线市场卡片与 ${names.length} 个可见已装插件、技能中心双分区/审核台/创建 Skill 按钮（隐藏 ${hiddenInstalled.length} 个核心底座插件）、全公司用量；390px 无横向溢出，控制台错误 0，页面外联 0`)
   await call('session.end', {})
 } finally {
   socket?.close()

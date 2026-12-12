@@ -45,7 +45,7 @@
 # 环境体检
 ./scripts/check-env.sh
 
-# 构建自包含底座（含独立 Node 26.13.1、pnpm、DSH 0.2.3、绿色中文版 Firefox 153.8.0esr、便携 IBus/Rime、离线插件 .tgz）
+# 构建自包含底座（运行时与插件默认版本见 config/versions.lock.yaml）
 ./scripts/build-base.sh
 
 # 部署到任意共享目录并锁定只读（本机验收默认 /var/tmp/novosense-analog-agent-base）
@@ -78,7 +78,7 @@ BASE=/var/tmp/novosense-analog-agent-base
 
 默认启用增强侧栏、插件市场、设计库、NovaLab 品牌、账号管理、技能中心、仿真与 PDK 网表引擎（`novosense-sim`）和上下文洞察八个标配插件。市场「发现」列出增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎和上下文洞察五个工程工具。底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–31999` 段 Virtuoso Bridge 隔离端口。启动器默认加载 `config/site-models.patch.yml.example`，新会话使用 fastHub Chat 的 `deepseek/deepseek-v4-pro`。
 
-普通账号的首选端口为 `16000 + UID % 6000`（`16000–21999` 段，例如 `colleague1` 使用 `17001`），`ns503` 等生产账号按工号数字对 `6000` 取模分配（`16503`），若端口冲突则在段内自动递增顺延；Virtuoso Bridge 固定分配在 `26000–31999` 段，与 DSH 及预留 Canvas 段（`22000–25999`）完全不重叠。可用 `--port` 临时指定端口。
+普通账号的首选端口为 `16000 + UID % 6000`（`16000–21999` 段，例如 `colleague1` 使用 `17001`），`ns503` 等生产账号按工号数字对 `6000` 取模分配（`16503`），若端口冲突则在段内自动递增顺延。`--port` 指定的是 DSH 端口。Virtuoso Bridge 自动分配在 `26000–31999` 段；本机显式指定值须在 `1024–32767`，请自行避开其他服务，详见[端口优先级](docs/engineering/server-baseline.md#bridge-port)。
 
 ### 3. 多用户与裸机沙箱验收
 
@@ -94,3 +94,14 @@ BASE=/var/tmp/novosense-analog-agent-base
 ```
 
 裸机验收会同时遮蔽系统 Firefox（`/usr/bin/firefox`、`/usr/lib64/firefox`）与系统输入法，检查运行中 Firefox 本体及输入法库均来自搬迁后的只读底座，并验证实际输入 `你好abc你好` 和退出清理。
+
+### 4. 开发与交付前测试（源码仓库内）
+
+开发机需准备 Node 24、pnpm、Python 3.11、Git 和五个自研插件的开发依赖。两种模式都会重新构建五个插件。发行验收还需要完整底座、上游缓存和真实设计库样例；可用 `NOVOSENSE_TEST_WORKSPACE` 指定符合测试约定的工作区绝对路径。
+
+```bash
+./scripts/test-all.sh
+MODE=release NOVOSENSE_BASE_DIR="$PWD/.runtime/base-dist" ./scripts/test-all.sh
+```
+
+默认 `dev` 会说明哪些环境相关测试跳过了；`release` 缺必需条件或发现旧产物就失败。要验收其他候选包，请把 `NOVOSENSE_BASE_DIR` 指向其根目录。详见[工程改造报告：可信测试与统一契约](docs/M1-M2-ENGINEERING-REPORT.md)。

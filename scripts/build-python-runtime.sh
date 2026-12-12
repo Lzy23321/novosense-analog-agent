@@ -8,11 +8,13 @@ umask 022
 output=
 cache=
 offline=false
-python_version=3.11.18
 python_release=20261208
 python_sha256=c1f4fc504368f6dc26d486edf0a0ba49e5dbf0edaab4de11e66ff713df8c4203
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 repo_root=$(cd -- "$script_dir/.." && pwd -P)
+source "$script_dir/version-lock.sh"
+python_version=$(locked_value "$repo_root/config/versions.lock.yaml" python)
+[[ $python_version =~ ^3\.11\.[0-9]+$ ]] || { echo 'Expected a locked Python 3.11.x runtime' >&2; exit 1; }
 bridge_host_src=/opt/virtuoso-bridge-lite/src
 
 packages=(
@@ -327,6 +329,7 @@ rm -rf -- "$smoke_tmp"
 trap - EXIT
 
 actual_ver=$("$py_bin" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')
+[[ $actual_ver == "$python_version" ]] || { echo "Unexpected Python version: $actual_ver" >&2; exit 1; }
 {
   printf 'python=%s\nrelease=%s\nsha256=%s\n' "$actual_ver" "$python_release" "$python_sha256"
   printf 'packages=%s\n' "${packages[*]}"

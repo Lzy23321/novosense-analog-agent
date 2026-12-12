@@ -13,10 +13,23 @@ while (($#)); do
  esac
 done
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+source "$script_dir/version-lock.sh" || exit 3
 if [[ -z "$base" && -x "$script_dir/../runtime/node/bin/node" ]]; then base=$(cd -- "$script_dir/.." && pwd -P); fi
 names=() statuses=() details=() failed=0
 add(){ names+=("$1"); statuses+=("$2"); details+=("$3"); [[ "$2" == ok ]] || failed=1; }
 has(){ command -v "$1" >/dev/null 2>&1; }
+check_runtime() {
+ local key=$1 executable=$2 prefix=${3:-} section=${4:-} expected actual
+ if ! expected=$(locked_value "$lock" "$key" "$section"); then
+  add "runtime_$key" fail "Invalid version manifest: $key"
+ elif [[ ! -x $executable ]] || ! actual=$(timeout 30s "$executable" --version 2>/dev/null); then
+  add "runtime_$key" fail "Cannot run $executable --version"
+ elif [[ $actual == "$prefix$expected" || ( $key == dsh && $actual == "dsh $expected" ) ]]; then
+  add "runtime_$key" ok "$actual"
+ else
+  add "runtime_$key" fail "Expected $prefix$expected, found $actual"
+ fi
+}
 os=$(uname -s 2>/dev/null || echo unknown); arch=$(uname -m 2>/dev/null || echo unknown)
 [[ $os == Linux ]] && add os ok Linux || add os fail "Expected Linux, found $os"
 [[ $arch == x86_64 ]] && add architecture ok "$arch" || add architecture fail "Expected x86_64, found $arch"
@@ -28,21 +41,15 @@ if [[ -n $base ]]; then
  base=$(cd -- "$base" 2>/dev/null && pwd -P) || { add base fail "Base path inaccessible"; base=; }
  if [[ -n $base ]]; then
   add base ok "$base"
-  node=$base/runtime/node/bin/node; pnpm=$base/runtime/pnpm/bin/pnpm
-  if [[ -x $node ]]; then v=$("$node" --version 2>/dev/null || true); [[ $v == v26.13.1 ]] && add runtime_node ok "$v" || add runtime_node fail "Expected v26.13.1, found ${v:-unavailable}"; else add runtime_node fail "Missing executable $node"; fi
-  if [[ -x $pnpm ]]; then v=$("$pnpm" --version 2>/dev/null || true); [[ -n $v ]] && add runtime_pnpm ok "$v" || add runtime_pnpm fail "pnpm not runnable"; else add runtime_pnpm fail "Missing executable $pnpm"; fi
-  py=$base/runtime/python/bin/python3
-  if [[ -x $py ]]; then v=$("$py" --version 2>/dev/null || true); [[ $v == Python\ 3.11.* ]] && add runtime_python ok "$v" || add runtime_python fail "Unexpected Python: ${v:-unavailable}"; fi
-  firefox=$base/runtime/firefox/firefox
-  if [[ -e $firefox || -L $firefox ]]; then
-   if [[ ! -f $firefox || ! -x $firefox ]]; then
-    add runtime_firefox fail "Bundled Firefox is not executable"
-   elif v=$(timeout 30s "$firefox" --version 2>/dev/null) &&
-     [[ $v =~ ^Mozilla\ Firefox\ [0-9]+(\.[0-9]+)+([a-z][a-z0-9]*)?$ ]]; then
-    add runtime_firefox ok "$v"
-   else
-    add runtime_firefox fail "Firefox --version failed or returned an unexpected result"
-   fi
+  lock=$base/manifest/versions.lock.yaml
+  check_runtime node "$base/runtime/node/bin/node" v
+  check_runtime pnpm "$base/runtime/pnpm/bin/pnpm"
+  check_runtime dsh "$base/dsh/node_modules/.bin/dsh"
+  if ! grep -qx '  enabled: false' <(sed -n '/^python:$/,+1p' "$lock") || [[ -e $base/runtime/python ]]; then
+   check_runtime python "$base/runtime/python/bin/python3" 'Python ' python
+  fi
+  if [[ -e $base/runtime/firefox ]] || grep -q '^firefox:' "$lock" || grep -q '^firefox=' "$base/manifest/BASE_MARKER"; then
+   check_runtime firefox "$base/runtime/firefox/firefox" 'Mozilla Firefox '
   fi
   for d in dsh plugins-offline; do [[ -d $base/$d && -r $base/$d && -x $base/$d ]] && add "$d" ok "Readable directory" || add "$d" fail "Missing or unreadable $base/$d"; done
  fi

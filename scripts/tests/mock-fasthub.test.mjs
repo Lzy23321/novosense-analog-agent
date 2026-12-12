@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { baseDir, hasFixtures } from './test-environment.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = path.resolve(__dirname, '..', 'novosense-mock-fasthub');
@@ -845,7 +846,7 @@ test('6. /api/v1/self/usage 严格按个人 API Key 隔离，仅返回本人流�
   assert.equal(disabledRes.status, 401);
 });
 
-test('7. --write-dev-config 生成共享测试目录与默认模型补丁，并通过真实 dsh --dump-config 验证', async (t) => {
+test('7. --write-dev-config 生成共享测试目录与默认模型补丁', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mock-fh-t7-'));
   const stateDir = path.join(tmpDir, 'state');
   const sharedDir = path.join(tmpDir, 'shared');
@@ -908,9 +909,10 @@ test('7. --write-dev-config 生成共享测试目录与默认模型补丁，并�
   assert.ok(stateJson.server.colleagueCommand.startsWith('wsl -d Rocky-8.10 -u colleague1 -- env '));
 
   // Verify with real DSH base: dsh web --patch <dev-models.patch.yml> --dump-config
-  const dshBin = '/var/tmp/novosense-analog-agent-base/dsh/node_modules/.bin/dsh';
-  const nodeBinDir = '/var/tmp/novosense-analog-agent-base/runtime/node/bin';
-  if (fs.existsSync(dshBin)) {
+  const dshBin = path.join(baseDir, 'dsh/node_modules/.bin/dsh');
+  const nodeBinDir = path.join(baseDir, 'runtime/node/bin');
+  await t.test('真实 dsh --dump-config 验证', context => {
+    if (!hasFixtures(context, dshBin, path.join(nodeBinDir, 'node'))) return;
     const cleanEnv = { ...process.env };
     delete cleanEnv.LD_LIBRARY_PATH;
     delete cleanEnv.LD_PRELOAD;
@@ -928,5 +930,5 @@ test('7. --write-dev-config 生成共享测试目录与默认模型补丁，并�
     assert.ok(dumped.includes('id: llm-pi-ai-novosense-openai-chat'));
     assert.ok(dumped.includes('id: llm-pi-ai-novosense-openai-responses'));
     assert.ok(dumped.includes('id: llm-pi-ai-novosense-anthropic'));
-  }
+  });
 });
