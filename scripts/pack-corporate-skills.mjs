@@ -70,7 +70,12 @@ async function publishTwoStep(stage, out) {
   try {
     await rename(stage, out)
   } catch (swapError) {
-    try { await rename(backup, out) } catch {}
+    try {
+      await rename(backup, out)
+    } catch (rollbackError) {
+      throw new AggregateError([swapError, rollbackError],
+        `发布失败：${swapError.message}；恢复旧目录失败：${rollbackError.message}。旧版备份：${backup}`)
+    }
     throw swapError
   }
   await rm(backup, { recursive: true, force: true })

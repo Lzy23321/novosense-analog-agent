@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ts from 'typescript'
-import { createApi, RequestError, subscribeEvents } from '../src/client/api'
+import { createApi, readPackage, RequestError, subscribeEvents } from '../src/client/api'
 import type { ClientContext, Draft } from '../src/client/client-context'
 import { citeSkill, createSkill } from '../src/client/composer-insert'
 import { detailMetadata, groupsFor, matchesFilter, skillTitle, statusKey } from '../src/client/helpers'
@@ -176,6 +176,22 @@ describe('composer', () => {
     expect(citeSkill(ctx, 'other', 'bias')).toBe(false)
     expect(setDraft).not.toHaveBeenCalled()
     expect(focus).not.toHaveBeenCalled()
+  })
+})
+
+describe('reading a skill package', () => {
+  it('returns only the base64 payload and rejects malformed FileReader results', async () => {
+    let result: FileReader['result'] = 'data:application/gzip;base64,H4sI'
+    vi.stubGlobal('FileReader', class {
+      result = result
+      onload?: () => void
+      readAsDataURL() { this.onload?.() }
+    })
+    const file = new File(['123'], 'skill.tgz')
+    await expect(readPackage(file)).resolves.toBe('H4sI')
+    for (result of [null, new ArrayBuffer(3), 'H4sI', 'data:;base64,', 'data:,text', 'data:;base64,###=', 'data:;base64,H4sI,']) {
+      await expect(readPackage(file)).rejects.toMatchObject({ key: 'loadError' } satisfies Partial<RequestError>)
+    }
   })
 })
 

@@ -13,7 +13,12 @@
   margin: auto; padding: clamp(1.1rem, 4vw, 2rem); border-radius: 16px;
   border: 1px solid var(--naa-line); background: var(--naa-surface); overflow: auto;
 }
-.naa-dialog::backdrop { background: light-dark(color-mix(in srgb, CanvasText 28%, transparent), color-mix(in srgb, Canvas 62%, transparent)); }
+.naa-dialog::backdrop {
+  background: light-dark(
+    color-mix(in srgb, var(--dsw-alias-label-primary, CanvasText) 28%, transparent),
+    color-mix(in srgb, var(--dsw-alias-bg-layer-1, Canvas) 62%, transparent)
+  );
+}
 .naa-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: .8rem; }
 .naa-brand { font-size: .86rem; font-weight: 650; color: var(--naa-accent); }
 .naa-form h2, .naa-page h1 { margin: 0; font-size: clamp(1.35rem, 3vw, 1.8rem); line-height: 1.25; }

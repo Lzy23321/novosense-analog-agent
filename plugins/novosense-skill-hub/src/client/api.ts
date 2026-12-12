@@ -119,7 +119,15 @@ export function readPackage(file: File): Promise<string> {
     if (!validPackage(file)) { reject(new RequestError('badFile')); return }
     const reader = new FileReader()
     reader.onerror = reader.onabort = () => reject(new RequestError('loadError'))
-    reader.onload = () => resolve(String(reader.result).split(',')[1])
+    reader.onload = () => {
+      const result = reader.result
+      const payload = typeof result === 'string' && /^data:[^,]*;base64,([A-Za-z0-9+/]+={0,2})$/i.exec(result)?.[1]
+      if (payload && payload.length % 4 === 0) {
+        resolve(payload)
+        return
+      }
+      reject(new RequestError('loadError'))
+    }
     reader.readAsDataURL(file)
   })
 }

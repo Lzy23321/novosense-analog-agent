@@ -12,6 +12,7 @@ it('reads the real IC26.1 workspace, reference PDK, and OA views', async ({ skip
     const reason = `缺少真实设计库样例：${cdsLibPath}`
     if (process.env.NOVOSENSE_TEST_MODE === 'release') throw new Error(reason)
     console.warn(`SKIPPED(dev): ${reason}`)
+    // skip-reason: 开发机可能没有真实 IC26.1 工作区的 cds.lib，release 模式必须提供。
     skip(reason)
   }
   const result = await parseCdsLib(cdsLibPath, { workspaceRoot })

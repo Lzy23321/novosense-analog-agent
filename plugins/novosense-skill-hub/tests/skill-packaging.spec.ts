@@ -88,6 +88,33 @@ describe('内置技能与离线打包', () => {
     expect((await readdir(tmp)).sort()).toEqual(['out', 'src'])
   })
 
+  it('两步切换与回滚都失败时同时报告两个错误和保留下来的备份', async () => {
+    run(['--src', src, '--out', out])
+    const manifest = await readFile(join(out, 'manifest.json'), 'utf8')
+    const preload = join(tmp, 'rename-errors.mjs')
+    await writeFile(preload, [
+      "import fs from 'node:fs/promises'",
+      "import { syncBuiltinESMExports } from 'node:module'",
+      'const rename = fs.rename',
+      'let backedUp = false',
+      'fs.rename = async (from, to) => {',
+      "  if (backedUp) throw new Error(from.includes('.prev.') ? 'rollback denied' : 'swap denied')",
+      '  await rename(from, to)',
+      "  if (to.includes('.prev.')) backedUp = true",
+      '}',
+      'syncBuiltinESMExports()',
+    ].join('\n'))
+    const result = spawnSync(process.execPath, ['--import', preload, packer, '--src', src, '--out', out], {
+      encoding: 'utf8', timeout: 15000, env: { ...process.env, NOVOSENSE_PACK_SKIP_RENAMEAT2: '1' },
+    })
+    expect(result.status).toBe(1)
+    const backup = out + '.prev.' + result.pid
+    expect(result.stderr).toContain('swap denied')
+    expect(result.stderr).toContain('rollback denied')
+    expect(result.stderr).toContain(backup)
+    expect(await readFile(join(backup, 'manifest.json'), 'utf8')).toEqual(manifest)
+  })
+
   it('拒绝重叠路径、经符号链接重叠的路径、根目录和缺值参数', async () => {
     const alias = join(tmp, 'alias')
     await symlink(src, alias)
@@ -108,6 +135,7 @@ describe('创作脚本的质检边界', () => {
     if (check.stderr.includes("ModuleNotFoundError: No module named 'yaml'")) {
       const reason = '缺少底座 Python 且开发机 python3.11 未安装 PyYAML'
       console.warn(`SKIPPED(dev): ${reason}`)
+      // skip-reason: 开发机没有底座 Python 且未安装 PyYAML 时无法运行创作脚本，release 模式必须提供底座。
       skip(reason)
     }
   })

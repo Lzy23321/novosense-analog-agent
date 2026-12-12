@@ -1,0 +1,130 @@
+{
+  "files": {
+    "patches/dsh-branding/test-dsh-branding.mjs": {
+      "tests": 2,
+      "assertions": 26
+    },
+    "patches/dsh-branding/test-dshmarket-branding.mjs": {
+      "tests": 1,
+      "assertions": 9
+    },
+    "plugins/novosense-account-admin/tests/account.spec.ts": {
+      "tests": 5,
+      "assertions": 31
+    },
+    "plugins/novosense-account-admin/tests/manifest.spec.ts": {
+      "tests": 1,
+      "assertions": 7
+    },
+    "plugins/novosense-account-admin/tests/reporting.spec.ts": {
+      "tests": 2,
+      "assertions": 6
+    },
+    "plugins/novosense-account-admin/tests/usage.spec.ts": {
+      "tests": 6,
+      "assertions": 31
+    },
+    "plugins/novosense-brand/tests/brand.test.ts": {
+      "tests": 6,
+      "assertions": 45
+    },
+    "plugins/novosense-design-library/tests/catalog-and-tool.spec.ts": {
+      "tests": 4,
+      "assertions": 52
+    },
+    "plugins/novosense-design-library/tests/cds-lib-parser.spec.ts": {
+      "tests": 4,
+      "assertions": 12
+    },
+    "plugins/novosense-design-library/tests/client-helpers.spec.ts": {
+      "tests": 12,
+      "assertions": 42
+    },
+    "plugins/novosense-design-library/tests/clv-index.spec.ts": {
+      "tests": 4,
+      "assertions": 26
+    },
+    "plugins/novosense-design-library/tests/clv-mention.spec.ts": {
+      "tests": 3,
+      "assertions": 10
+    },
+    "plugins/novosense-design-library/tests/real-virtuoso-workspace.spec.ts": {
+      "tests": 1,
+      "assertions": 3
+    },
+    "plugins/novosense-design-library/tests/workspace-scan.spec.ts": {
+      "tests": 2,
+      "assertions": 6
+    },
+    "plugins/novosense-sim/tests/paths-and-plugin.spec.ts": {
+      "tests": 5,
+      "assertions": 31
+    },
+    "plugins/novosense-sim/tests/pdk-netlist.spec.ts": {
+      "tests": 11,
+      "assertions": 47
+    },
+    "plugins/novosense-sim/tests/spectre.spec.ts": {
+      "tests": 16,
+      "assertions": 75
+    },
+    "plugins/novosense-sim/tests/virtuoso-guard.spec.ts": {
+      "tests": 16,
+      "assertions": 86
+    },
+    "plugins/novosense-skill-hub/tests/client-helpers.spec.ts": {
+      "tests": 27,
+      "assertions": 107
+    },
+    "plugins/novosense-skill-hub/tests/corporate-skills.spec.ts": {
+      "tests": 2,
+      "assertions": 22
+    },
+    "plugins/novosense-skill-hub/tests/host-format.spec.ts": {
+      "tests": 8,
+      "assertions": 22
+    },
+    "plugins/novosense-skill-hub/tests/host-routes.spec.ts": {
+      "tests": 4,
+      "assertions": 32
+    },
+    "plugins/novosense-skill-hub/tests/host-workflow.spec.ts": {
+      "tests": 12,
+      "assertions": 59
+    },
+    "plugins/novosense-skill-hub/tests/skill-packaging.spec.ts": {
+      "tests": 8,
+      "assertions": 29
+    },
+    "scripts/tests/bench-session-report.test.mjs": {
+      "tests": 1,
+      "assertions": 2
+    },
+    "scripts/tests/check-test-integrity.test.mjs": {
+      "tests": 6,
+      "assertions": 39
+    },
+    "scripts/tests/launcher-and-skills.test.mjs": {
+      "tests": 9,
+      "assertions": 77
+    },
+    "scripts/tests/mock-fasthub.test.mjs": {
+      "tests": 8,
+      "assertions": 244
+    },
+    "scripts/tests/test-all.test.mjs": {
+      "tests": 1,
+      "assertions": 9
+    },
+    "scripts/tests/versions.test.mjs": {
+      "tests": 6,
+      "assertions": 17
+    }
+  },
+  "allowedSkips": {
+    "plugins/novosense-design-library/tests/real-virtuoso-workspace.spec.ts": 1,
+    "plugins/novosense-sim/tests/virtuoso-guard.spec.ts": 1,
+    "plugins/novosense-skill-hub/tests/skill-packaging.spec.ts": 1,
+    "scripts/tests/test-environment.mjs": 1
+  }
+}

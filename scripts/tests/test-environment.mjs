@@ -15,6 +15,7 @@ export function hasFixtures(context, ...paths) {
   if (!missing.length) return true;
   const reason = `缺少测试前提：${missing.join(', ')}`;
   if (process.env.NOVOSENSE_TEST_MODE === 'release') throw new Error(reason);
+  // skip-reason: 开发机可能缺少调用方指定的外部测试文件，release 模式缺少任何一项都会失败。
   context.skip(`SKIPPED(dev): ${reason}`);
   return false;
 }

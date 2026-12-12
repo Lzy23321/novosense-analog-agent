@@ -348,6 +348,7 @@ describe('probeVirtuosoConnection (live socket checks)', () => {
       const reason = `缺少 Bridge 测试所需的底座 Python：${pythonBin}`
       if (process.env.NOVOSENSE_TEST_MODE === 'release') throw new Error(reason)
       console.warn(`SKIPPED(dev): ${reason}`)
+      // skip-reason: Bridge 探测依赖底座 Python，开发机可缺省，release 模式必须提供。
       skip(reason)
     }
 
