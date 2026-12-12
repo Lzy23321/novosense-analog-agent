@@ -1,6 +1,6 @@
 # Novosense Analog Agent（纳芯微模拟电路 Agent 平台）
 
-面向公司内网部署的模拟电路 Agent 工作台。基于 **DeepSeek Harness（DSH）**，集成增强边栏、插件市场、**Analog Canvas** 及后续 Cadence Virtuoso 能力，支持多同事共享底座、各自独立运行。
+Novosense 是基于 **DeepSeek Harness（DSH）** 的公司内网模拟电路工作台。管理员统一发布只读共享底座，分发运行时、插件与审核过的公司 Skill。每位同事零 `sudo` 按各自 Linux 账号独立运行个人 DSH 实例，独占端口，配置、工程和凭证保存在自己的目录。当前工作台提供增强侧栏、插件市场与受控仿真工具，Analog Canvas 接入列在 M5 规划中。
 
 > **开发前必读**：所有开发者与 AI 请先阅读根目录 [AGENTS.md](AGENTS.md)，并按任务查阅 [docs/engineering/](docs/engineering/) 下的完整专项规范。
 
@@ -12,21 +12,30 @@
 | `docs/engineering/frontend.md` | 完整前端、视觉、响应式与 UI/UX 评审规范 | 是 |
 | `docs/engineering/backend-and-plugins.md` | 完整后端、Cordis 插件、创造模式、工具与市场规范 | 是 |
 | `docs/engineering/server-baseline.md` | 公司内网服务器版本基线与多同事验收规范 | 是 |
+| `docs/engineering/firefox-ime.md` | 便携 Firefox、中文输入法与裸机沙箱验收 | 是 |
+| `docs/engineering/sim-run-records.md` | 仿真目录、热盘分配与 `run.json` 运行记录 | 是 |
+| `docs/engineering/release-benchmark.md` | 发版实机验收与 Token、耗时基准 | 是 |
+| `docs/engineering/rules-ledger.md` | 红线 ID、执行器、错误码与人工评审项 | 是 |
+| `docs/engineering/knowledge-design.md` | M8 规划中的知识蒸馏、检索与资产治理 | 是 |
 | `docs/ROADMAP.md` | 两阶段（Phase 1 M1～M7 + Phase 2 M8～M10）技术路线图与架构决策 | 是 |
 | `docs/PROJECT_PROGRESS.md` | 面向公司内部（管理层/IT/团队）的开发进度报告 | 是 |
-| `.agents/skills/` | 项目级 AI 技能（含需求边界访谈 `grill-me` / `grilling`） | 是 |
+| `.agents/skills/` | 项目级 AI 技能：需求访谈 `grill-me` / `grilling`，重复错误下沉 `correct` | 是 |
 | `plugins/` | 自研 DSH 插件（设计库、NovaLab 品牌、账号管理、技能中心 `novosense-skill-hub`、受控仿真与 PDK 网表引擎 `novosense-sim`） | 是 |
 | `patches/` | 对开源软件做的最小化改动与离线适配脚本 | 是 |
 | `scripts/` | 一键环境准备、构建、启动与多用户验收脚本 | 是 |
+| `scripts/verify` | 开发、文档、发版和桌面验收的统一入口 | 是 |
+| `.githooks/` | 提交前自动运行静态门禁的 Git 钩子 | 是 |
 | `config/` | 服务器与个人配置模板（内网 API、PDK/EDA 路径、端口等） | 是 |
 | `upstream/` | 4 个开源项目的原始仓库（各自独立 Git，方便对照与升级） | 否（已忽略） |
 | `.runtime/` | 本地运行态数据、缓存与日志（运行后自动生成） | 否（已忽略） |
 
 ## 依赖的开源与外部底座
 
-- `upstream/deepseek-harness`（0.2.3-alpha.3）：https://github.com/deepseek-ai/deepseek-harness
-- `upstream/DSH-better-sidebar`（0.34.0-alpha.3）：https://github.com/omdsh-dev/DSH-better-sidebar
-- `upstream/dsh-market`（1.86.0）：https://github.com/dsh-market/dsh-market
+DSH、底座运行时和离线插件的发布版本统一取自 [config/versions.lock.yaml](config/versions.lock.yaml)。
+
+- `upstream/deepseek-harness`：https://github.com/deepseek-ai/deepseek-harness
+- `upstream/DSH-better-sidebar`：https://github.com/omdsh-dev/DSH-better-sidebar
+- `upstream/dsh-market`：https://github.com/dsh-market/dsh-market
 - `upstream/analog-canvas`（0.9.2）：https://github.com/cascode-ai/analog-canvas
 - 外部系统组件 `virtuoso-bridge-lite`（装于 `/opt/virtuoso-bridge-lite`）：https://github.com/Arcadia-1/virtuoso-bridge-lite
 
@@ -39,7 +48,7 @@
 
 详细里程碑规划见 [docs/ROADMAP.md](docs/ROADMAP.md)，内部进度汇报见 [docs/PROJECT_PROGRESS.md](docs/PROJECT_PROGRESS.md)。
 
-### 1. 构建与部署只读共享底座（开发者 / 管理员执行，零 `sudo`）
+### 1. 构建与部署只读共享底座（管理员发布，零 `sudo`）
 
 ```bash
 # 环境体检
@@ -52,7 +61,7 @@
 ./scripts/deploy-base.sh --prefix /var/tmp/novosense-analog-agent-base --readonly --check
 ```
 
-> 拷到公司内网服务器时，普通账号直接把底座目录复制到任意团队共享目录，用 `chmod -R a+rX`（可选 `a-w`）开放只读权限即可，无需管理员或 `sudo`。
+> 公司内网由管理员用有发布目录写权限的账号部署底座并设为共享只读。员工直接从共享目录启动自己的实例，无需 `sudo`。
 
 ### 2. 用户日常使用（零 `sudo`，开箱即用）
 
@@ -74,7 +83,7 @@ BASE=/var/tmp/novosense-analog-agent-base
 "$BASE/bin/novosense-dsh" logs
 ```
 
-共享底座自带官方绿色简体中文版 **Firefox 153.8.0esr**（`runtime/firefox/`，企业离线策略禁自动更新与遥测），以及自包含的 **IBus + Rime 雾凇拼音**（`runtime/ime/`）。用户无需安装系统 Firefox 或中文输入法；系统仍需 X11 桌面及 GTK 等基础库。默认优先使用底座浏览器，`--firefox BIN` / `NOVOSENSE_FIREFOX_BIN` 可显式指定，`--system-firefox` 可跳过底座浏览器；`--dry-run` 会打印 `FIREFOX_SOURCE`。详见 [Firefox 与中文输入法说明](docs/engineering/firefox-ime.md)。
+共享底座自带官方绿色简体中文版 **Firefox ESR**（版本见 `config/versions.lock.yaml`，位于 `runtime/firefox/`，企业离线策略禁自动更新与遥测），以及自包含的 **IBus + Rime 雾凇拼音**（`runtime/ime/`）。用户无需安装系统 Firefox 或中文输入法；系统仍需 X11 桌面及 GTK 等基础库。默认优先使用底座浏览器，`--firefox BIN` / `NOVOSENSE_FIREFOX_BIN` 可显式指定，`--system-firefox` 可跳过底座浏览器；`--dry-run` 会打印 `FIREFOX_SOURCE`。详见 [Firefox 与中文输入法说明](docs/engineering/firefox-ime.md)。
 
 默认启用增强侧栏、插件市场、设计库、NovaLab 品牌、账号管理、技能中心、仿真与 PDK 网表引擎（`novosense-sim`）和上下文洞察八个标配插件。市场「发现」列出增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎和上下文洞察五个工程工具。底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–31999` 段 Virtuoso Bridge 隔离端口。启动器默认加载 `config/site-models.patch.yml.example`，新会话使用 fastHub Chat 的 `deepseek/deepseek-v4-pro`。
 
@@ -97,11 +106,22 @@ BASE=/var/tmp/novosense-analog-agent-base
 
 ### 4. 开发与交付前测试（源码仓库内）
 
-开发机需准备 Node 24、pnpm、Python 3.11、Git 和五个自研插件的开发依赖。两种模式都会重新构建五个插件。发行验收还需要完整底座、上游缓存和真实设计库样例；可用 `NOVOSENSE_TEST_WORKSPACE` 指定符合测试约定的工作区绝对路径。
+开发机需要 Node 24、pnpm、Python 3.11、Git 和五个自研插件的开发依赖。统一入口是 `./scripts/verify`。新检出仓库用 `git config core.hooksPath .githooks` 启用提交钩子。
 
 ```bash
-./scripts/test-all.sh
-MODE=release NOVOSENSE_BASE_DIR="$PWD/.runtime/base-dist" ./scripts/test-all.sh
+# 提交前静态门禁（pre-commit 自动调用）
+./scripts/verify fast
+
+# 日常交卷：静态门禁、五个插件的类型检查/构建/单测、脚本测试和文档巡检
+./scripts/verify quick
+
+# 单查文档入口、路径与版本漂移
+./scripts/verify docs
+
+# 发版严格验收：将路径改为本次候选底座
+MODE=release NOVOSENSE_BASE_DIR="$PWD/.runtime/base-dist" ./scripts/verify full
 ```
 
-默认 `dev` 会说明哪些环境相关测试跳过了；`release` 缺必需条件或发现旧产物就失败。要验收其他候选包，请把 `NOVOSENSE_BASE_DIR` 指向其根目录。详见[工程改造报告：可信测试与统一契约](docs/M1-M2-ENGINEERING-REPORT.md)。
+`quick` 允许缺少离线底座时跳过对应测试。`full` 需要完整候选底座、上游缓存与真实设计库样例，缺项或发现旧产物即失败。可用 `NOVOSENSE_TEST_WORKSPACE` 指定符合测试约定的工作区绝对路径。每次执行后从 `.runtime/verify/latest.json` 核对各项结果与跳过原因。
+
+`./scripts/test-all.sh` 继续保留兼容，直接运行五个插件与脚本的测试套件。版本与交付校验的具体约定见[工程改造报告](docs/M1-M2-ENGINEERING-REPORT.md)。

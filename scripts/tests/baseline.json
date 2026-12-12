@@ -120,9 +120,13 @@
       "tests": 1,
       "assertions": 9
     },
+    "scripts/tests/verify-docs.test.mjs": {
+      "tests": 9,
+      "assertions": 34
+    },
     "scripts/tests/verify.test.mjs": {
       "tests": 7,
-      "assertions": 72
+      "assertions": 74
     },
     "scripts/tests/versions.test.mjs": {
       "tests": 6,

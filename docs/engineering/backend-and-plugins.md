@@ -69,7 +69,10 @@
    - 密钥通过 Loader `!!js` 从凭证引用，不把明文写死在配置或对话中；排错时修复同一个 Bundle，不制造重复 Bundle。
    - 涉及外部子进程或临时目录的测试/工具，必须使用独占临时目录、设置超时上限并等待清理完成。
 
-## 5. Analog Canvas 改造与集成规范（源自 `upstream/analog-canvas`）
+## 5. Analog Canvas 改造与集成规范 [M5 规划中·未开工]（源自 `upstream/analog-canvas`）
+
+> [!NOTE]
+> [M5 规划中·未开工] 本节为后续 M5 里程碑接入 Analog Canvas 的预留规范，当前仓库尚未启动 Canvas 改造；日常开发其他插件无需套用本节。
 
 1. **外部插件优先，本体改动走最小补丁（Overlay）**
    - 与 Analog Canvas 集成时，优先作为外部插件只通过 Canvas 的 4 个公开稳定契约交互：`project-file`（`.icproj.json`）、`rnl`、`agent-api`、`eda-source`（版本统一登记在 `interfaces.json`）。
