@@ -16,7 +16,7 @@
 | 运行时 | Canvas 配套栈 | Node **24.22.3** / pnpm **11.16.0** / Vite **8.2.1** / Wrangler **4.131.1** / workerd **1.20260911.1** | Node 24.19.0 | Canvas 必须通过 `start.sh` 加载匹配 `workerd` 和 `glibc 2.28` |
 | 运行时 | 系统 Python 3 | **3.6.8**（系统自带，版本很老） | Python 3.11.13 / npm 11.17.0 | 严禁依赖系统 Python 3.6；Python 工具须自带独立运行环境与离线 wheel |
 | 权限与网络 | 外网 / npm 源 / Git / `sudo` | **全部无** | 有外网、有 Git | 交付物必须自包含离线包，普通用户可装可用 |
-| 客户端 | 浏览器 | 系统旧版 / **Firefox ESR 140**（底座内置绿色中文版 `153.8.0esr` + 便携雾凇拼音） | — | 前端需完全兼容 Firefox ESR 140 与底座内置 `153.8.0esr` |
+| 客户端 | 浏览器 | 底座内置绿色中文版 **Firefox 153.8.0esr** + 便携雾凇拼音（锁定值见 `config/versions.lock.yaml`） | — | 默认以底座内置 Firefox `153.8.0esr` 为统一目标浏览器，无需依赖系统旧版浏览器 |
 | DSH 生态 | DSH / Cordis / Schemastery | **0.2.3-alpha.3** / 4.2.0-alpha.2 / 3.20.0-alpha.2 | `upstream/` 0.2.3-alpha.3 | `engines.dsh` 写 `^0.2.3-alpha.3` |
 | 插件 | `dshmarket` / `DSH-better-sidebar` | `dshmarket 1.85.2` / `DSH-better-sidebar 0.34.0-alpha.2` | `upstream/` `1.86.0` / `0.34.0-alpha.3` | 遵循离线打包与 `dshmarket` 规范，侧栏作为统一扩展载体 |
 | 画布 | `analog-canvas` | **0.9.2**（提交 `edfcf1f`，MCP `0.17.135`，`overlayVersion: 3`） | `upstream/` 0.9.2 | 本地工程 API 需每用户独立令牌 |

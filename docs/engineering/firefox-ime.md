@@ -1,6 +1,6 @@
 # 便携 Firefox ESR 与中文输入法
 
-适用公司 Rocky Linux 8.9 x86_64（glibc 2.28、无网络、无 sudo、NFS 家目录）及开发机 Rocky 8.10。共享底座内置官方绿色简体中文版 **Firefox 153.8.0esr**（`runtime/firefox/`），以及自包含的便携 IBus、Rime、雾凇拼音和 GTK3 输入模块（`runtime/ime/`）。公司机器无需安装 Firefox 或任何中文输入法包；仍需 X11 桌面及普通 GTK/系统基础库。浏览器随包提供企业离线策略，禁用自动更新与遥测；版本升级由管理员或开发者重新构建、部署底座完成。前端仍需兼容公司已有的 Firefox ESR 140。
+适用公司 Rocky Linux 8.9 x86_64（glibc 2.28、无网络、无 sudo、NFS 家目录）及开发机 Rocky 8.10。共享底座内置官方绿色简体中文版 **Firefox 153.8.0esr**（`runtime/firefox/`），以及自包含的便携 IBus、Rime、雾凇拼音和 GTK3 输入模块（`runtime/ime/`）。公司机器无需安装 Firefox 或任何中文输入法包；仍需 X11 桌面及普通 GTK/系统基础库。浏览器随包提供企业离线策略，禁用自动更新与遥测；版本升级由管理员或开发者重新构建、部署底座完成。前端默认以底座内置的 **Firefox 153.8.0esr**（锁定值见 `config/versions.lock.yaml`）为统一目标浏览器。
 
 ## 日常用法
 

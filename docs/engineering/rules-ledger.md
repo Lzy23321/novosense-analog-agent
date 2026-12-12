@@ -26,7 +26,7 @@
 | REL-01 | 两位同事隔离并发运行 Firefox 后，共享底座清单及文件 SHA-256 必须零变更。 | 双账号交付验收 | `scripts/accept-colleagues.sh --firefox` | [发版 B6](release-benchmark.md)、[服务器 §6](server-baseline.md) | ✅ 已机械化 |
 | REL-02 | 遮蔽系统 Firefox 与输入法，在裸机沙箱核对便携程序来源、中文按键与退出清理。 | 桌面交付验收 | `scripts/verify-portable-ime.sh` | [便携输入法验收](firefox-ime.md) | ✅ 已机械化 |
 | EDA-01 | 在 WSL 用真实 Spectre 和 PDK 跑最小电路，核对波形和测量结果。 | 规划中的实机冒烟 | P2 拟接入 `verify eda` | [发版 B3](release-benchmark.md) | 🔧 待下沉 (P2) |
-| UI-01 | 为 Firefox ESR 140 的视觉验收留存截图，扩展插件界面与交互状态覆盖。 | 规划中的浏览器验收 | P2 扩展 Firefox 验收 | [前端 §2.4、§4](frontend.md) | 🔧 待下沉 (P2) |
+| UI-01 | 以底座内置 Firefox 153.8.0esr 执行真机验收并留存截图，覆盖圆角聚焦、深色 390px 与普通同事权限隔离。 | 浏览器真机验收 | `scripts/accept-colleagues.sh --firefox`、`scripts/acceptance/firefox.mjs` | [前端 §2.4、§4](frontend.md) | ✅ 已机械化 |
 | UX-01 | 在 390px 窄屏先重排或换行，实走主流程确认关键动作仍可达。 | 人工体验评审 | UI/UX 评审人 | [前端 §3.1、§4](frontend.md) | 📝 人工判断 |
 | UX-02 | 报错用 1 句人话说清出了什么问题、下一步怎么做。 | 人工体验评审 | 界面评审人 | [前端 §3.4](frontend.md) | 📝 人工判断 |
 | ARCH-01 | UI 与 Agent 复用同一份 Host 逻辑，审批、授权与放宽策略只留给人。 | 架构评审 | 插件评审人 | [后端 §3.3](backend-and-plugins.md) | 📝 人工判断 |

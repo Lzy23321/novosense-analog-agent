@@ -33,7 +33,7 @@
    - 使用宿主共享滚动条样式，不自定义破坏一致性的滚动条，且滚动条不得被圆角裁切。
 4. **CSS 选择器与浏览器兼容**
    - 最右侧选择器使用明确的 class/属性/标签作键，避免裸 `:not()` / `:empty` / `:has()` 全局扫树。
-   - **必须兼容公司内网 Firefox ESR 140**（不使用仅 Chromium 支持且无降级的 CSS/JS API）。
+   - **默认以共享底座内置的 Firefox 153.8.0esr 为兼容基准**（锁定版本见 `config/versions.lock.yaml`；不使用仅 Chromium 支持且无降级的 CSS/JS API）。
 5. **多语言与文案**
    - 所有用户可见文本通过 Client locale 服务与 `locale/en.json`、`locale/zh.json` 管理，禁止硬编码。
    - 英文标题和按钮使用 sentence case（仅首词与专有名词大写）；中文短提示（≤2 句）省略末尾句号。
