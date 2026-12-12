@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { parsePsfAscii, verifyInverterWaveforms, verifyNetlistDevices, verifySpectreRunRecord } from '../lib/eda-verifier.mjs'
+import { checkSchematic, stageVirtuosoProject } from '../verify-eda.mjs'
 
 const netlist = `MN0 (out in 0 0) n18 w=(2u) l=180n as=960f ad=960f ps=4.96u pd=4.96u \\
     m=(1)*(1)
@@ -48,6 +49,44 @@ function temporary(context) {
   context.after(() => rmSync(dir, { recursive: true, force: true }))
   return dir
 }
+
+test('--with-virtuoso stages only the selected PDK, dfII and a new private scratch library', context => {
+  const project = temporary(context)
+  const workspace = temporary(context)
+  const cdsLib = join(project, 'cds.lib')
+  const library = join(project, 'pdk')
+  const include = 'SOFTINCLUDE /tools/share/cdssetup/dfII/cds.lib'
+  const original = `${include}\nDEFINE smic18mmrf pdk\nDEFINE ns_verify_scratch user_data\nDEFINE other other\n`
+  writeFileSync(cdsLib, original)
+  const staged = stageVirtuosoProject({ lib: 'smic18mmrf', library, cdsLib }, workspace)
+  assert.equal(readFileSync(staged, 'utf8'), `${include}\nDEFINE smic18mmrf "${library}"\nDEFINE ns_verify_scratch ${workspace}/ns_verify_scratch\n`)
+  assert.equal(statSync(staged).mode & 0o777, 0o400)
+  assert.equal(statSync(join(workspace, 'ns_verify_scratch')).mode & 0o777, 0o700)
+  assert.equal(readFileSync(cdsLib, 'utf8'), original)
+  assert.deepEqual(readdirSync(project), ['cds.lib'])
+  assert.throws(() => stageVirtuosoProject({ lib: 'bad\nDEFINE', library, cdsLib }, workspace), /Invalid PDK/)
+})
+
+test('--with-virtuoso requires saved zero-error zero-warning schCheck and full CDF readback', () => {
+  const devices = {
+    MN0: { model: 'n18', w: '2u', fw: '2u', l: '180n', as: '960f', ad: '960f', ps: '4.96u', pd: '4.96u',
+      terms: { D: 'OUT', G: 'IN', S: 'VSS', B: 'VSS' } },
+    MP0: { model: 'p18', w: '4u', fw: '4u', l: '180n', as: '1.92p', ad: '1.92p', ps: '8.96u', pd: '8.96u',
+      terms: { D: 'OUT', G: 'IN', S: 'VDD', B: 'VDD' } },
+  }
+  const result = { saved: true, errors: 0, warnings: 0, devices }
+  assert.deepEqual(checkSchematic(result), result)
+  for (const invalid of [{ saved: false }, { errors: 1 }, { warnings: 1 }]) {
+    assert.throws(() => checkSchematic({ ...result, ...invalid }), /schCheck/)
+  }
+  for (const field of ['fw', 'w', 'as', 'ad', 'ps', 'pd']) {
+    const MP0 = { ...devices.MP0, [field]: devices.MN0[field] }
+    assert.throws(() => checkSchematic({ ...result, devices: { ...devices, MP0 } }), new RegExp(`MP0.${field}`))
+  }
+  assert.throws(() => checkSchematic({ ...result, devices: { MN0: devices.MN0 } }), /Missing instance MP0/)
+  const wrong = { ...devices.MP0, terms: devices.MN0.terms }
+  assert.throws(() => checkSchematic({ ...result, devices: { ...devices, MP0: wrong } }), /connectivity/)
+})
 
 test('L1 requires a closed successful run, raw directory and clean nonempty log', context => {
   const dir = temporary(context)

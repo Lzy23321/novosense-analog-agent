@@ -9,19 +9,22 @@ metadata:
 ---
 # Virtuoso 交互操作指南
 
-通过本机已打通的 `virtuoso-bridge` 操作正在运行的 Cadence Virtuoso（原理图、Symbol、版图、库管理、ADE Maestro 与 SOS）。动手前先分清三条路，避免绕远或抢占 GUI License：
+按任务选择接口，避免占用 GUI License：
 
 - **只读查库、列 Cell、找路径**：直接调用 DSH 工具 `virtuoso_design_library`（零 Virtuoso 启动、零 License）。
 - **常规电路仿真（瞬态 / DC / AC / 扫参 / 波形分析）**：优先走 `ns-spectre-run`（`pdk_netlist_gen` + `spectre_run`，无需打开 GUI，支持并行）。
 - **操作正在打开的 Virtuoso**：用本技能——单步体检/查状态/看弹窗用底座自带的 `virtuoso-bridge` CLI，所有结构化设计与多步读写用底座默认 `python3` 调 `virtuoso_bridge` Python SDK。
 
-## 0. 首次操作活 Virtuoso 前，先调一次 `virtuoso_check_connection`
+## 0. 先选会话，改已有 CellView 前做预检
 
-只要任务要读写打开中的 Virtuoso（画原理图/Symbol/版图、库管理、ADE Maestro、SOS），**首次操作当前 Virtuoso 实例前先调用一次 DSH 工具 `virtuoso_check_connection`**（约 2 秒内完成本机隔离端口握手与 CIW `1+1` 探活）：
-- **无需每步重复检查**：只要仍在操作同一实例且最近一次 GUI 操作成功，后续步骤与连续追问直接继续；仅在切换实例/端口、遇到连接中断或 CIW 超时、或用户处理故障后回复“继续”时再检查（若写操作超时且结果未知，先核对写入结果再决定是否重试）。
+未打开 GUI 或不确定时，调用 `virtuoso_ensure_session`：优先复用同一 `cds.lib` 的用户 GUI，否则启动受管后台 Virtuoso。沿用返回的实例和端口。
+
+**首次操作实例前调用 `virtuoso_check_connection`** 检查端口和 CIW。仅在切换实例/端口、断连、超时或排障后重查；写操作超时先核对结果再决定是否重试。
 - **多实例**：工具按当前工作区和 `cds.lib` 自动匹配。遇到 `ambiguous`，用 `virtuoso_list_instances` 查看路径和端口，请用户确认 `instance_id`；后续检查和关窗沿用该 ID，不猜端口。
-- **未连通时直接交还用户**：可让用户在终端执行一次 `novosense-dsh virtuoso-hook install`，下次启动自动连接；也可按卡片手动启动并 `load(...)`。**绝不要**去 `bash` 里私启 `virtuoso -nograph` 绕路。
-- 纯离线查手册/SKILL 函数（`ns-cadence-search`、`virtuoso-bridge skill-find/skill-info`）或只读查库（`virtuoso_design_library`）不依赖 Virtuoso GUI，无需调用此检查。
+- **受管会话仍未连通**：可让用户在终端执行一次 `novosense-dsh virtuoso-hook install`，下次启动自动连接；也可按卡片手动启动并 `load(...)`。**绝不要**去 `bash` 里私启 `virtuoso -nograph` 绕路。
+- 离线查手册、SKILL 函数或只读查库无需启动或检查会话。
+
+**所有模式下修改已有 CellView 前**调用 `virtuoso_preflight_cellview`，失败即停，只修改和验证 `target`。有锁、GUI 已打开或状态不明时，自动从磁盘版本创建 `<cell>__ai_draft_*`（不含未保存内容）。勿删锁或写回原图；完成后向工程师报告草稿路径、验证结果和 `engineer_notice`，请其确认是否合并，合并前核对原图未变。
 
 ## 1. 选最小的接口，绝不手写大段裸 SKILL
 

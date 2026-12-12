@@ -117,7 +117,7 @@ describe('paths and plugin lifecycle', () => {
       }
 
       apply(fakeCtx as never)
-      expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances'])
+      expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances', 'virtuoso_ensure_session', 'virtuoso_preflight_cellview'])
       expect(promptSections[0]).toContain('VB_REMOTE_SCRATCH_ROOT')
       expect(promptSections[0]).toContain('virtuoso_dismiss_dialog')
       expect(promptSections[0]).toContain(join(base, 'sim'))

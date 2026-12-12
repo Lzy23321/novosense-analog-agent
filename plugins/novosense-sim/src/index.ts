@@ -2,7 +2,9 @@ import { lstatSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { PreToolDecision, ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
+import { createVirtuosoPreflightTool } from './cellview-preflight.ts'
 import { OceanPool } from './ocean-pool.ts'
+import { createVirtuosoEnsureSessionTool, VirtuosoPool } from './virtuoso-pool.ts'
 import { projectKey, resolveUserSimDir } from './paths.ts'
 import { createPdkNetlistTool, PdkNetlistService, type ClvCatalogLike } from './pdk-netlist.ts'
 import { createSpectreTool, resolveSpectreLimits, SpectreService } from './spectre.ts'
@@ -63,6 +65,7 @@ export interface NovosenseSimService {
   readonly spectre: SpectreService
   readonly oceanPool: OceanPool
   readonly pdkNetlist: PdkNetlistService
+  readonly virtuosoPool: VirtuosoPool
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -88,8 +91,9 @@ export function apply(context: Context): void {
   const spectre = new SpectreService({ userSimDir, ...resolveSpectreLimits() })
   const oceanPool = new OceanPool({ userSimDir })
   const pdkNetlist = new PdkNetlistService({ userSimDir, oceanPool })
+  const virtuosoPool = new VirtuosoPool()
 
-  const service: NovosenseSimService = { userSimDir, vbCacheDir, spectre, oceanPool, pdkNetlist }
+  const service: NovosenseSimService = { userSimDir, vbCacheDir, spectre, oceanPool, pdkNetlist, virtuosoPool }
   ctx.provide('novosenseSim', service)
 
   const grants = new WeakMap<SessionLike, () => void>()
@@ -170,6 +174,8 @@ export function apply(context: Context): void {
   })))
   ctx.effect(() => ctx.tools.register(createVirtuosoDismissDialogTool({ getWorkspaceDir })))
   ctx.effect(() => ctx.tools.register(createVirtuosoListInstancesTool({ getWorkspaceDir })))
+  ctx.effect(() => ctx.tools.register(createVirtuosoEnsureSessionTool({ pool: virtuosoPool, getWorkspaceDir })))
+  ctx.effect(() => ctx.tools.register(createVirtuosoPreflightTool({ getWorkspaceDir })))
 
   ctx.effect(() => ctx.systemPrompt.section({
     name,
@@ -183,6 +189,8 @@ export function apply(context: Context): void {
       `- Sandbox vs. Host boundary: \`bash\` runs inside an isolated \`bwrap\` sandbox with a per-command ephemeral \`/tmp\` (\`--tmpfs /tmp\`) and isolated \`/proc\` (\`--unshare-pid\`, so host Virtuoso PIDs are NOT visible to \`ps\` or \`virtuoso-bridge inspect-dialogs\`).`,
       `- Shared file exchange with host Virtuoso: store cross-command files or files written by raw SKILL (\`execute_skill\`) in the current workspace or \`$VB_REMOTE_SCRATCH_ROOT\` (\`${vbIpcTmpDir}\`), never in \`/tmp\`. External writable storage: \`${userSimDir}\` (\`VB_CACHE_DIR\` and \`VB_REMOTE_SCRATCH_ROOT\` are preconfigured; default \`python3\` includes \`numpy\`, \`matplotlib\`, \`Pillow\`, and \`virtuoso_bridge\`).`,
       `- If multiple instances are ambiguous, use \`virtuoso_list_instances\` and ask the user to select an \`instance_id\`. Reuse the same ID for checks and dialog dismissal.`,
+      `- If no user Virtuoso GUI is open for the target \`cds.lib\`, call \`virtuoso_ensure_session\` (reuses matching user GUI first, otherwise spawns an isolated managed Xvfb Virtuoso that retires when idle).`,
+      `- Before editing an existing CellView, call \`virtuoso_preflight_cellview\`; if locked or open in user GUI, operate on the auto-created side-by-side draft and ask the engineer to confirm merging back.`,
       `- Host-side dialog self-healing: when CIW times out or reports \`IPC lane is busy\`, call \`virtuoso_check_connection\` (runs on the host to read blocking X11 dialogs + the instance's CDS.log), then call \`virtuoso_dismiss_dialog(window_id, expected_title, action, instance_id)\` to close the blocking Virtuoso dialog, fix the root cause, and continue autonomously.`,
     ].join('\n'),
   }))
@@ -194,6 +202,7 @@ export function apply(context: Context): void {
     await Promise.allSettled([
       spectre.dispose(),
       oceanPool.dispose(),
+      virtuosoPool.dispose(),
       ...pendingCleanups,
     ])
   })
@@ -217,3 +226,25 @@ export {
   resolveLocalSetupIlPath,
   VIRTUOSO_CHECK_META_KIND,
 } from './virtuoso-guard.ts'
+export {
+  findCdsLibNear,
+  listRegisteredVirtuosoInstances,
+  readCurrentBootId,
+  readProcStartTicks,
+  resolveVirtuosoRegistryDir,
+  selectVirtuosoInstance,
+} from './virtuoso-registry.ts'
+export {
+  createVirtuosoEnsureSessionTool,
+  resolveVirtualDisplayServer,
+  VirtuosoPool,
+} from './virtuoso-pool.ts'
+export {
+  createVirtuosoPreflightTool,
+  forkSideBySideCellView,
+  preflightCellViewMutation,
+  queryGuiCellViewState,
+  resolveLibraryDirFromCdsLib,
+  scanCellViewLocks,
+  verifyOriginalUnchanged,
+} from './cellview-preflight.ts'

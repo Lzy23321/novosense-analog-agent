@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { execFile, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, userInfo } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { parseArgs } from 'node:util'
+import { parseArgs, promisify } from 'node:util'
 import { parsePsfAscii, verifyInverterWaveforms, verifyNetlistDevices, verifySpectreRunRecord } from './lib/eda-verifier.mjs'
 
 const started = performance.now()
@@ -25,7 +25,7 @@ function findPdk(options) {
       const library = resolve(dirname(cdsLib), entry[2] ?? entry[3])
       if (!['n18', 'p18'].every(cell => existsSync(join(library, cell, 'symbol')))) continue
       const model = join(dirname(realpathSync(library)), 'smic18mmrf_model.scs')
-      if (isFile(model)) return { lib, cdsLib, model }
+      if (isFile(model)) return { lib, cdsLib, model, library: realpathSync(library) }
     }
   }
   throw new Unavailable(`Missing ${lib} (n18, p18, smic18mmrf_model.scs) in ${candidates.join(', ')}; specify --cds-lib`)
@@ -84,6 +84,146 @@ async function smoke(sim, { lib, cdsLib, model }, workspaceDir, signal) {
   }
 }
 
+const repo = resolve(import.meta.dirname, '..')
+const run = promisify(execFile)
+const pythonPath = base => join(base, 'runtime/python/bin/python3')
+
+async function bridgeBase(workspace, signal) {
+  const base = resolve(process.env.NOVOSENSE_BASE_DIR || join(repo, '.runtime/base-dist'))
+  const python = pythonPath(base)
+  if (!isFile(python)) throw new Unavailable(`Missing bundled Python: ${python}`)
+  const check = ['-I', '-B', '-m', 'virtuoso_bridge.novosense_registry', '--help']
+  if (spawnSync(python, check, { timeout: 5000, stdio: 'ignore' }).status === 0) return base
+  const opts = { cwd: workspace, signal, timeout: 30000 }
+  const builder = join(repo, 'patches/virtuoso-bridge/build-offline-virtuoso-bridge.py')
+  const { stdout } = await run('python3.11', ['-I', '-B', builder, '--output-dir', workspace], opts)
+  const venv = join(workspace, 'runtime/python')
+  await run(python, ['-I', '-B', '-m', 'venv', '--without-pip', '--system-site-packages', venv], opts)
+  const extract = 'import sys, sysconfig, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sysconfig.get_path("purelib"))'
+  await run(pythonPath(workspace), ['-I', '-B', '-c', extract, JSON.parse(stdout).wheel], opts)
+  await run(pythonPath(workspace), check, opts)
+  return workspace
+}
+
+export function stageVirtuosoProject({ lib, cdsLib, library }, workspace) {
+  if (!/^[\w.-]+$/.test(lib) || /["\r\n]/.test(library)) throw new Error('Invalid PDK definition')
+  const scratch = join(workspace, 'ns_verify_scratch')
+  mkdirSync(scratch, { mode: 0o700 })
+  const includes = read(cdsLib).split('\n').filter(line => /^\s*(?:SOFT)?INCLUDE\s+\/[^\s]+\/cdssetup\/dfII\/cds\.lib\s*$/i.test(line))
+  const staged = join(workspace, 'cds.lib')
+  writeFileSync(staged, [...includes, `DEFINE ${lib} "${library}"`, `DEFINE ns_verify_scratch ${scratch}`, ''].join('\n'),
+    { flag: 'wx', mode: 0o400 })
+  return staged
+}
+
+const schematic = `
+import json, sys, time
+from virtuoso_bridge import VirtuosoClient
+from virtuoso_bridge.virtuoso.schematic.ops import (
+    schematic_create_inst_by_master_name as device,
+    schematic_create_pin_at_instance_term as pin,
+    schematic_create_wire_between_instance_terms as wire,
+    schematic_label_instance_term as label,
+)
+pdk, port, pid = sys.argv[1:]
+lib, cell = 'ns_verify_scratch', 'inv'
+client = VirtuosoClient.local(host='127.0.0.1', port=int(port), timeout=30)
+try:
+    caps = client._ensure_daemon_capabilities(time.monotonic() + 5)
+    if caps.get('virtuoso_pid') != int(pid):
+        raise RuntimeError('Wrong daemon PID')
+    with client.schematic.create(lib, cell) as sch:
+        for name, model, width, height, supply in [('MN0','n18','2u',0,'VSS'), ('MP0','p18','4u',3,'VDD')]:
+            sch.add(device(pdk, model, 'symbol', name, 0, height, 'R0'))
+            sch.set_instance_params(name, {'w': width, 'l': '180n'})
+            sch.add(pin(name, 'S', supply))
+            sch.add(label(name, 'B', supply))
+        sch.add(wire('MN0', 'G', 'MP0', 'G'))
+        sch.add(wire('MN0', 'D', 'MP0', 'D'))
+        sch.add(pin('MN0', 'G', 'IN', direction='input'))
+        sch.add(pin('MP0', 'D', 'OUT', direction='output'))
+    result = client.schematic.check_and_save(lib, cell)
+    if not result.ok or result.check_error_count or result.check_warning_count:
+        raise RuntimeError(str(result)[:3000])
+    data = client.schematic.read(lib, cell, include_param_evidence=True)
+    devices = {}
+    for inst in data['instances']:
+        if inst['lib'] == pdk:
+            cdf = inst['param_evidence']['cdf']
+            devices[inst['name']] = dict(model=inst['cell'], terms=inst['terms'],
+                                         **{key: cdf[key] for key in ['w','fw','l','as','ad','ps','pd']})
+    print(json.dumps(dict(errors=result.check_error_count, warnings=result.check_warning_count,
+                          saved=result.saved, devices=devices)))
+finally:
+    client.close()
+`
+
+export function checkSchematic(result) {
+  if (result.saved !== true || result.errors !== 0 || result.warnings !== 0) throw new Error('schCheck or dbSave failed')
+  const lines = Object.entries(result.devices).map(([name, { model, terms, ...params }]) => {
+    const supply = name === 'MN0' ? 'VSS' : 'VDD'
+    if (terms?.G !== 'IN' || terms.D !== 'OUT' || terms.S !== supply || terms.B !== supply) {
+      throw new Error(`Invalid ${name} inverter connectivity: ${JSON.stringify(terms)}`)
+    }
+    const fields = Object.entries(params).map(([key, value]) => `${key}=${value}`)
+    return `${name} (${terms.D} ${terms.G} ${terms.S} ${terms.B}) ${model} ${fields.join(' ')}`
+  })
+  verifyNetlistDevices(lines.join('\n'), [
+    { name: 'MN0', model: 'n18', params: { w: '2u', fw: '2u', l: '180n' } },
+    { name: 'MP0', model: 'p18', params: { w: '4u', fw: '4u', l: '180n' } },
+  ], { diffusionLength: '480n' })
+  return result
+}
+
+async function loadPool(sim) {
+  if (sim.VirtuosoPool) return sim.VirtuosoPool
+  const { registerHooks, stripTypeScriptTypes } = await import('node:module')
+  const src = new URL('../plugins/novosense-sim/src/', import.meta.url)
+  const hooks = registerHooks({
+    load(url, context, next) {
+      if (!url.startsWith(src.href) || !url.endsWith('.ts')) return next(url, context)
+      const source = stripTypeScriptTypes(read(new URL(url)), { mode: 'transform' })
+      return { format: 'module', source, shortCircuit: true }
+    },
+  })
+  try {
+    return (await import(new URL('virtuoso-pool.ts', src))).VirtuosoPool
+  } finally {
+    hooks.deregister()
+  }
+}
+
+async function verifyVirtuoso(sim, pdk, workspace, signal) {
+  const cdsLibPath = stageVirtuosoProject(pdk, workspace)
+  const base = await bridgeBase(workspace, signal)
+  const env = { ...process.env, NOVOSENSE_BASE_DIR: base, VB_CACHE_DIR: join(workspace, 'cache'), VB_REMOTE_SCRATCH_ROOT: workspace }
+  const VirtuosoPool = await loadPool(sim)
+  const pool = new VirtuosoPool({ env, autoloadIlPath: join(repo, 'runtime/virtuoso/novosense_bridge_autoload.il') })
+  const registry = env.NOVOSENSE_VIRTUOSO_REGISTRY_DIR || `/tmp/novosense-analog-agent-${userInfo().username}/virtuoso-instances`
+  const started = performance.now()
+  let result, instance, displayPid
+  try {
+    const lease = await pool.acquire({ cdsLibPath, workspaceDir: workspace, signal })
+    instance = lease.instance
+    if (lease.source !== 'managed_spawned' || instance.kind !== 'managed_xvfb' || instance.cds_lib_path !== cdsLibPath) {
+      throw new Error('Expected a new managed worker in the isolated scratch project')
+    }
+    displayPid = Number(read(`/tmp/.X${instance.display.slice(1)}-lock`).trim())
+    if (!Number.isSafeInteger(displayPid) || displayPid <= 0) throw new Error('Missing X server PID')
+    const { stdout } = await run(pythonPath(base), ['-I', '-B', '-c', schematic, pdk.lib, String(instance.port), String(instance.pid)], {
+      cwd: workspace, signal, timeout: 90000, env: { ...env, RB_IDENTITY_PATH: instance.identity_path, RB_VIRTUOSO_PID: String(instance.pid) },
+    })
+    result = checkSchematic(JSON.parse(stdout.trim().split('\n').at(-1)))
+  } finally {
+    await pool.dispose()
+    const leaked = [instance?.pid, displayPid].filter(pid => pid && existsSync(`/proc/${pid}`))
+    const stale = instance && existsSync(join(registry, `${instance.pid}.json`))
+    if (leaked.length || stale) throw new Error(`Virtuoso cleanup failed: pids=${leaked}, stale registry=${stale}`)
+  }
+  return { ...result, pid: instance.pid, port: instance.port, display: instance.display, displayPid,
+    leakedProcesses: 0, staleRegistryFiles: 0, elapsedMs: Math.round(performance.now() - started) }
+}
+
 async function verify(options) {
   if (process.env.NOVOSENSE_EDA_FORCE_UNAVAILABLE === '1') throw new Unavailable('NOVOSENSE_EDA_FORCE_UNAVAILABLE=1')
   const pdk = findPdk(options)
@@ -93,14 +233,15 @@ async function verify(options) {
   const probe = sim.buildEdaCommand('bash', ['-c', 'for tool in spectre ocean si; do command -v "$tool" >/dev/null || { echo "$tool"; exit 1; }; done'], sim.resolveEdaEnvScript())
   const result = spawnSync(probe.cmd, probe.args, { encoding: 'utf8', timeout: 10000 })
   if (result.status !== 0) throw new Unavailable(`Missing EDA tool or environment: ${result.stdout?.trim() || result.stderr?.trim() || result.error?.message}`)
-  if (options['with-virtuoso']) throw new Error('--with-virtuoso: live Xvfb hook is not installed; run Tier A without this flag')
   const controller = new AbortController()
   const cancel = () => controller.abort()
   const workspace = mkdtempSync('/tmp/novosense-verify-eda-')
   process.once('SIGINT', cancel)
   process.once('SIGTERM', cancel)
   try {
-    return await smoke(sim, pdk, workspace, controller.signal)
+    const result = await smoke(sim, pdk, workspace, controller.signal)
+    if (options['with-virtuoso']) result.virtuoso = await verifyVirtuoso(sim, pdk, workspace, controller.signal)
+    return result
   } finally {
     process.off('SIGINT', cancel)
     process.off('SIGTERM', cancel)
@@ -109,23 +250,28 @@ async function verify(options) {
   }
 }
 
-let report, options
-try {
-  options = parseArgs({ options: {
-    json: { type: 'boolean' }, 'allow-skip': { type: 'boolean' }, 'with-virtuoso': { type: 'boolean' },
-    'cds-lib': { type: 'string' }, 'pdk-lib': { type: 'string' },
-  } }).values
-  report = await verify(options)
-} catch (error) {
-  if (error instanceof Unavailable && options?.['allow-skip']) {
-    report = { status: 'SKIPPED', reason: error.message }
-  } else {
-    report = { status: 'FAIL', code: error instanceof Unavailable ? 'E_EDA_UNAVAILABLE' : 'E_EDA_VERIFY', reason: error.message }
-    process.exitCode = 1
+if (import.meta.main) {
+  let report, options
+  try {
+    options = parseArgs({ options: {
+      json: { type: 'boolean' }, 'allow-skip': { type: 'boolean' }, 'with-virtuoso': { type: 'boolean' },
+      'cds-lib': { type: 'string' }, 'pdk-lib': { type: 'string' },
+    } }).values
+    report = await verify(options)
+  } catch (error) {
+    if (error instanceof Unavailable && options?.['allow-skip']) {
+      report = { status: 'SKIPPED', reason: error.message }
+    } else {
+      report = { status: 'FAIL', code: error instanceof Unavailable ? 'E_EDA_UNAVAILABLE' : 'E_EDA_VERIFY', reason: error.message }
+      process.exitCode = 1
+    }
+  }
+  report.elapsedMs = Math.round(performance.now() - started)
+  if (options?.json || process.argv.includes('--json')) console.log(JSON.stringify(report))
+  else if (report.code) console.error(`${report.code}: ${report.reason}`)
+  else if (report.status === 'SKIPPED') console.log(`SKIPPED(no-eda): ${report.reason}`)
+  else {
+    console.log(`PASS ${report.pdk} Spectre ${report.spectre}: ${JSON.stringify(report.metrics)} (${report.elapsedMs} ms)`)
+    if (report.virtuoso) console.log(`Virtuoso: ${JSON.stringify(report.virtuoso)}`)
   }
 }
-report.elapsedMs = Math.round(performance.now() - started)
-if (options?.json || process.argv.includes('--json')) console.log(JSON.stringify(report))
-else if (report.code) console.error(`${report.code}: ${report.reason}`)
-else if (report.status === 'SKIPPED') console.log(`SKIPPED(no-eda): ${report.reason}`)
-else console.log(`PASS ${report.pdk} Spectre ${report.spectre}: ${JSON.stringify(report.metrics)} (${report.elapsedMs} ms)`)
