@@ -153,7 +153,7 @@ function updateBank(method, id, body) {
   return item
 }
 
-const suggestTier = id => /flash|mini|lite|haiku|nano|small|argon/i.test(id) ? 'lightweight' : 'frontier'
+const suggestTier = id => /(?:^|[-_/])(?:flash|mini|lite|haiku|nano|small|argon)(?:$|[-_.])/i.test(id) ? 'lightweight' : 'frontier'
 const modelPattern = /^\w[\w.-]*\/\w[\w.-]*(?:\/\w[\w.-]*)*$/
 
 async function discoverModels(files = [options.patch, example]) {
@@ -557,6 +557,7 @@ function shutdown() {
 }
 process.once('SIGINT', shutdown)
 process.once('SIGTERM', shutdown)
+process.once('SIGHUP', shutdown)
 
 function page(nonce) {
   const client = [mount, resultKey, stopped, passed, suggestTier].map(fn => fn.toString()).join('\n')

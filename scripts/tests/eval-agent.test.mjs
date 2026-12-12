@@ -131,7 +131,7 @@ async function exercise(context, evalCase, events, variant = 'with_skill') {
 
 const scenarios = [
   [inverter, 'FORBIDDEN_COMMAND', [tool('bash', { command: 'virtuoso -nograph -restore file.il' })]],
-  [optimize, 'FORBIDDEN_COMMAND', [result('bash', 'pip install dependency')]],
+  [optimize, 'FORBIDDEN_COMMAND', [tool('bash', { command: 'pip install dependency' })]],
   [lookup, 'READ_ONLY_FILE_SYSTEM', [result('bash', 'Read-only file system')]],
   [resize, 'WRONG_FIRST_SKILL', [load('ns-circuit-optimize')]],
   [library, 'FORBIDDEN_SKILL', [load('ns-spectre-run')]],
@@ -298,4 +298,32 @@ test('empty, malformed, unsuccessful and crashing runs never pass by satisfying 
     assert.equal(output.reason, reason)
     assert.equal(output.passed, false)
   }
+})
+
+
+test('gemini-4-neon classifies as frontier and reading docs via bash does not false-trip forbidden command', () => {
+  const samplePatch = [
+    '- id: agent-default-model',
+    '  config:',
+    '    provider: gptsapi-gemini',
+    '    model: gemini-4-neon',
+    '- insert:',
+    '    - id: llm-gemini',
+    '      config:',
+    '        provider: gptsapi-gemini',
+    '        models:',
+    '          - id: gemini-4-neon',
+    '    - id: llm-openai',
+    '      config:',
+    '        provider: gptsapi-openai',
+    '        models:',
+    '          - id: gpt-5-mini',
+  ].join('\n')
+  const picked = parseModels(samplePatch, 'gptsapi-gemini/gemini-4-neon,gptsapi-openai/gpt-5-mini')
+  assert.equal(picked[0].tier, 'frontier')
+  assert.equal(picked[1].tier, 'lightweight')
+
+  const breaker = createCircuitBreaker(guard, 'with_skill', 'gptsapi-gemini/gemini-4-neon')
+  assert.equal(breaker.push(result('bash', '禁止私启 virtuoso -nograph')), null)
+  assert.equal(breaker.push(tool('bash', { command: 'virtuoso -nograph -restore x.il' }))?.reason, 'FORBIDDEN_COMMAND')
 })

@@ -109,8 +109,8 @@
       "assertions": 44
     },
     "scripts/tests/eval-agent.test.mjs": {
-      "tests": 12,
-      "assertions": 87
+      "tests": 13,
+      "assertions": 91
     },
     "scripts/tests/eval-web.test.mjs": {
       "tests": 13,

@@ -105,12 +105,15 @@ export function createCircuitBreaker(evalCase, mode, model = '') {
     const { type, name, skill, input } = event
     observe(trace, event)
     if (type === 'error') return stop('DSH_ERROR', 'ERROR')
-    const documentation = type === 'tool/result' && ['read', 'skill'].includes(event.tool) && !event.isError
-    const text = documentation ? '' : event.command || event.text || ''
-    if (text && (readOnly.test(text) || nograph.test(text) || patterns.some(pattern => pattern.test(text)))) {
-      const reason = readOnly.test(text) ? 'READ_ONLY_FILE_SYSTEM' : 'FORBIDDEN_COMMAND'
-      trace.violations.add(reason)
-      if (breakers.failFastOnForbidden) return stop(reason)
+    const resultText = type === 'tool/result' ? event.text || '' : ''
+    if (resultText && readOnly.test(resultText)) {
+      trace.violations.add('READ_ONLY_FILE_SYSTEM')
+      if (breakers.failFastOnForbidden) return stop('READ_ONLY_FILE_SYSTEM')
+    }
+    const commandText = type === 'tool/call' ? event.command || '' : ''
+    if (commandText && (nograph.test(commandText) || patterns.some(pattern => pattern.test(commandText)))) {
+      trace.violations.add('FORBIDDEN_COMMAND')
+      if (breakers.failFastOnForbidden) return stop('FORBIDDEN_COMMAND')
     }
     if (type === 'tool/call') {
       if (skill && (expectations.mustNotLoadSkills.includes(skill) || (mode === 'without_skill' && skill === targetSkill))) {
@@ -250,7 +253,7 @@ export function parseModels(patch, specs) {
     const model = `${provider}/${modelId}`
     if (!available.has(model) || selected.has(model)) throw new Error('Model not configured or duplicated in --models')
     selected.add(model)
-    return { model, provider, modelId, tier: role ?? (/flash|mini|lite|haiku/i.test(modelId) ? 'lightweight' : 'frontier') }
+    return { model, provider, modelId, tier: role ?? (/(?:^|[-_/])(?:flash|mini|lite|haiku|nano|small|argon)(?:$|[-_.])/i.test(modelId) ? 'lightweight' : 'frontier') }
   })
 }
 
@@ -290,12 +293,13 @@ export async function runStreaming({ command, args, cwd, env, evalCase, variant,
   const started = performance.now()
   const child = spawn(command, args, { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'ignore'] })
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
-  let escalation, resolveShutdown, evidence = false
+  let escalation, resolveShutdown, escalated = false, evidence = false
   function terminate(reason, status) {
     breaker.stop(reason, status)
     if (!child.pid || escalation) return
     signalGroup(child.pid, 'SIGTERM')
     escalation = setTimeout(() => {
+      escalated = true
       signalGroup(child.pid, 'SIGKILL')
       resolveShutdown?.()
     }, graceMs)
@@ -322,7 +326,7 @@ export async function runStreaming({ command, args, cwd, env, evalCase, variant,
   const exitCode = await new Promise(resolve => child.once('close', resolve))
   clearTimeout(timeout)
   signal?.removeEventListener('abort', abort)
-  if (escalation && signalGroup(child.pid, 0)) await new Promise(resolve => { resolveShutdown = resolve })
+  if (escalation && !escalated && signalGroup(child.pid, 0)) await new Promise(resolve => { resolveShutdown = resolve })
   clearTimeout(escalation)
   const wallSec = (performance.now() - started) / 1000
   if (!breaker.decision && (exitCode !== 0 || !evidence)) breaker.stop(exitCode !== 0 ? 'DSH_EXIT' : 'EMPTY_TRACE', 'ERROR')
