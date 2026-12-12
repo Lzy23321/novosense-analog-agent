@@ -43,4 +43,4 @@
   2. `scripts/novosense-dsh`、`scripts/novosense-firefox` 启动器与端口隔离。
   3. 下调 `scripts/tests/baseline.json` 或新增豁免白名单。
   4. 改 `docs/engineering/` 核心红线或 `.githooks/` 门禁。
-- 多代理调度以本节为准。Token 预算充足，可自主并行拆分文件无冲突的任务，质量优先。优先用 `gpt-6.2-astra` / `gpt-6.3-astra`（`reasoningEffort` 选 `high` 或 `xhigh`，不用默认 `low`），并与 Gemini 高档模型如 `gemini-4-neon` 搭配。主控负责统筹、交叉核验和说人话汇报。
+- 多代理调度以本节为准。Token 预算充足，可自主并行拆分文件无冲突的任务，质量优先。默认优先用 `gpt-6.3-astra`（`reasoningEffort` 选 `high` 或 `xhigh`，不用默认 `low`），并与 Gemini 高档模型如 `gemini-4-neon` 搭配。主控负责统筹、交叉核验和说人话汇报。
