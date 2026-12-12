@@ -214,10 +214,10 @@
 }
 
 .ndl-panel button:focus-visible,
-.ndl-panel input:focus-visible,
+.ndl-panel input[type="radio"]:focus-visible,
 .ndl-panel select:focus-visible,
 .ndl-popover button:focus-visible,
-.ndl-popover input:focus-visible,
+.ndl-popover input[type="radio"]:focus-visible,
 .ndl-composer-btn:focus-visible,
 .ndl-msg-chip:focus-visible {
   outline: 2px solid var(--ndl-accent, var(--dsw-alias-state-business-primary));
@@ -530,8 +530,9 @@
   background: var(--dsw-alias-bg-base);
 }
 
-.ndl-search-box:focus-within {
-  border-color: var(--ndl-accent);
+.ndl-search-box:focus-within,
+.ndl-input:focus {
+  border-color: color-mix(in srgb, var(--dsw-alias-label-primary) 48%, transparent);
 }
 
 .ndl-search-box__icon {
@@ -546,9 +547,10 @@
   color: var(--dsw-alias-label-primary);
   font: inherit;
   font-size: 13px;
-  outline: none;
 }
 
+.ndl-input:focus,
+.ndl-search-box__input:focus,
 .ndl-search-box__input:focus-visible {
   outline: none;
 }

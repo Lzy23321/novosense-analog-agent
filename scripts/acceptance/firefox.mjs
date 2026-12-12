@@ -1,29 +1,98 @@
 // Run inside the acceptance worker, with its fresh HOME, mock and authenticated DSH.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { constants, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { once } from 'node:events'
 import { join } from 'node:path'
 import { userInfo } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 
+async function archive(staging, destination, gitSha, exitCode, ...accounts) {
+  const sessions = []
+  const flag = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+  for (const username of accounts) {
+    const directory = join(staging, 'firefox-' + username)
+    let session
+    try {
+      session = JSON.parse(await readFile(join(directory, 'session.json'), { flag, encoding: 'utf8' }))
+    } catch (error) {
+      if (error.code !== 'ENOENT' || exitCode === '0') throw error
+      session = { username, status: 'NOT_COMPLETED', screenshots: [] }
+    }
+    assert.equal(session.username, username)
+    if (exitCode === '0') {
+      assert.equal(session.status, 'PASS')
+      assert.ok(session.screenshots.length, username + ' 未生成 Firefox 截图')
+    }
+    for (const file of session.screenshots) {
+      assert.match(file, /^[a-z0-9-]+\.png$/, '无效的 Firefox 截图文件名')
+      const image = await readFile(join(directory, file), { flag })
+      await writeFile(join(destination, file), image, { flag: 'wx', mode: 0o644 })
+    }
+    sessions.push(session)
+  }
+  const summary = { gitSha, finishedAt: new Date().toISOString(), status: exitCode === '0' ? 'PASS' : 'FAIL', sessions }
+  await writeFile(join(destination, 'report.json'), JSON.stringify(summary, null, 2) + '\n', { flag: 'wx', mode: 0o644 })
+}
+
+if (process.argv[2] === '--archive') {
+  await archive(...process.argv.slice(3))
+  process.exit(0)
+}
+
 const [base, output, ...users] = process.argv.slice(2)
-const binary = join(base, 'runtime/firefox/firefox')
-const manifest = await readFile(join(base, 'manifest/versions.lock.yaml'), 'utf8')
-const versions = [...manifest.matchAll(/^firefox: "([^"\n]+)"$/gm)]
-assert.equal(versions.length, 1, '交付清单必须声明唯一的 Firefox 版本')
+const username = userInfo().username
+const admin = username === users[0]
+const esr140 = process.env.NOVOSENSE_ACCEPT_ESR140
+const binary = esr140 || join(base, 'runtime/firefox/firefox')
 const release = execFileSync(binary, ['--version'], { encoding: 'utf8', timeout: 30000 }).trim()
-assert.equal(release, `Mozilla Firefox ${versions[0][1]}`)
-const profile = await mkdtemp(join(process.env.TMPDIR || '/tmp', 'novalab-firefox-'))
+if (esr140) {
+  assert.match(release, /^Mozilla Firefox 140(?:\.\d+)+esr$/i, '--firefox-esr140 必须指向 Firefox ESR 140')
+} else {
+  const manifest = await readFile(join(base, 'manifest/versions.lock.yaml'), 'utf8')
+  const versions = [...manifest.matchAll(/^firefox: "([^"\n]+)"$/gm)]
+  assert.equal(versions.length, 1, '交付清单必须声明唯一的 Firefox 版本')
+  assert.equal(release, `Mozilla Firefox ${versions[0][1]}`)
+}
+const report = { username, role: admin ? 'admin' : 'member', release, status: 'FAIL', focus: [], screenshots: [] }
 await mkdir(output, { recursive: true })
 const project = 'NovaLab-acceptance'
-await mkdir(join(process.env.HOME, project))
-const browser = spawn(binary, ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', '0', 'about:blank'], {
+const workspace = join(process.env.HOME, project)
+await mkdir(workspace)
+if (admin) {
+  await mkdir(join(workspace, 'demo'))
+  await writeFile(join(workspace, 'cds.lib'), 'DEFINE demo ./demo\n')
+}
+const profile = await mkdtemp(join(process.env.TMPDIR || '/tmp', 'novalab-firefox-'))
+const browser = spawn(binary, ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', '0', 'about:blank#focus-content'], {
   stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, XDG_RUNTIME_DIR: profile },
 })
 const exited = once(browser, 'exit')
 let socket
+const errors = [], external = new Set()
 try {
+  await verifyBrowser()
+  assert.deepEqual(errors, [], 'Firefox 控制台错误')
+  assert.deepEqual([...external], [], '页面尝试外联')
+  report.status = 'PASS'
+  console.log(`PASS：${username} ${release}，${admin ? '管理员双主题、390px 窄屏和输入框聚焦' : '普通同事无管理入口，管理 API 拒绝访问'}，控制台错误 0，页面外联 0`)
+} catch (error) {
+  report.error = error.message.split('\n')[0].replace(/token=[^\s&]+/g, 'token=…')
+  throw error
+} finally {
+  socket?.close()
+  if (browser.exitCode === null && browser.signalCode === null) {
+    browser.kill('SIGTERM')
+    const force = setTimeout(() => browser.kill('SIGKILL'), 5000)
+    try { await exited } finally { clearTimeout(force) }
+  }
+  await rm(profile, { recursive: true, force: true })
+  report.consoleErrors = errors.length
+  report.externalOrigins = external.size
+  await writeFile(join(output, 'session.json'), JSON.stringify(report))
+}
+
+async function verifyBrowser() {
   let startup = ''
   browser.stderr.setEncoding('utf8')
   browser.stderr.on('data', chunk => { startup = (startup + chunk).slice(-16000) })
@@ -42,7 +111,7 @@ try {
   socket = new WebSocket(endpoint + '/session')
   await once(socket, 'open', { signal: AbortSignal.timeout(8000) })
   let nextId = 0
-  const pending = new Map(), errors = [], external = new Set()
+  const pending = new Map()
   socket.onmessage = ({ data }) => {
     const m = JSON.parse(data)
     if (pending.has(m.id)) {
@@ -77,13 +146,10 @@ try {
     await delay(450)
     const { data } = await call('browsingContext.captureScreenshot', { context, origin: 'viewport' })
     await writeFile(join(output, name + '.png'), Buffer.from(data, 'base64'))
-    if (process.env.NOVOSENSE_ACCEPT_SCREENSHOT_DIR) {
-      await mkdir(process.env.NOVOSENSE_ACCEPT_SCREENSHOT_DIR, { recursive: true })
-      await writeFile(join(process.env.NOVOSENSE_ACCEPT_SCREENSHOT_DIR, name + '.png'), Buffer.from(data, 'base64'))
-    }
+    report.screenshots.push(name + '.png')
   }
   async function evaluate(expression) {
-    const result = await call('script.evaluate', { target: { context }, expression: 'JSON.stringify(' + expression + ')', awaitPromise: false })
+    const result = await call('script.evaluate', { target: { context }, expression: `Promise.resolve(${expression}).then(value => JSON.stringify(value))`, awaitPromise: true })
     if (result.type === 'exception') throw new Error(result.exceptionDetails.text)
     return result.result.value === undefined ? null : JSON.parse(result.result.value)
   }
@@ -91,7 +157,7 @@ try {
   const pointer = (x, y) => call('input.performActions', { context, actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' },
     actions: [{ type: 'pointerMove', x, y }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }] }] })
   async function click(selector, label) {
-    const point = await until(label || selector, () => evaluate(`(() => {
+    const locate = () => evaluate(`(() => {
       const nodes = [...document.querySelectorAll(${JSON.stringify(selector)})]
       for (const el of nodes) {
         if (!el.offsetWidth || el.disabled || (${JSON.stringify(label ?? '')} && el.innerText.trim() !== ${JSON.stringify(label ?? '')})) continue
@@ -100,29 +166,87 @@ try {
         if (el.contains(document.elementFromPoint(x,y))) return [x,y]
       }
       return null
-    })()`))
+    })()`)
+    let previous
+    const point = await until(label || selector, async () => {
+      const current = await locate()
+      if (current && current[0] === previous?.[0] && current[1] === previous[1]) return current
+      previous = current
+    })
     await pointer(...point)
   }
   const button = label => click('button,[role="menuitem"]', label)
+  async function focusInput(selector) {
+    await click(selector)
+    const style = await until('输入框实际进入 :focus-visible ' + selector, () => evaluate(`(() => {
+      const input = document.activeElement
+      if (!document.hasFocus() || !input.matches(${JSON.stringify(selector + ':focus-visible')}) || !input.getClientRects().length) return null
+      const { outlineStyle, outlineWidth } = getComputedStyle(input)
+      return { outlineStyle, outlineWidth, width: innerWidth, theme: getComputedStyle(document.body).colorScheme }
+    })()`))
+    report.focus.push({ selector, ...style })
+    assert.ok(style.outlineStyle === 'none' || style.outlineWidth === '0px',
+      `${selector} 聚焦时出现外扩轮廓：${style.outlineWidth} ${style.outlineStyle}，请改用圆角边框高亮`)
+  }
   const textInput = value => call('input.performActions', { context, actions: [{ type: 'key', id: 'keyboard',
     actions: [...value].flatMap(value => [{ type: 'keyDown', value }, { type: 'keyUp', value }]) }] })
   const widthCheck = async selector => {
     // Resizing animates the DSH sidebar before the panel takes its final width.
     await until('布局稳定且无横向溢出 ' + selector, async () => {
       const dims = await evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});return [innerWidth,document.documentElement.scrollWidth,e.clientWidth,e.scrollWidth]})()`)
-      return dims[0] === dims[1] && dims[2] > 0 && dims[3] <= dims[2] + 1
+      return dims[1] <= dims[0] && dims[2] > 0 && dims[3] <= dims[2] + 1
     }, 3000)
   }
   const login = execFileSync(join(base, 'bin/novosense-dsh'), ['url'], { encoding: 'utf8' }).trim()
+  const skillHub = '技能中心\n管理公司、项目与个人 Skill，支持单条启停、提报审核与一键引用'
+  async function openWorkspace() {
+    await until('工作区或输入栏就绪', () => evaluate(`!!document.querySelector('button[aria-label="引用电路"]') || document.body.innerText.includes('选择一个工作区开始')`))
+    if (!await evaluate(`!!document.querySelector('button[aria-label="引用电路"]')`)) {
+      await click('button[aria-label="选择工作区"]')
+      await button(project)
+      await button('打开')
+    }
+    await visibleText('引用电路')
+    await visibleText('创建 Skill')
+  }
   await viewport(1440, 900)
   await call('browsingContext.navigate', { context, url: login, wait: 'complete' })
+  if (!admin) {
+    await visibleText('探寻未见之微')
+    await visibleText('上下文洞察')
+    const account = method => evaluate(`(async () => {
+      const response = await fetch('/novosense-account-admin/api/${method}', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', redirect: 'error'
+      })
+      const { data, error } = await response.json()
+      return { status: response.status, userId: data?.userId, isAdmin: data?.isAdmin, bound: data?.bound, code: error?.code }
+    })()`)
+    assert.deepEqual(await account('getStatus'), { status: 200, userId: username, isAdmin: false, bound: true }, '普通同事必须登录自己的已绑定实例')
+    const overview = await account('getCompanyOverview')
+    assert.deepEqual(overview, { status: 403, code: 'forbidden' }, '普通同事不应能读取全公司用量')
+    report.overviewStatus = overview.status
+    await button('继续')
+    await openWorkspace()
+    await screenshot('member-home-light')
+    const entries = await evaluate(`[...document.querySelectorAll('button, a, [role="menuitem"], [role="tab"]')]
+      .filter(el => el.getClientRects().length).map(el => [el.innerText, el.getAttribute('aria-label'), el.title].join(' ')).join(' ')`)
+    assert.doesNotMatch(entries, /公司用量|管理员管理|审核台/, '普通同事页面不应显示管理员入口')
+    assert.equal(await evaluate('!!document.querySelector(".naa-page, .naa-dialog[open]")'), false, '普通同事首页不应出现管理页或绑定弹窗')
+    await click('button[aria-label="打开右侧边栏"]')
+    await button(skillHub)
+    await visibleText('ns skill creator lite')
+    assert.doesNotMatch(await evaluate('document.querySelector(".nsh-panel").innerText'), /审核台/, '普通同事不应看到技能审核台')
+    await screenshot('member-skill-hub-light')
+    await call('session.end', {})
+    return
+  }
   await visibleText('绑定 API Key')
   await widthCheck('.naa-dialog')
   await viewport(390, 844)
   await widthCheck('.naa-dialog')
+  await focusInput('#naa-key')
   await screenshot('onboarding-390')
-  await click('#naa-key')
-  await textInput('mock-acceptance-' + userInfo().username)
+  await textInput('mock-acceptance-' + username)
   await button('验证并进入')
   await visibleText('API Key 已绑定')
   await viewport(1440, 900)
@@ -173,36 +297,21 @@ try {
   await screenshot('plugins-light')
   await call('browsingContext.navigate', { context, url: login, wait: 'complete' })
   await visibleText('探寻未见之微')
-  await until('工作区或输入栏就绪', () => evaluate(`!!document.querySelector('button[aria-label="引用电路"]') || document.body.innerText.includes('选择一个工作区开始')`))
-  if (!await evaluate(`!!document.querySelector('button[aria-label="引用电路"]')`)) {
-    await click('button[aria-label="选择工作区"]')
-    await button(project)
-    await button('打开')
-  }
-  await visibleText('引用电路')
-  await visibleText('创建 Skill')
+  await openWorkspace()
   await until('新会话默认选中公司 fastHub Chat 的 DeepSeek V4 Pro', () => evaluate(
     `!!document.querySelector('button[aria-label^="选择模型"] [data-provider-id="novosense-fasthub-chat"][data-model-id="deepseek/deepseek-v4-pro"]')?.getClientRects().length`))
   await click('button[aria-label="打开右侧边栏"]')
   await button('设计库\n浏览 Virtuoso 设计库、Cell 与 View，并快速引用到对话')
   await visibleText('工程设计库')
+  await button('绑定此 cds.lib')
+  await focusInput('.ndl-panel .ndl-search-box__input')
   await screenshot('design-sidebar')
-  await until('打开右侧主栏新建标签页', () => evaluate(`(() => {
-    const btns = [...document.querySelectorAll('button[title="新建标签页"], button[aria-label="新建标签页"]')].filter(b => b.offsetWidth)
-    const btn = btns.find(b => b.getBoundingClientRect().left > window.innerWidth * 0.45) || btns[0]
-    if (!btn) return false
-    btn.click()
-    return true
-  })()`))
-  await until('打开技能中心标签页', () => evaluate(`(() => {
-    const btn = [...document.querySelectorAll('button')].find(el => el.offsetWidth && el.innerText.includes('技能中心'))
-    if (!btn) return false
-    btn.click()
-    return true
-  })()`))
+  await click('button[aria-label="新标签页"]')
+  await button(skillHub)
   await visibleText('默认对 AI 可见')
   await visibleText('ns skill creator lite')
   await visibleText('ns skill creator')
+  await focusInput('.nsh-search input')
   await screenshot('skill-hub-light')
   await click('button[aria-label="创建 Skill"]')
   await until('点击创建 Skill 插入引导句', () => evaluate(`document.body.innerText.includes('/ns-skill-creator-lite')`))
@@ -254,6 +363,7 @@ try {
     const row = rows.find(r=>r[0] === user)
     assert.ok(row && row[1] && row[2] === '已绑定' && row[4] === '0' && row[5].includes('分钟'), user + ' 用量记录')
   }
+  await focusInput('.naa-filters input')
   await screenshot('company-light')
   await click('button[aria-label="账号菜单"]')
   await button('设置')
@@ -262,6 +372,7 @@ try {
   await until('深色主题', () => evaluate('getComputedStyle(document.body).colorScheme === "dark"'))
   await viewport(390,844)
   await widthCheck('.naa-page')
+  await focusInput('.naa-filters input')
   await screenshot('company-dark-390')
   await viewport(1440,900)
   await button('上下文洞察')
@@ -273,38 +384,25 @@ try {
   await click('.lc-bal button','更换 Key')
   await visibleText('更换 API Key')
   await widthCheck('.naa-dialog')
+  await focusInput('#naa-key')
   await screenshot('rebind-dark-390')
   await button('稍后配置')
   await viewport(1440, 900)
   await call('browsingContext.navigate', { context, url: login, wait: 'complete' })
   await visibleText('创建 Skill')
-  if (!await evaluate(`!!document.querySelector('.nsh-panel')`)) {
-    const toggle = await evaluate(`!!document.querySelector('button[aria-label="打开右侧边栏"]')`)
-    if (toggle) await click('button[aria-label="打开右侧边栏"]')
-    await until('切换到技能中心', () => evaluate(`(() => {
-      if (document.querySelector('.nsh-panel')) return true
-      const tab = [...document.querySelectorAll('button')].find(el => el.offsetWidth && el.innerText.includes('技能中心'))
-      if (tab) { tab.click(); return true }
-      const adds = [...document.querySelectorAll('button[title="新建标签页"], button[aria-label="新建标签页"]')].filter(b => b.offsetWidth)
-      const add = adds.find(b => b.getBoundingClientRect().left > window.innerWidth * 0.45) || adds[0]
-      if (add) add.click()
-      return false
-    })()`))
-  }
+  if (await evaluate(`!!document.querySelector('button[aria-label="打开右侧边栏"]')?.offsetWidth`)) await click('button[aria-label="打开右侧边栏"]')
+  await click('[role="tab"]', '技能中心')
   await visibleText('默认对 AI 可见')
   await viewport(390, 844)
   await widthCheck('.nsh-panel')
+  await focusInput('.nsh-search input')
   await screenshot('skill-hub-dark-390')
-  assert.deepEqual(errors, [], 'Firefox 控制台错误')
-  assert.deepEqual([...external], [], '页面尝试外联')
-  console.log(`PASS：${release} 品牌与双主题、首次绑定、fastHub 默认模型、刷新、换绑弹窗、侧栏设计库、${cards.length} 张离线市场卡片与 ${names.length} 个可见已装插件、技能中心双分区/审核台/创建 Skill 按钮（隐藏 ${hiddenInstalled.length} 个核心底座插件）、全公司用量；390px 无横向溢出，控制台错误 0，页面外联 0`)
+  await click('[role="tab"]', '设计库')
+  await visibleText('工程设计库')
+  await widthCheck('.ndl-panel')
+  await focusInput('.ndl-panel .ndl-search-box__input')
+  await screenshot('design-sidebar-dark-390')
+  assert.deepEqual(await evaluate('[innerWidth, innerHeight, getComputedStyle(document.body).colorScheme]'), [390, 844, 'dark'], '设计库深色窄屏视口')
+  assert.ok(await evaluate('document.documentElement.scrollWidth <= window.innerWidth'), '设计库 390px 整页横向溢出')
   await call('session.end', {})
-} finally {
-  socket?.close()
-  if (browser.exitCode === null && browser.signalCode === null) {
-    browser.kill('SIGTERM')
-    const force = setTimeout(() => browser.kill('SIGKILL'), 5000)
-    try { await exited } finally { clearTimeout(force) }
-  }
-  await rm(profile, { recursive: true, force: true })
 }

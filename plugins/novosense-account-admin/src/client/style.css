@@ -36,6 +36,9 @@
 .naa-button:disabled { opacity: .55; cursor: default; }
 .naa-primary { background: var(--naa-text); color: var(--naa-surface); border-color: var(--naa-text); font-weight: 600; }
 .naa-dialog :focus-visible, .naa-page :focus-visible, .naa-toast :focus-visible { outline: 2px solid var(--naa-accent); outline-offset: 2px; }
+.naa-keyrow input:focus, .naa-filters input:focus {
+  outline: none; border-color: color-mix(in srgb, var(--naa-text) 48%, transparent);
+}
 .naa-error { color: var(--dsw-alias-state-error-primary, var(--naa-text)); overflow-wrap: anywhere; margin: 0; }
 .naa-progress { display: block; width: 100%; height: .35rem; accent-color: var(--naa-accent); }
 .naa-toast { position: fixed; inset-inline-end: 1rem; bottom: 1rem; z-index: 20; background: var(--naa-surface);

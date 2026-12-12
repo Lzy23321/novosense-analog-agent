@@ -6,17 +6,20 @@ unset LD_LIBRARY_PATH LD_PRELOAD NODE_OPTIONS NODE_PATH
 BASE_DIR=/var/tmp/novosense-analog-agent-base
 USERS_TEXT='colleague1 colleague2'
 MODE=auto FIREFOX=0 KEEP=0 PHASE=all RUN_ID=
+SCREENSHOTS_DIR= ESR140= LATEST_LINK= GIT_SHA=
 SELF_SOURCE=${BASH_SOURCE[0]:-}
 SELF=
 if [[ -n $SELF_SOURCE ]]; then SELF=$(readlink -f -- "$SELF_SOURCE") || exit 3; fi
 # bash -s workers receive their script on stdin, so SELF is not used there.
 while (($#)); do
   case $1 in
-    --base|--users|--mode|--phase|--run-id)
-      (($# >= 2)) || { printf '错误：%s 需要参数\n' "$1" >&2; exit 2; }
+    --base|--users|--mode|--phase|--run-id|--screenshots-dir|--firefox-esr140)
+      [[ -n ${2:-} && $2 != --* ]] || { printf '错误：%s 需要参数\n' "$1" >&2; exit 2; }
       case $1 in
         --base) BASE_DIR=$2 ;; --users) USERS_TEXT=$2 ;; --mode) MODE=$2 ;;
         --phase) PHASE=$2 ;; --run-id) RUN_ID=$2 ;;
+        --screenshots-dir) SCREENSHOTS_DIR=$2 ;;
+        --firefox-esr140) ESR140=$2; FIREFOX=1 ;;
       esac
       shift 2 ;;
     --firefox) FIREFOX=1; shift ;;
@@ -24,8 +27,11 @@ while (($#)); do
     -h|--help)
       cat <<'HELP'
 用法：accept-colleagues.sh [--base DIR] [--users "colleague1 colleague2"]
-                          [--firefox] [--keep-running] [--mode auto|single-user]
+                          [--firefox] [--screenshots-dir DIR] [--firefox-esr140 BIN]
+                          [--keep-running] [--mode auto|single-user]
 默认自动切换至两个普通账号，并发启动后验收；结束时停止并清理。
+--firefox 默认使用底座 Firefox，截图与 report.json 归档到 .runtime/verify/screenshots/<短 SHA>-<时间戳>/。
+--screenshots-dir 指定本次输出目录；--firefox-esr140 改用指定的 ESR 140 可执行文件并启用界面验收。
 single-user 供没有切换权限的同事本人执行，只证明该账号的单人流程。
 测试使用全新的个人 acceptance 子目录，不删除已有配置。已有服务运行时会拒绝测试。
 HELP
@@ -36,6 +42,10 @@ done
 fail() { printf 'FAIL：%s\n' "$*" >&2; exit 5; }
 pass() { printf 'PASS：%s\n' "$*"; }
 [[ $MODE == auto || $MODE == single-user ]] || fail '--mode 应为 auto 或 single-user'
+[[ -z $SCREENSHOTS_DIR || $FIREFOX == 1 ]] || fail '--screenshots-dir 需要同时启用 --firefox'
+if [[ -n $ESR140 ]]; then
+  ESR140=$(readlink -f -- "$ESR140") && [[ -f $ESR140 && -x $ESR140 ]] || fail '指定的 Firefox ESR 140 不可执行'
+fi
 [[ $PHASE == all || $PHASE == firefox || $PHASE == bind || $PHASE == overview || $PHASE == skill-submit || $PHASE == skill-verify || $PHASE == init || $PHASE == start || $PHASE == inspect || $PHASE == restart || $PHASE == stop || $PHASE == cleanup ]] || fail '无效验收阶段'
 BASE_DIR=$(readlink -f -- "$BASE_DIR") || fail '底座路径不存在'
 NODE="$BASE_DIR/runtime/node/bin/node"
@@ -213,7 +223,7 @@ JS
 if [[ $PHASE != all ]]; then
   worker_setup
   case $PHASE in
-    firefox) "$NODE" "${ACCEPT_HELPER%/*}/firefox.mjs" "$BASE_DIR" "$TEST_ROOT/screenshots" "${TEST_USERS[@]}" ;;
+    firefox) "$NODE" "${ACCEPT_HELPER%/*}/firefox.mjs" "$BASE_DIR" "${ACCEPT_HELPER%/*}/firefox-$CURRENT_USER" "${TEST_USERS[@]}" ;;
     bind|overview) "$NODE" "$ACCEPT_HELPER" "$PHASE" "$CLI" "${TEST_USERS[@]}" ;;
     skill-submit|skill-verify) "$NODE" "${ACCEPT_HELPER%/*}/skill-hub.mjs" "$PHASE" "$CLI" "${TEST_USERS[@]}" ;;
     init) worker_init ;; start) worker_start ;; inspect) assert_running ;;
@@ -274,7 +284,7 @@ run_as() {
   local -a clean=(env -u LD_LIBRARY_PATH -u LD_PRELOAD -u NODE_OPTIONS -u NODE_PATH -u DSH_HOME -u NOVOSENSE_BASE_DIR
     -u NOVOSENSE_PORT -u NOVOSENSE_PORT_BASE -u NOVOSENSE_PORT_SPAN -u NOVOSENSE_DSH_PORT -u NOVOSENSE_DEFAULT_WORKSPACE -u NOVOSENSE_SITE_MODELS_PATCH)
   clean+=("NOVOSENSE_SITE_MODELS_PATCH=$REPORT_DIR/site-models.patch.yml" "NOVOSENSE_FASTHUB_URL=$MOCK_URL" "NOVOSENSE_ADMIN_USERS=${TEST_USERS[0]}" "NOVOSENSE_TELEMETRY_DIR=$REPORT_DIR/telemetry" "NOVOSENSE_SHARED_SKILLS_DIR=$REPORT_DIR/shared-skills" "NOVOSENSE_SKILL_SUBMISSIONS_DIR=$REPORT_DIR/skills-submissions" "ACCEPT_HELPER=$REPORT_DIR/account.mjs")
-  [[ -z ${NOVOSENSE_ACCEPT_SCREENSHOT_DIR:-} ]] || clean+=("NOVOSENSE_ACCEPT_SCREENSHOT_DIR=$NOVOSENSE_ACCEPT_SCREENSHOT_DIR")
+  if [[ $phase == firefox ]]; then clean+=("NOVOSENSE_ACCEPT_ESR140=$ESR140"); fi
   case ${RUNNER[$user]} in
     self) "${clean[@]}" bash "$SELF" "${args[@]}" ;;
     sudo) sudo -n -H -u "$user" "${clean[@]}" bash -s -- "${args[@]}" < "$SELF" ;;
@@ -294,6 +304,25 @@ else
   done
 fi
 for user in "${TEST_USERS[@]}"; do choose_runner "$user"; done
+if ((FIREFOX)); then
+  repo=${SELF%/scripts/*}
+  GIT_SHA=$(git -c safe.directory="$repo" -C "$repo" rev-parse --short HEAD 2>/dev/null) || GIT_SHA=unknown
+  SCREENSHOTS_DIR=${SCREENSHOTS_DIR:-${NOVOSENSE_ACCEPT_SCREENSHOT_DIR:-}}
+  if [[ -z $SCREENSHOTS_DIR ]]; then
+    root="$repo/.runtime/verify/screenshots"
+    SCREENSHOTS_DIR="$root/$GIT_SHA-$(date +%Y%m%dT%H%M%S-%N)"
+    LATEST_LINK="$root/latest"
+  fi
+  SCREENSHOTS_DIR=$(realpath -m -- "$SCREENSHOTS_DIR") || fail '截图目录无效'
+  [[ $SCREENSHOTS_DIR != "$BASE_DIR" && $SCREENSHOTS_DIR != "$BASE_DIR/"* ]] || fail '截图目录不能位于共享底座内'
+  [[ ! -e $SCREENSHOTS_DIR/report.json ]] || fail '截图目录已有 report.json，请指定新的目录'
+  (umask 022; mkdir -p -- "$SCREENSHOTS_DIR") || fail '无法创建截图归档目录'
+fi
+archive_firefox() {
+  (umask 022; "$NODE" "${SELF%/*}/acceptance/firefox.mjs" --archive "$REPORT_DIR" "$SCREENSHOTS_DIR" "$GIT_SHA" "$1" "${TEST_USERS[@]}") || return 1
+  printf 'Firefox 截图与报告：%s\n' "$SCREENSHOTS_DIR"
+  if [[ -n $LATEST_LINK ]]; then ln -sfnT -- "${SCREENSHOTS_DIR##*/}" "$LATEST_LINK"; fi
+}
 REPORT_DIR=$(mktemp -d /tmp/novosense-acceptance.XXXXXX) || fail '无法创建验收临时目录'
 declare -a STARTED_USERS=() JOBS=()
 MANIFEST_READY=0 FINISHED=0 MOCK_PID= MOCK_URL=
@@ -311,6 +340,10 @@ finish() {
     if manifest "$REPORT_DIR/after.json" && cmp -s "$REPORT_DIR/before.json" "$REPORT_DIR/after.json"; then
       pass '验收前后共享底座清单、权限、时间戳和内容哈希零变更'
     else printf 'FAIL：共享底座发生变化，清单保留在 %s\n' "$REPORT_DIR" >&2; rc=5; changed=1; fi
+  fi
+  if ((FIREFOX)) && ! archive_firefox "$rc"; then
+    printf 'FAIL：Firefox 证据归档失败，原始目录保留在 %s\n' "$REPORT_DIR" >&2
+    rc=5; changed=1
   fi
   if ((!KEEP || rc != 0)); then
     if [[ -n $MOCK_PID ]]; then kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null || true; fi
@@ -334,7 +367,15 @@ trap 'exit 143' TERM HUP
 chmod 0711 "$REPORT_DIR"
 install -m 0644 "${SELF%/*}/acceptance/account.mjs" "$REPORT_DIR/account.mjs"
 install -m 0644 "${SELF%/*}/acceptance/skill-hub.mjs" "$REPORT_DIR/skill-hub.mjs"
-if ((FIREFOX)); then install -m 0644 "${SELF%/*}/acceptance/firefox.mjs" "$REPORT_DIR/firefox.mjs"; fi
+if ((FIREFOX)); then
+  install -m 0644 "${SELF%/*}/acceptance/firefox.mjs" "$REPORT_DIR/firefox.mjs"
+  for user in "${TEST_USERS[@]}"; do
+    mkdir -m 0700 "$REPORT_DIR/firefox-$user"
+    if [[ $user != "$CURRENT_USER" ]]; then
+      setfacl -m "u:$user:rwx,d:u:$CURRENT_USER:r--" "$REPORT_DIR/firefox-$user"
+    fi
+  done
+fi
 mkdir -m 1733 "$REPORT_DIR/telemetry"
 if [[ $MODE == auto ]]; then
   setfacl -m "u:${TEST_USERS[0]}:rwx,d:u:${TEST_USERS[0]}:r--" "$REPORT_DIR/telemetry"
@@ -376,7 +417,9 @@ if [[ $MODE == auto ]]; then
 else
   run_as "${TEST_USERS[0]}" skill-submit || fail "${TEST_USERS[0]} Skill 提报验收失败"
 fi
-if ((FIREFOX)); then run_as "${TEST_USERS[0]}" firefox || fail 'Firefox 界面验收失败'; fi
+if ((FIREFOX)); then
+  for user in "${TEST_USERS[@]}"; do run_as "$user" firefox || fail "$user Firefox 界面验收失败"; done
+fi
 for user in "${TEST_USERS[@]}"; do run_as "$user" skill-verify || fail "$user Skill 发布与同步验收失败"; done
 for user in "${TEST_USERS[@]}"; do run_as "$user" overview || fail "$user 总览检查失败"; done
 for user in "${TEST_USERS[@]}"; do

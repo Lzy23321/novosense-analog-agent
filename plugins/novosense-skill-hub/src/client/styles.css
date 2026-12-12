@@ -117,8 +117,8 @@
   box-shadow: 0 1px 2px color-mix(in srgb, var(--nsh-text) 4%, transparent);
   transition: border-color .15s ease, box-shadow .15s ease;
 }
-.nsh-search:focus-within {
-  border-color: color-mix(in srgb, var(--nsh-text) 24%, transparent);
+.nsh-search:focus-within, .nsh-form input:not([type=checkbox]):focus, .nsh-form textarea:focus {
+  border-color: color-mix(in srgb, var(--nsh-text) 48%, transparent);
 }
 .nsh-search svg { flex: none; }
 .nsh-search input {
@@ -347,8 +347,8 @@
 .nsh-panel :focus-visible, .nsh-dialog :focus-visible {
   outline: 2px solid var(--nsh-accent); outline-offset: -2px;
 }
-.nsh-panel .nsh-search input:focus,
-.nsh-panel .nsh-search input:focus-visible {
+.nsh-search input:focus, .nsh-search input:focus-visible,
+.nsh-form input:not([type=checkbox]):focus, .nsh-form textarea:focus {
   outline: none;
   box-shadow: none;
 }
