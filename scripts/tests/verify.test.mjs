@@ -10,6 +10,10 @@ import test from 'node:test'
 
 const repo = resolve(import.meta.dirname, '../..')
 const defaultReceipt = '.runtime/verify/latest.json'
+const baseline = 'scripts/tests/baseline.json'
+const allowanceFile = 'scripts/tests/allowances-baseline.json'
+const hook = '.githooks/pre-commit'
+const hookReceipt = '.runtime/verify/pre-commit.json'
 
 function fixture(t, { withHead = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'ns verify-'))
@@ -23,20 +27,21 @@ function fixture(t, { withHead = false } = {}) {
     mkdirSync(dirname(join(root, file)), { recursive: true })
     writeFileSync(join(root, file), source, { mode })
   }
-  for (const file of ['scripts/verify', '.githooks/pre-commit']) {
+  write(baseline, '{"files":{},"allowedSkips":{}}')
+  for (const file of ['scripts/verify', hook]) {
     mkdirSync(dirname(join(root, file)), { recursive: true })
     copyFileSync(join(repo, file), join(root, file))
   }
   for (const name of ['architecture', 'test-integrity']) {
     write('scripts/check-' + name + '.mjs', [
       "import assert from 'node:assert/strict'",
-      "assert.deepEqual(process.argv.slice(2), ['--json'])",
+      "assert.deepEqual(process.argv.slice(2), ['--json', '--root', process.cwd()])",
       'console.log(JSON.stringify({ ok: true, summary: {}, issues: [] }))',
     ].join('\n'))
   }
   const exec = (file, args, overrides = {}) => {
     const result = spawnSync(join(root, file), args, {
-      cwd: join(root, 'scripts'), env: { ...env, ...overrides }, timeout: 5000, encoding: 'utf8',
+      cwd: join(root, 'scripts'), env: { ...env, ...overrides }, timeout: 15000, encoding: 'utf8',
     })
     assert.ifError(result.error)
     return result
@@ -45,6 +50,14 @@ function fixture(t, { withHead = false } = {}) {
   const read = file => readFileSync(join(root, file), 'utf8')
   const receipt = (file = defaultReceipt) => JSON.parse(read(file))
   return { root, git, write, exec, run, read, receipt }
+}
+
+function realChecks(workspace) {
+  for (const name of ['architecture', 'test-integrity']) {
+    const checker = 'check-' + name + '.mjs'
+    const url = new URL('../' + checker, import.meta.url).href
+    workspace.write('scripts/' + checker, 'await import(' + JSON.stringify(url) + ')')
+  }
 }
 
 test('help lists the modes and an unknown command returns usage on stderr with code 2', t => {
@@ -100,12 +113,7 @@ test('fast records Python syntax errors and both scanners report real rule viola
   assert.equal(f.receipt().steps[0].name, 'syntax')
   assert.match(f.receipt().steps[0].summary, /broken source\.py/)
   f.write('broken source.py', 'pass')
-  f.write('scripts/tests/baseline.json', '{"files": {}, "allowedSkips": {}}')
-  for (const name of ['architecture', 'test-integrity']) {
-    const checker = 'check-' + name + '.mjs'
-    const url = new URL('../' + checker, import.meta.url).href
-    f.write('scripts/' + checker, "process.argv.push('--root', process.cwd())\nawait import(" + JSON.stringify(url) + ')')
-  }
+  realChecks(f)
   f.write('scripts/bad.mjs', 'try { work() } catch {}')
   const architecture = f.run(['fast', '--json'])
   assert.notEqual(architecture.status, 0)
@@ -126,6 +134,7 @@ test('quick records dev skips, full requires docs and passes the candidate base 
   const f = fixture(t)
   f.write('scripts/test-all.sh', [
     '#!/usr/bin/env bash', 'set -eu', 'echo "$MODE $NOVOSENSE_BASE_DIR" >> runs',
+    'echo "ℹ pass 1"; echo "ℹ skipped 0"',
     'if [[ $MODE == dev ]]; then echo "SKIPPED(dev): dsh-context 缺底座"; else exit "$RELEASE_CODE"; fi',
   ].join('\n'), 0o700)
   const env = { MODE: 'other', RELEASE_CODE: '7', NOVOSENSE_BASE_DIR: '/candidate base' }
@@ -158,6 +167,52 @@ test('quick records dev skips, full requires docs and passes the candidate base 
   assert.ok(f.receipt().steps.every(step => step.status === 'PASS'))
 })
 
+test('test-all requires real runner summaries and checks per-suite execution and skip counts', t => {
+  const workspace = fixture(t)
+  const plugin = 'plugins/novosense-demo/tests/example.spec.ts'
+  workspace.write(baseline, JSON.stringify({ files: {
+    [plugin]: { tests: 3, assertions: 3 }, 'scripts/tests/demo.test.mjs': { tests: 2, assertions: 2 },
+  }, allowedSkips: { [plugin]: 1, 'scripts/tests/test-environment.mjs': 1 } }))
+  workspace.write('scripts/verify-docs.mjs', "console.log('docs log')")
+  const check = (mode, output) => {
+    workspace.write('scripts/test-all.sh', "#!/bin/bash\ncat <<'OUTPUT'\n" + output + '\nOUTPUT\n', 0o700)
+    const result = workspace.run([mode, '--json'])
+    const last = JSON.parse(result.stdout).steps.find(step => step.name === 'test-all')
+    assert.ok(last, result.stderr)
+    assert.equal(last.status, result.status === 0 ? 'PASS' : 'FAIL')
+    return last
+  }
+  const vitest = '检查 novosense-demo\n\x1b[2m Tests \x1b[22m 2 passed | 1 skipped (3)'
+  const node = '\nℹ pass 15\nℹ skipped 0'
+  const allowed = check('quick', vitest + node)
+  assert.equal(allowed.status, 'PASS', allowed.summary)
+  assert.match(allowed.summary, /passed=17.*skipped=1/)
+  assert.match(check('full', vitest + node).summary, /跳过.*skipped=1/)
+  assert.match(check('quick', vitest + '\nℹ pass 6\nℹ skipped 4').summary, /超.*skipped=5/)
+  assert.match(check('quick', vitest.replace('2 passed', '1 passed').replace('(3)', '(2)') + node).summary, /基线.*novosense-demo/)
+  assert.equal(check('quick', vitest).status, 'FAIL')
+  assert.equal(check('quick', 'done').status, 'FAIL')
+  assert.equal(check('quick', 'ℹ pass 0\nℹ skipped 0').status, 'FAIL')
+  assert.equal(check('full', '检查 novosense-demo\nTests 6 passed (6)\nℹ pass 2\nℹ skipped 1').status, 'FAIL')
+})
+
+test('dev counts the shared fixture calls and the parameterized skill beforeEach without inventing a dsh-context skip', t => {
+  const workspace = fixture(t)
+  const packaging = 'plugins/novosense-skill-hub/tests/skill-packaging.spec.ts'
+  workspace.write(baseline, JSON.stringify({ files: {
+    [packaging]: { tests: 8, assertions: 29 }, 'scripts/tests/example.test.mjs': { tests: 3, assertions: 3 },
+  }, allowedSkips: { [packaging]: 1, 'scripts/tests/test-environment.mjs': 1 } }))
+  workspace.write('scripts/test-all.sh', [
+    '#!/bin/bash', 'echo "检查 novosense-skill-hub"', 'echo "SKIPPED(dev): 缺少 PyYAML"',
+    'echo "Tests 79 passed | 5 skipped (84)"', 'echo "ℹ pass 74"', 'echo "ℹ skipped 3"',
+  ].join('\n'), 0o700)
+  const result = workspace.run(['quick'])
+  assert.equal(result.status, 0, result.stderr)
+  const { steps } = workspace.receipt()
+  assert.match(steps.find(step => step.name === 'test-all').summary, /passed=153.*skipped=8/)
+  assert.equal(steps.some(step => step.name === 'dsh-context'), false)
+})
+
 test('docs explains a missing checker and propagates an installed checker failure', t => {
   const f = fixture(t)
   const env = { NOVOSENSE_VERIFY_RECEIPT: 'receipts/env.json' }
@@ -188,21 +243,85 @@ test('ui and ime forward individual arguments, return the child status and keep 
   assert.equal(f.receipt().steps[0].status, 'FAIL')
 })
 
-test('executable pre-commit passes clean files, blocks bad syntax and preserves the index', t => {
+test('executable pre-commit checks only index syntax and preserves both index and working tree', t => {
   const f = fixture(t)
-  const hook = '.githooks/pre-commit'
   accessSync(join(repo, hook), constants.X_OK)
-  f.git('add', 'scripts/verify')
+  f.write('bad.cjs', 'const value = 1')
+  f.git('add', 'scripts/verify', 'bad.cjs', baseline)
   const index = readFileSync(join(f.root, '.git/index'))
   f.write(defaultReceipt, '{"mode":"quick","ok":true}')
+  f.write('bad.cjs', 'const =;')
+  f.write('untracked.py', 'def broken(:')
   const pass = f.exec(hook, [])
   assert.equal(pass.status, 0, pass.stderr)
-  assert.equal(f.receipt('.runtime/verify/pre-commit.json').mode, 'fast')
+  assert.equal(f.receipt(hookReceipt).mode, 'fast')
   assert.equal(f.read(defaultReceipt), '{"mode":"quick","ok":true}')
-  f.write('bad.cjs', 'const =;')
+  assert.deepEqual(readFileSync(join(f.root, '.git/index')), index)
+  assert.equal(f.read('bad.cjs'), 'const =;')
+  f.git('add', 'bad.cjs')
+  const badIndex = readFileSync(join(f.root, '.git/index'))
+  f.write('bad.cjs', 'const fixed = 1')
   const blocked = f.exec(hook, [])
   assert.notEqual(blocked.status, 0)
-  assert.match(blocked.stderr, /提交已拦截.*修复.*git commit --no-verify/)
-  assert.equal(f.receipt('.runtime/verify/pre-commit.json').ok, false)
-  assert.deepEqual(readFileSync(join(f.root, '.git/index')), index)
+  assert.match(blocked.stderr, /提交已拦截.*修复/)
+  assert.equal(f.receipt(hookReceipt).ok, false)
+  assert.match(f.receipt(hookReceipt).steps.at(-1).summary, /bad\.cjs/)
+  assert.deepEqual(readFileSync(join(f.root, '.git/index')), badIndex)
+  assert.equal(f.read('bad.cjs'), 'const fixed = 1')
+})
+
+test('pre-commit runs both real scanners on the exported tree, not unstaged fixes', t => {
+  const workspace = fixture(t)
+  realChecks(workspace)
+  const source = 'scripts/bad.mjs'
+  const sample = 'scripts/tests/bad.test.mjs'
+  workspace.write(source, 'try { work() } catch {}')
+  workspace.write(sample, "test.skip('uncovered', fn)")
+  workspace.git('add', source, sample, baseline)
+  workspace.write(source, 'work()')
+  workspace.write(sample, "test('covered', fn)")
+  assert.match(workspace.exec(hook, []).stderr, /E_SILENT_CATCH.*bad\.mjs/)
+  workspace.git('add', source)
+  assert.match(workspace.exec(hook, []).stderr, /E_TEST_SKIP.*bad\.test\.mjs/)
+  workspace.git('add', sample)
+  workspace.write(sample, "test.only('draft', fn)")
+  workspace.write(source, 'try { work() } catch {}')
+  const clean = workspace.exec(hook, [])
+  assert.equal(clean.status, 0, clean.stderr)
+})
+
+test('GOV-01 compares staged per-file floors and allowances to HEAD and requires explicit approval', t => {
+  const workspace = fixture(t, { withHead: true })
+  const original = JSON.parse(workspace.git('show', 'HEAD:' + baseline))
+  const [file] = Object.keys(original.files)
+  const previous = workspace.git('ls-tree', '--name-only', 'HEAD', '--', allowanceFile)
+    ? JSON.parse(workspace.git('show', 'HEAD:' + allowanceFile)) : { total: 0, byFile: {} }
+  const stage = (name, content) => {
+    workspace.write(name, JSON.stringify(content))
+    workspace.git('add', name)
+  }
+  stage(allowanceFile, previous)
+  for (const change of [
+    data => data.files[file].tests--, data => data.files[file].assertions--,
+    data => delete data.files[file], data => { data.allowedSkips[file] = (data.allowedSkips[file] ?? 0) + 1 },
+  ]) {
+    const relaxed = structuredClone(original)
+    change(relaxed)
+    stage(baseline, relaxed)
+    workspace.write(baseline, JSON.stringify(original))
+    const blocked = workspace.exec(hook, [])
+    assert.notEqual(blocked.status, 0)
+    assert.match(blocked.stderr, /GOV-01.*跨模型只读复核.*NOVOSENSE_ALLOW_BASELINE_RELAX=1 git commit/)
+    assert.equal(workspace.receipt(hookReceipt).ok, false)
+  }
+  const approved = { NOVOSENSE_ALLOW_BASELINE_RELAX: '1' }
+  assert.equal(workspace.exec(hook, [], approved).status, 0)
+  stage(baseline, original)
+  stage(allowanceFile, { total: previous.total + 1, byFile: { ...previous.byFile, 'scripts/new.mjs': 1 } })
+  assert.match(workspace.exec(hook, []).stderr, /GOV-01.*scripts\/new\.mjs/)
+  assert.equal(workspace.exec(hook, [], approved).status, 0)
+  stage(allowanceFile, previous)
+  original.files[file].tests++
+  stage(baseline, original)
+  assert.equal(workspace.exec(hook, []).status, 0)
 })

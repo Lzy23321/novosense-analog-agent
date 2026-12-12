@@ -1,0 +1,21 @@
+{
+  "total": 27,
+  "byFile": {
+    "plugins/novosense-account-admin/src/client/Binding.tsx": 2,
+    "plugins/novosense-account-admin/src/host/identity.ts": 1,
+    "plugins/novosense-design-library/src/client/api.ts": 2,
+    "plugins/novosense-design-library/src/client/client-context.ts": 1,
+    "plugins/novosense-design-library/src/client/clipboard.ts": 3,
+    "plugins/novosense-design-library/src/client/composer-insert.ts": 1,
+    "plugins/novosense-design-library/src/client/locales.ts": 1,
+    "plugins/novosense-design-library/src/host/binding-store.ts": 1,
+    "plugins/novosense-design-library/src/host/catalog-service.ts": 1,
+    "plugins/novosense-sim/src/client.ts": 3,
+    "plugins/novosense-sim/src/ocean-pool.ts": 2,
+    "plugins/novosense-sim/src/paths.ts": 1,
+    "plugins/novosense-sim/src/virtuoso-guard.ts": 4,
+    "plugins/novosense-skill-hub/src/client/MarkdownSection.tsx": 2,
+    "plugins/novosense-skill-hub/src/client/api.ts": 1,
+    "plugins/novosense-skill-hub/src/client/client-context.ts": 1
+  }
+}

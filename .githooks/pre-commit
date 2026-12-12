@@ -3,10 +3,14 @@ set -euo pipefail
 unset LD_LIBRARY_PATH LD_PRELOAD
 
 repo_root=$(git rev-parse --show-toplevel)
-if "$repo_root/scripts/verify" fast --receipt "$repo_root/.runtime/verify/pre-commit.json"; then
+cd -- "$repo_root"
+tmp=$(mktemp -d /tmp/novosense-index.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+git checkout-index --all --prefix="$tmp/"
+if NOVOSENSE_VERIFY_INDEX=1 "$repo_root/scripts/verify" fast --root "$tmp" --receipt "$repo_root/.runtime/verify/pre-commit.json"; then
   exit 0
 else
   status=$?
-  printf '提交已拦截，请修复上述问题后重试。仅紧急草稿可用 git commit --no-verify 临时跳过。\n' >&2
+  printf '提交已拦截，请修复上述问题并重新暂存后重试。\n' >&2
   exit "$status"
 fi

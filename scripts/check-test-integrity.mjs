@@ -12,7 +12,7 @@ const caseNames = new Set(['it', 'test', 'xit', 'xtest', 'fit'])
 const suites = new Set(['describe', 'suite', 'xdescribe', 'fdescribe'])
 const factories = new Set(['each', 'for', 'runIf', 'skipIf', 'extend'])
 const modifiers = new Set(['skip', 'only', 'todo', 'fails', 'concurrent', 'sequential', ...factories])
-const skipFix = '恢复执行，或在同一行或上一行注明 // skip-reason: 具体环境原因，并在基线 allowedSkips 中登记该文件的条数。'
+const skipFix = '恢复执行，或在同一行或上一行注明 // skip-reason: 具体环境原因（至少 4 个文字或数字），并在基线 allowedSkips 中登记该文件的条数。'
 const baselineFix = '恢复缺失的测试和断言，再运行检查。'
 
 function compiler() {
@@ -24,8 +24,8 @@ function compiler() {
   throw new Error('插件目录中找不到已安装的 TypeScript。')
 }
 
-function inspect(ts, root, file, allowed, issues) {
-  const source = ts.createSourceFile(file, readFileSync(join(root, file), 'utf8'), ts.ScriptTarget.Latest, true)
+function inspect(ts, checker, source, allowed, issues) {
+  const file = source.fileName
   const line = pos => source.getLineAndCharacterOfPosition(pos).line + 1
   const report = (code, pos, reason, fix) => issues.push({ code, file, line: line(pos), reason, fix })
   for (const diagnostic of source.parseDiagnostics) {
@@ -75,6 +75,51 @@ function inspect(ts, root, file, allowed, issues) {
     if (modifiers.has(member(node))) return registration(node.expression)
   }
 
+  function hasMatcher(node) {
+    let chain = node
+    while (true) {
+      const next = chain.parent
+      if (next.expression !== chain) return false
+      const key = member(next)
+      if (key && /^to[A-Z]/.test(key) && !['toString', 'toLocaleString'].includes(key)) {
+        return ts.isCallExpression(next.parent) && next.parent.expression === next
+      }
+      if (!ts.isParenthesizedExpression(next) && !ts.isNonNullExpression(next) &&
+          !['not', 'resolves', 'rejects'].includes(key)) return false
+      chain = next
+    }
+  }
+
+  function destructuredModifier(callee) {
+    if (!ts.isIdentifier(callee)) return
+    const binding = checker.getSymbolAtLocation(callee)?.valueDeclaration
+    if (!binding || !ts.isBindingElement(binding) || !ts.isObjectBindingPattern(binding.parent)) return
+    const receiver = binding.parent.parent.initializer
+    if (!receiver || !registration(receiver)) return
+    return (binding.propertyName ?? binding.name).text
+  }
+
+  function checkOptions(node, usage = null, seen = new Set()) {
+    if (!node || seen.has(node)) return
+    seen.add(node)
+    if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) {
+      return checkOptions(node.expression, usage, seen)
+    }
+    if (ts.isIdentifier(node)) {
+      const decl = checker.getSymbolAtLocation(node)?.valueDeclaration
+      if (decl && ts.isVariableDeclaration(decl)) checkOptions(decl.initializer, usage ?? node, seen)
+      return
+    }
+    if (!ts.isObjectLiteralExpression(node)) return
+    for (const prop of node.properties) {
+      if (ts.isSpreadAssignment(prop)) checkOptions(prop.expression, usage, seen)
+      if (!prop.name) continue
+      const key = ts.isComputedPropertyName(prop.name) ? prop.name.expression : prop.name
+      if (key.text === 'skip') skips.push(usage ?? prop)
+      if (key.text === 'only' && prop.initializer?.kind !== ts.SyntaxKind.FalseKeyword) only(usage ?? prop)
+    }
+  }
+
   const skips = []
   const reasonLines = new Set()
   let tests = 0
@@ -86,24 +131,17 @@ function inspect(ts, root, file, allowed, issues) {
     const callee = node.expression
     const id = name(callee)
     const method = member(callee)
-    if (id === 'expect' || id === 'assert' || (method && name(callee.expression) === 'assert')) assertions++
-    if (!method && ['xit', 'xtest', 'xdescribe', 'skip', 'skipIf', 'runIf'].includes(id)) skips.push(callee)
+    const modifier = destructuredModifier(callee)
+    if ((id === 'expect' && hasMatcher(node)) || id === 'assert' || (method && name(callee.expression) === 'assert')) assertions++
+    if (!method && ['xit', 'xtest', 'xdescribe', 'skip', 'skipIf', 'runIf', 'todo'].includes(modifier ?? id)) skips.push(callee)
     if (method && ['xit', 'xtest', 'xdescribe'].includes(id)) skips.push(callee)
-    if (id === 'fit' || id === 'fdescribe') only(callee)
+    if (id === 'fit' || id === 'fdescribe' || modifier === 'only') only(callee)
 
     const base = registration(callee)
     if (!base || factories.has(method)) return
     if (caseNames.has(base)) tests++
     // Only the registration's options can disable a node:test case or suite.
-    for (const arg of node.arguments.slice(0, 2)) {
-      if (!ts.isObjectLiteralExpression(arg)) continue
-      for (const prop of arg.properties) {
-        if (!prop.name) continue
-        const key = ts.isComputedPropertyName(prop.name) ? prop.name.expression : prop.name
-        if (key.text === 'skip') skips.push(prop)
-        if (key.text === 'only' && prop.initializer?.kind !== ts.SyntaxKind.FalseKeyword) only(prop)
-      }
-    }
+    for (const arg of node.arguments.slice(0, 2)) checkOptions(arg)
   }
   function visit(node) {
     if (ts.isCallExpression(node)) checkCall(node)
@@ -126,8 +164,9 @@ function inspect(ts, root, file, allowed, issues) {
     if (children.length) return children.forEach(collectComments)
     const start = node.getStart(source)
     function comment(pos, end, kind) {
-      if (end <= start && kind === ts.SyntaxKind.SingleLineCommentTrivia &&
-          /^\/\/\s*skip-reason:\s*\S/.test(source.text.slice(pos, end))) reasonLines.add(line(pos))
+      if (end > start || kind !== ts.SyntaxKind.SingleLineCommentTrivia) return
+      const reason = source.text.slice(pos, end).match(/^\/\/\s*skip-reason:(.*)$/)?.[1]
+      if (reason?.match(/[\p{L}\p{N}]/gu)?.length >= 4) reasonLines.add(line(pos))
     }
     ts.forEachLeadingCommentRange(source.text, node.pos, comment)
     ts.forEachTrailingCommentRange(source.text, node.pos, comment)
@@ -167,12 +206,19 @@ function check(root, path, write) {
   const options = { cwd: root, exclude }
   const testFiles = new Set(globSync(testPatterns, options))
   const scan = new Set([...testFiles, ...globSync('scripts/tests/**/*.mjs', options)])
+  const compilerOptions = { noLib: true, noResolve: true, allowJs: true, types: [], target: ts.ScriptTarget.Latest,
+    moduleDetection: ts.ModuleDetectionKind.Force, jsx: ts.JsxEmit.Preserve }
+  const host = ts.createCompilerHost(compilerOptions)
+  host.getSourceFile = file => scan.has(file)
+    ? ts.createSourceFile(file, readFileSync(join(root, file), 'utf8'), ts.ScriptTarget.Latest, true) : undefined
+  const program = ts.createProgram([...scan], compilerOptions, host)
+  const checker = program.getTypeChecker()
   const issues = []
   const summary = { files: testFiles.size, tests: 0, assertions: 0, skips: 0, growth: [] }
   const files = {}
   const allowedSkips = {}
   for (const file of [...scan].sort()) {
-    const { tests, assertions, skips } = inspect(ts, root, file, baseline.allowedSkips[file] ?? 0, issues)
+    const { tests, assertions, skips } = inspect(ts, checker, program.getSourceFile(file), baseline.allowedSkips[file] ?? 0, issues)
     if (skips) allowedSkips[file] = skips
     summary.skips += skips
     if (!testFiles.has(file)) continue

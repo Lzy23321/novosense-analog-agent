@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
 
 const started = performance.now()
 const repo = path.resolve(import.meta.dirname, '..')
-const { values } = parseArgs({ options: { root: { type: 'string', default: repo }, json: { type: 'boolean' } } })
+const { values } = parseArgs({ options: {
+  root: { type: 'string', default: repo }, json: { type: 'boolean' }, 'write-allowances': { type: 'boolean' },
+} })
 const root = path.resolve(values.root)
 if (!statSync(root).isDirectory()) throw new Error('检查根路径必须是目录')
 
@@ -39,14 +41,52 @@ const rules = {
   E_SESSION_POLL: ['BE-03', backend + ' §2.2', '轮询会增加会话开销并遗漏生命周期变化。', '订阅生命周期事件，通过 ctx.sessionProjections 派生状态。'],
   E_SILENT_CATCH: ['BE-04', backend + ' §6.2', '静默吞错会隐藏 I/O 和外部调用故障。', '处理或上报异常。可预期的降级须在 catch 同行或块内首行写 // allow-silent-catch: 具体原因。'],
   E_TYPE_ESCAPE: ['BE-05', backend + ' §6.2', '绕过类型检查会把输入或接口不匹配留到运行时。', '收窄输入、修正接口类型，必要的例外用 // allow-type-escape: 说明理由。'],
+  E_ALLOWANCE_GROWTH: ['BE-06', backend + ' §6.2', '新增豁免注释会放宽架构门禁。', '请先修复根因，不要用注释逃逸；必要例外须经 GOV-01 跨模型只读复核后用 --write-allowances 更新基线。'],
   E_NFS_WATCH: ['ENV-01', server + ' §4.3', '公司 NFS v3 上的文件事件可能丢失。', '启用 usePolling，或用 // allow-nfs-watch: 说明轮询兜底或本地目录。'],
   E_LD_ISOLATION: ['ENV-02', server + ' §4.6', 'Cadence 的动态库可能导致网络、Node 或 Python 工具加载错误版本。', '在入口顶部执行 unset LD_LIBRARY_PATH，或通过 env -u LD_LIBRARY_PATH 运行命令。'],
 }
 const issues = []
 const scanned = new Set()
-function report(code, file, line, message) {
-  const [ruleId, doc, reason, fix] = rules[code]
+function report(code, file, line, message, [ruleId, doc, reason, fix] = rules[code]) {
   issues.push({ code, ruleId, file, line, message, reason, fix, doc })
+}
+const allowanceLines = new Map()
+function recordAllowance(file, line) {
+  if (!allowanceLines.has(file)) allowanceLines.set(file, [])
+  allowanceLines.get(file).push(line)
+}
+function checkAllowances() {
+  const file = 'scripts/tests/allowances-baseline.json'
+  const target = path.join(root, file)
+  const byFile = {}
+  let total = 0
+  for (const name of [...allowanceLines.keys()].sort()) {
+    byFile[name] = allowanceLines.get(name).length
+    total += byFile[name]
+  }
+  const current = { total, byFile }
+  if (values['write-allowances']) {
+    if (!issues.length) {
+      mkdirSync(path.dirname(target), { recursive: true })
+      const temp = target + '.tmp.' + process.pid
+      writeFileSync(temp, JSON.stringify(current, null, 2) + '\n', { flag: 'wx' })
+      renameSync(temp, target)
+    }
+  } else if (existsSync(target)) {
+    try {
+      const baseline = JSON.parse(readFileSync(target, 'utf8')).byFile
+      if (!isRecord(baseline) || Object.values(baseline).some(count => !Number.isSafeInteger(count) || count < 0)) {
+        throw new Error('byFile 须为每个文件记录非负整数')
+      }
+      for (const [name, count] of Object.entries(byFile)) {
+        const limit = baseline[name] ?? 0
+        if (count > limit) report('E_ALLOWANCE_GROWTH', name, allowanceLines.get(name)[limit], `行内豁免数超过基线：${limit} → ${count}`)
+      }
+    } catch (error) {
+      report('E_ALLOWANCE_GROWTH', file, 1, '无法核对豁免基线：' + error.message)
+    }
+  }
+  return current
 }
 function read(file) {
   scanned.add(file)
@@ -156,6 +196,35 @@ const namedColors = new Set(('aliceblue antiquewhite aqua aquamarine azure beige
   'whitesmoke yellow yellowgreen accentcolor accentcolortext activetext buttonborder buttonface buttontext canvas canvastext field fieldtext graytext ' +
   'highlight highlighttext linktext mark marktext selecteditem selecteditemtext visitedtext').split(/\s+/))
 
+function checkFocusOutlines(file, outlines) {
+  const rings = []
+  const resets = []
+  for (const { selector, line, value, important } of outlines) {
+    const excluded = []
+    const plain = selector.replace(/:not\(([^()]*)\)/gi, (_, list) => {
+      excluded.push(...list.split(',').map(item => item.trim()))
+      return ''
+    })
+    const match = plain.match(/(?:^|[\s>+~])(input|\*|\.[\w-]+)?:focus-visible$/i)
+    if (!match) continue
+    const target = match[1] ?? '*'
+    const weighted = selector.replace(/:where\([^()]*\)/gi, '').replace(/:not\(([^()]*)\)/gi, '$1')
+    const weight = [Number(important), (weighted.match(/#[\w-]+/g) ?? []).length,
+      (weighted.match(/[.:][\w-]+|\[[^\]]*\]/g) ?? []).length, (weighted.match(/(?:^|[\s>+~])[a-z][\w-]*/gi) ?? []).length]
+    if (target.startsWith('.') && /^none$/i.test(value)) resets.push({ selector, target, weight })
+    if (!target.startsWith('.') && !/^(?:none|0(?:px)?|unset|initial)$/i.test(value)) rings.push({ selector, line, excluded, weight })
+  }
+  for (const reset of resets) {
+    const conflict = rings.find(ring => {
+      const diff = ring.weight.findIndex((value, index) => value !== reset.weight[index])
+      return diff >= 0 && ring.weight[diff] > reset.weight[diff] && !ring.excluded.includes(reset.target)
+    })
+    if (conflict) report('E_UI_CSS', file, conflict.line,
+      `高权重通用 ${conflict.selector} 的 outline 压住了子输入框 ${reset.selector} 的 outline: none。`,
+      ['FE-04', frontend + ' §3.2', '圆角复合输入框内会冒出直角蓝框。', '降低通用 :focus-visible 选择器权重或用 :not(...) 排除复合输入框，保留外层键盘焦点提示。'])
+  }
+}
+
 // Mask CSS trivia, strings and image URLs without changing source offsets.
 function checkCss(file) {
   const source = read(file)
@@ -163,6 +232,7 @@ function checkCss(file) {
     token => token.replace(/[^\n]/g, ' '))
   const line = index => source.slice(0, index).split('\n').length
   const stack = []
+  const outlines = []
   let start = 0
   function declaration(end) {
     const part = masked.slice(start, end)
@@ -177,6 +247,11 @@ function checkCss(file) {
     if (file.startsWith('plugins/novosense-brand/src/') && name.startsWith('--dsw-alias-')) return
     const colorProperty = /^(?:--|background|border|outline|text-|box-shadow|fill$|stroke|color|accent-|caret-|column-rule|scrollbar-color|flood-color|stop-color|lighting-color|filter|backdrop-filter)/.test(name)
     const value = part.slice(prop[0].length)
+    const rule = stack.at(-1)
+    if (name === 'outline' && rule && /:focus-visible\b/i.test(rule.prelude)) {
+      const important = /!\s*important\s*$/i.test(value)
+      if (important || !rule.outline?.important) rule.outline = { value: value.replace(/!\s*important\s*$/i, '').trim(), important }
+    }
     let exemptDepth = 0
     const tokens = /#[\w-]+|[-\w]+(?:\()?|[()]/g
     for (const match of value.matchAll(tokens)) {
@@ -203,18 +278,25 @@ function checkCss(file) {
     if (match[0] === '{') {
       const media = /^\s*@media\b/i.test(prelude) && prelude.split(',').every(query =>
         /\(\s*hover\s*:\s*hover\s*\)/i.test(query) && !/\b(?:not|or)\b/i.test(query))
-      const guard = media || stack.at(-1) === true
+      const guard = media || stack.at(-1)?.guard
       if (!guard && !/^\s*@/.test(prelude)) {
         const hover = /(?<!\\):hover\b/i.exec(prelude)
         if (hover) report('E_UI_CSS', file, line(start + hover.index), ':hover 缺少 @media (hover: hover) 保护')
       }
-      stack.push(guard)
+      stack.push({ guard, prelude, start })
     } else {
       declaration(end)
-      if (match[0] === '}') stack.pop()
+      if (match[0] === '}') {
+        const rule = stack.pop()
+        if (rule?.outline) for (const item of rule.prelude.matchAll(/(?:[^,()]|\([^()]*\))+/g)) {
+          const selector = item[0].trim()
+          if (selector) outlines.push({ selector, line: line(rule.start + item.index + item[0].search(/\S/)), ...rule.outline })
+        }
+      }
     }
     start = end + 1
   }
+  checkFocusOutlines(file, outlines)
 }
 
 // Use a local-only compiler host for lexical bindings. No lib files, imported
@@ -449,6 +531,7 @@ function checkSource(tree, checker, file) {
     if (comment.kind === ts.SyntaxKind.SingleLineCommentTrivia) {
       const match = comment.text.match(/\/\/\s*allow-(dom-mount|silent-catch|type-escape|nfs-watch):[ \t]*(\S.*)$/)
       if (match) {
+        recordAllowance(file, loc)
         if (!allow.has(match[1])) allow.set(match[1], new Set())
         allow.get(match[1]).add(loc)
       }
@@ -650,9 +733,9 @@ function shellPrologue(source) {
 }
 function checkShell(file) {
   const source = read(file)
-  if (shellPrologue(source)) return
   const { commands, annotations } = shellCommands(source)
-  if (annotations.length) return
+  for (const line of annotations) recordAllowance(file, line)
+  if (annotations.length || shellPrologue(source)) return
   const rows = source.split(/\r?\n/)
   for (const { words, line, subshell } of commands) {
     // Also accept an unconditional cleanup after path/argument setup, or a
@@ -723,10 +806,11 @@ for (const file of sources.keys()) {
   if (!tree) throw new Error('无法解析受控源码：' + file)
   checkSource(tree, checker, file)
 }
+const allowances = checkAllowances()
 issues.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.code.localeCompare(b.code))
 const byCode = {}
 for (const { code } of issues) byCode[code] = (byCode[code] ?? 0) + 1
-const summary = { filesScanned: scanned.size, errors: issues.length, byCode }
+const summary = { filesScanned: scanned.size, errors: issues.length, byCode, allowances }
 const durationMs = Math.round(performance.now() - started)
 if (values.json) {
   console.log(JSON.stringify({ ok: !issues.length, tool: 'check-architecture', durationMs, summary, issues }, null, 2))
@@ -734,6 +818,6 @@ if (values.json) {
   for (const issue of issues) {
     console.log(`[${issue.code}] ${issue.file}:${issue.line}\n  违规：${issue.message}\n  原因：${issue.reason}\n  怎么修：${issue.fix}\n  规范：${issue.doc}（规则 ID: ${issue.ruleId}）`)
   }
-  console.log(`已扫描 ${summary.filesScanned} 个文件，发现 ${summary.errors} 处违规，耗时 ${durationMs} ms。`)
+  console.log(`已扫描 ${summary.filesScanned} 个文件，登记 ${allowances.total} 处行内豁免，发现 ${summary.errors} 处违规，耗时 ${durationMs} ms。`)
 }
 process.exitCode = issues.length ? 1 : 0

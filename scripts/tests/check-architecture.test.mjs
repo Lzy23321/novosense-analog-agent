@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -20,14 +20,14 @@ const goodBundle = {
   [bundle + 'locale/zh.json']: '{"meta":{"title":"标题"},"simple":"测试"}',
   [bundle + 'locale/en.json']: '{"simple":"test","meta":{"title":"title"}}',
 }
-function run(t, files, json = true) {
+function run(t, files, json = true, extra = []) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'architecture-test-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   for (const [file, value] of Object.entries(files)) {
     mkdirSync(path.dirname(path.join(dir, file)), { recursive: true })
     writeFileSync(path.join(dir, file), value)
   }
-  const result = spawnSync(process.execPath, [cli, '--root', dir, ...(json ? ['--json'] : [])],
+  const result = spawnSync(process.execPath, [cli, '--root', dir, ...(json ? ['--json'] : []), ...extra],
     { encoding: 'utf8', cwd: os.tmpdir(), timeout: 15000 })
   assert.ifError(result.error)
   assert.equal(result.stderr, '')
@@ -47,6 +47,11 @@ function run(t, files, json = true) {
     counts[issue.code] = (counts[issue.code] ?? 0) + 1
   }
   assert.deepEqual(output.summary.byCode, counts)
+  if (extra.includes('--write-allowances')) {
+    const saved = JSON.parse(readFileSync(path.join(dir, 'scripts/tests/allowances-baseline.json'), 'utf8'))
+    assert.deepEqual(saved, output.summary.allowances)
+    return saved
+  }
   return { status: result.status, issues: output.issues }
 }
 const lines = (...rows) => rows.join('\n')
@@ -190,6 +195,43 @@ rule('E_LD_ISOLATION', 'ENV-02', {
   'scripts/from-common.sh': 'source "$script_dir/common.sh"\nnode task.mjs',
   'scripts/data.sh': lines('cat <<\'EXAMPLE\'', 'python3 script.py', 'EXAMPLE', "echo 'curl && node'", 'printf "%s" pnpm', '# npm test'),
 })
+test('BE-06 records real waivers once and blocks increases per file, not just in total', t => {
+  const baseline = 'scripts/tests/allowances-baseline.json'
+  const files = {
+    [src]: lines('try {} catch {} // allow-silent-catch: optional lookup', 'value as any // allow-type-escape: external type',
+      'document.body.append(el) // allow-dom-mount: clipboard', 'fs.watch(home) // allow-nfs-watch: local path',
+      "const fake = '// allow-type-escape: string'"),
+    [shell]: lines('unset LD_LIBRARY_PATH', '# allow-eda-ld-path: special interpreter', "echo '# allow-eda-ld-path: example'"),
+  }
+  const saved = run(t, files, true, ['--write-allowances'])
+  assert.deepEqual(saved, { total: 5, byFile: { [src]: 4, [shell]: 1 } })
+  assert.equal(run(t, { ...files, [baseline]: JSON.stringify(saved) }).status, 0)
+  const reduced = { total: 5, byFile: { [src]: 3, 'scripts/other.sh': 2 } }
+  const { issues } = run(t, { ...files, [baseline]: JSON.stringify(reduced) })
+  assert.deepEqual(issues.map(issue => [issue.code, issue.ruleId, issue.file, issue.line]), [
+    ['E_ALLOWANCE_GROWTH', 'BE-06', src, 4], ['E_ALLOWANCE_GROWTH', 'BE-06', shell, 2],
+  ])
+  assert.match(issues[0].fix, /GOV-01/)
+  assert.equal(run(t, { [src]: 'export {}', [baseline]: JSON.stringify(saved) }).status, 0)
+  assert.equal(run(t, { ...files, [baseline]: '{' }).status, 1)
+})
+
+test('FE-04 catches a stronger generic focus outline even before a later class reset', t => {
+  const reset = '.search-input:focus-visible { outline: none }'
+  const ring = '{ outline: 2px solid var(--accent); outline-offset: 1px }'
+  const { issues } = run(t, { [css]: lines('.panel button:focus-visible,', '.panel input:focus-visible ' + ring, reset) })
+  assert.deepEqual(issues.map(issue => [issue.code, issue.ruleId, issue.line]), [['E_UI_CSS', 'FE-04', 2]])
+  assert.match(issues[0].message, /\.panel input:focus-visible.*\.search-input:focus-visible/)
+  assert.match(issues[0].fix, /:not\(/)
+  assert.equal(run(t, { [css]: lines(reset, '.panel .toolbar :focus-visible ' + ring) }).status, 1)
+  assert.equal(run(t, { [css]: lines('.panel input:not(.search-input):focus-visible ' + ring,
+    '.panel input:focus-visible:not(.search-input) ' + ring, ':where(.panel) input:focus-visible ' + ring,
+    '.panel button:focus-visible ' + ring, '.panel input[type="radio"]:focus-visible ' + ring, '.panel :focus-visible ' + ring,
+    '/* .panel input:focus-visible ' + ring + ' */', '.panel input:focus-visible { outline: 0 }', reset) }).status, 0)
+  assert.equal(run(t, { [css]: lines('.panel input:focus-visible ' + ring,
+    '.search-input:focus-visible { outline: none !important }') }).status, 0)
+})
+
 test('manifest identifies missing files, invalid JSON and the exact unmatched leaf keys', t => {
   const { issues } = run(t, {
     [bundle + 'package.json']: JSON.stringify({ ...manifest, engines: { dsh: '^0.2.3' } }),

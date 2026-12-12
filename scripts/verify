@@ -6,15 +6,17 @@ unset LD_LIBRARY_PATH LD_PRELOAD
 exec python3.11 -I /dev/fd/3 "$0" "$@" 3<<'PYTHON'
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 USAGE = """用法：scripts/verify [--json] [--receipt 路径] 子命令 [参数]
-  fast   检查脚本语法、架构规则和测试完整性
+  fast   检查脚本语法、架构规则和测试完整性（--root 目录 可检查无 Git 的导出快照）
   quick  运行 fast、开发测试及文档校验，允许缺少离线底座
   full   运行 fast、文档校验及发版测试，需要完整候选底座
   docs   单独校验文档
@@ -25,7 +27,12 @@ USAGE = """用法：scripts/verify [--json] [--receipt 路径] 子命令 [参数
 默认回执为仓库下的 .runtime/verify/latest.json。--receipt 或
 NOVOSENSE_VERIFY_RECEIPT 可指定其他位置，相对路径从调用目录计算。"""
 
-root = Path(sys.argv[1]).resolve().parents[1]
+repo = Path(sys.argv[1]).resolve().parents[1]
+root = repo
+exported = False
+index_snapshot = os.environ.get("NOVOSENSE_VERIFY_INDEX") == "1"
+test_baseline = "scripts/tests/baseline.json"
+allowance_baseline = "scripts/tests/allowances-baseline.json"
 started = time.monotonic()
 
 
@@ -55,11 +62,17 @@ class Failure(Exception):
 
 
 def options(args):
-    global mode, receipt_path, custom_receipt, json_output
+    global mode, receipt_path, custom_receipt, json_output, root, exported
     args = iter(args)
     for arg in args:
         if arg == "--json":
             json_output = True
+        elif arg == "--root":
+            value = next(args, "")
+            if not value or not Path(value).is_dir():
+                raise Failure("--root 需要有效的目录", 2)
+            root = Path(value).resolve()
+            exported = True
         elif arg == "--receipt":
             value = next(args, "")
             if not value:
@@ -78,12 +91,48 @@ def options(args):
         sys.exit(0)
     if mode not in ("fast", "quick", "full", "docs", "ui", "ime"):
         raise Failure("未知或缺少子命令：" + (mode or ""), 2)
+    if exported and mode != "fast":
+        raise Failure("--root 仅支持 fast", 2)
     if extra and mode not in ("ui", "ime"):
         raise Failure("不支持的参数：" + " ".join(extra), 2)
 
 
 def run(args, **kwargs):
-    return subprocess.run(args, cwd=root, timeout=60, **kwargs)
+    return subprocess.run(args, cwd=kwargs.pop("cwd", root), timeout=60, **kwargs)
+
+
+def staged_baselines():
+    paths = [test_baseline, allowance_baseline]
+    tracked = run(["git", "ls-tree", "--name-only", sha, "--", *paths], cwd=repo,
+                  stdout=subprocess.PIPE, text=True, check=True).stdout.splitlines() if sha else []
+    changes = []
+    for path in paths:
+        target = root / path
+        if target.is_symlink():
+            raise Failure(f"GOV-01 基线不能是符号链接：{path}")
+        if not target.is_file():
+            if path in tracked:
+                changes.append(f"删除 {path}")
+            continue
+        before = json.loads(run(["git", "show", f"{sha}:{path}"], cwd=repo, stdout=subprocess.PIPE,
+                                check=True).stdout) if path in tracked else {}
+        after = json.loads(target.read_bytes())
+        if path == test_baseline:
+            for name, previous in before.get("files", {}).items():
+                current = after["files"].get(name)
+                if not current or any(current[key] < previous[key] for key in ("tests", "assertions")):
+                    changes.append(f"删除或下调测试基线 {name}")
+        field = "allowedSkips" if path == test_baseline else "byFile"
+        for name, limit in after[field].items():
+            if limit > before.get(field, {}).get(name, 0):
+                changes.append(f"增加 {field} 额度 {name}")
+    if not changes:
+        return "PASS", "暂存基线未放宽"
+    warning = "⚠ GOV-01：" + "；".join(changes)
+    if os.environ.get("NOVOSENSE_ALLOW_BASELINE_RELAX") != "1":
+        raise Failure(warning + "。必须先经跨模型只读复核，确认后显式执行 NOVOSENSE_ALLOW_BASELINE_RELAX=1 git commit。")
+    print(warning + "（已显式放行）", file=sys.stderr)
+    return "PASS", warning + "（已显式放行）"
 
 
 def ensure_node():
@@ -105,9 +154,18 @@ def syntax():
     ensure_node()
     shell = {"scripts/novosense-dsh", "scripts/novosense-firefox", "scripts/verify", ".githooks/pre-commit"}
     patterns = ["*.sh", "*.mjs", "*.cjs", "*.js", "*.py", "scripts/novosense-mock-fasthub", *sorted(shell)]
-    listed = run(["git", "ls-files", "-co", "--exclude-standard", "-z", "--", *patterns],
-                 stdout=subprocess.PIPE, check=True)
-    files = [os.fsdecode(item) for item in listed.stdout.split(b"\0") if item]
+    if exported:
+        files = []
+        for directory, dirs, names in os.walk(root):
+            dirs[:] = [name for name in dirs if name not in (".git", "node_modules", ".runtime", "upstream")]
+            for name in names:
+                file = (Path(directory) / name).relative_to(root).as_posix()
+                if file in patterns or file.endswith((".sh", ".mjs", ".cjs", ".js", ".py")):
+                    files.append(file)
+    else:
+        listed = run(["git", "ls-files", "-co", "--exclude-standard", "-z", "--", *patterns],
+                     stdout=subprocess.PIPE, check=True)
+        files = [os.fsdecode(item) for item in listed.stdout.split(b"\0") if item]
 
     def check(file):
         path = root / file
@@ -124,7 +182,7 @@ def syntax():
 
 
 def scan(name):
-    result = run(["node", f"scripts/check-{name}.mjs", "--json"], stdout=subprocess.PIPE, text=True)
+    result = run(["node", repo / f"scripts/check-{name}.mjs", "--json", "--root", root], stdout=subprocess.PIPE, text=True)
     report = json.loads(result.stdout)
     issues = report.get("issues", [])
     for issue in issues:
@@ -163,7 +221,7 @@ def docs():
     return "PASS", "文档校验通过"
 
 
-def acceptance(args, env=None):
+def acceptance(args, env=None, summaries=None):
     # GNU timeout terminates the whole process group if a build or browser hangs.
     skipped = None
     last_line = ""
@@ -173,19 +231,85 @@ def acceptance(args, env=None):
             print(line, end="", file=sys.stderr, flush=True)
             if line.strip():
                 last_line = line.strip()
-            if line.startswith("SKIPPED(dev):"):
-                skipped = line.strip()
+            clean = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+            if summaries is not None and clean.startswith(("检查 ", "Tests ", "ℹ ", "# ")):
+                summaries.append(clean)
+            if clean.startswith("SKIPPED(dev): dsh-context") or (mode == "full" and clean.startswith("SKIPPED(dev):")):
+                skipped = clean
         code = proc.wait()
     if code:
         raise Failure(f"{args[0]} 退出码 {code}：{last_line[:500]}", code)
     return skipped
 
 
+def check_results(lines):
+    baseline = json.loads((root / test_baseline).read_bytes())
+    floors, limits = Counter(), Counter()
+
+    def group(file):
+        parts = file.split("/")
+        return parts[1] if parts[0] == "plugins" else parts[0]
+
+    for file, counts in baseline["files"].items():
+        floors[group(file)] += counts["tests"]
+    shared_skip_cases = {
+        "scripts/tests/test-environment.mjs": 3,
+        "plugins/novosense-skill-hub/tests/skill-packaging.spec.ts": 5,
+    }
+    for file, allowance in baseline["allowedSkips"].items():
+        if allowance:
+            limits[group(file)] += allowance - 1 + shared_skip_cases.get(file, 1)
+
+    passed, skipped = Counter(), Counter()
+    node_groups = iter(name for name in ("patches", "scripts") if name in floors)
+    plugin = "vitest"
+    pending = None
+    for line in lines:
+        if line.startswith("检查 "):
+            plugin = line[3:].strip()
+        elif line.startswith("Tests "):
+            counts = {key: int(value) for value, key in re.findall(r"(\d+)\s+(passed|skipped|todo|failed)\b", line)}
+            if not counts or counts.get("failed") or plugin in passed:
+                raise Failure(f"Vitest 汇总异常：{plugin} {line}")
+            passed[plugin] = counts.get("passed", 0)
+            skipped[plugin] = counts.get("skipped", 0) + counts.get("todo", 0)
+        elif match := re.fullmatch(r"[ℹ#]\s+(pass|skipped|todo)\s+(\d+)", line):
+            key, value = match.groups()
+            if key == "pass":
+                if pending is not None:
+                    raise Failure("node --test 汇总缺少 skipped")
+                pending = int(value)
+            elif key == "skipped":
+                if pending is None:
+                    raise Failure("node --test 汇总缺少 pass")
+                batch = next(node_groups, "node")
+                passed[batch] += pending
+                skipped[batch] += int(value)
+                pending = None
+            elif int(value):
+                raise Failure(f"node --test 存在未执行的 todo：{value}")
+    summary = f"passed={passed.total()}，skipped={skipped.total()}，静态基线={floors.total()}"
+    if pending is not None or not passed.total():
+        raise Failure("测试汇总缺失或实际通过数为零：" + summary)
+    if mode == "full" and skipped.total():
+        raise Failure("发版验收不允许跳过测试：" + summary)
+    for name, count in skipped.items():
+        if count > limits[name]:
+            raise Failure(f"{name} 实际跳过 {count} 超过上限 {limits[name]}：{summary}")
+    for name, floor in floors.items():
+        if name not in passed or passed[name] + skipped[name] < floor:
+            raise Failure(f"实际执行低于基线：{name} 通过 {passed[name]}、跳过 {skipped[name]}，应至少 {floor}；{summary}")
+    return summary
+
+
 def suite():
-    skipped = acceptance(["./scripts/test-all.sh"], {**os.environ, "MODE": test_mode})
+    summaries = []
+    skipped = acceptance(["./scripts/test-all.sh"], {**os.environ, "MODE": test_mode}, summaries)
+    counts = check_results(summaries)
     if skipped and mode == "full":
         raise Failure("发版验收出现跳过项：" + skipped)
-    return "PASS", f"test-all.sh (MODE={test_mode})", skipped
+    print(counts, file=sys.stderr)
+    return "PASS", f"test-all.sh (MODE={test_mode}) {counts}", skipped
 
 
 def step(name, action, *args):
@@ -251,9 +375,16 @@ code = 0
 sha = dirty = None
 try:
     options(sys.argv[2:])
-    head = run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], stdout=subprocess.PIPE, text=True)
-    sha = head.stdout.strip() or None
-    dirty = bool(run(["git", "status", "--porcelain", "-z"], stdout=subprocess.PIPE, check=True).stdout)
+    if not exported or index_snapshot:
+        head = run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo, stdout=subprocess.PIPE, text=True)
+        if head.returncode not in (0, 1):
+            raise Failure("无法读取 Git HEAD")
+        sha = head.stdout.strip() or None
+        if exported:
+            dirty = bool(run(["git", "diff", "--quiet", "--cached"], cwd=repo).returncode)
+            step("GOV-01", staged_baselines)
+        else:
+            dirty = bool(run(["git", "status", "--porcelain", "-z"], stdout=subprocess.PIPE, check=True).stdout)
     verify()
 except (Exception, KeyboardInterrupt) as exc:
     code = exc.code if isinstance(exc, Failure) else (130 if isinstance(exc, KeyboardInterrupt) else 1)

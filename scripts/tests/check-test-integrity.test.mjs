@@ -71,6 +71,36 @@ test('scans all supported paths, counts registrations and assertions, and tolera
   assert.deepEqual(f.saved().files[patch], { tests: 2, assertions: 3 })
 })
 
+test('counts only invoked expect matchers, including negated and async chains', t => {
+  const sampleRoot = fixture(t, { [sample]: [
+    'expect(1); expect(2).toBe; expect(3).not; expect(4).toString.call(null)',
+    'expect(1).random(); expect(1).not(); expect(2).resolves',
+    'expect(1).toBe(1); expect(fn).not.toThrow()',
+    'await expect(task).rejects.toThrow(); await expect(task).resolves.not.toBeNull()',
+  ].join('\n') })
+  assert.equal(sampleRoot.run('--write-baseline').summary.assertions, 4)
+  sampleRoot.put(sample, 'expect(1); expect(2); expect(3); expect(4)')
+  assert.equal(sampleRoot.run().issues[0].code, 'E_TEST_BASELINE_DROP')
+})
+
+test('resolves scoped registration options and destructured modifiers at each use', t => {
+  const sampleRoot = fixture(t, { [sample]: [
+    'import { it as check } from "vitest"',
+    'const opts = { skip: true } as const; const optsAlias = opts',
+    "test('one', opts, fn)",
+    "test('two', { ...optsAlias }, fn)",
+    'const { skip: later } = test; const { only: focus } = check',
+    "later('three', fn)",
+    "focus('four', fn)",
+    "{ const opts = { timeout: 10 }; test('safe', opts, fn) }",
+    "{ const { only: focus } = Children; focus(child) }",
+    "const options = { only: true }; describe('group', options, fn)",
+  ].join('\n') })
+  assert.deepEqual(sampleRoot.run().issues.map(issue => [issue.code, issue.line]).sort(), [
+    ['E_TEST_ONLY', 7], ['E_TEST_ONLY', 10], ['E_TEST_SKIP', 3], ['E_TEST_SKIP', 4], ['E_TEST_SKIP', 6],
+  ].sort())
+})
+
 test('reports skipped tests and conditional modifiers with their source lines', t => {
   const cases = [
     "test.skip('name', fn)", "it.skip('name', fn)", "describe.skip('name', fn)", "suite.skip('name', fn)",
@@ -99,6 +129,10 @@ test('requires both a real adjacent comment and a per-file allowance, including 
   assert.equal(f.run().issues[0].code, 'E_TEST_SKIP')
   f.put(sample, "// skip-reason:   \nit.skip('empty reason', fn)")
   assert.equal(f.run().issues[0].code, 'E_TEST_SKIP')
+  f.put(sample, "// skip-reason: x！...   --\nit.skip('too short', fn)")
+  assert.equal(f.run().issues[0].code, 'E_TEST_SKIP')
+  f.put(sample, "// skip-reason: 缺少授权\nit.skip('approved', fn)")
+  assert.equal(f.run().status, 0)
   f.put(sample, approved + "\n" + approved)
   const over = f.run('--write-baseline')
   assert.equal(over.status, 1)
