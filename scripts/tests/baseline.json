@@ -97,8 +97,8 @@
       "assertions": 29
     },
     "scripts/tests/bench-session-report.test.mjs": {
-      "tests": 1,
-      "assertions": 2
+      "tests": 4,
+      "assertions": 26
     },
     "scripts/tests/check-architecture.test.mjs": {
       "tests": 9,
@@ -107,6 +107,14 @@
     "scripts/tests/check-test-integrity.test.mjs": {
       "tests": 8,
       "assertions": 44
+    },
+    "scripts/tests/eval-agent.test.mjs": {
+      "tests": 12,
+      "assertions": 87
+    },
+    "scripts/tests/eval-web.test.mjs": {
+      "tests": 13,
+      "assertions": 115
     },
     "scripts/tests/firefox-acceptance.test.mjs": {
       "tests": 4,

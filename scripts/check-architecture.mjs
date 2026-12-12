@@ -795,7 +795,7 @@ for (const dir of entries(path.join(root, 'plugins'))) {
   }
 }
 for (const file of walk('scripts')) {
-  if (/\.(?:[cm]?js)$/.test(file) || file === 'scripts/novosense-mock-fasthub') sources.set(file, read(file))
+  if (/\.(?:[cm]?js)$/.test(file) || (file === 'scripts/novosense-mock-fasthub' || file === 'scripts/novosense-eval-web')) sources.set(file, read(file))
   if (/^scripts\/(?:[^/]+\.sh|novosense-(?:dsh|firefox))$/.test(file) && file !== 'scripts/version-lock.sh') checkShell(file)
 }
 for (const file of walk('patches')) if (file.endsWith('.mjs')) sources.set(file, read(file))

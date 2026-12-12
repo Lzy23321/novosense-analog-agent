@@ -138,3 +138,19 @@ features:
       - docs/engineering/rules-ledger.md
     verify:
       - ./scripts/verify quick
+  - id: eval-hub
+    name: 内部研发 Agent 评测平台、实时熔断引擎与 Benchmark 账本
+    status: active
+    sources:
+      - scripts/bench-session-report.mjs
+      - scripts/eval-agent.mjs
+      - scripts/novosense-eval-web
+      - docs/evals/cases.json
+    tests:
+      - scripts/tests/bench-session-report.test.mjs
+      - scripts/tests/eval-agent.test.mjs
+      - scripts/tests/eval-web.test.mjs
+    docs:
+      - docs/engineering/release-benchmark.md
+    verify:
+      - node scripts/eval-agent.mjs --dry-run --json

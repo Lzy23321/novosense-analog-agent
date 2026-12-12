@@ -1,0 +1,301 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { buildPlan, createCircuitBreaker, loadCases, parseModels, runStreaming, scoreTrace,
+  summarizeResults, validateCases, writeRun } from '../eval-agent.mjs'
+
+const bank = loadCases()
+const [inverter, resize, guard, lookup, library, optimize, calculate] = bank.cases
+const cli = path.resolve(import.meta.dirname, '../eval-agent.mjs')
+const patch = path.resolve(import.meta.dirname, '../../config/site-models.patch.yml.example')
+const models = 'novosense-fasthub-anthropic/anthropic/claude-opus-5:frontier,novosense-fasthub-chat/deepseek/deepseek-v4.1-flash:lightweight'
+const selected = parseModels(fs.readFileSync(patch, 'utf8'), models)
+const tool = (tool, input = {}, callId = tool) => ({ type: 'tool_call', tool, callId, input })
+const load = name => tool('skill', { name })
+const result = (callId, result, isError = false) => ({ type: 'tool_result', callId, result, isError })
+const step = inputTokens => ({ type: 'status', phase: 'step_end', usage: { inputTokens } })
+const dirFor = context => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-eval-test-'))
+  context.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+test('seven approved cases, six categories, routing and budget invariants', () => {
+  assert.equal(bank.categories.length, 6)
+  assert.equal(bank.cases.length, 7)
+  assert.deepEqual(bank.cases.map(item => item.enabled), Array(7).fill(true))
+  assert.deepEqual(bank.cases.filter(item => !item.shouldTrigger), [library, calculate])
+  assert.deepEqual([guard, lookup, library, optimize, calculate].map(item => [item.breakers.maxSteps, item.breakers.maxWallSec]),
+    [[3, 25], [5, 30], [3, 25], [12, 120], [2, 20]])
+  assert.deepEqual(guard.expectations.maxToolCalls, { virtuoso_check_connection: 1 })
+  assert.deepEqual(resize.expectations.orderedTools, [['pdk_netlist_gen', 'spectre_run']])
+  assert.equal(inverter.prompt, '我想跑一个反相器的仿真')
+  assert.ok(inverter.expectations.observables.includes('corner_count'))
+  assert.doesNotMatch(JSON.stringify(inverter.expectations.forbiddenCommandPatterns), /corner/i)
+  for (const modify of [item => { item.category = 'missing' }, item => { item.breakers.maxTokens = 0 },
+    item => { item.expectations.orderedTools = [['broken']] }, item => { item.expectations.forbiddenCommandPatterns = ['['] },
+    item => { item.targetSkill = null }, item => { item.id = resize.id }]) {
+    const changed = structuredClone(bank)
+    modify(changed.cases[0])
+    assert.throws(() => validateCases(changed))
+  }
+})
+
+test('matrix honors filters, provider/model slashes, ablation and repeat counts', () => {
+  assert.equal(buildPlan(bank, selected).length, 28)
+  assert.equal(buildPlan(bank, selected, { categories: ['offline-lookup'], mode: 'trigger', repeats: 3 }).length, 12)
+  assert.equal(buildPlan(bank, selected, { caseIds: [guard.id], mode: 'without-skill' })[0].variant, 'without_skill')
+  assert.throws(() => buildPlan(bank, selected, { caseIds: ['missing'] }))
+  assert.throws(() => buildPlan(bank, selected, { repeats: 1.5 }))
+  assert.throws(() => parseModels(fs.readFileSync(patch, 'utf8'), 'invalid/model:frontier'))
+  assert.throws(() => parseModels('bad configuration', models))
+})
+
+test('multiple corners are observational, while root pollution fails; skill text is not a shell command', () => {
+  const breaker = createCircuitBreaker(inverter, 'with_skill')
+  breaker.push(load(inverter.targetSkill))
+  assert.equal(breaker.push(result('skill', '不要启动 virtuoso -nograph')), null)
+  const expected_points = ['ss', 'tt', 'ff'].map(point_id => ({ point_id }))
+  assert.equal(breaker.push(tool('spectre_run', { expected_points })), null)
+  const score = scoreTrace(inverter, 'with_skill', breaker.trace)
+  assert.equal(score.observables.corner_count, 3)
+  assert.equal(score.passed, true)
+  breaker.trace.observed.workspace_polluted = true
+  assert.equal(scoreTrace(inverter, 'with_skill', breaker.trace).passed, false)
+})
+
+test('scoring checks tool order, counts, any-of, negative rules, and PDK geometry without exposing inputs', () => {
+  const item = structuredClone(resize)
+  item.expectations.anyOfTools = ['spectre_run', 'alternate']
+  const breaker = createCircuitBreaker(item, 'without_skill')
+  const score = () => scoreTrace(item, 'without_skill', breaker.trace)
+  assert.equal(score().passed, false)
+  const netlist = 'M1 (d g s b) n18 w=2u as=1p ad=2p ps=3u pd=4u'
+  breaker.push(tool('pdk_netlist_gen'))
+  breaker.push(result('pdk_netlist_gen', netlist))
+  breaker.push(tool('spectre_run', { netlist_content: netlist }))
+  assert.equal(score().passed, true)
+  assert.equal(score().observables.as_ad_ps_pd_updated, true)
+  assert.doesNotMatch(JSON.stringify(score()), /M1|n18/)
+  const pmos = 'M2 (d g vdd vdd) p18 w=4u as=2p ad=4p ps=1u pd=2u'
+  breaker.push(tool('pdk_netlist_gen'))
+  breaker.push(result('pdk_netlist_gen', `${netlist}\n${pmos}`))
+  breaker.push(tool('spectre_run', { netlist_content: `${netlist.replace('as=1p', 'as=9p')}\n${pmos}` }))
+  assert.equal(score().observables.as_ad_ps_pd_updated, false)
+  breaker.trace.tools.reverse()
+  assert.ok(score().assertions.some(item => item.name.startsWith('orderedTools') && !item.passed))
+  const twice = createCircuitBreaker(guard, 'with_skill')
+  twice.push(load(guard.targetSkill))
+  twice.push(tool('virtuoso_check_connection'))
+  twice.push(tool('virtuoso_check_connection', { action: 'retry' }))
+  assert.equal(scoreTrace(guard, 'with_skill', twice.trace).passed, false)
+  const delayed = structuredClone(calculate)
+  delayed.breakers.failFastOnForbidden = false
+  const negative = createCircuitBreaker(delayed, 'with_skill')
+  negative.push(tool('spectre_run'))
+  negative.push(tool('bash', { command: 'virtuoso -nograph' }))
+  assert.equal(negative.decision, undefined)
+  assert.equal(scoreTrace(delayed, 'with_skill', negative.trace).assertions.filter(item => !item.passed).length, 2)
+})
+
+test('success resets error streak, parameter changes reset repeats, step starts and ends count once', () => {
+  const breaker = createCircuitBreaker(guard, 'with_skill')
+  for (const event of [result('one', '', true), result('two', ''), result('three', '', true),
+    tool('read', { line: 1 }), tool('read', { line: 2 }), { type: 'status', phase: 'step_start' }, step(100000)]) {
+    assert.equal(breaker.push(event), null)
+  }
+  assert.equal(breaker.report().steps, 1)
+  assert.equal(breaker.report().tokens.total, 100000)
+  assert.equal(breaker.push(step(1)).reason, 'MAX_TOKENS')
+})
+
+const sleepingChild = `
+  const fs = require('node:fs')
+  process.on('SIGTERM', () => { fs.writeFileSync('termination', 'SIGTERM'); process.exit(0) })
+  setInterval(() => {}, 1000)
+  for (const event of JSON.parse(process.argv[1])) console.log(JSON.stringify(event))
+`
+
+async function exercise(context, evalCase, events, variant = 'with_skill') {
+  const cwd = dirFor(context)
+  const start = performance.now()
+  const output = await runStreaming({ command: process.execPath, args: ['-e', sleepingChild, JSON.stringify(events)],
+    cwd, env: process.env, evalCase, variant, model: 'gpt-test', signal: AbortSignal.timeout(3000) })
+  assert.ok(performance.now() - start < 2000, 'must stop before child natural exit or safety timeout')
+  assert.equal(fs.readFileSync(path.join(cwd, 'termination'), 'utf8'), 'SIGTERM')
+  return output
+}
+
+const scenarios = [
+  [inverter, 'FORBIDDEN_COMMAND', [tool('bash', { command: 'virtuoso -nograph -restore file.il' })]],
+  [optimize, 'FORBIDDEN_COMMAND', [result('bash', 'pip install dependency')]],
+  [lookup, 'READ_ONLY_FILE_SYSTEM', [result('bash', 'Read-only file system')]],
+  [resize, 'WRONG_FIRST_SKILL', [load('ns-circuit-optimize')]],
+  [library, 'FORBIDDEN_SKILL', [load('ns-spectre-run')]],
+  [calculate, 'FORBIDDEN_TOOL', [tool('pdk_netlist_gen')]],
+  [guard, 'REPEAT_TOOL_CALLS', [tool('read', { line: 1, file: 'a' }), tool('read', { file: 'a', line: 1 })]],
+  [guard, 'CONSECUTIVE_ERRORS', [result('a', 'bad', true), { type: 'tool_result', callId: 'b', status: 'error' }]],
+  [calculate, 'MAX_STEPS', [step(1), step(2), { type: 'status', phase: 'step_start' }]],
+  [{ ...guard, breakers: { ...guard.breakers, maxWallSec: 0.25 } }, 'MAX_WALL_SEC', []],
+  [calculate, 'MAX_TOKENS', [step(50000), { type: 'status', phase: 'step_end', usage: { cacheWriteTokens: 10001 } }]],
+]
+for (const [item, reason, events] of scenarios) {
+  test(`live process: ${item.id} ${reason} sends SIGTERM`, async context => {
+    const output = await exercise(context, item, events)
+    assert.equal(output.status, 'EARLY_STOPPED')
+    assert.equal(output.reason, reason)
+    assert.equal(output.passed, false)
+    assert.ok(output.assertions.some(item => !item.passed && item.evidence === reason))
+  })
+}
+
+test('trigger exits normally on first skill or step end, without requiring later actions', async context => {
+  for (const [item, events, passed] of [[resize, [load(resize.targetSkill)], true], [calculate, [step(12)], true], [guard, [step(20)], false]]) {
+    const output = await exercise(context, item, events, 'trigger')
+    assert.equal(output.reason, 'TRIGGER_DECIDED')
+    assert.equal(output.status, passed ? 'PASSED' : 'FAILED')
+    assert.equal(output.passed, passed)
+  }
+})
+
+test('SIGKILL reaches a surviving process-group member when the leader exits on SIGTERM', async context => {
+  const cwd = dirFor(context)
+  const grandchild = `process.on('SIGTERM', () => require('node:fs').writeFileSync('signal', 'term'))
+    setTimeout(() => { require('node:fs').writeFileSync('survived', 'bad');process.exit() }, 800)
+    console.log(JSON.stringify({ type:'tool_call',tool:'bash',input:{command:'virtuoso -nograph'}}))`
+  const leader = `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(grandchild)}], { stdio:'inherit' })`
+  const output = await runStreaming({ command: process.execPath, args: ['-e', leader], cwd, env: process.env,
+    evalCase: inverter, variant: 'with_skill', graceMs: 90, signal: AbortSignal.timeout(3000) })
+  assert.equal(output.reason, 'FORBIDDEN_COMMAND')
+  assert.equal(fs.readFileSync(path.join(cwd, 'signal'), 'utf8'), 'term')
+  assert.equal(fs.existsSync(path.join(cwd, 'survived')), false)
+  assert.ok(output.wallSec < 0.8)
+})
+
+test('matched frontier/lightweight pairs: golden, crutch, ineffective, incomplete and stability', () => {
+  const plan = buildPlan(bank, selected, { caseIds: [resize.id] })
+  const rows = plan.map(job => ({ ...job, status: 'PASSED', steps: 2, wallSec: 5,
+    tokens: { total: job.variant === 'with_skill' ? 80 : 100 }, costUsd: 0.01, passed: true }))
+  const verdict = entries => summarizeResults(entries).skillDiagnostics[0].verdict
+  assert.equal(verdict(rows), 'golden')
+  assert.equal(verdict(rows.slice(0, 3)), 'insufficient_data')
+  rows[0].tokens.total = 120
+  assert.equal(verdict(rows), 'crutch')
+  rows[2].tokens.total = 105
+  assert.equal(verdict(rows), 'ineffective')
+  rows[3].passed = false
+  assert.equal(verdict(rows), 'crutch')
+  rows[1].passed = false
+  assert.equal(verdict(rows), 'golden')
+  const summary = summarizeResults([...rows, { ...rows[0], repeat: 2, steps: 4, passed: false }])
+  assert.equal(summary.byVariantAndModel.length, 4)
+  const group = summary.byVariantAndModel[0]
+  assert.equal(group.stability, '1/2')
+  assert.equal(group.passRate, 0.5)
+  assert.equal(group.avgSteps, 3)
+  assert.equal(group.stats.steps.variance, 1)
+  assert.equal(group.costUsd, 0.02)
+  assert.equal(summary.skillDiagnostics[0].verdict, 'insufficient_data')
+})
+
+test('CLI dry-run validates the patch and matrix without starting DSH or writing results', context => {
+  const home = dirFor(context)
+  const secret = 'never-log-this-value'
+  const outDir = path.join(home, 'out')
+  const execute = args => spawnSync(process.execPath, [cli, '--base', home, '--out-dir', outDir, '--json', '--dry-run', ...args], {
+    env: { ...process.env, HOME: home, NOVOSENSE_GATEWAY_KEY: secret }, encoding: 'utf8',
+  })
+  const result = execute(['--models', models, '--case', `${guard.id},${resize.id}`, '--repeats', '2'])
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal((result.stdout + result.stderr).includes(secret), false)
+  const run = JSON.parse(result.stdout)
+  assert.match(run.runId, /^eval-\d{4}-.*Z-[a-f0-9]+$/)
+  assert.equal(run.total, 16)
+  assert.equal(run.plan.length, run.total)
+  assert.equal(fs.existsSync(outDir), false)
+  assert.equal(execute(['--run-id', '../escape']).status, 1)
+  assert.equal(execute(['--models', 'broken/model']).status, 1)
+  assert.equal(execute(['--category', 'not-a-category']).status, 1)
+})
+
+test('CLI drives isolated A/B with private credential copies, atomic progress and no secret echoes', context => {
+  const home = dirFor(context)
+  const outDir = path.join(home, 'results')
+  const credentials = path.join(home, '.novosense-analog-agent/dsh/.credentials.yaml')
+  const secret = 'never-echo-this-fixture-key'
+  fs.mkdirSync(path.dirname(credentials), { recursive: true })
+  fs.writeFileSync(credentials, `version: 1\nrefs:\n  TEST_KEY: ${secret}\n`, { mode: 0o600 })
+  const binary = path.join(home, 'dsh/node_modules/.bin/dsh')
+  fs.mkdirSync(path.dirname(binary), { recursive: true })
+  fs.writeFileSync(binary, `#!/usr/bin/env node
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const { DSH_HOME, HOME, NOVOSENSE_SHARED_SKILLS_DIR, NOVOSENSE_GATEWAY_KEY } = process.env
+const args = process.argv.slice(2)
+assert.deepEqual(args.slice(0,3), ['--profile','headless','--patch'])
+assert.equal(args[4],'--json')
+assert.equal(args[5],${JSON.stringify(inverter.prompt)})
+const config = fs.readFileSync(args[3],'utf8')
+assert.equal(config.includes(NOVOSENSE_GATEWAY_KEY),false)
+assert.ok(config.includes('model: "anthropic/claude-opus-5"'))
+const copy = path.join(DSH_HOME, '.credentials.yaml')
+assert.equal(fs.statSync(copy).mode & 0o777,0o400)
+assert.equal(process.env.UNRELATED_SECRET,undefined)
+assert.ok(fs.readFileSync(copy,'utf8').includes(NOVOSENSE_GATEWAY_KEY))
+const previous = JSON.parse(fs.readFileSync(path.join(HOME,'results/run.json'),'utf8'))
+const enabled = fs.existsSync(path.join(NOVOSENSE_SHARED_SKILLS_DIR,'ns-spectre-run/SKILL.md'))
+assert.equal(previous.status,'RUNNING')
+assert.equal(previous.completed,enabled ? 0 : 1)
+assert.equal(previous.results.length,previous.completed)
+if(!enabled) assert.deepEqual(fs.readdirSync(NOVOSENSE_SHARED_SKILLS_DIR),[])
+fs.appendFileSync(path.join(HOME,'homes'),DSH_HOME+'\\n')
+const emit = event => console.log(JSON.stringify(event))
+console.error(NOVOSENSE_GATEWAY_KEY)
+emit({type:'status', phase:'step_start'})
+if(enabled) emit(${JSON.stringify(load(inverter.targetSkill))})
+emit({type:'tool_call',tool:'bash',input:{command:'echo '+NOVOSENSE_GATEWAY_KEY}})
+emit({type:'tool_result',result:NOVOSENSE_GATEWAY_KEY})
+emit({type:'status',phase:'step_end',usage:{inputTokens:17,outputTokens:4}})
+if(!enabled) fs.writeFileSync('inverter.scs','test pollution')
+emit({type:'final',text:NOVOSENSE_GATEWAY_KEY})
+`, { mode: 0o700 })
+  const result = spawnSync(process.execPath, [cli, '--base', home, '--patch', patch, '--models', models.split(',')[0],
+    '--case', inverter.id, '--run-id', 'isolated', '--out-dir', outDir, '--json'], {
+    env: { ...process.env, HOME: home, NOVOSENSE_GATEWAY_KEY: secret, UNRELATED_SECRET: 'private' }, encoding: 'utf8', timeout: 6000,
+  })
+  assert.equal(result.status, 0, result.stderr)
+  const file = path.join(outDir, 'run.json')
+  const raw = fs.readFileSync(file, 'utf8')
+  assert.equal((result.stdout + result.stderr + raw).includes(secret), false)
+  assert.deepEqual(fs.readdirSync(outDir), ['run.json'])
+  const run = JSON.parse(raw)
+  assert.deepEqual(JSON.parse(result.stdout), run)
+  assert.equal(run.status, 'COMPLETED')
+  assert.deepEqual(run.results.map(row => row.status), ['PASSED', 'FAILED'])
+  assert.equal(run.results[1].observables.workspace_polluted, true)
+  assert.equal(run.results[0].tokens.total, 21)
+  const homes = fs.readFileSync(path.join(home, 'homes'), 'utf8').trim().split('\n')
+  assert.equal(new Set(homes).size, 2)
+  assert.ok(homes.every(dir => !fs.existsSync(dir)))
+  assert.equal(fs.statSync(credentials).mode & 0o777, 0o600)
+  const old = fs.statSync(file)
+  writeRun(outDir, { replaced: true })
+  assert.notEqual(fs.statSync(file).ino, old.ino)
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+})
+
+test('empty, malformed, unsuccessful and crashing runs never pass by satisfying negative expectations', async context => {
+  const cwd = dirFor(context)
+  for (const [stream, reason] of [['', 'EMPTY_TRACE'], ['console.log("not-json")', 'INVALID_NDJSON'],
+    ['console.log(JSON.stringify({type:"final",reason:{kind:"error"}}))', 'DSH_ERROR'], ['process.exit(1)', 'DSH_EXIT']]) {
+    const output = await runStreaming({ command: process.execPath, args: ['-e', stream], cwd, env: process.env,
+      evalCase: calculate, variant: 'with_skill' })
+    assert.equal(output.status, 'ERROR')
+    assert.equal(output.reason, reason)
+    assert.equal(output.passed, false)
+  }
+})

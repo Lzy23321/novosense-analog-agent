@@ -153,7 +153,7 @@ def ensure_node():
 def syntax():
     ensure_node()
     shell = {"scripts/novosense-dsh", "scripts/novosense-firefox", "scripts/verify", ".githooks/pre-commit"}
-    patterns = ["*.sh", "*.mjs", "*.cjs", "*.js", "*.py", "scripts/novosense-mock-fasthub", *sorted(shell)]
+    patterns = ["*.sh", "*.mjs", "*.cjs", "*.js", "*.py", "scripts/novosense-mock-fasthub", "scripts/novosense-eval-web", *sorted(shell)]
     if exported:
         files = []
         for directory, dirs, names in os.walk(root):

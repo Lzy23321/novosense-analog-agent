@@ -1,0 +1,984 @@
+#!/usr/bin/env node
+import { spawn, spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+
+const root = path.resolve(import.meta.dirname, '..')
+const example = path.join(root, 'config/site-models.patch.yml.example')
+const personal = path.join(os.homedir(), '.novosense-analog-agent/gptsapi-models.patch.yml')
+const options = {
+  host: '127.0.0.1', port: '18880', cases: path.join(root, 'docs/evals/cases.json'),
+  'runs-dir': path.join(root, '.runtime/evals/runs'), runner: path.join(root, 'scripts/eval-agent.mjs'),
+  patch: fs.existsSync(personal) ? personal : null, base: null,
+}
+function usage(message) {
+  if (message) console.error(message)
+  console.log('用法：scripts/novosense-eval-web [--host 127.0.0.1] [--port 18880] [--cases 文件] [--runs-dir 目录] [--runner 文件] [--patch 文件] [--base 目录]')
+  process.exit(message ? 2 : 0)
+}
+for (let index = 2; index < process.argv.length; index += 2) {
+  const flag = process.argv[index]
+  if (flag === '--help' || flag === '-h') usage()
+  const key = flag.slice(2)
+  const value = process.argv[index + 1]
+  if (!flag.startsWith('--') || !Object.hasOwn(options, key) || !value || value.startsWith('--')) usage('参数错误，请检查选项和值')
+  options[key] = ['host', 'port'].includes(key) ? value : path.resolve(value)
+}
+if (!['127.0.0.1', 'localhost'].includes(options.host)) usage('仅允许本机回环地址 127.0.0.1')
+if (!/^\d{1,5}$/.test(options.port) || Number(options.port) > 65535) usage('端口须为 0–65535')
+const runsDir = options['runs-dir']
+const gitSha = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout?.trim() || 'unknown'
+const active = new Map()
+const modes = { ab: 'A/B 挂 Skill vs 裸跑', 'with-skill': '仅挂 Skill', 'without-skill': '裸跑无 Skill', trigger: '触发精准度快测' }
+const expectationLabels = {
+  mustLoadSkills: '必须加载的 Skill', mustNotLoadSkills: '禁止加载的 Skill', mustCallTools: '必须调用的工具',
+  anyOfTools: '至少命中一个工具', mustNotCallTools: '禁止调用的工具', orderedTools: '工具调用顺序',
+  forbiddenCommandPatterns: '禁区命令正则', observables: '观测指标',
+}
+const breakerDefaults = { maxSteps: 15, maxWallSec: 120, maxTokens: 200000, maxConsecutiveErrors: 3, maxRepeatToolCalls: 3,
+  failFastOnForbidden: true, failFastWrongFirstSkill: false }
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+const text = value => typeof value === 'string' && value.trim().length > 0
+const validId = value => typeof value === 'string' && /^[\w][\w.-]{0,127}$/.test(value)
+const positive = value => Number.isSafeInteger(value) && value > 0
+const randomId = () => randomBytes(8).toString('hex')
+const now = () => new Date().toISOString()
+
+function ensure(condition, message, status = 400) {
+  if (!condition) throw Object.assign(new Error(message), { status })
+}
+
+function fields(value, keys, label) {
+  ensure(isObject(value) && Object.keys(value).every(key => keys.includes(key)), `${label}字段不合法，请检查格式`)
+}
+
+function validateBank(bank) {
+  fields(bank, ['schemaVersion', 'categories', 'cases'], '题库')
+  ensure(bank.schemaVersion === 1 && Array.isArray(bank.categories) && Array.isArray(bank.cases), '题库须包含版本 1、分类数组和题目数组')
+  const categories = new Set()
+  for (const category of bank.categories) {
+    fields(category, ['id', 'name'], '分类')
+    ensure(validId(category.id) && text(category.name) && !categories.has(category.id), '请填写有效且唯一的分类 ID 和分类名称')
+    categories.add(category.id)
+  }
+  const ids = new Set()
+  for (const item of bank.cases) {
+    fields(item, ['id', 'title', 'category', 'enabled', 'targetSkill', 'shouldTrigger', 'prompt', 'description', 'expectations', 'breakers'], '题目')
+    ensure(validId(item.id) && !ids.has(item.id), '请填写有效且唯一的题目 ID')
+    ids.add(item.id)
+    ensure(categories.has(item.category), `${item.id}：请选择已有分类`)
+    ensure(text(item.title) && text(item.prompt), `${item.id}：标题和 prompt 不可为空`)
+    ensure(typeof item.enabled === 'boolean' && typeof item.shouldTrigger === 'boolean' && text(item.description), `${item.id}：请检查启用状态、触发预期及说明`)
+    ensure(item.shouldTrigger ? validId(item.targetSkill) : item.targetSkill === null, `${item.id}：正例请填写有效的目标 Skill，负例请留空`)
+    const { expectations, breakers } = item
+    fields(expectations, [...Object.keys(expectationLabels), 'maxToolCalls'], '预期')
+    ensure(Object.keys(expectations).length === Object.keys(expectationLabels).length + 1, '请补全所有预期字段')
+    for (const [key, values] of Object.entries(expectations)) {
+      if (key === 'maxToolCalls') {
+        ensure(isObject(values) && Object.entries(values).every(([name, count]) => validId(name) && Number.isSafeInteger(count) && count >= 0), '请检查工具名和次数上限（非负整数）')
+      } else if (key === 'orderedTools') {
+        ensure(Array.isArray(values) && values.every(group => Array.isArray(group) && group.length === 2 && group.every(validId)), '工具调用顺序每行填写两个工具，用 > 分隔')
+      } else {
+        ensure(Array.isArray(values) && values.every(key === 'forbiddenCommandPatterns' ? text : validId), `${expectationLabels[key]}格式不合法`)
+        if (key === 'observables') ensure(values.every(name => ['corner_count', 'workspace_polluted', 'as_ad_ps_pd_updated'].includes(name)), '请选择支持的观测指标：corner_count、workspace_polluted 或 as_ad_ps_pd_updated')
+        if (key === 'forbiddenCommandPatterns') {
+          for (const pattern of values) {
+            try { new RegExp(pattern) } catch (error) { ensure(false, `请修正禁区正则：${error.message}`) }
+          }
+        }
+      }
+    }
+    ensure(!expectations.mustLoadSkills.some(name => expectations.mustNotLoadSkills.includes(name)) &&
+      !expectations.mustCallTools.some(name => expectations.mustNotCallTools.includes(name)), '同一 Skill 或工具不可同时要求和禁止')
+    fields(breakers, Object.keys(breakerDefaults), '熔断')
+    ensure(Object.keys(breakers).length === Object.keys(breakerDefaults).length, '请补全所有熔断字段')
+    ensure(breakers.maxWallSec <= 2147483, '耗时上限不能超过 2147483 秒')
+    for (const [key, value] of Object.entries(breakers)) {
+      const toggle = typeof breakerDefaults[key] === 'boolean'
+      ensure(toggle ? typeof value === 'boolean' : positive(value), `${key} 须为${toggle ? '布尔值' : '正整数'}`)
+    }
+  }
+  return bank
+}
+
+function readJson(file, fallback) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false })
+  if (!stat) return fallback
+  ensure(stat.isFile(), '记录不是普通文件，已拒绝访问', 403)
+  return JSON.parse(fs.readFileSync(file, 'utf8'))
+}
+
+function writeJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+  const temp = `${file}.tmp.${process.pid}.${randomId()}`
+  try {
+    fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
+    fs.renameSync(temp, file)
+  } finally {
+    fs.rmSync(temp, { force: true })
+  }
+}
+
+function readBank() {
+  return readJson(options.cases, { schemaVersion: 1, categories: [], cases: [] })
+}
+
+function updateBank(method, id, body) {
+  if (method === 'PUT' && !id) {
+    writeJson(options.cases, validateBank(body))
+    return body
+  }
+  const bank = readBank()
+  let item = body
+  if (method === 'POST' && !id) {
+    ensure(!bank.cases.some(entry => entry.id === body.id), '题目 ID 已存在，请更换 ID', 409)
+    bank.cases.push(item)
+  } else {
+    ensure(id && ['PUT', 'DELETE'].includes(method), '不支持此操作', 405)
+    const index = bank.cases.findIndex(entry => entry.id === id)
+    ensure(index >= 0, '未找到题目，请刷新题库', 404)
+    if (method === 'DELETE') {
+      bank.cases.splice(index, 1)
+      item = { deleted: id }
+    } else {
+      ensure(body.id === undefined || body.id === id, '修改题目时不可更改 ID')
+      item = { ...bank.cases[index], ...body }
+      bank.cases[index] = item
+    }
+  }
+  writeJson(options.cases, validateBank(bank))
+  return item
+}
+
+const suggestTier = id => /flash|mini|lite|haiku|nano|small|argon/i.test(id) ? 'lightweight' : 'frontier'
+const modelPattern = /^\w[\w.-]*\/\w[\w.-]*(?:\/\w[\w.-]*)*$/
+
+async function discoverModels(files = [options.patch, example]) {
+  const models = new Map()
+  for (const file of new Set(files)) {
+    if (!file || !fs.existsSync(file)) continue
+    let provider, model, modelIndent, nameIndent, providerIndent
+    const handle = await fs.promises.open(file, 'r')
+    try {
+      for await (const line of handle.readLines({ autoClose: false })) {
+        if (/^\s*(#|$)/.test(line)) continue
+        const indent = line.search(/\S/)
+        if (indent <= modelIndent) {
+          model = null
+          modelIndent = undefined
+        }
+        if (indent < providerIndent) provider = null
+        const match = /^( *)(- +)?(provider|displayName|api|models|id|name):\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^#"'{}\[\]]*?))\s*(?:#.*)?$/.exec(line)
+        if (!match) continue
+        const [, , list, key, double, single, plain] = match
+        const value = (double ?? single ?? plain).trim()
+        if (key === 'provider' && value) {
+          provider = { provider: value, displayName: value, api: '' }
+          providerIndent = indent + (list?.length || 0)
+          modelIndent = undefined
+        } else if (provider && indent === providerIndent) {
+          if (key === 'api' || key === 'displayName') provider[key] = value
+          if (key === 'models' && !value) modelIndent = indent
+        } else if (provider && indent > modelIndent && list && key === 'id') {
+          const modelKey = `${provider.provider}/${value}`
+          nameIndent = indent + list.length
+          model = null
+          if (modelPattern.test(modelKey) && !models.has(modelKey)) {
+            model = { ...provider, id: value, name: value, modelKey, tier: suggestTier(value) }
+            models.set(modelKey, model)
+          }
+        } else if (model && indent === nameIndent && key === 'name' && !list && value) model.name = value
+      }
+    } finally {
+      await handle.close()
+    }
+  }
+  return [...models.values()]
+}
+
+async function patchFor(models) {
+  if (!options.patch || options.patch === example) return options.patch
+  const configured = new Set((await discoverModels([options.patch])).map(model => model.modelKey))
+  if (models.every(model => configured.has(model.modelKey))) return options.patch
+  const defaults = new Set((await discoverModels([example])).map(model => model.modelKey))
+  if (!models.some(model => defaults.has(model.modelKey) && !configured.has(model.modelKey))) return options.patch
+  ensure(models.every(model => defaults.has(model.modelKey) && !configured.has(model.modelKey)), '个人补丁和仅模板可用的模型请分批运行')
+  return example
+}
+
+function runFolder(runId) {
+  ensure(validId(runId), '无效的评测批次 ID')
+  const folder = path.join(runsDir, runId)
+  ensure(fs.lstatSync(folder, { throwIfNoEntry: false })?.isDirectory(), '未找到评测批次，请刷新列表', 404)
+  return folder
+}
+
+function readRun(runId) {
+  const job = active.get(runId)
+  const file = path.join(runFolder(runId), 'run.json')
+  let run
+  try {
+    run = readJson(file, job?.initial)
+    ensure(run && run.runId === runId && text(run.status) && Array.isArray(run.results) && run.results.every(result =>
+      isObject(result) && text(result.variant) && text(result.caseId)), '评测记录不存在或不完整', 404)
+  } catch (error) {
+    if (!job || !(error instanceof SyntaxError || error.status === 404)) throw error
+    run = { ...job.initial, error: '引擎记录不完整，请检查运行日志' }
+  }
+  run.status = run.status === 'ERROR' ? 'failed' : run.status.toLowerCase()
+  run.caseIds ??= job?.initial.caseIds ?? [...new Set((run.plan ?? run.results).map(item => item.caseId))]
+  run.dryRun ??= job?.initial.dryRun ?? false
+  for (const result of run.results) {
+    result.variant = result.variant.replace('_', '-')
+    result.modelKey ??= result.model
+    result.modelTier ??= result.tier
+    result.repeatIndex ??= result.repeat
+    result.loadedSkills ??= result.skills ?? []
+    result.errorCount ??= result.errors
+    result.estimatedCostUsd ??= result.costUsd ?? null
+    if (result.wallSec != null) result.durationMs ??= Math.round(result.wallSec * 1000)
+    if (stopped(result)) result.earlyStopReason ??= result.reason
+    if (!result.trajectory && Array.isArray(result.toolCalls)) result.trajectory = result.toolCalls.map(tool => ({ tool }))
+  }
+  return job?.cancelled ? { ...run, status: 'cancelled', finishedAt: job.cancelled } : run
+}
+
+function signalGroup(job, signal) {
+  if (!job.child.pid) return
+  try {
+    process.kill(-job.child.pid, signal)
+  } catch (error) {
+    if (error.code !== 'ESRCH') throw error
+  }
+}
+
+function cancel(job) {
+  ensure(job && !job.cancelled, '任务已结束或不由本服务管理，请刷新状态', 409)
+  signalGroup(job, 'SIGTERM')
+  job.cancelled = now()
+  job.force = setTimeout(() => signalGroup(job, 'SIGKILL'), 2000)
+  return { runId: job.initial.runId, status: 'cancelled' }
+}
+
+function finishJob(job, code, signal) {
+  const { runId } = job.initial
+  try {
+    const run = readRun(runId)
+    if (job.cancelled) {
+      signalGroup(job, 'SIGKILL')
+      clearTimeout(job.force)
+    } else if (code === 0 && run.dryRun && run.status === 'running') {
+      run.status = 'completed'
+    } else if (code !== 0 || run.status === 'running') {
+      run.status = 'failed'
+      run.error ||= code === 0 ? '引擎未生成完整记录，请检查运行日志' : `评测引擎异常退出：${signal || code}`
+    }
+    run.finishedAt ||= now()
+    if (job.log) run.logTail = job.log
+    writeJson(path.join(job.folder, 'run.json'), run)
+  } catch (error) {
+    console.error(`无法收尾批次 ${runId}：${error.code || error.name}`)
+  } finally {
+    active.delete(runId)
+  }
+}
+
+function selectModel(value) {
+  if (typeof value === 'string') value = { modelKey: value }
+  fields(value, ['modelKey', 'tier'], '模型')
+  const { modelKey } = value
+  ensure(typeof modelKey === 'string' && modelPattern.test(modelKey), '模型请按 provider/model 填写')
+  const tier = value.tier ?? suggestTier(modelKey)
+  ensure(['frontier', 'lightweight'].includes(tier), '请选择有效模型档次')
+  return { modelKey, tier }
+}
+
+async function startJob(body) {
+  fields(body, ['caseIds', 'models', 'mode', 'repeats', 'dryRun'], '评测')
+  const { mode = 'ab', caseIds, repeats = 1, dryRun = false } = body
+  ensure(typeof mode === 'string' && Object.hasOwn(modes, mode), '请选择有效评测模式')
+  ensure([1, 2, 3].includes(repeats) && typeof dryRun === 'boolean', '请检查轮数（1–3）和预演开关')
+  const bank = validateBank(readBank())
+  const enabled = new Set(bank.cases.filter(item => item.enabled).map(item => item.id))
+  ensure(Array.isArray(caseIds) && caseIds.length && caseIds.every(id => validId(id) && enabled.has(id)) &&
+    new Set(caseIds).size === caseIds.length, '请选择已启用的题目，不可重复')
+  ensure(Array.isArray(body.models) && body.models.length, '请至少选择一个模型')
+  const models = body.models.map(selectModel)
+  ensure(new Set(models.map(model => model.modelKey)).size === models.length, '模型不可重复')
+  ensure(caseIds.length * models.length * repeats * (mode === 'ab' ? 2 : 1) <= 10000, '评测次数超过 10000，请缩小范围')
+  ensure(fs.statSync(options.runner, { throwIfNoEntry: false })?.isFile(), '未找到评测引擎，请检查 --runner 路径', 503)
+  const runId = `${Date.now()}-${randomId()}`
+  const folder = path.join(runsDir, runId)
+  const initial = { schemaVersion: 1, runId, status: 'running', mode, startedAt: now(), finishedAt: null, gitSha,
+    models, caseIds, repeats, dryRun, results: [], summary: {} }
+  const args = [options.runner, '--cases', options.cases, '--out-dir', folder, '--run-id', runId, '--mode', mode,
+    '--case', caseIds.join(','), '--models', models.map(model => `${model.modelKey}:${model.tier}`).join(','), '--repeats', String(repeats)]
+  const patch = await patchFor(models)
+  ensure(server.listening, '评测服务正在关闭，请重新启动后重试', 503)
+  if (patch) args.push('--patch', patch)
+  if (options.base) args.push('--base', options.base)
+  if (dryRun) args.push('--dry-run')
+  fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 })
+  fs.mkdirSync(folder, { mode: 0o700 })
+  writeJson(path.join(folder, 'run.json'), initial)
+  const child = spawn(process.execPath, args, { cwd: root, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  const job = { initial, child, folder, log: '' }
+  active.set(runId, job)
+  for (const stream of [child.stdout, child.stderr]) {
+    let pending = ''
+    const append = message => {
+      const safe = message.replace(/^.*(?:api[_-]?key|authorization|bearer\s|sk-[\w-]{8,}|password|secret).*$/gim, '[已隐藏敏感日志]')
+      job.log = (job.log + safe).slice(-8192)
+    }
+    stream.setEncoding('utf8')
+    stream.on('data', chunk => {
+      pending += chunk
+      const boundary = pending.lastIndexOf('\n') + 1
+      if (boundary) append(pending.slice(0, boundary))
+      pending = pending.slice(boundary)
+      if (pending.length > 8192) pending = '[secret: 超长单行已隐藏]'
+    })
+    stream.on('end', () => append(pending))
+  }
+  child.on('error', error => { job.log += `\n无法运行引擎：${error.code}` })
+  child.once('close', (code, signal) => finishJob(job, code, signal))
+  return { runId, status: 'running' }
+}
+
+function readFeedback(runId) {
+  return readJson(path.join(runFolder(runId), 'feedback.json'), { runId, updatedAt: null, items: [] })
+}
+
+function saveFeedback(runId, body) {
+  fields(body, ['runId', 'updatedAt', 'items'], '评审')
+  ensure((body.runId === undefined || body.runId === runId) && Array.isArray(body.items), '请提交当前批次的评审列表')
+  const keys = new Set()
+  for (const item of body.items) {
+    fields(item, ['resultKey', 'verdict', 'comment'], '评审条目')
+    ensure(text(item.resultKey) && !keys.has(item.resultKey) && text(item.verdict) && typeof item.comment === 'string', '评审条目重复或不完整，请检查评审内容')
+    keys.add(item.resultKey)
+  }
+  const feedback = { runId, updatedAt: now(), items: body.items }
+  writeJson(path.join(runFolder(runId), 'feedback.json'), feedback)
+  return feedback
+}
+
+function resultKey(result) {
+  return result.resultKey ?? [result.caseId, result.variant, result.modelKey, result.repeatIndex].join('|')
+}
+
+function stopped(result) {
+  return Boolean(result.earlyStopReason || /^early[-_]?stop/i.test(result.status))
+}
+
+function passed(result) {
+  return !stopped(result) && /^pass(ed)?$/i.test(result.status)
+}
+
+function exportReport(run, feedback) {
+  const lines = ['# Skill 评测改进清单', '', `批次：${run.runId} · ${run.mode} · ${run.gitSha || '未知版本'}`, '', '## 失败与早停']
+  const quote = value => String(value).replace(/^/gm, '> ')
+  for (const result of run.results) {
+    if (passed(result)) continue
+    lines.push('', `### ${resultKey(result)}`, '', `- 状态：${result.status} · ${result.steps ?? 0} 步`,
+      `- 原因：${result.earlyStopReason || result.error || result.reason || '请核对断言及最后几步调用'}`)
+    for (const assertion of result.assertions || []) {
+      if (assertion.pass || assertion.passed || assertion.ok) continue
+      lines.push(`- 断言：${JSON.stringify(assertion)}`)
+    }
+    lines.push('', '最后 5 步轨迹：', ...((result.trajectory || []).slice(-5).map(step => quote(JSON.stringify(step).slice(0, 500)))))
+    if (result.finalMessage) lines.push('', quote(result.finalMessage.slice(0, 600)))
+  }
+  lines.push('', '## 人工评审')
+  for (const item of feedback.items) lines.push('', `### ${item.resultKey} · ${item.verdict}`, '', quote(item.comment))
+  return lines.join('\n') + '\n'
+}
+
+function metrics(results) {
+  const total = results.length
+  const sum = measure => results.reduce((acc, result) => acc + (Number(measure(result)) || 0), 0)
+  const cases = Map.groupBy(results, result => result.caseId)
+  const repeated = [...cases.values()].filter(group => group.length > 1)
+  const stable = repeated.filter(group => group.every(passed))
+  return {
+    total, passRate: total ? sum(passed) / total : null, earlyStops: sum(stopped),
+    totalTokens: sum(result => result.tokens?.total ?? result.tokens),
+    estimatedCostUsd: total && results.every(result => Number.isFinite(result.estimatedCostUsd)) ? sum(result => result.estimatedCostUsd) : null,
+    avgSteps: total ? sum(result => result.steps) / total : null, avgDurationMs: total ? sum(result => result.durationMs) / total : null,
+    stability: repeated.length ? stable.length / repeated.length : null,
+  }
+}
+
+function history(bank) {
+  const runs = [], matrix = new Map(), diagnostics = new Map()
+  const categories = new Map(bank?.cases.map(item => [item.id, item.category]))
+  const folders = fs.existsSync(runsDir) ? fs.readdirSync(runsDir, { withFileTypes: true }) : []
+  for (const entry of folders) {
+    if (!entry.isDirectory() || !validId(entry.name)) continue
+    let run
+    try { run = readRun(entry.name) } catch (error) {
+      console.error(`跳过无法读取的评测批次 ${entry.name}：${error.code || error.name}`)
+      continue
+    }
+    const { runId, startedAt, finishedAt, mode, status, dryRun, results } = run
+    runs.push({ runId, startedAt, finishedAt, mode, status, dryRun, ...metrics(results) })
+    if (!bank || status !== 'completed' || dryRun || !results.length) continue
+    const byVariant = Map.groupBy(results, result => JSON.stringify([result.modelKey,
+      result.category ?? categories.get(result.caseId) ?? '未分类', result.variant]))
+    for (const [key, group] of byVariant) {
+      const [modelKey, category, variant] = JSON.parse(key)
+      if (!matrix.has(key)) matrix.set(key, { modelKey, category, variant, trend: [] })
+      matrix.get(key).trend.push({ runId, startedAt, ...metrics(group) })
+    }
+    for (const [key, item] of Object.entries(run.summary?.skillDiagnostics ?? {})) {
+      const skill = item.skill ?? item.targetSkill ?? key
+      const previous = diagnostics.get(skill)
+      const trend = previous?.trend ?? []
+      trend.push({ runId, startedAt, verdict: item.verdict })
+      if (!previous || previous.startedAt < startedAt) diagnostics.set(skill, { ...item, skill, runId, startedAt, trend })
+    }
+  }
+  const newestFirst = (left, right) => String(right.startedAt).localeCompare(String(left.startedAt))
+  runs.sort(newestFirst)
+  if (!bank) return runs
+  const latest = runs.find(run => run.status === 'completed' && !run.dryRun && run.total)
+  for (const item of diagnostics.values()) item.trend.sort(newestFirst)
+  for (const row of matrix.values()) row.latest = row.trend.sort(newestFirst)[0]
+  for (const row of matrix.values()) {
+    if (row.variant !== 'with-skill') continue
+    const baseline = matrix.get(JSON.stringify([row.modelKey, row.category, 'without-skill']))?.latest
+    if (baseline?.runId === row.latest.runId) row.delta = row.latest.passRate - baseline.passRate
+  }
+  return { runs, matrix: [...matrix.values()], skillDiagnostics: [...diagnostics.values()].sort(newestFirst),
+    enabledCases: bank.cases.filter(item => item.enabled).length, latestPassRate: latest?.passRate ?? null,
+    earlyStops: runs.reduce((total, run) => total + run.earlyStops, 0) }
+}
+
+async function readBody(request) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of request) {
+    size += chunk.length
+    ensure(size <= 2 * 1024 * 1024, '请求过大，请控制在 2 MiB 内', 413)
+    chunks.push(chunk)
+  }
+  let body
+  try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch (error) {
+    ensure(false, '请求正文须为有效的 JSON 对象')
+  }
+  ensure(isObject(body), '请求正文须为 JSON 对象')
+  return body
+}
+
+async function route(request, response) {
+  const { method, headers } = request
+  const port = request.socket.localPort
+  const hosts = [`127.0.0.1:${port}`, `localhost:${port}`]
+  ensure(hosts.includes(headers.host) && (!headers.origin || headers.origin === `http://${headers.host}`), '仅允许本机同源访问', 403)
+  if (method !== 'GET') ensure(headers['x-requested-with'] === 'novosense-eval-web', '缺少本地评测请求标识', 403)
+  function send(data, status = 200, type = 'application/json') {
+    response.writeHead(status, { 'Content-Type': `${type}; charset=utf-8` })
+    response.end(type === 'application/json' ? JSON.stringify(data) : data)
+  }
+  const url = request.url.split('?')[0]
+  if (url === '/favicon.ico' && method === 'GET') {
+    return send('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#0059bd"/><path fill="none" stroke="#fff" stroke-width="3" d="M5 19h6l4-9 6 16 4-9h6"/></svg>', 200, 'image/svg+xml')
+  }
+  if (url === '/' && method === 'GET') {
+    const nonce = randomId() + randomId()
+    response.setHeader('Content-Security-Policy', `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`)
+    return send(page(nonce), 200, 'text/html')
+  }
+  const match = /^\/api\/(health|dashboard|models|cases|runs)(?:\/([^/]+)(?:\/(cancel|feedback|export))?)?$/.exec(url)
+  ensure(match, '未找到接口', 404)
+  const [, resource, rawId, action] = match
+  const id = rawId && decodeURIComponent(rawId)
+  if (rawId) ensure(validId(id), 'ID 仅允许字母、数字、点、下划线和短横线')
+  if (method === 'GET' && !id) {
+    if (resource === 'models') return send({ models: await discoverModels() })
+    if (resource === 'cases') return send(readBank())
+    if (resource === 'runs') return send({ runs: history() })
+    if (resource === 'dashboard') return send(history(readBank()))
+    return send({ status: 'ok', gitSha, caseCount: readBank().cases.length, runCount: history().length, activeCount: active.size })
+  }
+  if (resource === 'cases' && !action) {
+    ensure(['PUT', 'POST', 'DELETE'].includes(method), '不支持此操作', 405)
+    const body = method === 'DELETE' ? null : await readBody(request)
+    return send(updateBank(method, id, body), method === 'POST' ? 201 : 200)
+  }
+  if (resource === 'runs') {
+    if (!id && method === 'POST') return send(await startJob(await readBody(request)), 202)
+    if (id) {
+      if (action === 'cancel' && method === 'POST') return send(cancel(active.get(id)))
+      const run = readRun(id)
+      if (action === 'feedback' && method === 'PUT') return send(saveFeedback(id, await readBody(request)))
+      if (method === 'GET' && !action) return send({ run, feedback: readFeedback(id), logTail: active.get(id)?.log ?? run.logTail ?? '' })
+      if (method === 'GET' && action === 'export') {
+        response.setHeader('Content-Disposition', `attachment; filename="${id}.md"`)
+        return send(exportReport(run, readFeedback(id)), 200, 'text/markdown')
+      }
+    }
+  }
+  ensure(false, '不支持此操作', 405)
+}
+
+const server = http.createServer((request, response) => {
+  response.setHeader('Cache-Control', 'no-store')
+  response.setHeader('X-Content-Type-Options', 'nosniff')
+  response.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
+  route(request, response).catch(error => {
+    const status = error.status ?? (error instanceof URIError ? 400 : 500)
+    if (status === 500) console.error('处理评测请求出错：', error.code || error.name)
+    response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+    response.end(JSON.stringify({ error: error.status ? error.message : status === 400 ? '路径编码无效' : '无法处理请求，请检查本地记录和目录权限' }))
+  })
+})
+server.on('error', error => {
+  console.error(`无法启动本机评测服务，请检查监听端口：${error.code}`)
+  process.exitCode = 1
+})
+server.listen(Number(options.port), '127.0.0.1', () => {
+  const { address: host, port } = server.address()
+  const url = `http://${host}:${port}`
+  console.log(`Novosense 评测工作台  ${url}`)
+  if (process.env.NOVOSENSE_EVAL_WEB_READY_JSON === '1') console.log('READY_JSON:' + JSON.stringify({ host, port, url }))
+})
+function shutdown() {
+  server.close()
+  server.closeAllConnections()
+  for (const job of active.values()) {
+    if (!job.cancelled) {
+      try { cancel(job) } catch (error) { console.error('停止任务失败：', error.code || error.name) }
+    }
+  }
+}
+process.once('SIGINT', shutdown)
+process.once('SIGTERM', shutdown)
+
+function page(nonce) {
+  const client = [mount, resultKey, stopped, passed, suggestTier].map(fn => fn.toString()).join('\n')
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Novosense · Skill 评测工作台</title>
+<style nonce="${nonce}">
+:root{color-scheme:light dark;--bg:light-dark(#f3f6f9,#101a22);--paper:light-dark(#fff,#17242f);--ink:light-dark(#122b3e,#ebf2f7);--muted:light-dark(#596e81,#a4b8c9);--line:light-dark(#dce5ec,#334654);--accent:light-dark(#0059bd,#88bbff);--tint:light-dark(#eaf3ff,#203952);--good:light-dark(#057056,#6ed9b5);--bad:light-dark(#bf3343,#ff929b);--warn:light-dark(#985400,#ffbb66);--on:light-dark(#fff,#0b223d);--shade:#102b4366;--gap:20px;--radius:14px}
+*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 system-ui,'Microsoft YaHei',sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+button,input,select,textarea,.button{font:inherit;color:inherit;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);max-width:100%}
+button,.button,summary,select,input[type=checkbox]{cursor:pointer}button,.button{font-weight:600;text-align:center}a{color:var(--accent);text-decoration:none}button:disabled{opacity:.55;cursor:default}
+.primary{background:var(--accent);border-color:var(--accent);color:var(--on)}.link{border:none;background:none;color:var(--accent);padding:5px 0;text-align:left}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}input:not([type=checkbox]),textarea,select{width:100%}input[type=checkbox]{width:17px;height:17px;margin:0;accent-color:var(--accent);flex:none}textarea{resize:vertical;display:block}
+label{display:grid;gap:5px;font-weight:500}label.check{display:flex;align-items:center;gap:9px;cursor:pointer}small,.muted,time{color:var(--muted)}small{display:block;font-size:12px;line-height:1.6}
+.wrap{width:min(1192px,94%);margin:auto}.row,.between,nav,.brand{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.between{justify-content:space-between}.grow{flex:1 1 175px}
+header{background:var(--paper);border-bottom:1px solid var(--line)}header .wrap{min-height:70px}.brand{font-weight:750;font-size:17px;letter-spacing:-.4px;gap:10px}.brand svg{width:34px;color:var(--accent)}
+nav{gap:4px}nav a{color:var(--muted);padding:9px 16px;border-radius:8px;font-weight:600}nav a[aria-current],.selected{background:var(--tint);color:var(--accent)}
+.badge,.state{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:1.6;font-weight:600;padding:4px 9px;border-radius:6px;background:var(--bg)}.badge:before{content:'';width:7px;height:7px;border-radius:50%;background:var(--good)}
+main{padding:30px 0 64px}h1,h2,h3,p{margin:0}h1{font-size:26px;line-height:1.35;letter-spacing:-.7px}h2{font-size:17px;line-height:1.5}h3{font-size:14px;line-height:1.5}.eyebrow{font-size:11px;letter-spacing:1.6px;font-weight:700;color:var(--accent);margin-bottom:5px}
+.stack,.grid,.tiles,.pairs,.layout,.library{display:grid;gap:var(--gap);align-items:start}.stack{gap:14px}.grid{grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr))}.tiles{grid-template-columns:repeat(4,1fr)}.pairs{grid-template-columns:1fr 1fr}.layout{grid-template-columns:1fr 1fr}.library{grid-template-columns:230px 1fr}
+article,.panel{background:var(--paper);border:1px solid var(--line);padding:var(--gap);border-radius:var(--radius)}article{margin-top:var(--gap)}.tiles{margin-top:var(--gap)}.tile strong{display:block;font-size:30px;line-height:1.5;letter-spacing:-.9px}.tile small{color:var(--muted);font-size:13px}.tile:first-child{border-top:3px solid var(--accent);padding-top:calc(var(--gap) - 2px)}
+.good{color:var(--good)}.bad{color:var(--bad)}.warn{color:var(--warn)}.accent{color:var(--accent)}.diagnosis{padding:14px;border-radius:9px;border-left:3px solid currentColor;background:var(--bg)}.diagnosis h3{color:var(--ink);margin-bottom:5px}
+.spaced{margin-top:15px}.scroll{overflow:auto;max-width:100%}table{width:100%;text-align:left;border-collapse:collapse;font-size:13px;white-space:nowrap}td,th{padding:12px 10px;border-bottom:1px solid var(--line)}th{background:var(--bg);color:var(--muted);font-weight:500}tr:last-child td{border:none}td .row{flex-wrap:nowrap}td.wrap-text{white-space:normal;min-width:155px}
+.empty{padding:28px 10px;text-align:center;color:var(--muted)}.entry{border-top:1px solid var(--line);padding:12px 0}.entry:last-child{padding-bottom:0}.entry select{width:auto}.choices{padding-left:25px;display:grid;gap:10px;margin-top:10px}
+progress{width:100%;height:10px;accent-color:var(--accent)}.timeline{padding:0;list-style:none}.timeline li{border-left:2px solid var(--line);padding:0 0 18px 20px;position:relative}.timeline li:before{position:absolute;left:-6px;top:5px;content:'';border:2px solid var(--paper);height:7px;width:7px;border-radius:50%;background:var(--accent)}.timeline li.bad:before{background:var(--bad)}
+pre,code{font:13px/1.65 ui-monospace,monospace}pre{padding:12px;background:var(--bg);border-radius:8px;max-height:320px;overflow:auto;white-space:pre-wrap;margin:8px 0 0;color:var(--ink)}.chart{display:inline-block;width:86px;height:28px;color:var(--accent);vertical-align:middle}
+dialog{color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);width:min(810px,96%);padding:var(--gap);max-height:90dvh}dialog::backdrop{background:var(--shade)}.footer{border-top:1px solid var(--line);padding-top:14px}summary{font-weight:600}#notice{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);max-width:92%;padding:10px 18px;background:var(--ink);color:var(--paper);border-radius:10px}#error{margin-bottom:20px}.busy{margin:70px auto;width:32px;height:32px;border:3px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:turn .9s linear infinite}@keyframes turn{to{transform:rotate(360deg)}}
+@media(hover:hover){button:enabled:hover,.button:hover{border-color:var(--accent)}nav a:hover,tr:hover td,.link:hover{background:var(--tint)}}
+@media(max-width:890px){:root{--gap:15px}header .wrap{padding:13px 0;gap:10px}nav{order:3;width:100%;flex-wrap:nowrap}nav a{flex:1;text-align:center;padding:9px 2px}.library,.layout{grid-template-columns:1fr}.tiles{grid-template-columns:1fr 1fr}}
+@media(max-width:600px){:root{--gap:12px}.pairs{grid-template-columns:1fr}.brand{font-size:15px}.brand svg{width:28px}main{padding-top:18px}h1{font-size:22px}.tile strong{font-size:25px}.row,.between{gap:8px}.badge{font-size:11px}.entry select{max-width:100%}.library td:last-child .row{display:grid;gap:2px}.library td.wrap-text{min-width:100px}td,th{padding:10px 6px}}
+[hidden]{display:none!important}
+</style></head>
+<body><header><div class="wrap between">
+<div class="brand"><svg aria-hidden="true" viewBox="0 0 36 36" fill="none"><rect width="36" height="36" rx="10" fill="currentColor"/><path d="M5 19h6l4-9 6 16 4-9h6" stroke="var(--on)" stroke-width="2.7" stroke-linejoin="round"/></svg>Novosense · 评测工作台</div>
+<nav aria-label="主导航"><a href="#overview">得分看板</a><a href="#launch">发起评测</a><a href="#library">题库管理</a><a href="#review">轨迹回放</a></nav>
+<span class="badge">研发端 · 本机</span></div></header>
+<main class="wrap"><div id="error" class="panel between bad" role="alert" hidden><span></span><button data-action="retry">重试</button></div>
+<div id="busy" class="busy" role="status" aria-label="正在加载"></div>
+<section id="overview" hidden></section><section id="launch" hidden></section><section id="library" hidden></section><section id="review" hidden></section>
+</main><dialog aria-labelledby="editTitle"></dialog><div id="notice" role="status" hidden></div>
+<script nonce="${nonce}">${client}
+mount(${JSON.stringify({ modes, expectationLabels, breakerDefaults })})</script></body></html>`
+}
+
+function mount({ modes, expectationLabels, breakerDefaults }) {
+  const get = selector => document.querySelector(selector)
+  const all = selector => [...document.querySelectorAll(selector)]
+  const escape = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;')
+  const json = value => escape(typeof value === 'string' ? value : JSON.stringify(value, null, 2))
+  const fmt = value => value == null ? '—' : Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 1 })
+  const pct = value => value == null ? '—' : `${fmt(value * 100)}%`
+  const cost = value => value == null ? '—' : '$' + Number(value).toFixed(4)
+  const time = value => new Date(value).toLocaleString('zh-CN', { hour12: false })
+  const optionsFor = (values, current) => Object.entries(values).map(([key, name]) =>
+    `<option value="${escape(key)}" ${key === current ? 'selected' : ''}>${escape(name)}</option>`).join('')
+  const check = (name, value, label, checked = false) => `<label class="check"><input type="checkbox" name="${name}" value="${escape(value)}" ${checked ? 'checked' : ''}><span>${escape(label)}</span></label>`
+  const empty = message => `<div class="empty">${message}</div>`
+  const title = (subtitle, name, actions = '') => `<div class="between"><div><div class="eyebrow">${subtitle}</div><h1>${name}</h1></div><div class="row">${actions}</div></div>`
+  const button = (action, label, id = '', style = '') => `<button type="button" class="${style}" data-action="${action}" data-id="${escape(id)}">${label}</button>`
+  const table = (headings, rows) => `<div class="scroll spaced"><table><thead><tr>${headings.map(name => `<th>${name}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`
+  const status = value => {
+    const states = { running: ['accent', '运行中'], cancelled: ['muted', '已取消'], failed: ['bad', '运行失败'], completed: ['good', '已完成'] }
+    const [style, label] = states[value] || ['muted', '等待中']
+    return `<span class="state ${style}">${label}</span>`
+  }
+  const outcome = result => stopped(result) ? '<span class="state warn">⚡ 早停熔断</span>' : passed(result) ? '<span class="state good">PASS</span>' :
+    result.status === 'running' ? status('running') : '<span class="state bad">FAIL</span>'
+  const change = delta => delta == null ? '—' : `<strong class="${delta > 0 ? 'good' : delta < 0 ? 'bad' : 'muted'}">${delta > 0 ? '+' : ''}${fmt(delta * 100)} pp</strong>`
+  const dialog = get('dialog')
+  let bank, category = '', tab, toastTimer, generation = 0, polling, liveId, reviewData, reviewIndex = 0
+
+  async function api(url, method = 'GET', body) {
+    const response = await fetch('/api/' + url, { method, body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'novosense-eval-web' } })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || '请求失败，请检查服务状态')
+    return data
+  }
+  function notify(message) {
+    clearTimeout(toastTimer)
+    get('#notice').textContent = message
+    get('#notice').hidden = false
+    toastTimer = setTimeout(() => { get('#notice').hidden = true }, 3000)
+  }
+  function showError(error) {
+    const message = error instanceof TypeError ? '连接异常，请检查本机服务后重试' : error.message
+    if (dialog.open) get('#formError').textContent = message
+    else {
+      get('#error span').textContent = message
+      get('#error').hidden = false
+      get('#error').scrollIntoView({ block: 'nearest' })
+    }
+  }
+  function trend(points) {
+    const recent = points.slice(0, 10).reverse()
+    if (recent.length < 2) return '—'
+    const coords = recent.map((point, index) => `${2 + index * 82 / (recent.length - 1)},${25 - point.passRate * 22}`)
+    return `<svg class="chart" viewBox="0 0 86 28" role="img"><title>${recent.map(point => pct(point.passRate)).join(' → ')}</title><polyline points="${coords.join(' ')}" stroke="currentColor" stroke-width="2" fill="none"/></svg>`
+  }
+  function renderDashboard(data) {
+    const { runs, matrix, skillDiagnostics } = data
+    const kpis = [['启用题目', data.enabledCases], ['累计批次', runs.length], ['最新平均通过率', pct(data.latestPassRate), 'good'], ['累计早停熔断', data.earlyStops, 'warn']]
+    const labels = { golden: ['good', '✅ 黄金 Skill（保留）'], crutch: ['warn', '⚠️ 拐杖型（建议瘦身）'],
+      ineffective: ['bad', '🗑 无效（建议淘汰）'], insufficient: ['muted', 'ℹ 数据不足'] }
+    const diagnoses = skillDiagnostics.map(item => {
+      const [style, label] = labels[item.verdict] || labels.insufficient
+      return `<div class="diagnosis ${style}"><h3>${escape(item.skill)}</h3><strong>${label}</strong><small>强模型 Δ ${change(item.frontier?.passDelta ?? item.frontierDelta)} · 轻量模型 Δ ${change(item.lightweight?.passDelta ?? item.lightweightDelta)}</small><small>${escape(item.reason)}</small>
+        ${button('open', `${item.trend.length} 批记录 · 回放最近一次 →`, item.runId, 'link')}</div>`
+    })
+    const variants = { 'with-skill': '挂 Skill', 'without-skill': '裸跑', trigger: '触发测试' }
+    const rows = matrix.sort((left, right) => [left.modelKey, left.category, left.variant].join().localeCompare([right.modelKey, right.category, right.variant].join()))
+      .map(({ modelKey, category, variant, trend: points, latest, delta }) => `<tr>
+        <td>${escape(modelKey)}<small>${escape(category)}</small></td><td>${escape(variants[variant] ?? variant)}</td>
+        <td><b>${pct(latest.passRate)}</b></td><td>${change(delta)}</td><td>${pct(latest.stability)}</td><td>${fmt(latest.avgSteps)}</td>
+        <td>${fmt(latest.avgDurationMs / 1000)} s</td><td>${fmt(latest.totalTokens)}</td><td>${cost(latest.estimatedCostUsd)}</td><td>${trend(points)}</td></tr>`)
+    const historyRows = runs.map(run => `<tr><td>${button('open', escape(run.runId), run.runId, 'link')}<small>${time(run.startedAt)}</small></td>
+      <td>${escape(modes[run.mode] || run.mode)}${run.dryRun ? ' · 预演' : ''}</td><td>${status(run.status)}</td><td>${pct(run.passRate)}</td>
+      <td>${run.earlyStops}</td><td>${fmt(run.totalTokens)}</td><td>${cost(run.estimatedCostUsd)}</td><td>${button('open', '查看轨迹 →', run.runId, 'link')}</td></tr>`)
+    get('#overview').innerHTML = title('OVERVIEW / 01', '得分看板', `${button('retry', '刷新')}<a href="#launch" class="button primary">＋ 发起评测</a>`) + `
+      <div class="tiles">${kpis.map(([label, value, style]) => `<div class="panel tile"><small>${label}</small><strong class="${style || ''}">${value}</strong></div>`).join('')}</div>
+      <article><div class="between"><h2>Skill 留用诊断</h2><small>Δ = 挂 Skill 通过率 − 裸跑通过率 · 单位：百分点</small></div>
+      ${diagnoses.length ? `<div class="grid spaced">${diagnoses.join('')}</div>` : empty('ℹ 数据不足，完成强模型与轻量模型的 A/B 实验后查看留用建议')}</article>
+      <article><div class="between"><h2>模型 × 分类对照</h2><small>最新完成的正式评测 · 稳定度为多轮全通过的题目占比</small></div>
+      ${rows.length ? table(['模型 / 分类', '条件', '通过率', '同批 Δ', '稳定度', '平均步数', '平均耗时', 'Token', '费用 USD', '近期趋势'], rows) : empty('还没有得分数据，<a href="#launch">去配置首次评测 →</a>')}</article>
+      <article><h2>历史批次</h2>${historyRows.length ? table(['批次 / 开始时间', '模式', '状态', '通过率', '早停', 'Token', '费用 USD', '回放'], historyRows) : empty('暂无历史批次')}</article>`
+  }
+
+  function modelRow({ modelKey, tier, name }, selected = false) {
+    return `<div class="entry between"><div class="grow">${check('model', modelKey, name || modelKey, selected)}<small>${escape(modelKey)}</small></div>
+      <select aria-label="${escape(modelKey)} 档次">${optionsFor({ frontier: '强模型', lightweight: '轻量模型' }, tier)}</select></div>`
+  }
+  function renderLaunch(models, runs) {
+    const groups = bank.categories.map(group => {
+      const items = bank.cases.filter(item => item.category === group.id && item.enabled)
+      if (!items.length) return ''
+      return `<div class="entry">${check('group', group.id, `${group.name} · ${items.length}`, true)}
+        <div class="choices">${items.map(item => check('case', item.id, item.title, true)).join('')}</div></div>`
+    }).join('')
+    get('#launch').innerHTML = title('EXPERIMENT / 02', 'A/B 实验台') + `
+      <article class="grid"><label>评测模式<select id="mode">${optionsFor(modes)}</select></label>
+      <label>每题轮数<select id="repeats">${optionsFor({ 1: '1 轮', 2: '2 轮', 3: '3 轮' })}</select></label>
+      <div>运行选项${check('dry', 'yes', 'Dry Run 预演（不调用模型）', true)}</div></article>
+      <div class="layout"><article><div class="between"><h2>选择题目</h2>${check('all', 'all', '全选', true)}</div>
+      <div class="spaced">${groups || empty('暂无启用题目，<a href="#library">前往题库管理</a>')}</div></article>
+      <article><h2>模型与档次</h2><div class="row spaced"><div class="grow"><input id="custom" aria-label="自定义模型" placeholder="provider/model"></div>${button('custom', '添加模型')}</div>
+      <div id="models" class="spaced">${models.map(model => modelRow(model)).join('')}</div></article></div>
+      <article class="between"><div id="estimate"></div>${button('start', '开始评测 →', '', 'primary')}</article><div id="live"></div>`
+    updateSelection()
+    liveId ??= runs.find(run => run.status === 'running')?.runId
+    if (liveId) poll(liveId, generation)
+  }
+  function updateSelection(input) {
+    const cases = all('[name=case]')
+    if (input?.name === 'all') cases.forEach(item => { item.checked = input.checked })
+    if (input?.name === 'group') input.closest('.entry').querySelectorAll('[name=case]').forEach(item => { item.checked = input.checked })
+    for (const group of all('[name=group],[name=all]')) {
+      const items = group.name === 'all' ? cases : [...group.closest('.entry').querySelectorAll('[name=case]')]
+      group.checked = items.length > 0 && items.every(item => item.checked)
+      group.indeterminate = !group.checked && items.some(item => item.checked)
+    }
+    const enabled = cases.filter(item => item.checked).length
+    const count = all('[name=model]:checked').length
+    const total = enabled * count * Number(get('#repeats').value) * (get('#mode').value === 'ab' ? 2 : 1)
+    get('#estimate').textContent = `${enabled} 题 × ${count} 个模型 · 共 ${total} 次${get('[name=dry]').checked ? '预演' : '正式评测'}`
+    get('[data-action=start]').disabled = !total || Boolean(get('#live [data-action=cancel]'))
+  }
+  function customModel() {
+    const modelKey = get('#custom').value.trim()
+    if (!modelKey.includes('/')) throw new Error('请按 provider/model 填写自定义模型')
+    const match = all('[name=model]').find(item => item.value === modelKey)
+    if (match) match.checked = true
+    else get('#models').insertAdjacentHTML('afterbegin', modelRow({ modelKey, tier: suggestTier(modelKey) }, true))
+    get('#custom').value = ''
+    updateSelection()
+  }
+  async function start() {
+    const caseIds = all('[name=case]:checked').map(input => input.value)
+    const models = all('[name=model]:checked').map(input => ({ modelKey: input.value, tier: input.closest('.entry').querySelector('select').value }))
+    const mode = get('#mode').value, repeats = Number(get('#repeats').value), dryRun = get('[name=dry]').checked
+    const { runId } = await api('runs', 'POST', { caseIds, models, mode, repeats, dryRun })
+    liveId = runId
+    if (tab === 'launch') {
+      await poll(liveId, generation)
+      get('#live').scrollIntoView({ block: 'nearest' })
+    }
+  }
+  async function poll(runId, version) {
+    clearTimeout(polling)
+    try {
+      const { run, logTail } = await api(`runs/${runId}`)
+      if (version !== generation || runId !== liveId) return
+      const total = run.total ?? run.models.length * run.caseIds.length * run.repeats * (run.mode === 'ab' ? 2 : 1)
+      const planned = run.dryRun && run.status === 'completed' && !run.results.length
+      const rows = run.results.map(result => `<tr><td>${escape(result.caseId)}</td><td>${escape(result.modelKey)}</td><td>${escape(result.variant)}</td><td>${outcome(result)} ${escape(result.earlyStopReason)}</td></tr>`)
+      for (const id of run.caseIds) {
+        if (!run.results.some(result => result.caseId === id)) rows.push(`<tr><td>${escape(id)}</td><td colspan="3">${planned ? '计划已校验' : status(run.status)}</td></tr>`)
+      }
+      get('#live').innerHTML = `<article class="stack"><div class="between"><h2>${planned ? '预演通过，计划运行 ' + Number(total) + ' 次' : '评测进度 · ' + run.results.length + ' / ' + Number(total)} ${status(run.status)}</h2>
+        ${run.status === 'running' ? button('cancel', '停止评测', runId, 'bad') : button('open', '查看轨迹 →', runId)}</div>
+        <progress aria-label="评测进度" max="${Number(total) || 1}" value="${planned ? Number(total) : run.results.length}"></progress>
+        ${run.error ? `<p class="bad">${escape(run.error)}</p>` : ''}${table(['题目', '模型', '条件', '状态'], rows)}${logTail ? `<pre>${escape(logTail)}</pre>` : ''}</article>`
+      updateSelection()
+      if (run.status === 'running') polling = setTimeout(() => poll(runId, version), 1500)
+    } catch (error) { if (version === generation) showError(error) }
+  }
+
+  function renderLibrary() {
+    const items = bank.cases.filter(item => !category || item.category === category)
+    const filters = [{ id: '', name: '全部题目' }, ...bank.categories].map(group => {
+      const count = bank.cases.filter(item => !group.id || item.category === group.id).length
+      return button('filter', `${escape(group.name)} · ${count}`, group.id, category === group.id ? 'selected' : '')
+    })
+    const rows = items.map(item => `<tr><td class="wrap-text">${button('edit', escape(item.title), item.id, 'link')}<small>${escape(item.id)} · ${escape(item.targetSkill)}</small></td>
+      <td>${button('toggle', item.enabled ? '已启用' : '已停用', item.id, item.enabled ? 'good' : 'muted')}</td>
+      <td><div class="row">${button('edit', '编辑', item.id)}${button('copy', '复制', item.id)}${button('delete', '删除', item.id, 'bad')}</div></td></tr>`)
+    get('#library').innerHTML = title('CASE LIBRARY / 03', '题库与分类', button('category', '＋ 新建分类') + button('edit', '＋ 新建题目', '', 'primary')) + `
+      <div class="library"><article class="stack"><h2>分类</h2>${filters.join('')}
+      ${category ? `<div class="between">${button('category', '重命名', category, 'link')}${button('removeCategory', '删除分类', category, 'bad')}</div>` : ''}</article>
+      <article><div class="between"><h2>题目 · ${items.length}</h2><small>点击标题查看或编辑</small></div>
+      ${rows.length ? table(['题目 / 目标 Skill', '状态', '操作'], rows) : empty(bank.categories.length ? '此分类没有题目，请新建题目' : '请先新建分类，再添加题目')}</article></div>`
+  }
+  async function refreshBank(message) {
+    bank = await api('cases')
+    if (!bank.categories.some(group => group.id === category)) category = ''
+    renderLibrary()
+    notify(message)
+  }
+  function editDialog(title, content, save) {
+    dialog.innerHTML = `<form class="stack"><div class="between"><h2 id="editTitle">${title}</h2>${button('close', '关闭')}</div>${content}
+      <div id="formError" role="alert" class="bad"></div><div class="footer between"><small>保存后立即写入本地题库</small><button type="submit" class="primary">保存更改</button></div></form>`
+    const form = dialog.querySelector('form')
+    form.onsubmit = async event => {
+      event.preventDefault()
+      const submit = form.querySelector('[type=submit]')
+      submit.disabled = true
+      try {
+        await save(new FormData(form))
+        dialog.close()
+        await refreshBank('已保存题库')
+      } catch (error) { showError(error) } finally { submit.disabled = false }
+    }
+    dialog.showModal()
+  }
+  function editCategory(id) {
+    const group = bank.categories.find(item => item.id === id)
+    editDialog(id ? '重命名分类' : '新建分类', `<label>分类 ID<input name="id" required value="${escape(id)}" ${id ? 'readonly' : ''}></label>
+      <label>分类名称<input required name="name" value="${escape(group?.name)}"></label>`, async form => {
+      const item = { id: form.get('id').trim(), name: form.get('name').trim() }
+      const categories = id ? bank.categories.map(group => group.id === id ? item : group) : [...bank.categories, item]
+      await api('cases', 'PUT', { ...bank, categories })
+      category = item.id
+    })
+  }
+  function editCase(id, copy = false) {
+    if (!bank.categories.length) throw new Error('请先新建一个分类')
+    const item = bank.cases.find(entry => entry.id === id) ?? { enabled: true, shouldTrigger: true, category, expectations: {} }
+    const editing = id && !copy
+    const expectations = item.expectations
+    const breakers = { ...breakerDefaults, ...item.breakers }
+    const labels = { maxSteps: '最多步数', maxWallSec: '耗时上限（秒）', maxTokens: '最多 Token', maxConsecutiveErrors: '连续错误次数',
+      maxRepeatToolCalls: '相同工具重复次数', failFastOnForbidden: '触碰禁区立即停止', failFastWrongFirstSkill: '首个 Skill 错误时停止' }
+    const groups = Object.fromEntries(bank.categories.map(group => [group.id, group.name]))
+    const areas = Object.entries(expectationLabels).map(([key, label]) => {
+      const lines = (expectations[key] ?? []).map(entry => Array.isArray(entry) ? entry.join(' > ') : entry)
+      return `<label>${label}${key === 'orderedTools' ? ' · 用 > 分隔' : ''}<textarea name="${key}" rows="2">${escape(lines.join('\n'))}</textarea></label>`
+    })
+    const limits = Object.entries(labels).map(([key, label]) => typeof breakers[key] === 'boolean' ? check(key, 'yes', label, breakers[key]) :
+      `<label>${label}<input name="${key}" type="number" value="${escape(breakers[key])}" min="1" required></label>`)
+    editDialog(editing ? '编辑题目' : copy ? '复制题目' : '新建题目', `<div class="pairs">
+      <label>题目 ID<input required name="id" value="${escape(copy ? `${id}-copy` : id)}" ${editing ? 'readonly' : ''}></label>
+      <label>分类<select name="category">${optionsFor(groups, item.category)}</select></label>
+      <label>标题<input required name="title" value="${escape(item.title)}"></label>
+      <label>目标 Skill（负例可留空）<input name="targetSkill" value="${escape(item.targetSkill)}"></label></div>
+      <div class="row">${check('enabled', 'yes', '启用此题', item.enabled)}${check('shouldTrigger', 'yes', '应触发目标 Skill', item.shouldTrigger)}</div>
+      <label>用户提问 · Prompt<textarea name="prompt" rows="4" required>${escape(item.prompt)}</textarea></label>
+      <label>评测说明<textarea required name="description" rows="2">${escape(item.description)}</textarea></label>
+      <details open><summary>工具预期与禁区 · 每行一项</summary><div class="pairs spaced">${areas.join('')}</div>
+      <label class="spaced">各工具调用上限 · 每行填写 工具名=次数<textarea name="maxToolCalls" rows="2">${escape(Object.entries(expectations.maxToolCalls ?? {}).map(([name, count]) => `${name}=${count}`).join('\n'))}</textarea></label></details>
+      <details open><summary>早停熔断</summary><div class="pairs spaced">${limits.join('')}</div></details>`, async form => {
+      const lines = key => form.get(key).split('\n').map(line => line.trim()).filter(Boolean)
+      const values = Object.fromEntries(Object.keys(expectationLabels).map(key => [key, lines(key)]))
+      values.orderedTools = values.orderedTools.map(line => line.split('>').map(tool => tool.trim()))
+      values.maxToolCalls = Object.fromEntries(lines('maxToolCalls').map(line => {
+        const match = /^([^=]+)=(\d+)$/.exec(line)
+        if (!match) throw new Error('工具调用上限请按 工具名=次数 填写')
+        return [match[1].trim(), Number(match[2])]
+      }))
+      const data = Object.fromEntries(['id', 'title', 'category', 'prompt', 'targetSkill', 'description'].map(key => [key, form.get(key)]))
+      data.enabled = form.has('enabled')
+      data.shouldTrigger = form.has('shouldTrigger')
+      data.targetSkill = data.targetSkill.trim() || null
+      data.expectations = values
+      data.breakers = Object.fromEntries(Object.keys(labels).map(key => [key, typeof breakers[key] === 'boolean' ? form.has(key) : Number(form.get(key))]))
+      await api(editing ? `cases/${id}` : 'cases', editing ? 'PUT' : 'POST', data)
+      category = data.category
+    })
+  }
+
+  async function renderReview(runs, version) {
+    const requested = location.hash.split('/')[1]
+    const runId = runs.find(run => run.runId === requested)?.runId ?? runs[0]?.runId
+    const heading = title('REVIEW / 04', '轨迹回放与评审', runId ? `<a class="button primary" href="/api/runs/${encodeURIComponent(runId)}/export" download>导出 Markdown 改进清单 ↓</a>` : '')
+    if (!runId) {
+      get('#review').innerHTML = heading + `<article>${empty('暂无评测记录，<a href="#launch">先发起评测 →</a>')}</article>`
+      return
+    }
+    const data = await api(`runs/${encodeURIComponent(runId)}`)
+    if (version !== generation) return
+    reviewData = data
+    const { run } = data
+    const batches = Object.fromEntries(runs.map(item => [item.runId, `${time(item.startedAt)} · ${item.runId}`]))
+    const entries = run.results.map((result, index) => [index, `${result.caseId} · ${result.variant} · ${result.modelKey} · ${result.repeatIndex} · ${result.status}`])
+    get('#review').innerHTML = heading + `<article class="stack"><div class="between"><h2>选择记录 ${status(run.status)}</h2>${button('retry', '刷新记录')}</div>
+      <div class="pairs"><label>历史批次<select id="batch">${optionsFor(batches, runId)}</select></label><label>单题结果<select id="result">${optionsFor(Object.fromEntries(entries))}</select></label></div>
+      ${run.error ? `<p class="bad">${escape(run.error)}</p>` : ''}${data.logTail ? `<details><summary>运行日志</summary><pre>${escape(data.logTail)}</pre></details>` : ''}</article><div id="detail"></div>`
+    if (!entries.length) get('#detail').innerHTML = empty('该批次还没有可回放的单题结果')
+    else renderResult(0)
+  }
+  function renderResult(index) {
+    reviewIndex = index
+    const { run, feedback } = reviewData
+    const result = run.results[index]
+    const note = feedback.items.find(item => item.resultKey === resultKey(result))
+    const steps = (result.trajectory ?? []).map((step, position) => `<li class="${step.error || step.isError ? 'bad' : ''}">
+      <h3>${position + 1} · ${escape(step.tool || step.name || step.type || '步骤')} ${step.error || step.isError ? ' · 报错' : ''}</h3><pre>${json(step)}</pre></li>`)
+    if (stopped(result)) steps.push(`<li class="warn">⚡ 早停熔断 · ${escape(result.earlyStopReason)}</li>`)
+    const assertions = (result.assertions || []).map(item => {
+      const success = item.pass ?? item.passed ?? item.ok
+      return `<div class="entry"><b class="${success ? 'good' : 'bad'}">${success ? 'PASS' : 'FAIL'}</b> ${json(item)}</div>`
+    })
+    const verdicts = { satisfied: '满意', improve: '需优化', note: '备注' }
+    get('#detail').innerHTML = `<article class="between"><h2>${escape(result.caseId)} ${outcome(result)}</h2><span>${fmt(result.steps)} 步 · ${fmt(result.durationMs / 1000)} s · ${fmt(result.tokens?.total ?? result.tokens)} Token · ${cost(result.estimatedCostUsd)}</span></article>
+      <div class="layout"><article><h2>执行时间轴</h2><small>已加载 Skill：${escape(result.loadedSkills?.join('、') || '无')}</small>
+      <ol class="timeline">${steps.join('') || empty('无调用记录')}</ol></article>
+      <article class="stack"><h2>硬断言</h2>${assertions.join('') || empty('无断言')}<h2>观测指标</h2><pre>${json(result.observables ?? {})}</pre>
+      <h2>最终回答</h2><pre>${escape(result.finalMessage || result.error || '—')}</pre></article></div>
+      <article class="stack"><div class="between"><h2>人工评审</h2><div><select aria-label="评审结论" id="verdict">${optionsFor(verdicts, note?.verdict || 'note')}</select></div></div>
+      <label>评审意见<textarea rows="4" id="comment" placeholder="记录需要保留、修改或删除的行为…">${escape(note?.comment)}</textarea></label>
+      <div class="between"><small>保存后可随改进清单导出</small>${button('feedback', '保存评审', '', 'primary')}</div></article>`
+  }
+  async function saveReview() {
+    const data = reviewData
+    const key = resultKey(data.run.results[reviewIndex])
+    const items = data.feedback.items.filter(item => item.resultKey !== key)
+    items.push({ resultKey: key, verdict: get('#verdict').value, comment: get('#comment').value })
+    data.feedback = await api(`runs/${data.run.runId}/feedback`, 'PUT', { items })
+    notify('已保存评审')
+  }
+
+  async function navigate() {
+    const version = ++generation
+    clearTimeout(polling)
+    const requested = location.hash.slice(1).split('/')[0]
+    tab = ['launch', 'library', 'review'].includes(requested) ? requested : 'overview'
+    get('#error').hidden = true
+    for (const link of all('nav a')) link.toggleAttribute('aria-current', link.hash === '#' + tab)
+    for (const section of all('main section')) section.hidden = section.id !== tab
+    get('#busy').hidden = get('#' + tab).hasChildNodes()
+    try {
+      if (tab === 'overview') {
+        const data = await api('dashboard')
+        if (version === generation) renderDashboard(data)
+      } else if (tab === 'review') {
+        const { runs } = await api('runs')
+        if (version === generation) await renderReview(runs, version)
+      } else {
+        const [cases, models, history] = await Promise.all([api('cases'), tab === 'launch' && api('models'), tab === 'launch' && api('runs')])
+        if (version !== generation) return
+        bank = cases
+        if (tab === 'library') renderLibrary()
+        else renderLaunch(models.models, history.runs)
+      }
+    } catch (error) { if (version === generation) showError(error) } finally {
+      if (version === generation) get('#busy').hidden = true
+    }
+  }
+  const actions = {
+    retry: navigate, close: () => dialog.close(), category: editCategory, edit: editCase, copy: id => editCase(id, true),
+    filter: id => { category = id; renderLibrary() }, custom: customModel, start, feedback: saveReview,
+    open: id => { location.hash = 'review/' + id },
+    cancel: async id => {
+      await api(`runs/${id}/cancel`, 'POST')
+      if (tab === 'launch') await poll(id, generation)
+    },
+    removeCategory: async id => {
+      if (bank.cases.some(item => item.category === id)) throw new Error('请先移动或删除该分类下的题目')
+      if (!confirm(`确定删除分类 ${id}？`)) return
+      await api('cases', 'PUT', { ...bank, categories: bank.categories.filter(item => item.id !== id) })
+      await refreshBank('分类已删除')
+    },
+    delete: async id => {
+      if (!confirm(`确定删除题目 ${id}？此操作不可撤销`)) return
+      await api(`cases/${id}`, 'DELETE')
+      await refreshBank('题目已删除')
+    },
+    toggle: async id => {
+      const item = bank.cases.find(entry => entry.id === id)
+      await api(`cases/${id}`, 'PUT', { enabled: !item.enabled })
+      await refreshBank(item.enabled ? '已停用题目' : '已启用题目')
+    },
+  }
+  document.addEventListener('click', async event => {
+    if (event.target === dialog && event.target.closest('form') === null) {
+      const rect = dialog.getBoundingClientRect()
+      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close()
+    }
+    const control = event.target.closest('button[data-action]')
+    if (!control) return
+    const { action, id } = control.dataset
+    get('#error').hidden = true
+    control.disabled = true
+    try { await actions[action](id) } catch (error) { showError(error) } finally {
+      control.disabled = false
+      if (action === 'start') updateSelection()
+    }
+  })
+  document.addEventListener('change', event => {
+    const input = event.target
+    if (input.closest('#launch')) updateSelection(input)
+    if (input.id === 'batch') location.hash = 'review/' + input.value
+    if (input.id === 'result') renderResult(Number(input.value))
+  })
+  window.addEventListener('hashchange', navigate)
+  navigate()
+}

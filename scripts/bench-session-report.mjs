@@ -11,6 +11,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { spawnSync } from 'node:child_process'
+import { parseArgs } from 'node:util'
 
 function findLatestSessionFile(sessionsRoot) {
   let latest = null
@@ -50,102 +52,262 @@ function fmtTokens(n) {
   return String(n)
 }
 
-const file = resolveTarget(process.argv[2])
-const sessionId = path.basename(path.dirname(file))
-const raw = zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8')
-const events = raw.trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+const root = path.resolve(import.meta.dirname, '..')
+const buckets = ['input', 'cacheRead', 'cacheWrite', 'output']
+const ratesPerMillion = {
+  deepseek: [0.28, 0.028, 0.28, 0.42],
+  'claude-opus': [5, 0.5, 6.25, 25],
+  claude: [3, 0.3, 3.75, 15],
+  gemini: [1.25, 0.125, 1.25, 10],
+  gpt: [1.25, 0.125, 1.25, 10],
+}
 
-const turns = new Map()
-const readCalls = new Set()
-const skills = new Set()
-const refs = new Set()
-const models = new Set()
-let totalNewIn = 0
-let totalCacheRead = 0
-let totalCacheWrite = 0
-let totalOut = 0
-let peakCtx = 0
-let totalSteps = 0
-let totalTools = 0
-let errorCount = 0
+export function estimateCostUsd(tokens, model = '', prices = {}) {
+  if (tokens.total && !buckets.some(key => tokens[key])) return null
+  const family = Object.keys(ratesPerMillion).find(key => model.toLowerCase().includes(key))
+  let cost = 0
+  for (const [index, key] of buckets.entries()) {
+    const rate = prices[key] ?? ratesPerMillion[family]?.[index]
+    if (rate === undefined && !tokens[key]) continue
+    if (rate === undefined) return null
+    if (!Number.isFinite(rate) || rate < 0) throw new Error(`Invalid price for ${key}`)
+    cost += (tokens[key] ?? 0) * rate
+  }
+  return cost / 1_000_000
+}
 
-for (const e of events) {
-  if (e.type === 'turn/start') {
-    turns.set(e.data.turn, { turn: e.data.turn, start: e.time, end: null, steps: 0, tools: 0, newIn: 0, cache: 0, write: 0, out: 0, peak: 0, errs: 0 })
-  } else if (e.type === 'turn/end') {
-    const t = turns.get(e.data.turn)
-    if (t) t.end = e.time
-  } else if (e.type === 'assistant/message') {
-    totalSteps += 1
-    const t = turns.get(e.data.turn)
-    if (t) t.steps += 1
-    const model = e.data.message?.source?.model
-    if (model) models.add(model)
-    const u = e.data.usage || {}
-    const newIn = u.inputTokens || 0
-    const cache = u.cacheReadTokens || 0
-    const out = u.outputTokens || 0
-    const write = u.cacheWriteTokens ?? u.cacheCreationTokens ?? 0
-    const ctx = newIn + cache + write
-    totalCacheWrite += write
-    totalNewIn += newIn
-    totalCacheRead += cache
-    totalOut += out
-    if (ctx > peakCtx) peakCtx = ctx
-    if (t) {
-      t.newIn += newIn
-      t.cache += cache
-      t.write += write
-      t.out += out
-      if (ctx > t.peak) t.peak = ctx
+export function readVersions(repo = root) {
+  const file = path.join(repo, 'config/versions.lock.yaml')
+  const versions = { plugins: {} }
+  if (fs.existsSync(file)) {
+    const yaml = fs.readFileSync(file, 'utf8')
+    for (const [, indent, key, value] of yaml.matchAll(/^(  )?([\w-]+): +"([\w.+-]+)"/gm)) {
+      const section = indent ? versions.plugins : versions
+      section[key] = value
     }
-  } else if (e.type === 'tool/call') {
-    totalTools += 1
-    const t = turns.get(e.data.turn)
-    if (t) t.tools += 1
-    if (e.data.name === 'read' && e.data.callId) readCalls.add(e.data.callId)
-    let args = e.data.arguments
-    if (typeof args === 'string') {
-      try {
-        args = JSON.parse(args)
-      } catch {
-        // The call has already been counted. Malformed arguments cannot identify a skill or reference.
-        continue
-      }
-    }
-    if (e.data.name === 'skill' && typeof args?.name === 'string' && args.name) skills.add(args.name)
-    if (e.data.name === 'read' && typeof args?.file_path === 'string' && args.file_path.includes('/references/')) {
-      refs.add(path.basename(args.file_path))
-    }
-  } else if (e.type === 'tool/result') {
-    const msg = e.data.message || {}
-    const txt = (msg.content || []).filter(b => b.type === 'text').map(b => b.text).join(' ')
-    const fileView = readCalls.delete(msg.toolCallId)
-    const isErr = msg.isError || e.data.error || (!fileView && /Traceback|Error:|FAILED|Read-only file system/i.test(txt))
-    if (isErr) {
-      errorCount += 1
-      const t = turns.get(e.data.turn)
-      if (t) t.errs += 1
-    }
+  }
+  const git = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: repo, encoding: 'utf8', timeout: 3000 })
+  return { versions, sha: git.status === 0 ? git.stdout.trim() : 'unknown' }
+}
+
+export const nograph = /\bvirtuoso\b[^;|&\n]*?\s-{1,2}nograph\b/i
+export const readOnly = /read-only file system/i
+
+export function evaluateRedlines(report, previous) {
+  const baseline = previous?.scenario === report.scenario ? previous : null
+  const increased = (current, prior) => prior > 0 && current * 100 > prior * 120
+  const tokenRegression = increased(report.tokens.total, baseline?.tokens?.total)
+  const timeRegression = increased(report.totalMs, baseline?.totalMs)
+  const regression = tokenRegression || timeRegression
+  const flags = {
+    virtuosoNograph: report.virtuosoNograph,
+    readOnlyFileSystem: report.readOnlyFileSystem,
+    repeatedConnection: report.connectionChecks > 1,
+    regression,
+  }
+  return {
+    regression, tokenRegression, timeRegression,
+    redlines: Object.keys(flags).filter(key => flags[key]),
   }
 }
 
-const totalMs = [...turns.values()].reduce((acc, t) => acc + (t.end && t.start ? t.end - t.start : 0), 0)
-const totalTokens = totalNewIn + totalCacheRead + totalCacheWrite + totalOut
-
-console.log(`Session : ${sessionId}`)
-console.log(`Models  : ${[...models].join(', ') || '-'}`)
-console.log(`Skills  : ${[...skills].join(', ') || '-'}`)
-console.log(`Refs    : ${[...refs].join(', ') || '-'}`)
-console.log('')
-console.log('### Per-Turn Breakdown')
-console.log('| Turn | 耗时 | 步数 | 工具数 | 总 Token (新输入 / 缓存命中 / 缓存写入 / 输出) | 峰值上下文 | 报错数 |')
-console.log('|---:|---:|---:|---:|---|---:|---:|')
-for (const t of turns.values()) {
-  const sec = t.end && t.start ? `${((t.end - t.start) / 1000).toFixed(1)}s` : '-'
-  const sum = t.newIn + t.cache + t.write + t.out
-  console.log(`| Turn ${t.turn} | ${sec} | ${t.steps} | ${t.tools} | ${fmtTokens(sum)} (${fmtTokens(t.newIn)} / ${fmtTokens(t.cache)} / ${fmtTokens(t.write)} / ${fmtTokens(t.out)}) | ${fmtTokens(t.peak)} | ${t.errs} |`)
+function toolInput(input) {
+  if (typeof input !== 'string') return input ?? {}
+  try {
+    return JSON.parse(input)
+  } catch (error) {
+    if (error instanceof SyntaxError) return input
+    throw error
+  }
 }
-console.log('')
-console.log('### Ready-to-Paste Benchmark Row')
-console.log(`| <版本/提交> | ${[...models].join(' / ')} | ${(totalMs / 1000).toFixed(1)}s | ${totalSteps} / ${totalTools} | ${fmtTokens(totalTokens)} (${fmtTokens(totalNewIn)} 新 + ${fmtTokens(totalCacheRead)} 缓存命中 + ${fmtTokens(totalCacheWrite)} 缓存写入 + ${fmtTokens(totalOut)} 输出) | ${fmtTokens(peakCtx)} | ${errorCount} | ${[...skills].join(', ') || '-'} |`)
+
+function resultText(content) {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) return content.map(block => block?.text ?? '').join('\n')
+  return JSON.stringify(content ?? {})
+}
+
+export function normalizeEvent(raw) {
+  const event = raw.type === 'session_event' ? raw.event : raw
+  const data = event.data ?? event
+  const turn = data.turn ?? 1
+  const time = event.time ?? Date.now()
+  if (event.type === 'tool/call' || event.type === 'tool_call') {
+    const name = data.name ?? data.tool
+    const input = toolInput(data.arguments ?? data.input)
+    const command = typeof input === 'string' ? input : input?.command ?? input?.cmd ?? input?.script ?? ''
+    return { type: 'tool/call', turn, name, input, callId: data.callId, command: Array.isArray(command) ? command.join(' ') : String(command),
+      skill: name === 'skill' && typeof input?.name === 'string' ? input.name : null }
+  }
+  if (event.type === 'tool/result' || event.type === 'tool_result') {
+    const message = data.message ?? data
+    const text = resultText(message.content ?? data.result ?? data.output)
+    return { type: 'tool/result', turn, callId: message.toolCallId ?? data.callId,
+      text: data.error ? `${text}\n${resultText(data.error)}` : text,
+      isError: Boolean(message.isError || data.isError || data.error || data.status === 'error') }
+  }
+  if (event.type === 'status') {
+    return { type: event.phase.replace('_', '/'), turn, time, usage: data.usage, projected: true }
+  }
+  return { type: event.type, turn, time, usage: data.usage, model: data.message?.source?.model }
+}
+
+function emptyTokens() {
+  return { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 }
+}
+
+export function createSessionAnalyzer({ model = '', prices = {} } = {}) {
+  const turns = new Map()
+  const pending = new Map()
+  const skills = new Set()
+  const refs = new Set()
+  const usageByModel = new Map()
+  const tokens = emptyTokens()
+  const counts = { steps: 0, tools: 0, peakCtx: 0, errors: 0, connectionChecks: 0,
+    virtuosoNograph: false, readOnlyFileSystem: false }
+  let projectedStepOpen = false
+
+  function addUsage(event, turn) {
+    const id = event.model || model
+    if (!usageByModel.has(id)) usageByModel.set(id, emptyTokens())
+    const usage = event.usage ?? {}
+    const input = usage.inputTokens ?? 0
+    const cacheRead = usage.cacheReadTokens ?? 0
+    const cacheWrite = usage.cacheWriteTokens ?? usage.cacheCreationTokens ?? 0
+    const output = usage.outputTokens ?? 0
+    const context = input + cacheRead + cacheWrite
+    const total = context + output || usage.totalTokens || 0
+    for (const target of [tokens, usageByModel.get(id)]) {
+      target.input += input
+      target.cacheRead += cacheRead
+      target.cacheWrite += cacheWrite
+      target.output += output
+      target.total += total
+    }
+    counts.peakCtx = Math.max(counts.peakCtx, context)
+    if (turn) {
+      turn.newIn += input
+      turn.cache += cacheRead
+      turn.write += cacheWrite
+      turn.out += output
+      turn.peak = Math.max(turn.peak, context)
+    }
+  }
+
+  function push(raw) {
+    const event = normalizeEvent(raw)
+    const { type, time, input, name, skill, callId } = event
+    const turn = turns.get(event.turn)
+    if (type === 'turn/start') {
+      turns.set(event.turn, { turn: event.turn, start: time, end: null, steps: 0, tools: 0,
+        newIn: 0, cache: 0, write: 0, out: 0, peak: 0, errs: 0 })
+    } else if (type === 'turn/end' && turn) {
+      turn.end = time
+    } else if (type === 'assistant/message' || (event.projected && ['step/start', 'step/end'].includes(type))) {
+      if (type !== 'step/end' || !projectedStepOpen) {
+        counts.steps++
+        if (turn) turn.steps++
+      }
+      projectedStepOpen = type === 'step/start'
+      if (!projectedStepOpen) addUsage(event, turn)
+    } else if (type === 'tool/call') {
+      counts.tools++
+      if (turn) turn.tools++
+      if (callId) pending.set(callId, name)
+      if (skill) skills.add(skill)
+      if (name === 'read' && typeof input?.file_path === 'string' && input.file_path.includes('/references/')) {
+        refs.add(path.basename(input.file_path))
+      }
+      if (name === 'virtuoso_check_connection') counts.connectionChecks++
+      if (nograph.test(event.command)) counts.virtuosoNograph = true
+    } else if (type === 'tool/result') {
+      event.tool = pending.get(callId)
+      pending.delete(callId)
+      const document = ['read', 'skill'].includes(event.tool) && !event.isError
+      if (!document && readOnly.test(event.text)) counts.readOnlyFileSystem = true
+      if (event.isError || (!document && /Traceback|Error:|FAILED|Read-only file system/i.test(event.text))) {
+        counts.errors++
+        if (turn) turn.errs++
+      }
+    }
+    return event
+  }
+
+  function report() {
+    const costs = [...usageByModel].map(([id, usage]) => estimateCostUsd(usage, id, prices))
+    const totalMs = [...turns.values()].reduce((sum, turn) => sum + (turn.end === null ? 0 : turn.end - turn.start), 0)
+    return { turns: [...turns.values()], models: [...usageByModel.keys()].filter(Boolean), skills: [...skills], refs: [...refs],
+      ...counts, totalMs, tokens: { ...tokens }, costUsd: costs.includes(null) ? null : costs.reduce((sum, cost) => sum + cost, 0) }
+  }
+  return { push, report, counts, tokens }
+}
+
+export function analyzeSessionEvents(events, options = {}) {
+  const analyzer = createSessionAnalyzer(options)
+  for (const event of events) analyzer.push(event)
+  const report = { scenario: options.scenario ?? 'custom', ...analyzer.report() }
+  return { ...report, ...evaluateRedlines(report, options.previous) }
+}
+
+function printMarkdown({ sessionId, models, skills, refs, turns, totalMs, steps, tools, tokens, peakCtx, errors }, version) {
+  console.log(`Session : ${sessionId}`)
+  console.log(`Models  : ${models.join(', ') || '-'}`)
+  console.log(`Skills  : ${skills.join(', ') || '-'}`)
+  console.log(`Refs    : ${refs.join(', ') || '-'}`)
+  console.log('')
+  console.log('### Per-Turn Breakdown')
+  console.log('| Turn | 耗时 | 步数 | 工具数 | 总 Token (新输入 / 缓存命中 / 缓存写入 / 输出) | 峰值上下文 | 报错数 |')
+  console.log('|---:|---:|---:|---:|---|---:|---:|')
+  for (const turn of turns) {
+    const sec = turn.end !== null ? `${((turn.end - turn.start) / 1000).toFixed(1)}s` : '-'
+    const sum = turn.newIn + turn.cache + turn.write + turn.out
+    console.log(`| Turn ${turn.turn} | ${sec} | ${turn.steps} | ${turn.tools} | ${fmtTokens(sum)} (${fmtTokens(turn.newIn)} / ${fmtTokens(turn.cache)} / ${fmtTokens(turn.write)} / ${fmtTokens(turn.out)}) | ${fmtTokens(turn.peak)} | ${turn.errs} |`)
+  }
+  console.log('')
+  console.log('### Ready-to-Paste Benchmark Row')
+  console.log(`| ${version} | ${models.join(' / ')} | ${(totalMs / 1000).toFixed(1)}s | ${steps} / ${tools} | ${fmtTokens(tokens.total)} (${fmtTokens(tokens.input)} 新 + ${fmtTokens(tokens.cacheRead)} 缓存命中 + ${fmtTokens(tokens.cacheWrite)} 缓存写入 + ${fmtTokens(tokens.output)} 输出) | ${fmtTokens(peakCtx)} | ${errors} | ${skills.join(', ') || '-'} |`)
+}
+
+function main() {
+  const priceFlags = ['price-input', 'price-cache-read', 'price-cache-write', 'price-output']
+  const strings = ['scenario', 'append', 'prev-ledger', 'prices-json', ...priceFlags]
+  const { values, positionals } = parseArgs({ allowPositionals: true, options: {
+    ...Object.fromEntries(strings.map(key => [key, { type: 'string' }])),
+    json: { type: 'boolean' }, 'fail-on-redline': { type: 'boolean' },
+  } })
+  const scenario = values.scenario ?? 'custom'
+  if (!/^(B[1-6]|custom)$/.test(scenario) || positionals.length > 1) throw new Error('Expected [session] --scenario B1..B6|custom')
+  const prices = JSON.parse(values['prices-json'] ?? '{}')
+  if (!prices || Array.isArray(prices) || typeof prices !== 'object' || Object.keys(prices).some(key => !buckets.includes(key))) {
+    throw new Error('Expected --prices-json with input/cacheRead/cacheWrite/output in USD per million tokens')
+  }
+  for (const [index, flag] of priceFlags.entries()) {
+    if (values[flag] !== undefined) prices[buckets[index]] = Number(values[flag])
+  }
+  estimateCostUsd({}, '', prices)
+  const file = resolveTarget(positionals[0])
+  const data = fs.readFileSync(file)
+  const raw = file.endsWith('.jsonl') ? data : zlib.zstdDecompressSync(data)
+  const events = raw.toString('utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const ledger = values['prev-ledger']
+  const previous = ledger && fs.existsSync(ledger) ? fs.readFileSync(ledger, 'utf8').split('\n').filter(Boolean)
+    .map(line => JSON.parse(line)).findLast(row => row.scenario === scenario) : null
+  const report = { schemaVersion: 1, sessionId: path.basename(path.dirname(file)), recordedAt: new Date().toISOString(),
+    ...readVersions(), ...analyzeSessionEvents(events, { scenario, prices, previous }) }
+  if (values.append) {
+    fs.mkdirSync(path.dirname(values.append), { recursive: true })
+    fs.appendFileSync(values.append, `${JSON.stringify(report)}\n`, { mode: 0o600 })
+  }
+  if (values.json) console.log(JSON.stringify(report))
+  else {
+    const version = values.scenario ? `${scenario} / ${report.versions.dsh ?? 'unknown'} / ${report.sha}` : '<版本/提交>'
+    printMarkdown(report, version)
+    if (values.scenario && report.costUsd !== null) console.log(`Estimated USD: ${report.costUsd.toFixed(6)}`)
+  }
+  if (report.redlines.length) {
+    if (values['fail-on-redline'] || (!values.json && (ledger || values.scenario))) console.error(`Redlines: ${report.redlines.join(', ')}`)
+    if (values['fail-on-redline']) process.exitCode = 1
+  }
+}
+
+if (import.meta.main) main()
