@@ -1,5 +1,7 @@
 import { createServer } from 'node:net'
 import { existsSync, readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { readCurrentBootId, readProcStartTicks, type VirtuosoInstanceRecord } from '../src/virtuoso-registry.ts'
 import { randomInt } from 'node:crypto'
 import { once } from 'node:events'
 import { resolve } from 'node:path'
@@ -16,6 +18,7 @@ vi.mock('react', () => ({
 import {
   createVirtuosoCheckTool,
   createVirtuosoDismissDialogTool,
+  createVirtuosoListInstancesTool,
   dismissVirtuosoDialog,
   detectDirectVirtuosoCommand,
   installVirtuosoBashApprovalHook,
@@ -28,6 +31,7 @@ import {
 import {
   buildCardModel,
   copyText,
+  isVirtuosoCheckMeta,
   VIRTUOSO_GUARD_TURN_KEY,
   virtuosoGuardTurnDefinition,
   VirtuosoStatusTail,
@@ -97,6 +101,157 @@ describe('createVirtuosoCheckTool', () => {
     } as unknown as ToolRunContext
     return { exec, concludeTurn }
   }
+
+  describe('local instance routing', () => {
+    let root: string
+    afterEach(() => {
+      vi.unstubAllEnvs()
+      if (root) rmSync(root, { recursive: true, force: true })
+    })
+
+    function fixture() {
+      root = mkdtempSync('/tmp/novosense-guard-')
+      function register(pid: number, port: number, kind: VirtuosoInstanceRecord['kind']) {
+        const ticks = readProcStartTicks(pid)
+        if (ticks === null) throw new Error('Missing test PID')
+        const cwd = resolve(root, String(port))
+        mkdirSync(cwd)
+        const record: VirtuosoInstanceRecord = {
+          schema_version: 1, instance_id: `${kind}-${pid}-${ticks}`, pid, start_ticks: ticks, kind,
+          host: '127.0.0.1', port, boot_id: readCurrentBootId(), display: `:${port}`, cwd,
+          cds_lib_path: resolve(cwd, 'cds.lib'), cds_log_path: resolve(cwd, 'CDS.log'),
+          identity_path: resolve(cwd, 'identity.txt'), log_path: resolve(cwd, 'bridge.log'),
+          started_at: '2026-12-08T12:00:00Z', updated_at: '2026-12-08T12:01:00Z',
+        }
+        writeFileSync(record.cds_lib_path, '')
+        writeFileSync(record.cds_log_path, `log for ${port}`)
+        writeFileSync(resolve(root, `${pid}.json`), JSON.stringify(record), { mode: 0o600 })
+        return record
+      }
+      const first = register(process.pid, 27001, 'gui')
+      const second = register(process.ppid, 27002, 'managed_xvfb')
+      const env = { NOVOSENSE_VIRTUOSO_REGISTRY_DIR: root, PYTHONPATH: root, DISPLAY: ':wrong', CDS_LOG: first.cds_log_path }
+      const pythonBin = 'python3.11'
+      const bridge = resolve(root, 'virtuoso_bridge')
+      mkdirSync(resolve(bridge, 'virtuoso'), { recursive: true })
+      writeFileSync(resolve(bridge, '__init__.py'), `
+import os
+class daemon_auth:
+    DaemonAuthError = PermissionError
+class VirtuosoClient:
+    @classmethod
+    def local(cls, host, port, timeout):
+        assert host == '127.0.0.1'
+        assert all(os.environ[key] == str(port) for key in ('RB_PORT_OVERRIDE', 'VB_LOCAL_PORT', 'VB_REMOTE_PORT'))
+        raise RuntimeError('IPC lane is busy')
+    @classmethod
+    def from_env(cls, timeout):
+        raise RuntimeError('IPC lane is busy')
+`)
+      writeFileSync(resolve(bridge, 'models.py'), 'class ExecutionStatus: pass')
+      writeFileSync(resolve(bridge, 'virtuoso/dialogs.py'), `
+from types import SimpleNamespace as DialogTarget
+def parse_inspection(payload, target):
+    return DialogTarget(status='blocked', dialogs=payload)
+`)
+      writeFileSync(resolve(bridge, 'virtuoso/x11.py'), `
+import os
+def inspect_dialogs(*args, pid, display, **kwargs):
+    assert str(pid) == os.environ['RB_VIRTUOSO_PID']
+    return [dict(window_id='0x123', title=f'{pid} on {display}')]
+def dismiss_window(*args, pid, display, **kwargs):
+    assert display == ':' + os.environ['VB_LOCAL_PORT']
+    assert str(pid) == os.environ['RB_VIRTUOSO_PID']
+    return [dict(status='closed', closure_confirmed=True, still_mapped=False)]
+`)
+      return { first, second, env, pythonBin }
+    }
+
+    it('routes by session even with a launcher-derived override; preserves forced ports', async () => {
+      const { first, second, env, pythonBin } = fixture()
+      const derived = { ...env, RB_PORT_OVERRIDE: '28000', NOVOSENSE_BRIDGE_PORT: '28000', NOVOSENSE_BRIDGE_PORT_SOURCE: 'derived' }
+      const tool = createVirtuosoCheckTool({
+        getWorkspaceDir: id => id === 'sess-1' ? second.cwd : first.cwd,
+        probeFn: options => probeVirtuosoConnection({ ...options, env: derived, pythonBin }),
+      })
+      const { exec } = makeExec()
+      expect(await tool.execute({}, exec)).toMatchObject({
+        status: 'ciw_busy', instance_id: second.instance_id, port: second.port, virtuoso_pid: second.pid,
+        cds_log_tail: 'log for 27002', dialogs: [{ title: `${second.pid} on ${second.display}` }],
+      })
+      expect(await tool.execute({ instance_id: first.instance_id }, exec)).toMatchObject({ port: first.port })
+      expect(await probeVirtuosoConnection({ env: { ...env, RB_PORT_OVERRIDE: '28000' }, pythonBin })).toMatchObject({
+        status: 'ciw_busy', port: 28000, virtuoso_pid: null,
+      })
+      expect(await probeVirtuosoConnection({ env, pythonBin, targetPort: 28001, targetCdsLogPath: second.cds_log_path })).toMatchObject({
+        status: 'ciw_busy', port: 28001, cds_log_tail: 'log for 27002',
+      })
+    })
+
+    it('renders copyable candidates without probing, leaking identity paths or choosing a port', async () => {
+      const { first, second, env } = fixture()
+      const tool = createVirtuosoCheckTool({ probeFn: () => probeVirtuosoConnection({ env, pythonBin: '/must/not/run' }) })
+      const { exec, concludeTurn } = makeExec()
+      const value = await tool.execute({}, exec)
+      expect(value).toMatchObject({ status: 'ambiguous', connected: false, message: expect.stringContaining('instance_id') })
+      expect(concludeTurn).toHaveBeenCalledTimes(1)
+      const meta = tool.output.presentationMeta?.({}, JSON.parse(JSON.stringify(value)))
+      if (!isVirtuosoCheckMeta(meta)) throw new Error('Missing status card')
+      expect(buildCardModel(meta).steps.map(step => step.command)).toEqual([first.instance_id, second.instance_id])
+      const rendered = JSON.stringify(VirtuosoStatusTail({ turn: { data: new Map([[VIRTUOSO_GUARD_TURN_KEY, meta]]) } }))
+      for (const entry of [first, second]) {
+        expect(rendered).toContain(entry.instance_id)
+        expect(rendered).toContain(entry.cds_lib_path)
+        expect(rendered).toContain(entry.kind)
+        expect(rendered).not.toContain(entry.identity_path)
+      }
+    })
+
+    it('lists only public instance fields and identifies the session workspace', async () => {
+      const { second } = fixture()
+      vi.stubEnv('NOVOSENSE_VIRTUOSO_REGISTRY_DIR', root)
+      const tool = createVirtuosoListInstancesTool({ getWorkspaceDir: () => second.cwd })
+      expect(tool.name).toBe('virtuoso_list_instances')
+      expect(tool.isConcurrencySafe?.({})).toBe(true)
+      const value = await tool.execute({}, makeExec().exec)
+      expect(value).toMatchObject({ status: 'matched', matched_instance_id: second.instance_id,
+        instances: [expect.objectContaining({ kind: 'gui' }), expect.objectContaining({ display: second.display, cwd: second.cwd })] })
+      expect(JSON.stringify(value)).not.toContain('identity_path')
+      expect(JSON.stringify(value)).not.toContain('log_path')
+      const detached = createVirtuosoListInstancesTool({ getWorkspaceDir: () => { throw new Error('No workspace') } })
+      expect(await detached.execute({}, makeExec().exec)).toMatchObject({ status: 'ambiguous' })
+    })
+
+    it('dismisses only on the requested PID and display, reading only its own log', async () => {
+      const { first, second, pythonBin, env } = fixture()
+      const tool = createVirtuosoDismissDialogTool({
+        getWorkspaceDir: () => first.cwd,
+        dismissFn: options => dismissVirtuosoDialog({ ...options, env, pythonBin }),
+      })
+      const args = { window_id: '0x123', expected_title: `${second.pid} on ${second.display}`, instance_id: second.instance_id }
+      expect(await tool.execute(args, makeExec().exec)).toMatchObject({
+        dismissed: true, virtuoso_pid: second.pid, matched_title: args.expected_title, cds_log_tail: 'log for 27002',
+      })
+      expect(await tool.execute({ ...args, instance_id: 'missing' }, makeExec().exec)).toMatchObject({ dismissed: false })
+      const ambiguous = await dismissVirtuosoDialog({ env, windowId: args.window_id, expectedTitle: args.expected_title, pythonBin: '/must/not/run' })
+      expect(ambiguous.dismissed).toBe(false)
+      expect(ambiguous.detail).toContain('instance_id')
+    })
+
+    it('offers a one-time hook command and retains the manual fallback on disconnected cards', async () => {
+      const tool = createVirtuosoCheckTool({ probeFn: async () => ({
+        connected: false, status: 'not_running', host: '127.0.0.1', port: 27000, virtuoso_pid: null,
+        elapsed_ms: 1, setup_path: SETUP_PATH, setup_exists: true, detail: 'refused',
+      }) })
+      const value = await tool.execute({}, makeExec().exec)
+      const command = 'novosense-dsh virtuoso-hook install'
+      expect(value).toMatchObject({ message: expect.stringContaining(command) })
+      const meta = tool.output.presentationMeta?.({}, JSON.parse(JSON.stringify(value)))
+      if (!isVirtuosoCheckMeta(meta)) throw new Error('Missing status card')
+      expect(meta.hookCommand).toBe(command)
+      expect(buildCardModel(meta).steps.map(step => step.command)).toEqual([command, 'RB_PORT=27000 virtuoso &', `load("${SETUP_PATH}")`])
+    })
+  })
 
   it('concludes turn and emits 3-step setup+launch+load commands with cds.lib dir when setup.il does not exist', async () => {
     const tool = createVirtuosoCheckTool({

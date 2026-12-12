@@ -6,13 +6,53 @@ bundled novosense_cdf_engine.il matches the canonical shared engine."""
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import sys
+import tempfile
+from unittest.mock import patch
 
 
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_registry(py_dir: Path, repo_root: Path) -> None:
+    from virtuoso_bridge import novosense_registry as registry
+    from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
+
+    module = Path(registry.__file__).resolve()
+    assert module.is_relative_to(py_dir)
+    assert sha256_file(module) == sha256_file(repo_root / "patches/virtuoso-bridge/novosense_registry.py")
+    assert callable(VirtuosoClient.from_registry)
+    with tempfile.TemporaryDirectory(prefix="vb-registry-", dir="/tmp") as root:
+        env = {"NOVOSENSE_VIRTUOSO_REGISTRY_DIR": root + "/virtuoso-instances", "HOME": root,
+               "VB_BRIDGE_TOKEN": root + "/token", "VB_REMOTE_HOST": "localhost"}
+        with patch.dict(os.environ, env, clear=True):
+            port = registry.pick_free_port()
+            assert 26000 <= port <= 31999
+            pid = os.getpid()
+            library = Path(root) / "cds.lib"
+            record = registry.register_instance(pid=pid, cwd=root, preferred_port=port, cds_lib_path=library)
+            assert registry.list_live_instances(verify_handshake=False) == [record]
+            assert 29000 <= registry.pick_free_port(kind="managed_xvfb") <= 31999
+            other = dict(record, kind="managed_xvfb", instance_id="managed_xvfb-123-456")
+            records = [other, record]
+            assert registry.select_instance(records, cds_lib_path=library)["instance"] == record
+            assert registry.select_instance(records, instance_id=other["instance_id"])["instance"] == other
+            assert registry.select_instance(records)["status"] == "ambiguous"
+            with patch.object(registry, "list_live_instances", return_value=[record]) as discover:
+                assert VirtuosoClient.from_registry(instance_id=record["instance_id"])._port == record["port"]
+                assert VirtuosoClient.from_env()._port == record["port"]
+                discover.reset_mock()
+                os.environ["VB_REMOTE_PORT"] = "26010"
+                assert VirtuosoClient.from_env()._port == 26010
+                discover.assert_not_called()
+            filename = registry.registry_dir() / f"{pid}.json"
+            filename.write_text(json.dumps(dict(record, boot_id="previous-boot")))
+            assert registry.list_live_instances(verify_handshake=False) == []
+            assert not filename.exists()
 
 
 def main() -> int:
@@ -81,7 +121,7 @@ def main() -> int:
     assert isinstance(r, dict) and r["w"] == "2u" and r.status == "verified"
 
     # Verify VB_REMOTE_SCRATCH_ROOT overrides all IPC temp paths (bwrap --tmpfs /tmp fix)
-    import inspect, tempfile
+    import inspect
     from virtuoso_bridge.transport.remote_paths import default_virtuoso_bridge_dir, remote_scratch_root
     from virtuoso_bridge.virtuoso.maestro import lifecycle as maestro_lifecycle, writer as maestro_writer
     from virtuoso_bridge.virtuoso.maestro.reader import _skill as maestro_rskill, runs as maestro_runs
@@ -106,7 +146,8 @@ def main() -> int:
             else:
                 os.environ["VB_REMOTE_SCRATCH_ROOT"] = prev
 
-    print(f"OK: verified patched virtuoso_bridge at {vb_file} with shared CDF engine ({packaged_il.name}) & VB_REMOTE_SCRATCH_ROOT")
+    verify_registry(py_dir, repo_root)
+    print(f"OK: verified patched virtuoso_bridge at {vb_file} with shared CDF engine ({packaged_il.name}), VB_REMOTE_SCRATCH_ROOT and registry")
     return 0
 
 

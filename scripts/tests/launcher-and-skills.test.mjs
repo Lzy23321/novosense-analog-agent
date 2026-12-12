@@ -237,6 +237,162 @@ ${web}
 `, 0o700);
 }
 
+test('virtuoso-hook backs up once, updates only its guarded block and preserves engineer code', t => {
+  const { home, base, env } = launcherFixture(t);
+  const target = path.join(home, '.cdsinit');
+  const backup = target + '.novosense.bak';
+  const original = '; 本人的配置\r\nload("my file.il")\r\n';
+  const suffix = 'printf("still here")\n';
+  const relative = 'runtime/virtuoso/novosense_bridge_autoload.il';
+  const autoload = path.join(base, relative);
+  const hook = (...args) => run(script('novosense-dsh'), ['--base', base, 'virtuoso-hook', ...args], env).stdout;
+  write(autoload, '');
+  assert.match(hook('uninstall'), /未安装/);
+  assert.equal(fs.existsSync(target), false);
+  write(target, original, 0o644);
+  assert.match(hook('status'), /未安装/);
+  assert.equal(JSON.parse(hook('status', '--json')).installed, false);
+  assert.equal(fs.existsSync(backup), false);
+  hook('install');
+  const expected = original + [
+    '; BEGIN NOVOSENSE VIRTUOSO BRIDGE',
+    '; Managed by novosense-dsh virtuoso-hook — do not edit inside this block.',
+    `when(isFile("${autoload}") errset(load("${autoload}")))`,
+    '; END NOVOSENSE VIRTUOSO BRIDGE', '',
+  ].join('\n');
+  assert.equal(fs.readFileSync(backup, 'utf8'), original);
+  assert.equal(fs.readFileSync(target, 'utf8'), expected);
+  const inode = fs.statSync(target).ino;
+  hook('install');
+  assert.equal(fs.statSync(target).ino, inode);
+  assert.equal(fs.readFileSync(target, 'utf8'), expected);
+  assert.match(hook('status'), /已安装/);
+  assert.deepEqual(JSON.parse(hook('status', '--json')), {
+    installed: true, cdsinit: target, autoload, autoload_exists: true, valid: true,
+  });
+  fs.appendFileSync(target, suffix);
+  const moved = path.join(home, 'new base', relative);
+  write(moved, '');
+  run(script('novosense-dsh'), ['--base', path.join(home, 'new base'), 'virtuoso-hook', 'install'], env);
+  assert.equal(fs.readFileSync(target, 'utf8'), expected.replaceAll(autoload, moved) + suffix);
+  fs.unlinkSync(moved);
+  const status = JSON.parse(hook('status', '--json'));
+  assert.equal(status.autoload, moved);
+  assert.equal(status.autoload_exists, false);
+  assert.equal(status.valid, false);
+  hook('uninstall');
+  assert.equal(fs.readFileSync(target, 'utf8'), original + suffix);
+  assert.equal(fs.readFileSync(backup, 'utf8'), original);
+  assert.match(hook('uninstall'), /未安装/);
+  assert.match(hook('status'), /未安装/);
+});
+
+test('virtuoso-hook preserves non-UTF8 bytes and a missing final newline, rejecting unsafe edits', t => {
+  const { home, base, env } = launcherFixture(t);
+  const cli = script('novosense-dsh');
+  const flags = ['--base', base, 'virtuoso-hook'];
+  const target = path.join(home, '.cdsinit');
+  const engineer = path.join(home, 'engineer.il');
+  const original = Buffer.from('; \xff\xfe\nload("engineer.il")', 'latin1');
+  write(engineer, original);
+  fs.symlinkSync(engineer, target);
+  assert.match(run(cli, [...flags, 'install'], env, 3).stderr, /符号链接/);
+  assert.deepEqual(fs.readFileSync(engineer), original);
+  assert.equal(fs.existsSync(target + '.novosense.bak'), false);
+  fs.unlinkSync(target);
+  write(target, original);
+  run(cli, [...flags, 'install'], env);
+  run(cli, [...flags, 'uninstall'], env);
+  assert.deepEqual(fs.readFileSync(target), original);
+  const broken = '; BEGIN NOVOSENSE VIRTUOSO BRIDGE\nload("keep.il")\n';
+  write(target, broken);
+  for (const action of ['install', 'uninstall']) {
+    assert.match(run(cli, [...flags, action], env, 3).stderr, /标记/);
+    assert.equal(fs.readFileSync(target, 'utf8'), broken);
+  }
+  for (const args of [[], ['install', '--json'], ['status', '--port', '20000'], ['status', '-n', '80'], ['install', 'status']]) {
+    run(cli, [...flags, ...args], env, 2);
+  }
+});
+
+test('status lists only owned live Virtuoso identities without changing DSH state or exposing tokens', t => {
+  const { home, base, env, runtime } = launcherFixture(t, true);
+  const flags = ['--base', base, 'status'];
+  const status = (...args) => run(script('novosense-dsh'), [...flags, ...args], env, 1).stdout;
+  const report = () => JSON.parse(status('--json'));
+  const registry = path.join(runtime, 'virtuoso-instances');
+  const pid = process.pid;
+  const stat = fs.readFileSync('/proc/self/stat', 'utf8');
+  const live = {
+    schema_version: 1, instance_id: 'gui-test', kind: 'gui', pid,
+    start_ticks: Number(stat.slice(stat.lastIndexOf(') ') + 2).split(' ')[19]),
+    boot_id: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+    host: '127.0.0.1', port: 27001, cwd: home, cds_lib_path: path.join(home, 'cds.lib'),
+    display: ':0', cds_log_path: path.join(home, 'CDS.log'),
+  };
+  const entry = path.join(registry, `${pid}.json`);
+  assert.match(status(), /已发现 Virtuoso 实例：0 个.*virtuoso-hook install/);
+  fs.mkdirSync(registry, { mode: 0o700 });
+  write(entry, JSON.stringify({ ...live, token: 'do-not-print' }));
+  write(path.join(registry, '99999999.json'), JSON.stringify({ ...live, pid: 99999999 }));
+  write(path.join(registry, '1.json'), '{broken');
+  assert.deepEqual(report(), {
+    running: false, healthy: false, pid: null, port: null, user: runtime.slice('/tmp/novosense-analog-agent-'.length),
+    dsh_home: path.join(home, '.novosense-analog-agent/dsh'), runtime_dir: runtime,
+    bridge_port: 31999, bridge_port_source: 'derived', log: path.join(runtime, 'dsh.log'), virtuoso_instances: [live],
+  });
+  const human = status();
+  assert.match(human, /已发现 Virtuoso 实例：1 个/);
+  assert.ok(human.includes(`gui PID ${pid} 端口 27001`));
+  assert.ok(human.includes(live.cds_lib_path));
+  assert.doesNotMatch(human, /do-not-print/);
+  for (const change of [{ start_ticks: live.start_ticks + 1 }, { boot_id: 'previous-boot' }, { pid: process.ppid }]) {
+    write(entry, JSON.stringify({ ...live, ...change }));
+    assert.deepEqual(report().virtuoso_instances, []);
+  }
+  const custom = path.join(home, 'custom-registry');
+  const other = path.join(custom, `${pid}.json`);
+  const managed = { ...live, kind: 'managed_xvfb', start_ticks: String(live.start_ticks) };
+  fs.mkdirSync(custom, { mode: 0o700 });
+  write(other, JSON.stringify(managed));
+  fs.unlinkSync(entry);
+  fs.symlinkSync(other, entry);
+  assert.deepEqual(report().virtuoso_instances, []);
+  env.NOVOSENSE_VIRTUOSO_REGISTRY_DIR = path.join(home, 'link');
+  fs.symlinkSync(custom, env.NOVOSENSE_VIRTUOSO_REGISTRY_DIR);
+  assert.deepEqual(report().virtuoso_instances, []);
+  env.NOVOSENSE_VIRTUOSO_REGISTRY_DIR = custom;
+  assert.deepEqual(report().virtuoso_instances, [managed]);
+});
+
+test('launcher exports dynamic Bridge and managed Virtuoso settings with user and environment precedence', t => {
+  const { home, base, env } = launcherFixture(t);
+  prepareDsh(base);
+  const launch = () => {
+    run(script('novosense-dsh'), ['--base', base, 'start', '--foreground', '--workspace', home], {
+      ...env, NOVOSENSE_SIM_SCRATCH: path.join(home, 'scratch'),
+    });
+    return fs.readFileSync(path.join(home, 'child.env'), 'utf8').split('\n');
+  };
+  const defaults = launch();
+  assert.ok(defaults.includes('NOVOSENSE_MANAGED_VIRTUOSO_MAX=2'));
+  assert.ok(defaults.includes('NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC=300'));
+  assert.ok(defaults.includes('NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB=8192'));
+  write(path.join(base, 'config/site.env'), [
+    'NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE=29000', 'NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN=400',
+    'NOVOSENSE_MANAGED_VIRTUOSO_MAX=4', 'NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC=60',
+    'NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB=4096', '',
+  ].join('\n'));
+  write(path.join(home, '.novosense-analog-agent/user.env'), 'NOVOSENSE_MANAGED_VIRTUOSO_MAX=3\nNOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN=200\n');
+  env.NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC = '90';
+  const configured = launch();
+  assert.ok(configured.includes('NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE=29000'));
+  assert.ok(configured.includes('NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN=200'));
+  assert.ok(configured.includes('NOVOSENSE_MANAGED_VIRTUOSO_MAX=3'));
+  assert.ok(configured.includes('NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC=90'));
+  assert.ok(configured.includes('NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB=4096'));
+});
+
 test('E_PORT_CONTRACT: launcher matches the shared Bridge vectors and configuration precedence', t => {
   const { home, base, env } = launcherFixture(t, true);
   prepareDsh(base);

@@ -14,7 +14,10 @@ usage() {
   sync-plugins                           同步八个标配离线插件
   start|restart [--foreground] [--port PORT] [--workspace DIR]
   stop                                   停止个人服务
-  status [--json]                         查看状态（不输出登录令牌）
+  status [--json]                         查看 DSH 和存活的 Virtuoso 实例（不输出登录令牌）
+  virtuoso-hook install                   在 ~/.cdsinit 安装自动连接钩子，首次修改前备份原文件
+  virtuoso-hook status [--json]           查看钩子、目标文件与自动加载脚本状态
+  virtuoso-hook uninstall                 仅移除 ~/.cdsinit 中的托管块
   url                                    查看最新登录地址（含令牌，请勿分享）
   logs [-f|--follow] [-n LINES]            查看私密日志
 底座：--base > NOVOSENSE_BASE_DIR > bin 所在安装目录 > 默认路径。
@@ -23,8 +26,8 @@ HELP
 }
 SELF=$(readlink -f -- "${BASH_SOURCE[0]}") || die 3 '无法解析入口路径'
 SELF_DIR=${SELF%/*}
-BASE_ARG= COMMAND= PORT_ARG= WORKSPACE_ARG=
-FOREGROUND=0 REINIT=0 JSON=0 FOLLOW=0 LINES=80
+BASE_ARG= COMMAND= PORT_ARG= WORKSPACE_ARG= HOOK_ACTION=
+FOREGROUND=0 REINIT=0 JSON=0 FOLLOW=0 LINES=
 while (($#)); do
   case $1 in
     --base|--port|--workspace|-n)
@@ -39,6 +42,12 @@ while (($#)); do
     --json) JSON=1; shift ;;
     -f|--follow) FOLLOW=1; shift ;;
     -h|--help|help) usage; exit 0 ;;
+    virtuoso-hook)
+      [[ -z $COMMAND ]] || die 2 '只能指定一个子命令'
+      case ${2:-} in
+        install|status|uninstall) COMMAND=$1; HOOK_ACTION=$2; shift 2 ;;
+        *) die 2 '用法：novosense-dsh virtuoso-hook <install|status|uninstall>' ;;
+      esac ;;
     open|init|sync-plugins|start|stop|restart|status|url|logs)
       [[ -z $COMMAND ]] || die 2 '只能指定一个子命令'
       COMMAND=$1; shift ;;
@@ -50,8 +59,9 @@ done
   { [[ -z $PORT_ARG && -z $WORKSPACE_ARG && $FOREGROUND == 0 ]] || die 2 '启动选项仅用于 open/start/restart'; }
 [[ $COMMAND != open || $FOREGROUND == 0 ]] || die 2 'open 命令不支持 --foreground'
 [[ $COMMAND == init || $COMMAND == start || $COMMAND == restart || $REINIT == 0 ]] || die 2 '--reinit-plugins 用于初始化或启动'
-[[ $COMMAND == status || $JSON == 0 ]] || die 2 '--json 仅用于 status'
-[[ $COMMAND == logs || ( $FOLLOW == 0 && $LINES == 80 ) ]] || die 2 '日志选项仅用于 logs'
+[[ $COMMAND == status || $HOOK_ACTION == status || $JSON == 0 ]] || die 2 '--json 仅用于 status'
+[[ $COMMAND == logs || ( $FOLLOW == 0 && -z $LINES ) ]] || die 2 '日志选项仅用于 logs'
+LINES=${LINES:-80}
 [[ $LINES =~ ^[0-9]+$ && ${#LINES} -le 6 ]] || die 2 '日志行数须为非负整数（最多六位）'
 INFERRED_BASE=/var/tmp/novosense-analog-agent-base
 [[ ${SELF_DIR##*/} != bin ]] || INFERRED_BASE=${SELF_DIR%/*}
@@ -220,6 +230,8 @@ read_env() {
     if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:${#value}-2}; else value=${value%%[[:space:]]#*}; fi
     value=$(expand_value "$value")
     case $key in
+      NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE|NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN|\
+      NOVOSENSE_MANAGED_VIRTUOSO_MAX|NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC|NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB|\
       NOVOSENSE_DEFAULT_LOCALE|NOVOSENSE_ALLOW_NATIVE_PICKER|NOVOSENSE_FASTHUB_URL|NOVOSENSE_ADMIN_USERS|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_SHARED_SKILLS_DIR|NOVOSENSE_SKILL_SUBMISSIONS_DIR|NOVOSENSE_PROJECT_SKILLS_DIR|NOVOSENSE_NFS_POLLING|NOVOSENSE_CHOKIDAR_INTERVAL|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN|NOVOSENSE_BRIDGE_PORT_BASE|NOVOSENSE_BRIDGE_PORT_SPAN|NOVOSENSE_SIM_SCRATCH|NOVOSENSE_EDA_ENV_SCRIPT|NOVOSENSE_OCEAN_IDLE_TTL_SEC|NOVOSENSE_SPECTRE_MAX_CONCURRENCY|NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC)
         if [[ $prefix == SITE || -n $value || ! -v file_env[$key] ]]; then
           file_env[$key]=$value
@@ -236,9 +248,13 @@ load_config() {
   read_env "$BASE_DIR/config/site.env" SITE
   read_env "$PERSONAL_DIR/user.env" USER
   local key
-  for key in NOVOSENSE_DEFAULT_LOCALE NOVOSENSE_ALLOW_NATIVE_PICKER NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN NOVOSENSE_BRIDGE_PORT_BASE NOVOSENSE_BRIDGE_PORT_SPAN NOVOSENSE_SIM_SCRATCH NOVOSENSE_EDA_ENV_SCRIPT NOVOSENSE_OCEAN_IDLE_TTL_SEC NOVOSENSE_SPECTRE_MAX_CONCURRENCY NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC; do
-    if [[ ! -v $key && -v file_env[$key] ]]; then export "$key=${file_env[$key]}"; fi
+  for key in "${!file_env[@]}"; do
+    [[ $key != NOVOSENSE_SHARED_SKILLS_DIR ]] || continue
+    if [[ ! -v $key ]]; then export "$key=${file_env[$key]}"; fi
   done
+  export NOVOSENSE_MANAGED_VIRTUOSO_MAX="${NOVOSENSE_MANAGED_VIRTUOSO_MAX:-2}"
+  export NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC="${NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC:-300}"
+  export NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB="${NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB:-8192}"
   local shared_skills=${NOVOSENSE_SHARED_SKILLS_DIR:-${file_env[NOVOSENSE_SHARED_SKILLS_DIR]:-}}
   if [[ -n $shared_skills ]]; then
     export NOVOSENSE_SHARED_SKILLS_DIR="$shared_skills"
@@ -479,6 +495,7 @@ resolve_bridge_port() {
 export_bridge_env() {
   resolve_bridge_port
   export NOVOSENSE_BRIDGE_PORT="$BRIDGE_PORT"
+  export NOVOSENSE_BRIDGE_PORT_SOURCE="$BRIDGE_PORT_SOURCE"
   if local_bridge; then
     if [[ -z ${VB_REMOTE_HOST:-} && -z ${VB_DAEMON_HOST:-} ]]; then export VB_REMOTE_HOST=localhost; fi
     export VB_REMOTE_PORT="$BRIDGE_PORT" VB_LOCAL_PORT="$BRIDGE_PORT"
@@ -721,6 +738,130 @@ json_string() {
   value=${value//$'\n'/\\n}; value=${value//$'\r'/\\r}; value=${value//$'\t'/\\t}
   printf '"%s"' "$value"
 }
+virtuoso_hook() (
+  local target="$HOME/.cdsinit" backup="$HOME/.cdsinit.novosense.bak" temporary= node=$NODE
+  local relative=runtime/virtuoso/novosense_bridge_autoload.il
+  local autoload="$BASE_DIR/$relative"
+  if [[ ! -f $autoload && ${SELF_DIR##*/} == scripts && -f $SELF_DIR/../$relative ]]; then
+    autoload="${SELF_DIR%/*}/$relative"
+  fi
+  [[ -x $node ]] || node=$(command -v node) || die 3 '管理 Virtuoso 钩子需要 Node 运行时'
+  [[ $HOOK_ACTION == status ]] || lock_acquire
+  [[ ! -L $target && ( ! -e $target || ( -f $target && -O $target ) ) ]] || die 3 "拒绝符号链接或非本人普通文件：$target"
+  if [[ $HOOK_ACTION != status ]]; then
+    [[ ! -L $backup && ( ! -e $backup || ( -f $backup && -O $backup ) ) ]] || die 3 "备份路径不安全：$backup"
+    temporary=$(mktemp "$HOME/.cdsinit.XXXXXX") || die 3 '无法创建 .cdsinit 临时文件'
+    trap 'rm -f -- "$temporary"' EXIT
+  fi
+  "$node" - "$HOOK_ACTION" "$JSON" "$target" "$autoload" "$temporary" "$backup" <<'JS'
+const fs = require('node:fs');
+const [action, json, target, autoload, temporary, backup] = process.argv.slice(2);
+const read = file => fs.readFileSync(file, { encoding: 'latin1', flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW });
+const source = fs.existsSync(target) ? read(target) : '';
+const markers = [...source.matchAll(/^; (BEGIN|END) NOVOSENSE VIRTUOSO BRIDGE\r?(?:\n|$)/gm)];
+if (markers.length && (markers.length !== 2 || markers[0][1] !== 'BEGIN' || markers[1][1] !== 'END')) {
+  console.error('错误：.cdsinit 中的 Virtuoso 钩子标记不完整或重复，拒绝修改');
+  process.exit(3);
+}
+const installed = markers.length === 2;
+const start = installed ? markers[0].index : source.length;
+const end = installed ? markers[1].index + markers[1][0].length : source.length;
+if (action === 'status') {
+  const current = Buffer.from(source.slice(start, end), 'latin1').toString('utf8');
+  const match = current.match(/^when\(isFile\(("(?:\\.|[^"\\])*")\) errset\(load\(\1\)\)\)$/m);
+  const configured = match ? JSON.parse(match[1]) : autoload;
+  const exists = fs.statSync(configured, { throwIfNoEntry: false })?.isFile() ?? false;
+  if (json === '1') {
+    console.log(JSON.stringify({ installed, cdsinit: target, autoload: configured, autoload_exists: exists, valid: !!match && exists }));
+  } else {
+    console.log(`Virtuoso 钩子：${installed ? '已安装' : '未安装'}${installed && !match ? '（加载语句异常，请重新安装）' : ''}`);
+    console.log(`目标文件：${target}\n自动加载脚本：${configured}（${exists ? '存在' : '不存在'}）`);
+  }
+} else {
+  let prefix = source.slice(0, start);
+  let block = '';
+  if (action === 'install') {
+    const literal = JSON.stringify(autoload);
+    if (prefix && !prefix.endsWith('\n')) prefix += '\n';
+    block = Buffer.from(`; BEGIN NOVOSENSE VIRTUOSO BRIDGE
+; Managed by novosense-dsh virtuoso-hook — do not edit inside this block.
+when(isFile(${literal}) errset(load(${literal})))
+; END NOVOSENSE VIRTUOSO BRIDGE
+`).toString('latin1');
+  } else if (installed && end === source.length && prefix && fs.existsSync(backup) && prefix === read(backup) + '\n') {
+    prefix = prefix.slice(0, -1);
+  }
+  fs.writeFileSync(temporary, prefix + block + source.slice(end), 'latin1');
+}
+JS
+  [[ $HOOK_ACTION != status ]] || return 0
+  if [[ -f $target ]]; then
+    if cmp -s -- "$target" "$temporary"; then
+      if [[ $HOOK_ACTION == install ]]; then printf 'Virtuoso 钩子已安装。\n'; else printf 'Virtuoso 钩子未安装。\n'; fi
+      return 0
+    fi
+    [[ -e $backup ]] || cp -nT -- "$target" "$backup" || die 3 '无法备份 .cdsinit'
+    chmod --reference="$target" -- "$temporary"
+  elif [[ $HOOK_ACTION == uninstall ]]; then
+    printf 'Virtuoso 钩子未安装。\n'
+    return 0
+  fi
+  mv -fT -- "$temporary" "$target"
+  if [[ $HOOK_ACTION == install ]]; then printf 'Virtuoso 钩子已安装：%s\n' "$autoload"; else printf 'Virtuoso 钩子已卸载。\n'; fi
+)
+virtuoso_instances() {
+  local registry=${NOVOSENSE_VIRTUOSO_REGISTRY_DIR:-$RUNTIME_DIR/virtuoso-instances} node=$NODE
+  [[ -d $registry && ! -L $registry && -O $registry ]] || return 1
+  [[ -x $node ]] || node=$(command -v node) || return 1
+  "$node" - "$registry" "$JSON" <<'JS'
+const fs = require('node:fs');
+const path = require('node:path');
+const [registry, json] = process.argv.slice(2);
+const directory = fs.openSync(registry, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+const root = `/proc/self/fd/${directory}`;
+const owner = fs.fstatSync(directory);
+if (owner.uid !== process.getuid() || (owner.mode & 0o022) || fs.realpathSync.native(root) !== path.resolve(registry)) process.exit(1);
+const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+const instances = [];
+for (const name of fs.readdirSync(root).sort()) {
+  if (!/^[1-9]\d*\.json$/.test(name)) continue;
+  try {
+    const descriptor = fs.openSync(path.join(root, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    let entry;
+    try {
+      const stat = fs.fstatSync(descriptor);
+      if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o022) || stat.size > 65536) continue;
+      entry = JSON.parse(fs.readFileSync(descriptor, 'utf8'));
+    } finally {
+      fs.closeSync(descriptor);
+    }
+    if (!entry || typeof entry !== 'object') continue;
+    const { schema_version, instance_id, kind, pid, start_ticks, boot_id, host, port, cwd, cds_lib_path, display, cds_log_path } = entry;
+    if (schema_version !== 1 || boot_id !== boot || !Number.isSafeInteger(pid) || name !== `${pid}.json` ||
+        !['gui', 'managed_xvfb'].includes(kind) || !Number.isInteger(port) || port < 1024 || port > 32767 ||
+        !['number', 'string'].includes(typeof start_ticks) || host !== '127.0.0.1' || !instance_id ||
+        ![instance_id, cwd, cds_lib_path, display, cds_log_path].every(value => value == null || typeof value === 'string')) continue;
+    if (fs.statSync(`/proc/${pid}`).uid !== process.getuid()) continue;
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = raw.slice(raw.lastIndexOf(') ') + 2).split(' ');
+    if (['Z', 'X', 'x'].includes(fields[0]) || fields[19] !== String(start_ticks)) continue;
+    instances.push({ schema_version, instance_id, kind, pid, start_ticks, boot_id, host, port, cwd, cds_lib_path, display, cds_log_path });
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && !['ENOENT', 'ELOOP', 'EACCES', 'ESRCH'].includes(error.code)) {
+      console.error(`跳过无效 Virtuoso 实例 ${name}`);
+    }
+  }
+}
+fs.closeSync(directory);
+if (json === '1') process.stdout.write(JSON.stringify(instances));
+else if (instances.length) {
+  console.log(`已发现 Virtuoso 实例：${instances.length} 个`);
+  for (const entry of instances) {
+    console.log(`  ${entry.kind} PID ${entry.pid} 端口 ${entry.port} cds.lib ${JSON.stringify(entry.cds_lib_path ?? '-')}`);
+  }
+} else process.exitCode = 1;
+JS
+}
 status_user() {
   load_config 2>/dev/null || true
   resolve_bridge_port
@@ -742,6 +883,8 @@ status_user() {
     printf ',"runtime_dir":'; json_string "$RUNTIME_DIR"
     printf ',"bridge_port":%s,"bridge_port_source":' "${BRIDGE_PORT:-null}"; json_string "${BRIDGE_PORT_SOURCE:-derived}"
     printf ',"log":'; json_string "$LOG_FILE"
+    printf ',"virtuoso_instances":'
+    virtuoso_instances || printf '[]'
     printf '}\n'
   else
     if [[ $running == true ]]; then
@@ -752,6 +895,7 @@ status_user() {
       printf 'DSH 未运行。\n'
     fi
     printf 'Bridge 隔离端口（候选）：%s（来源 %s，零预启）\n' "$BRIDGE_PORT" "$BRIDGE_PORT_SOURCE"
+    virtuoso_instances || printf '已发现 Virtuoso 实例：0 个（可运行 novosense-dsh virtuoso-hook install 开启自动连接）\n'
     printf '个人目录：%s\n临时目录：%s\n日志：%s\n' "$DSH_HOME" "$RUNTIME_DIR" "$LOG_FILE"
   fi
   return "$rc"
@@ -773,6 +917,7 @@ case $COMMAND in
   stop) lock_acquire; stop_user ;;
   restart) lock_acquire; stop_user; start_user ;;
   status) status_user ;;
+  virtuoso-hook) virtuoso_hook ;;
   url)
     [[ ! -L $LOG_FILE && -r $LOG_FILE ]] || die 5 '还没有可读取的个人日志'
     secure_file "$LOG_FILE"

@@ -6,7 +6,7 @@ Never mutates /opt/virtuoso-bridge-lite. Mirrors patches/dsh-context/ discipline
   - Seeds clean upstream snapshot into .runtime/cache/virtuoso-bridge-src once.
   - Verifies exact SHA-256 of every patched upstream file before patching.
   - Asserts every patch anchor matches exactly once.
-  - Packs a reproducible PEP 427 wheel (virtuoso_bridge-1.0.0+ns1-py3-none-any.whl)
+  - Packs a reproducible PEP 427 wheel
     using only Python stdlib (zero network, zero build-backend downloads).
 """
 
@@ -22,11 +22,12 @@ import shutil
 import tempfile
 import zipfile
 
-WHEEL_VERSION = "1.0.0+ns3"
+WHEEL_VERSION = "1.0.0+ns4"
 WHEEL_NAME = f"virtuoso_bridge-{WHEEL_VERSION}-py3-none-any.whl"
 DIST_INFO = f"virtuoso_bridge-{WHEEL_VERSION}.dist-info"
 
 EXPECTED_UPSTREAM_SHA256 = {
+    "virtuoso_bridge/virtuoso/basic/bridge.py": "3a01ea1dc70123580d4297d7a98459fad2db63d061db52cbe6b16f55e2655229",
     "virtuoso_bridge/virtuoso/schematic/params.py": "7035c2c0da5856675b2f8f3d9d1280dd603796510fb0264519737c475659f3a9",
     "virtuoso_bridge/virtuoso/schematic/editor.py": "b1d5de2681703c92d711be7c8b3e2bc0385fc81c2d5f068de4b0f0d78fc85324",
     "virtuoso_bridge/virtuoso/schematic/manifest.py": "bf5c4f5d239685e9eb38e55659ee098af382061993a2b245498d9a5ca4aab1d7",
@@ -105,6 +106,8 @@ def apply_patches(pkg_root: Path) -> list[str]:
         pkg_root / "virtuoso_bridge" / "virtuoso" / "schematic" / "novosense_cdf.py",
     )
     applied.append("bundle:novosense_cdf_engine.il+novosense_cdf.py")
+    shutil.copy2(PATCH_DIR / "novosense_registry.py", pkg_root / "virtuoso_bridge" / "novosense_registry.py")
+    applied.append("bundle:novosense_registry.py")
 
     # 3. Patch params.py
     params_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "schematic" / "params.py"
@@ -636,6 +639,52 @@ def apply_patches(pkg_root: Path) -> list[str]:
 
     bridge_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "basic" / "bridge.py"
     btext = bridge_path.read_text(encoding="utf-8")
+    factory = "    @classmethod\n    def from_env(\n"
+    btext = replace_once(
+        btext,
+        factory,
+        '''    @classmethod
+    def from_registry(cls, *, instance_id=None, cds_lib_path=None, cwd=None, timeout=30.0, **kwargs):
+        """Connect only to a uniquely identified, authenticated local Virtuoso."""
+        from virtuoso_bridge import novosense_registry
+
+        instances = novosense_registry.list_live_instances(timeout=min(timeout, 1.5))
+        selection = novosense_registry.select_instance(instances, instance_id, cds_lib_path, cwd)
+        if selection["status"] == "none":
+            raise LookupError("No matching live Virtuoso instance")
+        if selection["status"] == "ambiguous":
+            ids = ", ".join(item["instance_id"] for item in selection["candidates"])
+            raise RuntimeError(f"Ambiguous Virtuoso instances: {ids}; specify instance_id")
+        record = selection["instance"]
+        return cls(host=record["host"], port=record["port"], timeout=timeout,
+                   daemon_token=daemon_auth.local_token_or_raise(), **kwargs)
+
+''' + factory,
+        "basic/bridge.py:from_registry",
+    )
+    fallback = "        # No tunnel running: construct the role-aware transports, but defer\n"
+    btext = replace_once(
+        btext,
+        fallback,
+        '''        from virtuoso_bridge import novosense_registry
+        from virtuoso_bridge.transport.remote_roles import remote_host_roles_from_os
+
+        roles = remote_host_roles_from_os(profile, load=False)
+        suffix = f"_{profile}" if profile else ""
+        explicit = os.getenv("NOVOSENSE_BRIDGE_PORT_SOURCE") != "derived" and any(os.getenv(key) or os.getenv(key + suffix) for key in novosense_registry.PORT_KEYS)
+        if not explicit and (cls._is_local_host_name(roles.daemon_host) or (not profile and not roles.daemon_host)):
+            try:
+                return cls.from_registry(cds_lib_path=Path.cwd() / "cds.lib", cwd=Path.cwd(),
+                                         timeout=timeout, log_to_ciw=log_to_ciw)
+            except LookupError:
+                if not roles.daemon_host:
+                    return cls(port=novosense_registry.resolve_primary_port(), timeout=timeout,
+                               log_to_ciw=log_to_ciw, daemon_token=daemon_auth.local_token_or_raise())
+
+''' + fallback,
+        "basic/bridge.py:from_env_registry",
+    )
+    applied.append("patch:basic/bridge.py:registry")
     btext = replace_once(
         btext,
         '        if self._tunnel and self._tunnel._ssh_runner:\n'

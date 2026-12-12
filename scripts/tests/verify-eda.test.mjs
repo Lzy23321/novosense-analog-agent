@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import test from 'node:test'
+import { parsePsfAscii, verifyInverterWaveforms, verifyNetlistDevices, verifySpectreRunRecord } from '../lib/eda-verifier.mjs'
+
+const netlist = `MN0 (out in 0 0) n18 w=(2u) l=180n as=960f ad=960f ps=4.96u pd=4.96u \\
+    m=(1)*(1)
+MP0 (out in vdd vdd) p18 w=4u fw=4u l=0.18u
++ as=1.92p ad=1.92p ps=8.96u pd=8.96u m=1`
+const expected = [
+  { name: 'MN0', model: 'n18', params: { w: '2u', l: '180n', m: 1 } },
+  { name: 'MP0', model: 'p18', params: { w: 4e-6, fw: '4u', l: '180n', m: 1 } },
+]
+
+test('L0 validates real SI expressions, both continuations and CDF geometry', () => {
+  const [nmos, pmos] = verifyNetlistDevices(netlist, expected, { diffusionLength: '480n' })
+  assert.equal(nmos.params.m, 1)
+  assert.equal(pmos.params.fw, 4e-6)
+  assert.ok(Math.abs(pmos.params.as / nmos.params.as - 2) < 1e-10)
+  assert.equal(verifyNetlistDevices(netlist.replace('4u fw', '4.001u fw'), expected).length, 2)
+  assert.throws(() => verifyNetlistDevices(netlist.replace('MN0', 'M0'), expected), /Missing instance MN0/)
+  assert.throws(() => verifyNetlistDevices(netlist.replace('p18', 'n18'), expected), /model p18/)
+  assert.throws(() => verifyNetlistDevices(netlist.replace('2u)', '1u)'), expected), /MN0.w/)
+  assert.throws(() => verifyNetlistDevices(netlist.replace('fw=4u', 'fw=2u'), expected), /MP0.fw/)
+  assert.throws(() => verifyNetlistDevices(netlist.replace('m=1', 'm=2'), expected), /MP0.m/)
+})
+
+test('L0 rejects missing, invalid and stuck-default junction geometry even when w changed', () => {
+  for (const replacement of ['', 'as=0', 'as=-1p', 'as=unknown']) {
+    assert.throws(() => verifyNetlistDevices(netlist.replace('as=960f', replacement), expected), /MN0.as/)
+  }
+  const stuck = netlist.replaceAll('1.92p', '960f').replaceAll('8.96u', '4.96u')
+  assert.throws(() => verifyNetlistDevices(stuck, expected), /MP0/)
+  assert.throws(() => verifyNetlistDevices(stuck.replace('fw=4u', 'fw=2u'), [
+    { name: 'MP0', model: 'p18', params: { w: '4u' } },
+  ]), /MP0.fw/)
+  assert.throws(() => verifyNetlistDevices(netlist.replace('pd=8.96u', 'pd=4.96u'), expected), /MP0.pd/)
+  assert.throws(() => verifyNetlistDevices(netlist.replace('ad=1.92p', 'ad=1.60p'), expected), /ad ratio/)
+  assert.throws(() => verifyNetlistDevices(netlist.replace('as=960f', 'as=480f'), expected.slice(0, 1),
+    { diffusionLength: '480n' }), /MN0.as/)
+})
+
+function temporary(context) {
+  const dir = mkdtempSync(join(tmpdir(), 'verify-eda-test-'))
+  context.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+test('L1 requires a closed successful run, raw directory and clean nonempty log', context => {
+  const dir = temporary(context)
+  const path = join(dir, 'run.json')
+  const paths = { raw_dir: join(dir, 'spectre.raw'), log_path: join(dir, 'spectre.out') }
+  const record = { status: 'ok', error_count: 0, exit_code: 0, paths }
+  const check = fields => {
+    writeFileSync(path, JSON.stringify({ ...record, ...fields }))
+    return verifySpectreRunRecord(path)
+  }
+  assert.throws(() => check(), /spectre.raw/)
+  mkdirSync(paths.raw_dir)
+  for (const log of [' ', 'FATAL (SPECTRE-1)', 'DC failed to converge', 'spectre completes with 2 errors']) {
+    writeFileSync(paths.log_path, log)
+    assert.throws(() => check(), /spectre.out/)
+  }
+  writeFileSync(paths.log_path, 'spectre completes with 0 errors, 4 warnings, and 9 notices.')
+  assert.deepEqual(check(), record)
+  for (const fields of [{ status: 'running' }, { status: 'unverified' }, { exit_code: null }, { exit_code: 1 }, { error_count: 1 }]) {
+    assert.throws(() => check(fields), /run.json/)
+  }
+})
+
+function psf(sweep, rows) {
+  return `HEADER
+"PSFversion" "1.00"
+TYPE
+"sweep" FLOAT DOUBLE PROP(
+"key" "sweep"
+)
+SWEEP
+"${sweep}" "sweep" PROP(
+"sweep_direction" 0
+)
+TRACE
+"in" "V"
+"out" "V"
+VALUE
+${rows.map(([axis, input, output]) => `"${sweep}" ${axis}\n"in" ${input}\n"out" ${output}`).join('\n')}
+END\n`
+}
+
+const inputs = [0, 0, 1.8, 1.8, 1.8, 0, 0, 0]
+const outputs = [1.8, 1.8, 1.8, 0, 0, 0, 1.8, 1.8]
+const transient = values => psf('time', inputs.map((input, index) => [index * 1e-10, input, values[index]]))
+const dcText = psf('dc', [[0, 0, 1.8], [0.6, 0.6, 1.5], [1.2, 1.2, 0.3], [1.8, 1.8, 0]])
+
+test('L2 parses swept and scalar Spectre PSF ASCII, including quoted voltage names', () => {
+  const scalar = parsePsfAscii('HEADER\nTYPE\nVALUE\n"out" "V" 1.8e+00\nEND')
+  assert.deepEqual(scalar.vectors.out, [1.8])
+  const tran = parsePsfAscii(transient(outputs).replaceAll('"out"', '"v(\\"out\\")"'))
+  assert.equal(tran.sweep, 'time')
+  assert.deepEqual(tran.vectors['v("out")'], outputs)
+  const metrics = verifyInverterWaveforms({ tran, dc: parsePsfAscii(dcText) })
+  assert.equal(metrics.voh, 1.8)
+  assert.equal(metrics.vol, 0)
+  assert.equal(metrics.swing, 1.8)
+  assert.ok(Math.abs(metrics.tpHL - 1e-10) < 1e-20)
+  assert.ok(Math.abs(metrics.tpLH - 1e-10) < 1e-20)
+  assert.ok(Math.abs(metrics.vm - 0.9) < 1e-10)
+  const dc = parsePsfAscii(dcText.replaceAll('"dc"', '"vin"').replaceAll(/"in" [^\n]+\n/g, ''))
+  assert.ok(Math.abs(verifyInverterWaveforms({ dc }).vm - 0.9) < 1e-10)
+})
+
+test('L2 rejects partial samples, wrong polarity, insufficient swing and invalid delays', () => {
+  assert.throws(() => parsePsfAscii(dcText.replace('END', '')), /Incomplete/)
+  assert.throws(() => parsePsfAscii(dcText.replace('"out" 1.8', '')), /Misaligned/)
+  assert.throws(() => parsePsfAscii(dcText.replace('"out" 1.8', '"out" NaN')), /Invalid PSF number/)
+  const check = (values, limits) => verifyInverterWaveforms({ tran: parsePsfAscii(transient(values)) }, limits)
+  assert.throws(() => check(inputs), /polarity/)
+  assert.throws(() => check(inputs.map(value => 1.8 - value)), /Invalid tpHL/)
+  assert.throws(() => check(outputs, { maxDelay: 50e-12 }), /Invalid tpHL/)
+  assert.throws(() => check(outputs.map(value => value * 0.5)), /insufficient swing/)
+  assert.throws(() => check(outputs.with(6, 0).with(7, 0)), /crossings/)
+  assert.throws(() => check(outputs.with(6, 1).with(7, 1)), /did not settle/)
+  const dc = parsePsfAscii(dcText)
+  dc.vectors.out.reverse()
+  assert.throws(() => verifyInverterWaveforms({ dc }), /polarity/)
+})
+
+const repo = resolve(import.meta.dirname, '../..')
+function execute(command, args) {
+  const result = spawnSync(command, args, {
+    cwd: repo, encoding: 'utf8', timeout: 10000, env: { ...process.env, NOVOSENSE_EDA_FORCE_UNAVAILABLE: '1' },
+  })
+  assert.ifError(result.error)
+  return result
+}
+
+test('CLI permits only explicit no-EDA skips, never skips CLI errors', () => {
+  const run = (...args) => execute(process.execPath, ['scripts/verify-eda.mjs', ...args])
+  const skipped = run('--json', '--allow-skip')
+  assert.equal(skipped.status, 0)
+  assert.equal(JSON.parse(skipped.stdout).status, 'SKIPPED')
+  assert.match(run('--allow-skip').stdout, /^SKIPPED\(no-eda\): /)
+  const failure = run('--json')
+  assert.equal(failure.status, 1)
+  assert.equal(JSON.parse(failure.stdout).code, 'E_EDA_UNAVAILABLE')
+  assert.match(run().stderr, /E_EDA_UNAVAILABLE/)
+  const invalid = run('--json', '--allow-skip', '--unknown')
+  assert.equal(invalid.status, 1)
+  assert.equal(JSON.parse(invalid.stdout).code, 'E_EDA_VERIFY')
+})
+
+test('verify eda forwards options and retains SKIPPED or FAIL in the receipt', context => {
+  const path = join(temporary(context), 'receipt.json')
+  const run = (...args) => execute('./scripts/verify', ['eda', '--receipt', path, '--json', ...args])
+  const skipped = run('--allow-skip', '--cds-lib', '/missing/cds.lib', '--pdk-lib', 'smic18mmrf', '--with-virtuoso')
+  assert.equal(skipped.status, 0, skipped.stderr)
+  const receipt = JSON.parse(readFileSync(path, 'utf8'))
+  assert.deepEqual(receipt, JSON.parse(skipped.stdout))
+  assert.equal(receipt.steps[0].status, 'SKIPPED')
+  assert.match(receipt.steps[0].summary, /^SKIPPED\(no-eda\)/)
+  const failed = run()
+  assert.equal(failed.status, 1)
+  assert.equal(JSON.parse(failed.stdout).steps[0].status, 'FAIL')
+  assert.match(failed.stderr, /E_EDA_UNAVAILABLE/)
+})

@@ -9,6 +9,10 @@ import {
   type ToolRunContext,
 } from '@deepseek-ai/dsh-tools'
 import { spawnManaged } from './process.ts'
+import {
+  listRegisteredVirtuosoInstances, selectVirtuosoInstance,
+  type VirtuosoInstanceRecord, type VirtuosoSelectionCriteria,
+} from './virtuoso-registry.ts'
 
 const DIRECT_VIRTUOSO_BINS = new Set(['virtuoso', 'icfb', 'layoutPlus'])
 
@@ -291,6 +295,7 @@ export function detectDirectVirtuosoCommand(command: string): DirectVirtuosoDete
 
 export type VirtuosoProbeStatus =
   | 'connected'
+  | 'ambiguous'
   | 'not_running'
   | 'ciw_busy'
   | 'auth_error'
@@ -304,6 +309,8 @@ export interface VirtuosoDialogInfo {
 
 export interface VirtuosoProbeResult {
   readonly connected: boolean
+  readonly instance_id?: string
+  readonly candidates?: readonly VirtuosoInstanceSummary[]
   readonly status: VirtuosoProbeStatus
   readonly host: string
   readonly port: number
@@ -320,7 +327,7 @@ export interface VirtuosoProbeResult {
 
 export type VirtuosoDialogAction = 'escape' | 'enter' | 'ok' | 'yes' | 'no'
 
-export interface VirtuosoDismissOptions {
+export interface VirtuosoDismissOptions extends VirtuosoSelectionCriteria {
   readonly windowId: string
   readonly expectedTitle: string
   readonly action?: VirtuosoDialogAction
@@ -345,7 +352,10 @@ export interface VirtuosoDismissResult {
   readonly detail: string
 }
 
-export interface VirtuosoProbeOptions {
+export interface VirtuosoProbeOptions extends VirtuosoSelectionCriteria {
+  readonly targetPort?: number
+  readonly targetDisplay?: string
+  readonly targetCdsLogPath?: string
   readonly timeoutSec?: number
   readonly pythonBin?: string
   readonly env?: NodeJS.ProcessEnv
@@ -374,6 +384,48 @@ function bridgeChildEnv(env: NodeJS.ProcessEnv, port: number): NodeJS.ProcessEnv
     child.RB_PORT = child.RB_PORT_OVERRIDE = child.NOVOSENSE_BRIDGE_PORT = String(port)
   }
   return child
+}
+
+const HOOK_COMMAND = 'novosense-dsh virtuoso-hook install'
+
+function instanceSummary({ instance_id, kind, pid, port, cds_lib_path, cwd, display }: VirtuosoInstanceRecord) {
+  return { instance_id, kind, pid, port, cds_lib_path, cwd, display }
+}
+
+type VirtuosoInstanceSummary = ReturnType<typeof instanceSummary>
+
+function formatInstances(instances: readonly VirtuosoInstanceSummary[]): string {
+  return instances.map(item => `- ${item.instance_id} · ${item.kind} · 127.0.0.1:${item.port} · ${item.cds_lib_path || item.cwd}`).join('\n')
+}
+
+function resolveBridgeTarget(options: VirtuosoProbeOptions) {
+  const env = options.env ?? process.env
+  const source = env.NOVOSENSE_BRIDGE_PORT_SOURCE
+  const forced = options.targetPort !== undefined || (Boolean(env.RB_PORT_OVERRIDE) && (source !== 'derived'
+    || env.RB_PORT_OVERRIDE !== env.NOVOSENSE_BRIDGE_PORT))
+  const discover = !forced && isLocalBridge(env)
+  const instances = discover ? listRegisteredVirtuosoInstances({ env }) : []
+  const selection = selectVirtuosoInstance(instances, options)
+  const instance = selection.instance
+  const host = instance?.host ?? (env.VB_DAEMON_HOST?.trim() || env.VB_REMOTE_HOST?.trim() || 'localhost')
+  const port = instance?.port ?? (options.targetPort !== undefined
+    ? bridgeNumber(String(options.targetPort), 1024, 32767) : resolveBridgePortFromEnv(env))
+  const child = bridgeChildEnv(env, port)
+  if (instance) {
+    child.VB_DAEMON_HOST = child.VB_REMOTE_HOST = instance.host
+    child.RB_VIRTUOSO_PID = String(instance.pid)
+    child.RB_IDENTITY_PATH = instance.identity_path
+  }
+  const display = instance?.display ?? options.targetDisplay
+  const log = instance?.cds_log_path ?? options.targetCdsLogPath
+  if (display !== undefined) child.DISPLAY = display
+  if (log !== undefined) child.CDS_LOG = log
+  const candidates = selection.status === 'ambiguous' ? instances.map(instanceSummary) : undefined
+  const error = candidates ? `检测到多个 Virtuoso 实例，请指定 instance_id：\n${formatInstances(candidates)}`
+    : options.instanceId !== undefined && !instance ? (discover
+      ? `未找到运行中的实例 ${options.instanceId}，请调用 virtuoso_list_instances 重新选择。`
+      : '当前端口或远程主机已固定，无法按 instance_id 选择实例。') : undefined
+  return { host, port, child, instance, candidates, error }
 }
 
 function safeUsername(): string {
@@ -438,6 +490,7 @@ const PY_PROBE_SCRIPT = [
   'import getpass, json, os, socket, sys, time',
   'from pathlib import Path',
   'timeout = float(sys.argv[1])',
+  'target_pid = int(sys.argv[2]) or None',
   't0 = time.monotonic()',
   'out = {"connected": False, "status": "runtime_error", "host": "127.0.0.1", "port": 0, "virtuoso_pid": None, "detail": ""}',
   'def _read_proc_env(pid, key):',
@@ -450,6 +503,7 @@ const PY_PROBE_SCRIPT = [
   '        pass',
   '    return None',
   'def _resolve_local_vpid(target_port):',
+  '    if target_pid: return target_pid',
   '    if isinstance(out.get("virtuoso_pid"), int) and out["virtuoso_pid"] > 0:',
   '        return out["virtuoso_pid"]',
   '    state_root = os.environ.get("VB_STATE_DIR", "").strip() or os.path.join(os.environ.get("XDG_STATE_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".local", "state"), "virtuoso_bridge")',
@@ -477,10 +531,10 @@ const PY_PROBE_SCRIPT = [
   '        pass',
   '    return None',
   'def _read_cds_log_tail(max_lines=30, max_chars=2400):',
-  '    candidates = []',
-  '    for p in (os.environ.get("CDS_LOG", "").strip(), os.path.join(os.path.expanduser("~"), "CDS.log")):',
-  '        if p and p not in candidates: candidates.append(p)',
+  '    candidates = [os.environ.get("CDS_LOG", "")]',
+  '    if not int(sys.argv[3]): candidates.append(os.path.expanduser("~/CDS.log"))',
   '    for p in candidates:',
+  '        if not p: continue',
   '        try:',
   '            path = Path(p)',
   '            if not path.is_file(): continue',
@@ -521,7 +575,7 @@ const PY_PROBE_SCRIPT = [
   '    from virtuoso_bridge import daemon_auth',
   '    from virtuoso_bridge.models import ExecutionStatus',
   '    try:',
-  '        client = VirtuosoClient.from_env(timeout=timeout)',
+  '        client = VirtuosoClient.local(host="127.0.0.1", port=int(sys.argv[4]), timeout=timeout) if int(sys.argv[4]) else VirtuosoClient.from_env(timeout=timeout)',
   '    except Exception as exc:',
   '        msg = str(exc)',
   '        if "IPC lane is busy" in msg or "BusyError" in msg or "daemon is busy" in msg:',
@@ -535,6 +589,8 @@ const PY_PROBE_SCRIPT = [
   '        try:',
   '            caps = client._ensure_daemon_capabilities(time.monotonic() + timeout)',
   '            pid = caps.get("virtuoso_pid") if isinstance(caps, dict) else None',
+  '            if target_pid and pid is not None and pid != target_pid:',
+  '                raise RuntimeError("Bridge PID does not match the selected instance")',
   '            if isinstance(pid, int): out["virtuoso_pid"] = pid',
   '        except daemon_auth.DaemonAuthError as exc:',
   '            out["status"] = "auth_error"',
@@ -572,15 +628,23 @@ export async function probeVirtuosoConnection(
 ): Promise<VirtuosoProbeResult> {
   const env = options.env ?? process.env
   const timeoutSec = Math.min(Math.max(options.timeoutSec ?? 2, 0.5), 10)
-  const fallbackHost = env.VB_DAEMON_HOST?.trim() || env.VB_REMOTE_HOST?.trim() || 'localhost'
-  const fallbackPort = resolveBridgePortFromEnv(env)
+  const { host: fallbackHost, port: fallbackPort, child, instance, candidates, error } = resolveBridgeTarget(options)
   const { setupPath, setupExists } = resolveLocalSetupIlPath(env)
+  if (error) {
+    return {
+      connected: false, status: candidates ? 'ambiguous' : 'runtime_error', candidates,
+      host: fallbackHost, port: fallbackPort, virtuoso_pid: null, elapsed_ms: 0,
+      setup_path: setupPath, setup_exists: setupExists, detail: error,
+    }
+  }
   const pythonBin = options.pythonBin ?? resolveStandalonePython(env)
 
   const started = Date.now()
-  const handle = spawnManaged(pythonBin, ['-c', PY_PROBE_SCRIPT, String(timeoutSec)], {
+  const args = ['-c', PY_PROBE_SCRIPT, String(timeoutSec), String(instance?.pid ?? 0),
+    instance || options.targetCdsLogPath ? '1' : '0', String(instance?.port ?? options.targetPort ?? 0)]
+  const handle = spawnManaged(pythonBin, args, {
     cwd: process.cwd(),
-    env: bridgeChildEnv(env, fallbackPort),
+    env: child,
     signal: options.signal,
     maxWallTimeoutMs: Math.round(timeoutSec * 1000) + 5500,
     stallTimeoutMs: 0,
@@ -595,7 +659,8 @@ export async function probeVirtuosoConnection(
       status: 'ciw_busy',
       host: fallbackHost,
       port: fallbackPort,
-      virtuoso_pid: null,
+      instance_id: instance?.instance_id,
+      virtuoso_pid: instance?.pid ?? null,
       elapsed_ms: elapsedMs,
       setup_path: setupPath,
       setup_exists: setupExists,
@@ -627,9 +692,10 @@ export async function probeVirtuosoConnection(
       return {
         connected: parsed.connected === true,
         status: parsed.status ?? 'runtime_error',
-        host: typeof parsed.host === 'string' && parsed.host ? parsed.host : fallbackHost,
-        port,
-        virtuoso_pid: typeof parsed.virtuoso_pid === 'number' ? parsed.virtuoso_pid : null,
+        instance_id: instance?.instance_id,
+        host: instance?.host ?? (typeof parsed.host === 'string' && parsed.host ? parsed.host : fallbackHost),
+        port: instance?.port ?? port,
+        virtuoso_pid: instance?.pid ?? (typeof parsed.virtuoso_pid === 'number' ? parsed.virtuoso_pid : null),
         elapsed_ms: typeof parsed.elapsed_ms === 'number' ? parsed.elapsed_ms : elapsedMs,
         setup_path: setupPath,
         setup_exists: setupExists,
@@ -648,7 +714,8 @@ export async function probeVirtuosoConnection(
     status: 'runtime_error',
     host: fallbackHost,
     port: fallbackPort,
-    virtuoso_pid: null,
+    instance_id: instance?.instance_id,
+    virtuoso_pid: instance?.pid ?? null,
     elapsed_ms: elapsedMs,
     setup_path: setupPath,
     setup_exists: setupExists,
@@ -668,9 +735,13 @@ export function formatLaunchVirtuosoCommand(port: number, launchDir?: string): s
 
 export function formatVirtuosoProbeMessage(result: VirtuosoProbeResult, actionSummary?: string): string {
   const actionNote = actionSummary?.trim() ? `（计划执行：${actionSummary.trim()}）` : ''
+  if (result.status === 'ambiguous') {
+    return `检测到多个 Virtuoso 实例${actionNote}，请指定 instance_id 后再检查连接：\n${formatInstances(result.candidates ?? [])}`
+  }
+  const instanceNote = result.instance_id ? `（instance_id=${result.instance_id}）` : ''
   if (result.connected) {
     const pidPart = result.virtuoso_pid !== null ? `，Virtuoso PID=${result.virtuoso_pid}` : ''
-    return `Virtuoso Bridge 已连通（${result.host}:${result.port}${pidPart}，耗时 ${result.elapsed_ms} ms），可以继续通过 virtuoso_bridge 操作。`
+    return `Virtuoso Bridge 已连通（${result.host}:${result.port}${pidPart}，耗时 ${result.elapsed_ms} ms）${instanceNote}，可以继续通过 virtuoso_bridge 操作。`
   }
 
   const loadCmd = `load("${result.setup_path}")`
@@ -711,13 +782,13 @@ export function formatVirtuosoProbeMessage(result: VirtuosoProbeResult, actionSu
         '```',
       )
     }
-    lines.push('', '提示：将上述 `load(...)` 行加入 `~/.cdsinit` 后，以后每次启动 Virtuoso 会自动挂载。完成后直接在本对话回复“好了”或“继续”。')
+    lines.push('', `如需以后启动时自动连接，只需在终端执行一次 \`${HOOK_COMMAND}\`。完成后直接在本对话回复“好了”或“继续”。`)
     return lines.join('\n')
   }
 
   if (result.status === 'ciw_busy') {
     const lines = [
-      `Virtuoso Bridge 端口（${result.host}:${result.port}）已连通，但 CIW 当前繁忙或被弹窗阻塞${actionNote}。`,
+      `Virtuoso Bridge 端口（${result.host}:${result.port}）已连通${instanceNote}，但 CIW 当前繁忙或被弹窗阻塞${actionNote}。`,
       `原因：${result.detail || 'CIW 繁忙或被弹窗阻塞'}`,
     ]
     if (result.dialogs && result.dialogs.length > 0) {
@@ -739,7 +810,7 @@ export function formatVirtuosoProbeMessage(result: VirtuosoProbeResult, actionSu
       )
     }
     if (result.cds_log_tail) {
-      lines.push('', '最近 ~/CDS.log 上下文：', '```text', result.cds_log_tail, '```')
+      lines.push('', '最近 CDS.log 上下文：', '```text', result.cds_log_tail, '```')
     }
     return lines.join('\n')
   }
@@ -764,8 +835,66 @@ export function formatVirtuosoProbeMessage(result: VirtuosoProbeResult, actionSu
   ].join('\n')
 }
 
+const instanceArraySchema = {
+  type: 'array',
+  items: {
+    type: 'object', additionalProperties: false,
+    properties: {
+      instance_id: { type: 'string', required: true }, kind: { type: 'string', required: true },
+      pid: { type: 'integer', required: true }, port: { type: 'integer', required: true },
+      cds_lib_path: { type: 'string', required: true }, cwd: { type: 'string', required: true },
+      display: { type: 'string', required: true },
+    },
+  },
+} as const
+
+interface WorkspaceOptions {
+  getWorkspaceDir?: (sessionId: string, session?: { id: string }) => string | undefined
+}
+
+function sessionWorkspace(options: WorkspaceOptions, exec: ToolRunContext): string | undefined {
+  const session = exec.agent?.session
+  try {
+    return options.getWorkspaceDir?.(session?.id ?? 'default', session)
+  } catch {
+    return undefined
+  }
+}
+
+export function createVirtuosoListInstancesTool(options: WorkspaceOptions = {}): ToolDefinition {
+  return defineTool({
+    name: 'virtuoso_list_instances',
+    description: 'List live local Virtuoso instances and the current workspace match without contacting CIW. Use instance_id to select one when ambiguous.',
+    isConcurrencySafe: () => true,
+    parameters: {},
+    output: {
+      schema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          instances: { ...instanceArraySchema, required: true },
+          status: { type: 'string', required: true },
+          matched_instance_id: { type: 'string' },
+          match_reason: { type: 'string', required: true },
+        },
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: JSON.stringify(value) }]
+      },
+    },
+    async execute(_args, exec: ToolRunContext) {
+      exec.signal.throwIfAborted()
+      const instances = listRegisteredVirtuosoInstances()
+      const selection = selectVirtuosoInstance(instances, { workspaceDir: sessionWorkspace(options, exec) })
+      return {
+        instances: instances.map(instanceSummary), status: selection.status, match_reason: selection.matchReason,
+        ...(selection.instance ? { matched_instance_id: selection.instance.instance_id } : {}),
+      }
+    },
+  })
+}
+
 export function createVirtuosoCheckTool(
-  options: {
+  options: WorkspaceOptions & {
     probeFn?: (options: VirtuosoProbeOptions) => Promise<VirtuosoProbeResult>
     resolveLaunchDir?: (sessionId: string, signal: AbortSignal, session?: { id: string }) => Promise<string | undefined>
   } = {},
@@ -778,6 +907,8 @@ export function createVirtuosoCheckTool(
       'Check whether the user\'s live Cadence Virtuoso GUI and RAMIC Bridge are reachable and responsive (fast bounded ~2s handshake + CIW 1+1 probe). Runs on the host outside the bash sandbox: when CIW is busy or blocked by a modal dialog, it also inspects host X11 dialogs read-only and returns blocking dialog titles. Call this ONCE before the first live Virtuoso GUI operation in a conversation, or immediately when CIW times out / reports IPC lane is busy. When CIW is busy or blocked by a modal dialog, it also attaches the recent ~/CDS.log tail and returns without ending the turn so you can diagnose and dismiss the dialog via virtuoso_dismiss_dialog. If Virtuoso is not running, this tool concludes the turn and surfaces an uncollapsed startup card.',
     isConcurrencySafe: () => true,
     parameters: {
+      instance_id: { type: 'string', description: 'Exact instance_id from virtuoso_list_instances. Never guess between multiple instances.' },
+      cds_lib_path: { type: 'string', description: 'Optional absolute cds.lib path for instance selection.' },
       timeout_sec: {
         type: 'number',
         description: 'Handshake timeout in seconds (default 2, range 0.5-10).',
@@ -793,7 +924,9 @@ export function createVirtuosoCheckTool(
         additionalProperties: false,
         properties: {
           connected: { type: 'boolean', required: true },
-          status: { type: 'string', enum: ['connected', 'not_running', 'ciw_busy', 'auth_error', 'runtime_error'], required: true },
+          status: { type: 'string', enum: ['connected', 'ambiguous', 'not_running', 'ciw_busy', 'auth_error', 'runtime_error'], required: true },
+          instance_id: { type: 'string' },
+          candidates: instanceArraySchema,
           host: { type: 'string', required: true },
           port: { type: 'integer', required: true },
           virtuoso_pid: { type: 'integer' },
@@ -833,6 +966,8 @@ export function createVirtuosoCheckTool(
           setupExists: value.setup_exists,
           launchDir: value.launch_dir ?? '',
           actionSummary: args.action_summary ?? '',
+          ...(value.status === 'not_running' ? { hookCommand: HOOK_COMMAND } : {}),
+          ...(value.candidates ? { instances: value.candidates } : {}),
           detail: value.detail,
         }
       },
@@ -840,11 +975,14 @@ export function createVirtuosoCheckTool(
     async execute(args, exec: ToolRunContext) {
       exec.signal.throwIfAborted()
       const rawProbe = await probeFn({
+        instanceId: args.instance_id,
+        cdsLibPath: args.cds_lib_path,
+        workspaceDir: sessionWorkspace(options, exec),
         timeoutSec: args.timeout_sec ?? 2,
         signal: exec.signal,
       })
       let launchDir = rawProbe.launch_dir
-      if (!rawProbe.connected && !launchDir && resolveLaunchDir) {
+      if (rawProbe.status === 'not_running' && !launchDir && resolveLaunchDir) {
         try {
           launchDir = await resolveLaunchDir(exec.agent?.session?.id ?? 'default', exec.signal, exec.agent?.session)
         } catch {
@@ -859,6 +997,8 @@ export function createVirtuosoCheckTool(
       return {
         connected: probe.connected,
         status: probe.status,
+        ...(probe.instance_id ? { instance_id: probe.instance_id } : {}),
+        ...(probe.candidates ? { candidates: [...probe.candidates] } : {}),
         host: probe.host,
         port: probe.port,
         ...(probe.virtuoso_pid !== null ? { virtuoso_pid: probe.virtuoso_pid } : {}),
@@ -912,6 +1052,7 @@ const PY_DISMISS_DIALOG_SCRIPT = [
   'action = sys.argv[3].strip().lower()',
   'timeout = float(sys.argv[4])',
   'target_port = int(sys.argv[5])',
+  'target_pid = int(sys.argv[6]) or None',
   'out = {"dismissed": False, "ciw_recovered": False, "window_id": window_id, "expected_title": expected_title, "action": action, "virtuoso_pid": None, "detail": ""}',
   'def _read_proc_env(pid, key):',
   '    try:',
@@ -923,7 +1064,9 @@ const PY_DISMISS_DIALOG_SCRIPT = [
   '        pass',
   '    return None',
   'def _read_cds_log_tail(max_lines=25, max_chars=2000):',
-  '    for p in (os.environ.get("CDS_LOG", "").strip(), os.path.join(os.path.expanduser("~"), "CDS.log")):',
+  '    candidates = [os.environ.get("CDS_LOG", "")]',
+  '    if not target_pid: candidates.append(os.path.expanduser("~/CDS.log"))',
+  '    for p in candidates:',
   '        if not p: continue',
   '        try:',
   '            path = Path(p)',
@@ -966,7 +1109,7 @@ const PY_DISMISS_DIALOG_SCRIPT = [
   '    from virtuoso_bridge.models import ExecutionStatus',
   '    from virtuoso_bridge.virtuoso import x11',
   '    from virtuoso_bridge.virtuoso.dialogs import DialogTarget, parse_inspection',
-  '    vpid = _resolve_local_vpid()',
+  '    vpid = target_pid or _resolve_local_vpid()',
   '    if not vpid:',
   '        out["detail"] = f"无法定位端口 {target_port} 对应的本机 Virtuoso 进程"',
   '    else:',
@@ -994,7 +1137,7 @@ const PY_DISMISS_DIALOG_SCRIPT = [
   '                post = parse_inspection(x11.inspect_dialogs(None, user, pid=vpid, display=disp, timeout=2.0, deploy_helper=False), DialogTarget(pid=vpid, display=disp))',
   '                out["remaining_dialogs"] = [{"window_id": str(d.get("window_id") or ""), "title": str(d.get("title") or "(untitled)"), "suggested_action": d.get("suggested_action")} for d in (post.dialogs or [])[:8]]',
   '                try:',
-  '                    client = VirtuosoClient.from_env(timeout=min(timeout, 2.5))',
+  '                    client = VirtuosoClient.local(host="127.0.0.1", port=target_port, timeout=min(timeout, 2.5)) if target_pid else VirtuosoClient.from_env(timeout=min(timeout, 2.5))',
   '                    res = client.execute_skill("1+1", timeout=min(timeout, 2.5), retry_connect=False)',
   '                    if res.status == ExecutionStatus.SUCCESS:',
   '                        out["ciw_recovered"] = True',
@@ -1014,8 +1157,7 @@ export async function dismissVirtuosoDialog(
   options: VirtuosoDismissOptions,
 ): Promise<VirtuosoDismissResult> {
   const env = options.env ?? process.env
-  const host = env.VB_DAEMON_HOST?.trim() || env.VB_REMOTE_HOST?.trim() || 'localhost'
-  const port = resolveBridgePortFromEnv(env)
+  const { host, port, child, instance, error } = resolveBridgeTarget(options)
   const windowId = options.windowId.trim()
   const expectedTitle = options.expectedTitle.trim()
   const action: VirtuosoDialogAction = options.action && VALID_DIALOG_ACTIONS.has(options.action)
@@ -1038,12 +1180,18 @@ export async function dismissVirtuosoDialog(
     }
   }
 
+  if (error) {
+    return {
+      dismissed: false, ciw_recovered: false, window_id: windowId, expected_title: expectedTitle,
+      action, virtuoso_pid: null, host, port, detail: error,
+    }
+  }
   const pythonBin = options.pythonBin ?? resolveStandalonePython(env)
   const handle = spawnManaged(
     pythonBin,
-    ['-c', PY_DISMISS_DIALOG_SCRIPT, windowId, expectedTitle, action, String(timeoutSec), String(port)],
+    ['-c', PY_DISMISS_DIALOG_SCRIPT, windowId, expectedTitle, action, String(timeoutSec), String(port), String(instance?.pid ?? 0)],
     {
-      cwd: process.cwd(), env: bridgeChildEnv(env, port), signal: options.signal,
+      cwd: process.cwd(), env: child, signal: options.signal,
       maxWallTimeoutMs: Math.round(timeoutSec * 1000) + 6000, stallTimeoutMs: 0, graceMs: 500,
     },
   )
@@ -1067,7 +1215,7 @@ export async function dismissVirtuosoDialog(
         window_id: windowId, expected_title: expectedTitle,
         ...(typeof parsed.matched_title === 'string' ? { matched_title: parsed.matched_title } : {}),
         action,
-        virtuoso_pid: typeof parsed.virtuoso_pid === 'number' ? parsed.virtuoso_pid : null,
+        virtuoso_pid: instance?.pid ?? (typeof parsed.virtuoso_pid === 'number' ? parsed.virtuoso_pid : null),
         host, port,
         ...(remaining ? { remaining_dialogs: remaining } : {}),
         ...(typeof parsed.cds_log_tail === 'string' && parsed.cds_log_tail ? { cds_log_tail: parsed.cds_log_tail } : {}),
@@ -1085,7 +1233,7 @@ export async function dismissVirtuosoDialog(
 }
 
 export function createVirtuosoDismissDialogTool(
-  options: { dismissFn?: (options: VirtuosoDismissOptions) => Promise<VirtuosoDismissResult> } = {},
+  options: WorkspaceOptions & { dismissFn?: (options: VirtuosoDismissOptions) => Promise<VirtuosoDismissResult> } = {},
 ): ToolDefinition {
   const dismissFn = options.dismissFn ?? dismissVirtuosoDialog
   return defineTool({
@@ -1094,6 +1242,7 @@ export function createVirtuosoDismissDialogTool(
       'Dismiss one specific blocking modal dialog belonging to the user\'s Virtuoso process via host-side X11 (outside the bash sandbox). Always inspect first via virtuoso_check_connection to obtain the exact window_id and title, then pass window_id and expected_title here so only the verified Virtuoso dialog is closed. Automatically probes CIW 1+1 afterward to confirm recovery.',
     isConcurrencySafe: () => false,
     parameters: {
+      instance_id: { type: 'string', description: 'Use the same instance_id returned by virtuoso_check_connection.' },
       window_id: { type: 'string', required: true, description: 'Exact hexadecimal X11 window ID from virtuoso_check_connection (e.g. "0x280472a").' },
       expected_title: { type: 'string', required: true, description: 'Exact dialog title from virtuoso_check_connection.' },
       action: { type: 'string', enum: ['escape', 'enter', 'ok', 'yes', 'no'], description: 'Key action to send (default "escape").' },
@@ -1136,6 +1285,7 @@ export function createVirtuosoDismissDialogTool(
     async execute(args, exec: ToolRunContext) {
       exec.signal.throwIfAborted()
       const res = await dismissFn({
+        instanceId: args.instance_id, workspaceDir: sessionWorkspace(options, exec),
         windowId: args.window_id, expectedTitle: args.expected_title,
         action: args.action as VirtuosoDialogAction | undefined, timeoutSec: args.timeout_sec, signal: exec.signal,
       })
@@ -1155,7 +1305,7 @@ export function createVirtuosoDismissDialogTool(
         }
       }
       if (res.cds_log_tail && !res.ciw_recovered) {
-        lines.push('', '最近 ~/CDS.log 上下文：', '```text', res.cds_log_tail, '```')
+        lines.push('', '最近 CDS.log 上下文：', '```text', res.cds_log_tail, '```')
       }
       return {
         dismissed: res.dismissed, ciw_recovered: res.ciw_recovered, window_id: res.window_id,

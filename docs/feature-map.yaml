@@ -1,5 +1,18 @@
 schemaVersion: 1
 features:
+  - id: eda-verifier
+    name: SMIC18 反相器网表、收敛与波形电气验收
+    status: active
+    sources:
+      - scripts/lib/eda-verifier.mjs
+      - scripts/verify-eda.mjs
+      - scripts/verify
+    tests:
+      - scripts/tests/verify-eda.test.mjs
+    docs:
+      - docs/engineering/rules-ledger.md
+    verify:
+      - ./scripts/verify eda
   - id: launcher-and-isolation
     name: 多同事共享只读底座启动器、版本锁与端口隔离
     status: active

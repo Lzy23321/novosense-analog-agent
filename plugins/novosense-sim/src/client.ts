@@ -19,6 +19,7 @@ const STYLE_TAG_KEY = 'novosense-sim/virtuoso-guard'
 
 export type VirtuosoCheckStatus =
   | 'connected'
+  | 'ambiguous'
   | 'not_running'
   | 'ciw_busy'
   | 'auth_error'
@@ -33,6 +34,14 @@ export interface VirtuosoCheckMeta {
   readonly setupPath: string
   readonly setupExists: boolean
   readonly launchDir?: string
+  readonly hookCommand?: string
+  readonly instances?: readonly {
+    instance_id: string
+    kind: string
+    port: number
+    cds_lib_path: string
+    cwd?: string
+  }[]
   readonly actionSummary: string
   readonly detail: string
 }
@@ -238,6 +247,11 @@ export function isVirtuosoCheckMeta(raw: unknown): raw is VirtuosoCheckMeta {
     && typeof obj.port === 'number'
     && typeof obj.setupPath === 'string'
     && typeof obj.setupExists === 'boolean'
+    && (obj.hookCommand === undefined || typeof obj.hookCommand === 'string')
+    && (obj.instances === undefined || (Array.isArray(obj.instances) && obj.instances.every(item =>
+      item && typeof item.instance_id === 'string' && typeof item.kind === 'string'
+      && typeof item.port === 'number' && typeof item.cds_lib_path === 'string'
+      && (item.cwd === undefined || typeof item.cwd === 'string'))))
 }
 
 export const virtuosoGuardTurnDefinition: ConversationNodeDefinitionLike<VirtuosoGuardTurnState> = {
@@ -329,6 +343,17 @@ export function buildCardModel(meta: VirtuosoCheckMeta, t: Translate = fallbackT
   readonly footer: string
 } {
   const actionNote = meta.actionSummary.trim() ? t('plannedAction', { action: meta.actionSummary.trim() }) : ''
+  if (meta.status === 'ambiguous') {
+    return {
+      title: t('ambiguousTitle'),
+      description: t('ambiguousDescription', { actionNote }),
+      steps: (meta.instances ?? []).map(item => ({
+        label: t('instanceLabel', { kind: item.kind, port: item.port, path: item.cds_lib_path || item.cwd || '—' }),
+        command: item.instance_id,
+      })),
+      footer: t('ambiguousFooter'),
+    }
+  }
   const loadCmd = `load("${meta.setupPath}")`
   const startBridgeCmd = `VB_REMOTE_HOST=localhost VB_REMOTE_PORT=${meta.port} virtuoso-bridge start`
   const trimmedDir = typeof meta.launchDir === 'string' ? meta.launchDir.trim() : ''
@@ -350,6 +375,7 @@ export function buildCardModel(meta: VirtuosoCheckMeta, t: Translate = fallbackT
         { label: t('launchSecond'), command: launchVirtuosoCmd },
         { label: t('loadBridge'), command: loadCmd },
       ]
+    if (meta.hookCommand) steps.unshift({ label: t('installHook'), command: meta.hookCommand })
     return {
       title: t('offlineTitle', { port: meta.port }),
       description: t('offlineDescription', { actionNote }),
@@ -436,7 +462,7 @@ export function VirtuosoStatusTail(props: TurnTailPropsLike & { t?: Translate })
       'div',
       { className: 'nsvg-header' },
       createElement('div', { className: 'nsvg-title' }, model.title),
-      createElement('span', { className: 'nsvg-badge' }, `${raw.host}:${raw.port}`),
+      raw.status !== 'ambiguous' ? createElement('span', { className: 'nsvg-badge' }, `${raw.host}:${raw.port}`) : null,
     ),
     createElement('p', { className: 'nsvg-desc' }, model.description),
   ]
@@ -451,7 +477,7 @@ export function VirtuosoStatusTail(props: TurnTailPropsLike & { t?: Translate })
     )
   }
 
-  if (raw.status !== 'not_running' && raw.detail) {
+  if (raw.status !== 'not_running' && raw.status !== 'ambiguous' && raw.detail) {
     children.push(createElement('div', { className: 'nsvg-detail' }, raw.detail))
   }
 

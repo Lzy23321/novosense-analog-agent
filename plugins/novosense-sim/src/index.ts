@@ -9,6 +9,7 @@ import { createSpectreTool, resolveSpectreLimits, SpectreService } from './spect
 import {
   createVirtuosoCheckTool,
   createVirtuosoDismissDialogTool,
+  createVirtuosoListInstancesTool,
   detectDirectVirtuosoCommand,
   dismissVirtuosoDialog,
   formatVirtuosoProbeMessage,
@@ -155,6 +156,7 @@ export function apply(context: Context): void {
     clvCatalog: ctx.get('clvCatalog') as ClvCatalogLike | undefined,
   }))))
   ctx.effect(() => ctx.tools.register(createVirtuosoCheckTool({
+    getWorkspaceDir,
     resolveLaunchDir: async (sessionId, signal, session) => {
       const workspaceDir = getWorkspaceDir(sessionId, session)
       const clvCatalog = ctx.get('clvCatalog') as ClvCatalogLike | undefined
@@ -166,7 +168,8 @@ export function apply(context: Context): void {
       }
     },
   })))
-  ctx.effect(() => ctx.tools.register(createVirtuosoDismissDialogTool()))
+  ctx.effect(() => ctx.tools.register(createVirtuosoDismissDialogTool({ getWorkspaceDir })))
+  ctx.effect(() => ctx.tools.register(createVirtuosoListInstancesTool({ getWorkspaceDir })))
 
   ctx.effect(() => ctx.systemPrompt.section({
     name,
@@ -179,7 +182,8 @@ export function apply(context: Context): void {
       `- Before the first live Cadence Virtuoso GUI operation (schematic/symbol/layout/Maestro/SOS), call \`virtuoso_check_connection\` once; while subsequent GUI operations on the same instance succeed, do not re-check on every step. Never bypass a disconnected Bridge with raw \`virtuoso -nograph\`.`,
       `- Sandbox vs. Host boundary: \`bash\` runs inside an isolated \`bwrap\` sandbox with a per-command ephemeral \`/tmp\` (\`--tmpfs /tmp\`) and isolated \`/proc\` (\`--unshare-pid\`, so host Virtuoso PIDs are NOT visible to \`ps\` or \`virtuoso-bridge inspect-dialogs\`).`,
       `- Shared file exchange with host Virtuoso: store cross-command files or files written by raw SKILL (\`execute_skill\`) in the current workspace or \`$VB_REMOTE_SCRATCH_ROOT\` (\`${vbIpcTmpDir}\`), never in \`/tmp\`. External writable storage: \`${userSimDir}\` (\`VB_CACHE_DIR\` and \`VB_REMOTE_SCRATCH_ROOT\` are preconfigured; default \`python3\` includes \`numpy\`, \`matplotlib\`, \`Pillow\`, and \`virtuoso_bridge\`).`,
-      `- Host-side dialog self-healing: when CIW times out or reports \`IPC lane is busy\`, call \`virtuoso_check_connection\` (runs on the host to read blocking X11 dialogs + recent \`~/CDS.log\`), then call \`virtuoso_dismiss_dialog(window_id, expected_title, action)\` to close the blocking Virtuoso dialog, fix the root cause, and continue autonomously.`,
+      `- If multiple instances are ambiguous, use \`virtuoso_list_instances\` and ask the user to select an \`instance_id\`. Reuse the same ID for checks and dialog dismissal.`,
+      `- Host-side dialog self-healing: when CIW times out or reports \`IPC lane is busy\`, call \`virtuoso_check_connection\` (runs on the host to read blocking X11 dialogs + the instance's CDS.log), then call \`virtuoso_dismiss_dialog(window_id, expected_title, action, instance_id)\` to close the blocking Virtuoso dialog, fix the root cause, and continue autonomously.`,
     ].join('\n'),
   }))
 
@@ -203,6 +207,7 @@ export { PdkNetlistService, parseSpiceNumber, detectClampedParams, extractInstan
 export {
   createVirtuosoCheckTool,
   createVirtuosoDismissDialogTool,
+  createVirtuosoListInstancesTool,
   detectDirectVirtuosoCommand,
   dismissVirtuosoDialog,
   formatVirtuosoProbeMessage,
