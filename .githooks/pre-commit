@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+unset LD_LIBRARY_PATH LD_PRELOAD
+
+repo_root=$(git rev-parse --show-toplevel)
+if "$repo_root/scripts/verify" fast; then
+  exit 0
+else
+  status=$?
+  printf '提交已拦截，请修复上述问题后重试。仅紧急草稿可用 git commit --no-verify 临时跳过。\n' >&2
+  exit "$status"
+fi

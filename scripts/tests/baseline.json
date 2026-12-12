@@ -100,6 +100,10 @@
       "tests": 1,
       "assertions": 2
     },
+    "scripts/tests/check-architecture.test.mjs": {
+      "tests": 7,
+      "assertions": 29
+    },
     "scripts/tests/check-test-integrity.test.mjs": {
       "tests": 6,
       "assertions": 39
@@ -115,6 +119,10 @@
     "scripts/tests/test-all.test.mjs": {
       "tests": 1,
       "assertions": 9
+    },
+    "scripts/tests/verify.test.mjs": {
+      "tests": 7,
+      "assertions": 72
     },
     "scripts/tests/versions.test.mjs": {
       "tests": 6,

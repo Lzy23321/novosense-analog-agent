@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+set -euo pipefail
+unset LD_LIBRARY_PATH LD_PRELOAD
+
+# Keep stdin available to the acceptance scripts. The driver needs only Python's stdlib.
+exec python3.11 -I /dev/fd/3 "$0" "$@" 3<<'PYTHON'
+import json
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+USAGE = """用法：scripts/verify [--json] [--receipt 路径] 子命令 [参数]
+  fast   检查脚本语法、架构规则和测试完整性
+  quick  运行 fast、开发测试及文档校验，允许缺少离线底座
+  full   运行 fast、文档校验及发版测试，需要完整候选底座
+  docs   单独校验文档
+  ui     运行多同事 Firefox 验收，可追加 --base 等参数
+  ime    运行便携输入法验收，可追加 --base 等参数
+  -h, --help  显示帮助
+--json 将回执输出到标准输出，运行日志写入标准错误。
+默认回执为仓库下的 .runtime/verify/latest.json。--receipt 或
+NOVOSENSE_VERIFY_RECEIPT 可指定其他位置，相对路径从调用目录计算。"""
+
+root = Path(sys.argv[1]).resolve().parents[1]
+started = time.monotonic()
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def elapsed(start):
+    return round((time.monotonic() - start) * 1000)
+
+
+started_at = timestamp()
+steps = []
+mode = None
+receipt_path = Path(os.environ.get("NOVOSENSE_VERIFY_RECEIPT") or root / ".runtime/verify/latest.json")
+json_output = False
+test_mode = None
+extra = []
+os.environ["GIT_OPTIONAL_LOCKS"] = "0"
+
+
+class Failure(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code if code > 0 else 128 - code
+
+
+def options(args):
+    global mode, receipt_path, json_output
+    args = iter(args)
+    for arg in args:
+        if arg == "--json":
+            json_output = True
+        elif arg == "--receipt":
+            value = next(args, "")
+            if not value:
+                raise Failure("--receipt 需要路径", 2)
+            receipt_path = Path(value)
+        elif mode is None:
+            mode = arg
+        elif arg == "--":
+            extra.extend(args)
+            break
+        else:
+            extra.append(arg)
+    if mode in ("-h", "--help"):
+        print(USAGE)
+        sys.exit(0)
+    if mode not in ("fast", "quick", "full", "docs", "ui", "ime"):
+        raise Failure("未知或缺少子命令：" + (mode or ""), 2)
+    if extra and mode not in ("ui", "ime"):
+        raise Failure("不支持的参数：" + " ".join(extra), 2)
+
+
+def run(args, **kwargs):
+    return subprocess.run(args, cwd=root, timeout=60, **kwargs)
+
+
+def ensure_node():
+    try:
+        version = run(["node", "--version"], capture_output=True, text=True)
+        if version.returncode == 0 and version.stdout.startswith("v24."):
+            return
+    except FileNotFoundError:
+        pass  # Git hooks commonly start without nvm on PATH.
+    nvm = Path(os.environ.get("NVM_DIR") or Path.home() / ".nvm") / "nvm.sh"
+    if not nvm.is_file():
+        raise Failure("需要 Node 24，请检查 PATH 或安装 nvm。")
+    command = 'source "$1" --no-use && nvm use 24 >&2 && command -v node'
+    result = run(["bash", "-c", command, "bash", nvm], stdout=subprocess.PIPE, text=True, check=True)
+    os.environ["PATH"] = str(Path(result.stdout.strip()).parent) + os.pathsep + os.environ["PATH"]
+
+
+def syntax():
+    ensure_node()
+    shell = {"scripts/novosense-dsh", "scripts/novosense-firefox", "scripts/verify", ".githooks/pre-commit"}
+    patterns = ["*.sh", "*.mjs", "*.cjs", "*.js", "*.py", "scripts/novosense-mock-fasthub", *sorted(shell)]
+    listed = run(["git", "ls-files", "-co", "--exclude-standard", "-z", "--", *patterns],
+                 stdout=subprocess.PIPE, check=True)
+    files = [os.fsdecode(item) for item in listed.stdout.split(b"\0") if item]
+
+    def check(file):
+        path = root / file
+        if file.endswith(".py"):
+            compile(path.read_bytes(), file, "exec")
+        elif file.endswith(".sh") or file in shell:
+            run(["bash", "-n", path], stdout=sys.stderr, check=True)
+        else:
+            run(["node", "--check", path], stdout=sys.stderr, check=True)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        list(workers.map(check, files))
+    return "PASS", f"checked {len(files)} files"
+
+
+def scan(name):
+    result = run(["node", f"scripts/check-{name}.mjs", "--json"], stdout=subprocess.PIPE, text=True)
+    report = json.loads(result.stdout)
+    issues = report.get("issues", [])
+    for issue in issues:
+        print(f"[{issue['code']}] {issue['file']}:{issue['line']} "
+              f"{issue.get('message') or issue.get('reason')} {issue.get('fix', '')}", file=sys.stderr)
+    if result.returncode or report.get("ok") is not True:
+        summary = f"{name} 未通过（{len(issues)} 项问题）"
+        if issues:
+            first = issues[0]
+            summary += f"：[{first['code']}] {first['file']}:{first['line']}"
+        raise Failure(summary, result.returncode or 1)
+    key = "filesScanned" if name == "architecture" else "files"
+    files = report.get("summary", {}).get(key)
+    return "PASS", f"检查通过，已扫描 {files} 个文件" if files is not None else "检查通过"
+
+
+def docs():
+    script = "scripts/verify-docs.mjs"
+    if not (root / script).is_file():
+        if mode == "quick":
+            return "SKIPPED", "verify-docs.mjs not installed yet"
+        raise Failure("尚未安装 scripts/verify-docs.mjs")
+    if mode == "docs":
+        ensure_node()
+    args = ["node", script]
+    result = run([*args, "--json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    # Older doc checkers can expose a text-only CLI.
+    if result.returncode and "--json" in result.stdout and any(
+        term in result.stdout.lower() for term in ("unknown option", "unknown argument", "unrecognized", "未知参数", "未知选项")
+    ):
+        result = run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if result.stdout:
+        print(result.stdout, end="", file=sys.stderr)
+    if result.returncode:
+        raise Failure(f"文档校验退出码 {result.returncode}", result.returncode)
+    return "PASS", "文档校验通过"
+
+
+def acceptance(args, env=None):
+    # GNU timeout terminates the whole process group if a build or browser hangs.
+    skipped = None
+    last_line = ""
+    with subprocess.Popen(["timeout", "-k", "15s", "60m", *args], cwd=root, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
+        for line in proc.stdout:
+            print(line, end="", file=sys.stderr, flush=True)
+            if line.strip():
+                last_line = line.strip()
+            if line.startswith("SKIPPED(dev):"):
+                skipped = line.strip()
+        code = proc.wait()
+    if code:
+        raise Failure(f"{args[0]} 退出码 {code}：{last_line[:500]}", code)
+    return skipped
+
+
+def suite():
+    skipped = acceptance(["./scripts/test-all.sh"], {**os.environ, "MODE": test_mode})
+    if skipped and mode == "full":
+        raise Failure("发版验收出现跳过项：" + skipped)
+    return "PASS", f"test-all.sh (MODE={test_mode})", skipped
+
+
+def step(name, action, *args):
+    since = time.monotonic()
+    print(f"正在运行 {name}…", file=sys.stderr, flush=True)
+    try:
+        status, summary, *detail = action(*args)
+    except (Exception, KeyboardInterrupt) as exc:
+        steps.append(dict(name=name, status="FAIL", durationMs=elapsed(since), summary=str(exc) or "验收中断"))
+        raise
+    steps.append(dict(name=name, status=status, durationMs=elapsed(since), summary=summary))
+    if status == "SKIPPED":
+        print(summary, file=sys.stderr)
+    if detail and detail[0]:
+        steps.append(dict(name="dsh-context", status="SKIPPED", durationMs=0, summary=detail[0]))
+
+
+def verify():
+    global test_mode
+    if mode in ("fast", "quick", "full"):
+        test_mode = {"quick": "dev", "full": "release"}.get(mode)
+        step("syntax", syntax)
+        for name in ("architecture", "test-integrity"):
+            step(name, scan, name)
+    if mode in ("full", "docs"):
+        step("docs", docs)
+    if mode in ("full", "quick"):
+        step("test-all", suite)
+    if mode == "quick":
+        step("docs", docs)
+    if mode in ("ui", "ime"):
+        args = (["./scripts/accept-colleagues.sh"] if mode == "ui" else ["./scripts/verify-portable-ime.sh"])
+        if mode == "ui" and "--firefox" not in extra:
+            args.append("--firefox")
+        def forward():
+            acceptance(args + extra)
+            return "PASS", f"{args[0]} 验收通过"
+        step(mode, forward)
+
+
+def receipt(data):
+    content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    temp = receipt_path.with_name(receipt_path.name + f".tmp.{os.getpid()}")
+    out = temp.open("x", encoding="utf-8")
+    try:
+        with out:
+            out.write(content)
+        os.replace(temp, receipt_path)
+    finally:
+        temp.unlink(missing_ok=True)
+    if json_output:
+        sys.stdout.write(content)
+
+
+code = 0
+sha = dirty = None
+try:
+    options(sys.argv[2:])
+    head = run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], stdout=subprocess.PIPE, text=True)
+    sha = head.stdout.strip() or None
+    dirty = bool(run(["git", "status", "--porcelain", "-z"], stdout=subprocess.PIPE, check=True).stdout)
+    verify()
+except (Exception, KeyboardInterrupt) as exc:
+    code = exc.code if isinstance(exc, Failure) else (130 if isinstance(exc, KeyboardInterrupt) else 1)
+    if not steps or steps[-1]["status"] != "FAIL":
+        steps.append(dict(name="setup", status="FAIL", durationMs=elapsed(started), summary=str(exc)))
+    print(str(exc) or "验收中断", file=sys.stderr)
+    if code == 2 and steps[-1]["name"] == "setup":
+        print(USAGE, file=sys.stderr)
+
+duration = elapsed(started)
+try:
+    receipt(dict(schemaVersion=1, mode=mode, testMode=test_mode, gitSha=sha, gitDirty=dirty,
+                 startedAt=started_at, finishedAt=timestamp(), durationMs=duration, ok=code == 0, steps=steps))
+except OSError as exc:
+    sys.exit(f"验收回执写入失败 {receipt_path}：{exc}")
+states = "，".join(f"{s['name']} {s['status']}" for s in steps)
+print(f"验收{'通过 PASS' if code == 0 else '失败 FAIL'}｜{states}｜耗时 {duration} ms｜回执 {receipt_path}", file=sys.stderr)
+sys.exit(code)
+PYTHON
