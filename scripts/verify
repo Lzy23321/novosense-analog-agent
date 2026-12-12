@@ -40,6 +40,7 @@ def elapsed(start):
 started_at = timestamp()
 steps = []
 mode = None
+custom_receipt = bool(os.environ.get("NOVOSENSE_VERIFY_RECEIPT"))
 receipt_path = Path(os.environ.get("NOVOSENSE_VERIFY_RECEIPT") or root / ".runtime/verify/latest.json")
 json_output = False
 test_mode = None
@@ -54,7 +55,7 @@ class Failure(Exception):
 
 
 def options(args):
-    global mode, receipt_path, json_output
+    global mode, receipt_path, custom_receipt, json_output
     args = iter(args)
     for arg in args:
         if arg == "--json":
@@ -64,6 +65,7 @@ def options(args):
             if not value:
                 raise Failure("--receipt 需要路径", 2)
             receipt_path = Path(value)
+            custom_receipt = True
         elif mode is None:
             mode = arg
         elif arg == "--":
@@ -224,17 +226,23 @@ def verify():
         step(mode, forward)
 
 
-def receipt(data):
-    content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    receipt_path.parent.mkdir(parents=True, exist_ok=True)
-    temp = receipt_path.with_name(receipt_path.name + f".tmp.{os.getpid()}")
+def write_atomic(target, content):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(target.name + f".tmp.{os.getpid()}")
     out = temp.open("x", encoding="utf-8")
     try:
         with out:
             out.write(content)
-        os.replace(temp, receipt_path)
+        os.replace(temp, target)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def receipt(data):
+    content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    write_atomic(receipt_path, content)
+    if not custom_receipt and mode in ("fast", "quick", "full", "docs", "ui", "ime"):
+        write_atomic(receipt_path.with_name(f"latest-{mode}.json"), content)
     if json_output:
         sys.stdout.write(content)
 

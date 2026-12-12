@@ -222,6 +222,8 @@ interface TreeActivity {
   rawEntries: number
 }
 
+const TRANSIENT_SCAN_CODES = new Set(['ENOENT', 'ENOTDIR', 'ESTALE', 'EACCES'])
+
 export async function scanTreeActivity(logPath: string, rawDir: string): Promise<TreeActivity> {
   let logSize = 0
   let logMtimeMs = 0
@@ -230,7 +232,8 @@ export async function scanTreeActivity(logPath: string, rawDir: string): Promise
     logSize = st.size
     logMtimeMs = st.mtimeMs
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT' && code !== 'ESTALE') throw error
   }
 
   let rawBytes = 0
@@ -246,7 +249,8 @@ export async function scanTreeActivity(logPath: string, rawDir: string): Promise
       entries = await readdir(dir, { withFileTypes: true })
       rawEntries += entries.length
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      const code = (error as NodeJS.ErrnoException).code
+      if (!code || !TRANSIENT_SCAN_CODES.has(code)) throw error
       return
     }
     for (const entry of entries) {
@@ -260,7 +264,8 @@ export async function scanTreeActivity(logPath: string, rawDir: string): Promise
           rawBytes += st.size
         }
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        const code = (error as NodeJS.ErrnoException).code
+        if (!code || !TRANSIENT_SCAN_CODES.has(code)) throw error
       }
     }
   }

@@ -3,7 +3,7 @@ set -euo pipefail
 unset LD_LIBRARY_PATH LD_PRELOAD
 
 repo_root=$(git rev-parse --show-toplevel)
-if "$repo_root/scripts/verify" fast; then
+if "$repo_root/scripts/verify" fast --receipt "$repo_root/.runtime/verify/pre-commit.json"; then
   exit 0
 else
   status=$?
