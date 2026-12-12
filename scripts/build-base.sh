@@ -576,6 +576,10 @@ if [[ -f $repo/scripts/check-env.sh ]]; then
   install -m 755 -- "$repo/scripts/check-env.sh" "$dist/scripts/check-env.sh"
   install -m 644 -- "$repo/scripts/version-lock.sh" "$dist/scripts/version-lock.sh"
 fi
+if [[ -f $repo/runtime/virtuoso/novosense_bridge_autoload.il ]]; then
+  install -d -m 755 -- "$dist/runtime/virtuoso"
+  install -m 644 -- "$repo/runtime/virtuoso/novosense_bridge_autoload.il" "$dist/runtime/virtuoso/novosense_bridge_autoload.il"
+fi
 if [[ -f $repo/scripts/pack-corporate-skills.mjs && -d $repo/skills/corporate ]]; then
   log 'linting and packing corporate skills into offline base'
   bounded node "$repo/scripts/pack-corporate-skills.mjs" --src "$repo/skills/corporate" --out "$dist/skills-packages"
