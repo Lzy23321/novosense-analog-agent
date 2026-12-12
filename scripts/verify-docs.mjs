@@ -1,17 +1,19 @@
 #!/usr/bin/env node
-import { globSync, readFileSync, statSync } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { globSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 
 const started = performance.now()
+const repo = resolve(import.meta.dirname, '..')
 const { values } = parseArgs({ options: {
-  root: { type: 'string', default: resolve(import.meta.dirname, '..') },
+  root: { type: 'string', default: repo },
   json: { type: 'boolean' },
 } })
 const root = resolve(values.root)
 const indexes = ['AGENTS.md', 'README.md']
 const engineering = 'docs/engineering/'
 const ledger = engineering + 'rules-ledger.md'
+const featureMap = 'docs/feature-map.yaml'
 const lockFile = 'config/versions.lock.yaml'
 const versionDocs = new Set([...indexes, ...['server-baseline', 'firefox-ime', 'backend-and-plugins'].map(name => engineering + name + '.md')])
 const knownDir = /^(?:scripts|docs|config|plugins|patches|\.agents|\.githooks)\//
@@ -146,21 +148,129 @@ function checkReferences(file, line, text, registered) {
 }
 
 function checkLedger(lines) {
-  const registered = new Set(lines.join('\n').match(/\bE_[A-Z][A-Z0-9_]*\b/g))
-  for (const source of ['scripts/check-architecture.mjs', 'scripts/check-test-integrity.mjs']) {
-    if (!stat(source)?.isFile()) {
-      report('E_LEDGER_DRIFT', source, 1, '缺少规则检查器。', '无法核对规则账本。', '恢复该检查脚本。')
+  const codePattern = /\bE_[A-Z][A-Z0-9_]*\b/g
+  const registered = new Map()
+  for (const [index, line] of lines.entries()) {
+    for (const code of line.match(codePattern) ?? []) {
+      if (!registered.has(code)) registered.set(code, index + 1)
+    }
+  }
+  const pendingCheckers = new Set(['scripts/check-architecture.mjs', 'scripts/check-test-integrity.mjs', 'scripts/verify-docs.mjs'])
+  const implemented = new Set()
+  for (const source of globSync('scripts/**/*', { cwd: root, exclude: ['**/node_modules/**', '**/.runtime/**'] }).sort()) {
+    if (!/\/(?:[^/.]+|[^/]+\.(?:[cm]?[jt]s|sh|py))$/.test(source) || !stat(source)?.isFile()) continue
+    const checker = pendingCheckers.delete(source)
+    const text = read(source).replace(/(?:^|\s)(?:\/\*[\s\S]*?\*\/|(?:\/\/|#).*?$)/gm, ' ')
+    for (const code of new Set(text.match(codePattern))) {
+      implemented.add(code)
+      if (checker && !registered.has(code)) report('E_LEDGER_DRIFT', ledger, 1, '未登记 ' + code + '。',
+        source + ' 已实现这个错误码。', '在规则账本中登记 ' + code + ' 及其检查入口。')
+    }
+  }
+  for (const source of pendingCheckers) {
+    report('E_LEDGER_DRIFT', source, 1, '缺少规则检查器。', '无法核对规则账本。', '恢复该检查脚本。')
+  }
+  for (const [code, line] of registered) {
+    if (!implemented.has(code)) report('E_LEDGER_DRIFT', ledger, line, code + ' 在 scripts/ 下没有出处。',
+      '台账登记的错误码在检查器、脚本和自动化测试中均未找到。', '核对对应实现是否已写入，或删除过期的错误码。')
+  }
+}
+
+const featureFields = ['id', 'name', 'status']
+const pathFields = ['sources', 'tests', 'docs']
+
+function featureError(line, message, reason, fix) {
+  report('E_FEATURE_MAP', featureMap, line, message, reason, fix)
+}
+
+function scalar(text) {
+  if (/^'(?:[^']|'')*'$/.test(text)) return text.slice(1, -1).replaceAll("''", "'").trim()
+  if (/^"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*"$/.test(text)) return JSON.parse(text).trim()
+  if (/^(?:[\[\]{},#&*!|>'"%@`]|[-?:](?:\s|$)|(?:null|~|true|false)$)|:(?:\s|$)/i.test(text)) return ''
+  return text.trim()
+}
+
+function parseFeatureMap(lines) {
+  const features = []
+  const headers = ['schemaVersion: 1', 'features:']
+  let list
+  for (const [index, raw] of lines.entries()) {
+    const line = index + 1
+    const text = raw.replace(/("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')|(?:^| +)#.*$/g, (match, quoted) => quoted ?? '').trimEnd()
+    if (!text) continue
+    const invalid = message => featureError(line, message, '功能地图仅支持固定层级的 YAML 字段、单行标量与缩进列表。',
+      '按 schemaVersion: 1、features: 开头，功能、字段、列表项分别缩进 2、4、6 个空格。')
+    if (headers.length) {
+      const expected = headers.shift()
+      if (text !== expected) return invalid('此处应为 ' + expected + '。')
       continue
     }
-    // The checkers use rule-table keys and string literals for their emitted codes.
-    const implemented = new Set()
-    const sourceText = linesOf(source).filter(line => !/^\s*(?:\/\/|\/\*|\*)/.test(line)).join('\n')
-    for (const match of sourceText.matchAll(/(["'`])(E_[A-Z][A-Z0-9_]*)\1|\b(E_[A-Z][A-Z0-9_]*)\s*:/g)) {
-      implemented.add(match[2] ?? match[3])
+    const item = /^      - +(.+)$/.exec(text)
+    if (list && item) {
+      const value = scalar(item[1])
+      if (!value) return invalid('列表项必须是非空标量。')
+      list.push({ line, value })
+      continue
     }
-    for (const code of implemented) {
-      if (!registered.has(code)) report('E_LEDGER_DRIFT', ledger, 1, '未登记 ' + code + '。',
-        source + ' 已实现这个错误码。', '在规则账本中登记 ' + code + ' 及其检查入口。')
+    const field = /^(  - |    )([a-z]+):(?: +(.+))?$/.exec(text)
+    if (!field || (!features.length && field[1] !== '  - ')) return invalid('字段、列表项或缩进不合法。')
+    const [, prefix, key, rawValue] = field
+    if (prefix === '  - ') features.push({ line })
+    const feature = features.at(-1)
+    if (Object.hasOwn(feature, key)) return invalid('重复字段 ' + key + '。')
+    list = undefined
+    if (featureFields.includes(key)) {
+      const value = scalar(rawValue ?? '')
+      if (!value) return invalid(key + ' 必须是非空标量。')
+      feature[key] = { line, value }
+    } else if (pathFields.includes(key) || key === 'verify') {
+      if (rawValue !== undefined) return invalid(key + ' 必须使用非空缩进列表。')
+      list = []
+      feature[key] = { line, items: list }
+    } else return invalid('未知字段 ' + key + '。')
+  }
+  if (!features.length) return featureError(lines.length || 1, '缺少功能条目。', '无法定位核心功能的实现与测试。', '在 features: 下添加功能条目。')
+  return features
+}
+
+function featureFile(path, realRoot) {
+  if (/^(?:\/|[a-z]:)|[\\\x00-\x1f]|(?:^|\/)\.\.(?:\/|$)/i.test(path)) return
+  try {
+    const target = realpathSync(join(root, path))
+    if (target.startsWith(realRoot + sep) && statSync(target).isFile()) return relative(realRoot, target)
+  } catch (error) {
+    if (!['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES', 'ENAMETOOLONG'].includes(error.code)) throw error
+  }
+}
+
+function checkFeatureMap() {
+  const features = parseFeatureMap(linesOf(featureMap))
+  if (!features) return
+  const ids = new Map()
+  const realRoot = realpathSync(root)
+  for (const feature of features) {
+    const id = feature.id?.value
+    if (ids.has(id)) featureError(feature.id.line, '重复 id：' + id + '。', '第 ' + ids.get(id) + ' 行已使用这个 ID。', '为每个功能分配唯一的 id。')
+    else if (id) ids.set(id, feature.id.line)
+    for (const key of [...featureFields, ...pathFields, 'verify']) {
+      if (key === 'verify' && !feature.verify) continue
+      if (!feature[key] || feature[key].items?.length === 0) featureError(feature[key]?.line ?? feature.line,
+        (id ?? '功能条目') + ' 缺少非空 ' + key + '。', '每个功能都须登记基本信息、实现、测试与文档。',
+        key === 'tests' ? '在 tests 下绑定至少一个自动化测试文件。' : '补齐 ' + key + ' 字段。')
+    }
+    const tests = []
+    for (const key of pathFields) {
+      for (const { line, value } of feature[key]?.items ?? []) {
+        const file = featureFile(value, realRoot)
+        if (!file) featureError(line, key + ' 路径无效：' + value + '。',
+          '路径必须指向仓库根目录内实际存在的文件。', '改用相对于仓库根目录的文件路径，或恢复缺失的文件。')
+        else if (key === 'tests') tests.push(file)
+      }
+    }
+    const testFile = /(?:^|[./])(?:test|spec)\.[cm]?[jt]sx?$|^patches\/.+\/test-[^/]+\.mjs$/
+    if (feature.status?.value === 'active' && tests.length && !tests.some(file => testFile.test(file))) {
+      featureError(feature.tests.line, 'active 功能未绑定自动化测试。', '仅登记普通文件不能证明有回归测试。',
+        '在 tests 下列出对应的 .test、.spec 或补丁 test-*.mjs 测试文件。')
     }
   }
 }
@@ -189,15 +299,20 @@ for (const [file, lines] of docs) {
     if (!registered.has(doc)) report('E_DOC_UNREGISTERED', file, 1, '目录表缺少 ' + doc + '。',
       '新增的工程规范需要从两个根目录入口都能找到。', '将 ' + doc + ' 加入本文件的目录表。')
   }
-  if (file === ledger) checkLedger(lines)
   if (file === 'AGENTS.md' && lines.length > 80) report('E_AGENTS_BLOAT', file, 81, '共 ' + lines.length + ' 行，超过 80 行。',
     '入口文件过长会掩盖按任务必读的规范。', '将细则移到 docs/engineering/ 或对应的检查脚本。')
 }
 
+if (docs.has(ledger)) checkLedger(docs.get(ledger))
+else report('E_LEDGER_DRIFT', ledger, 1, '缺少规则账本。', '无法核对检查器与台账错误码。', '恢复规则账本。')
+const mapFile = stat(featureMap)
+if (mapFile?.isFile()) checkFeatureMap()
+else if (root === repo || mapFile) featureError(1, '缺少功能地图文件。', '无法核对功能与测试绑定。', '恢复 ' + featureMap + '。')
+
 issues.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.code.localeCompare(b.code))
 const byCode = {}
 for (const { code } of issues) byCode[code] = (byCode[code] ?? 0) + 1
-const summary = { docsChecked: docs.size, rulesChecked: 5, errors: issues.length, byCode }
+const summary = { docsChecked: docs.size + (mapFile?.isFile() ? 1 : 0), rulesChecked: 6, errors: issues.length, byCode }
 const durationMs = Math.round(performance.now() - started)
 if (values.json) {
   console.log(JSON.stringify({ ok: !issues.length, tool: 'verify-docs', durationMs, summary, issues }, null, 2))

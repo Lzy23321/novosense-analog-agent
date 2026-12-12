@@ -13,14 +13,16 @@
 | BE-03 | 通过事件与投影获取会话状态，禁止轮询 `agent/status`。 | 架构静态检查 | `scripts/check-architecture.mjs` · `E_SESSION_POLL` | [后端 §2.2](backend-and-plugins.md) | ✅ 已机械化 |
 | BE-04 | 捕获异常要处理或上报，预期降级须写明理由。 | 架构静态检查 | `scripts/check-architecture.mjs` · `E_SILENT_CATCH` | [后端 §6.2](backend-and-plugins.md) | ✅ 已机械化 |
 | BE-05 | 禁止用类型断言或压制注释掩盖输入、接口错误，必要例外须写明理由。 | 类型用法静态检查 | `scripts/check-architecture.mjs` · `E_TYPE_ESCAPE` | [后端 §6.2](backend-and-plugins.md) | ✅ 已机械化 |
+| BE-06 | 各文件的行内豁免注释数量受基线锁定，只降不升。 | 架构静态检查 | `scripts/check-architecture.mjs` · `E_ALLOWANCE_GROWTH` | [后端 §6.2](backend-and-plugins.md)、[豁免基线](../../scripts/tests/allowances-baseline.json) | ✅ 已机械化 |
 | ENV-01 | 在 NFS 上监听文件必须能回退到轮询。 | 环境静态检查 | `scripts/check-architecture.mjs` · `E_NFS_WATCH` | [服务器 §4.3](server-baseline.md) | ✅ 已机械化 |
 | ENV-02 | 非 EDA 工具启动前清除 Cadence 的 `LD_LIBRARY_PATH`。 | Shell 静态检查 | `scripts/check-architecture.mjs` · `E_LD_ISOLATION` | [服务器 §4.6](server-baseline.md) | ✅ 已机械化 |
-| TEST-01 | 跳过测试须写明具体环境原因并受该文件已登记的 `allowedSkips` 条数限制。 | 测试完整性检查 | `scripts/check-test-integrity.mjs` · `E_TEST_SKIP` | [测试基线](../../scripts/tests/baseline.json) | ✅ 已机械化 |
+| TEST-01 | `allowedSkips` 按文件登记源码中的跳过点位数，每处须写明具体环境原因；`full` 模式实测须零跳过。 | 测试完整性检查 | `scripts/check-test-integrity.mjs` · `E_TEST_SKIP` | [测试基线](../../scripts/tests/baseline.json) | ✅ 已机械化 |
 | TEST-02 | 禁止用 `only` 等写法把测试范围缩到少数用例。 | 测试完整性检查 | `scripts/check-test-integrity.mjs` · `E_TEST_ONLY` | [开发验收 §4](../../README.md) | ✅ 已机械化 |
 | TEST-03 | 已登记测试文件必须保留，每个文件的用例数和断言数不得低于基线。 | 测试完整性检查 | `scripts/check-test-integrity.mjs` · `E_TEST_BASELINE_DROP` | [测试基线](../../scripts/tests/baseline.json) | ✅ 已机械化 |
 | CONTRACT-01 | 启动器与仿真插件读取同一组 18 个 Bridge 端口样例，优先级、合法范围和拒绝结果必须一致。 | 双端契约测试 | 启动器与仿真插件测试 · `E_PORT_CONTRACT` · [共享样例](../../scripts/tests/bridge-ports.json) | [Bridge 端口](server-baseline.md#bridge-port) | ✅ 已机械化 |
 | CONTRACT-02 | 默认版本只认 `config/versions.lock.yaml`，发版时核对候选底座清单、启动器与重建插件。 | 读取器与发版契约测试 | `scripts/version-lock.sh`、`scripts/tests/versions.test.mjs` · `E_VERSION_LOCK` / `E_STALE_BASE` | [底座版本](server-baseline.md#bridge-port) | ✅ 已机械化 |
 | DOCS-01 | 总纲应精简，两份入口须收录全部工程规范，路径、版本与台账须对得上仓库。 | 文档静态检查 | `scripts/verify-docs.mjs`（`./scripts/verify docs`） | [总纲 §1、§3](../../AGENTS.md) | ✅ 已机械化 |
+| DOCS-02 | 功能 ID 唯一，源码、测试与文档路径须在仓库内真实存在，每个 `active` 功能至少绑定一个自动化测试文件。 | 文档静态检查 | `scripts/verify-docs.mjs` · `E_FEATURE_MAP` | [功能地图](../feature-map.yaml) | ✅ 已机械化 |
 | REL-01 | 两位同事隔离并发运行 Firefox 后，共享底座清单及文件 SHA-256 必须零变更。 | 双账号交付验收 | `scripts/accept-colleagues.sh --firefox` | [发版 B6](release-benchmark.md)、[服务器 §6](server-baseline.md) | ✅ 已机械化 |
 | REL-02 | 遮蔽系统 Firefox 与输入法，在裸机沙箱核对便携程序来源、中文按键与退出清理。 | 桌面交付验收 | `scripts/verify-portable-ime.sh` | [便携输入法验收](firefox-ime.md) | ✅ 已机械化 |
 | EDA-01 | 在 WSL 用真实 Spectre 和 PDK 跑最小电路，核对波形和测量结果。 | 规划中的实机冒烟 | P2 拟接入 `verify eda` | [发版 B3](release-benchmark.md) | 🔧 待下沉 (P2) |
@@ -30,6 +32,6 @@
 | ARCH-01 | UI 与 Agent 复用同一份 Host 逻辑，审批、授权与放宽策略只留给人。 | 架构评审 | 插件评审人 | [后端 §3.3](backend-and-plugins.md) | 📝 人工判断 |
 | GOV-01 | 总纲所列四类高危改动须由不同厂商或模型家族做只读复核。 | 交付评审 | 主控安排，独立模型复核 | [总纲 §4](../../AGENTS.md) | 📝 人工判断 |
 
-文档检查按问题返回 `E_DOC_UNREGISTERED`（入口缺文档）、`E_DOC_DEAD_PATH`（引用失效）、`E_DOC_VERSION_DRIFT`（锁定版本漂移）、`E_LEDGER_DRIFT`（台账漂移）或 `E_AGENTS_BLOAT`（总纲超长）。
+文档检查按问题返回 `E_DOC_UNREGISTERED`（入口缺文档）、`E_DOC_DEAD_PATH`（引用失效）、`E_DOC_VERSION_DRIFT`（锁定版本漂移）、`E_LEDGER_DRIFT`（检查器错误码漏登记、台账错误码无脚本或测试出处、检查入口失效）、`E_FEATURE_MAP`（功能地图格式、路径或测试绑定无效）或 `E_AGENTS_BLOAT`（总纲超长）。
 
 测试完整性检查另有两种运行诊断。`E_TEST_PARSE` 表示测试源码语法错误，`E_TEST_CONFIG` 表示检查器未能完成初始化或执行，先按报错核对参数、基线和本地依赖。

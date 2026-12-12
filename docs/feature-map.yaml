@@ -1,0 +1,140 @@
+schemaVersion: 1
+features:
+  - id: launcher-and-isolation
+    name: 多同事共享只读底座启动器、版本锁与端口隔离
+    status: active
+    sources:
+      - scripts/novosense-dsh
+      - scripts/version-lock.sh
+      - config/versions.lock.yaml
+    tests:
+      - scripts/tests/launcher-and-skills.test.mjs
+      - scripts/tests/versions.test.mjs
+    docs:
+      - docs/engineering/server-baseline.md
+    verify:
+      - ./scripts/verify quick
+  - id: portable-firefox-ime
+    name: 便携中文 Firefox 与 IBus + Rime 雾凇拼音
+    status: active
+    sources:
+      - scripts/novosense-firefox
+      - scripts/build-ime-runtime.sh
+      - patches/ibus-rime-portable-env.patch
+    tests:
+      - scripts/tests/launcher-and-skills.test.mjs
+      - scripts/verify-portable-ime.sh
+    docs:
+      - docs/engineering/firefox-ime.md
+    verify:
+      - ./scripts/verify ime --base .runtime/base-dist
+  - id: novosense-brand
+    name: NovaLab 品牌皮肤与离线打包
+    status: active
+    sources:
+      - plugins/novosense-brand/src/client.ts
+      - patches/dsh-branding/apply-dsh-branding.mjs
+    tests:
+      - plugins/novosense-brand/tests/brand.test.ts
+      - patches/dsh-branding/test-dsh-branding.mjs
+    docs:
+      - plugins/novosense-brand/README.md
+    verify:
+      - ./scripts/verify quick
+  - id: novosense-account-admin
+    name: 速石账号绑定、余额与公司用量管理
+    status: active
+    sources:
+      - plugins/novosense-account-admin/src/host/service.ts
+      - plugins/novosense-account-admin/src/host/usage.ts
+    tests:
+      - plugins/novosense-account-admin/tests/account.spec.ts
+      - plugins/novosense-account-admin/tests/usage.spec.ts
+    docs:
+      - plugins/novosense-account-admin/README.md
+    verify:
+      - ./scripts/verify quick
+  - id: novosense-design-library
+    name: Virtuoso 设计库、Cell、View 浏览与 @clv 引用
+    status: active
+    sources:
+      - plugins/novosense-design-library/src/host/catalog-service.ts
+      - plugins/novosense-design-library/src/shared/clv-mention.ts
+    tests:
+      - plugins/novosense-design-library/tests/catalog-and-tool.spec.ts
+      - plugins/novosense-design-library/tests/clv-mention.spec.ts
+    docs:
+      - plugins/novosense-design-library/README_ZH.md
+    verify:
+      - ./scripts/verify quick
+  - id: novosense-skill-hub
+    name: 公司共享与个人 Skill 分层、审核、打包与发布
+    status: active
+    sources:
+      - plugins/novosense-skill-hub/src/host/workflow.ts
+      - plugins/novosense-skill-hub/src/host/publication.ts
+      - scripts/pack-corporate-skills.mjs
+    tests:
+      - plugins/novosense-skill-hub/tests/host-workflow.spec.ts
+      - plugins/novosense-skill-hub/tests/skill-packaging.spec.ts
+    docs:
+      - docs/design/novosense-skill-hub.md
+    verify:
+      - ./scripts/verify quick
+  - id: novosense-sim-spectre
+    name: Spectre 独立仿真三目录、run.json 与 pdk_netlist_gen
+    status: active
+    sources:
+      - plugins/novosense-sim/src/paths.ts
+      - plugins/novosense-sim/src/spectre.ts
+      - plugins/novosense-sim/src/pdk-netlist.ts
+    tests:
+      - plugins/novosense-sim/tests/spectre.spec.ts
+      - plugins/novosense-sim/tests/pdk-netlist.spec.ts
+      - plugins/novosense-sim/tests/paths-and-plugin.spec.ts
+    docs:
+      - docs/engineering/sim-run-records.md
+    verify:
+      - ./scripts/verify quick
+  - id: novosense-sim-virtuoso-guard
+    name: Virtuoso Bridge 端口契约、单次探活与拦截私启 -nograph
+    status: active
+    sources:
+      - plugins/novosense-sim/src/virtuoso-guard.ts
+      - scripts/novosense-dsh
+    tests:
+      - plugins/novosense-sim/tests/virtuoso-guard.spec.ts
+      - scripts/tests/launcher-and-skills.test.mjs
+    docs:
+      - docs/engineering/server-baseline.md
+      - plugins/novosense-sim/README.md
+    verify:
+      - ./scripts/verify quick
+  - id: dsh-context-offline
+    name: 离线上下文洞察与速石余额融合面板
+    status: active
+    sources:
+      - patches/dsh-context/build-offline-dsh-context.mjs
+    tests:
+      - scripts/tests/launcher-and-skills.test.mjs
+      - patches/dsh-context/verify-offline-dsh-context.mjs
+    docs:
+      - docs/PROJECT_PROGRESS.md
+    verify:
+      - node patches/dsh-context/verify-offline-dsh-context.mjs
+  - id: mock-fasthub-and-gates
+    name: 本地开发 Mock fastHub 与全仓质量门禁
+    status: active
+    sources:
+      - scripts/novosense-mock-fasthub
+      - scripts/verify
+      - scripts/verify-docs.mjs
+    tests:
+      - scripts/tests/mock-fasthub.test.mjs
+      - scripts/tests/verify.test.mjs
+      - scripts/tests/verify-docs.test.mjs
+    docs:
+      - README.md
+      - docs/engineering/rules-ledger.md
+    verify:
+      - ./scripts/verify quick

@@ -9,6 +9,7 @@ Novosense 是基于 **DeepSeek Harness（DSH）** 的公司内网模拟电路工
 | 路径 | 放什么 | 是否进 GitHub |
 |---|---|---|
 | `AGENTS.md`（及 `CLAUDE.md`） | AI 与团队共同遵守的开发总纲（自动加载） | 是 |
+| `docs/feature-map.yaml` | 核心功能对应的源码、自动化测试、文档与验收命令 | 是 |
 | `docs/engineering/frontend.md` | 完整前端、视觉、响应式与 UI/UX 评审规范 | 是 |
 | `docs/engineering/backend-and-plugins.md` | 完整后端、Cordis 插件、创造模式、工具与市场规范 | 是 |
 | `docs/engineering/server-baseline.md` | 公司内网服务器版本基线与多同事验收规范 | 是 |

@@ -101,12 +101,16 @@
       "assertions": 2
     },
     "scripts/tests/check-architecture.test.mjs": {
-      "tests": 7,
-      "assertions": 29
+      "tests": 9,
+      "assertions": 42
     },
     "scripts/tests/check-test-integrity.test.mjs": {
-      "tests": 6,
-      "assertions": 39
+      "tests": 8,
+      "assertions": 44
+    },
+    "scripts/tests/firefox-acceptance.test.mjs": {
+      "tests": 4,
+      "assertions": 16
     },
     "scripts/tests/launcher-and-skills.test.mjs": {
       "tests": 9,
@@ -121,12 +125,12 @@
       "assertions": 9
     },
     "scripts/tests/verify-docs.test.mjs": {
-      "tests": 9,
-      "assertions": 34
+      "tests": 17,
+      "assertions": 53
     },
     "scripts/tests/verify.test.mjs": {
-      "tests": 7,
-      "assertions": 74
+      "tests": 11,
+      "assertions": 102
     },
     "scripts/tests/versions.test.mjs": {
       "tests": 6,

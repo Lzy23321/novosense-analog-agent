@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 
 const checker = resolve(import.meta.dirname, '../verify-docs.mjs')
@@ -10,9 +10,25 @@ const server = 'docs/engineering/server-baseline.md'
 const backend = 'docs/engineering/backend-and-plugins.md'
 const firefox = 'docs/engineering/firefox-ime.md'
 const ledger = 'docs/engineering/rules-ledger.md'
+const featureMap = 'docs/feature-map.yaml'
 const skill = '.agents/skills/example/SKILL.md'
 const architecture = 'scripts/check-architecture.mjs'
 const integrity = 'scripts/check-test-integrity.mjs'
+const contractTest = 'scripts/tests/contract.test.mjs'
+const feature = [
+  '  - id: contracts',
+  '    name: "端口 #1: 共享契约"',
+  '    status: active',
+  '    sources:',
+  '      - ' + architecture,
+  '    tests:',
+  '      - ' + contractTest,
+  '    docs:',
+  "      - '" + server + "' # 服务器基线",
+  '    verify:',
+  '      - ./scripts/verify quick',
+  '',
+].join('\n')
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'verify-docs-'))
@@ -42,9 +58,17 @@ function fixture(t) {
     '插件包内可选的 `meta.detail`，例如 `docs/DETAIL.md`。',
     '',
   ].join('\n'))
-  write(ledger, ['`E_SILENT_CATCH` `E_NEW_RULE` `E_TEST_SKIP`', architecture, '`' + integrity + '`', ''].join('\n'))
+  write(ledger, [
+    '`E_SILENT_CATCH` `E_NEW_RULE` `E_TEST_SKIP` `E_PORT_CONTRACT` `E_VERSION_LOCK` `E_STALE_BASE`',
+    architecture + ' E_DOC_UNREGISTERED E_DOC_DEAD_PATH E_DOC_VERSION_DRIFT',
+    '`' + integrity + '` E_LEDGER_DRIFT E_AGENTS_BLOAT E_FEATURE_MAP', '',
+  ].join('\n'))
   write(architecture, '// report("E_RETIRED_RULE")\nconst rules = { E_SILENT_CATCH: [], E_NEW_RULE: [] }\n')
   write(integrity, 'report("E_TEST_SKIP")\n')
+  write('scripts/verify-docs.mjs', readFileSync(checker, 'utf8'))
+  write('scripts/version-lock.sh', 'echo "E_VERSION_LOCK: missing"\n')
+  write(contractTest, "test('E_PORT_CONTRACT: precedence', () => assert.equal(actual, expected, `E_STALE_BASE: different`))\n")
+  write(featureMap, 'schemaVersion: 1\nfeatures:\n' + feature)
   write(skill, '[规则账本](../../../docs/engineering/rules-ledger.md) `scripts/`\n')
   const run = (...args) => {
     const result = spawnSync(process.execPath, [checker, '--root', root, ...args], { cwd: tmpdir(), encoding: 'utf8', timeout: 10000 })
@@ -64,14 +88,14 @@ function fixture(t) {
     }
     return report
   }
-  return { write, read, run, check }
+  return { root, write, read, run, check }
 }
 
 test('合法仓库通过，JSON 回执包含扫描计数和耗时', t => {
   const report = fixture(t).check(0)
   assert.equal(report.tool, 'verify-docs')
   assert.ok(Number.isFinite(report.durationMs) && report.durationMs >= 0)
-  assert.deepEqual(report.summary, { docsChecked: 7, rulesChecked: 5, errors: 0, byCode: {} })
+  assert.deepEqual(report.summary, { docsChecked: 8, rulesChecked: 6, errors: 0, byCode: {} })
   assert.deepEqual(report.issues, [])
 })
 
@@ -137,9 +161,97 @@ test('规则账本须登记检查器实际实现的每个完整错误码', t => 
   const { write, read, check } = fixture(t)
   write(ledger, read(ledger).replace('E_SILENT_CATCH', 'E_SILENT_CATCH_OTHER'))
   const report = check(1)
-  assert.deepEqual(report.summary.byCode, { E_LEDGER_DRIFT: 1 })
+  assert.deepEqual(report.summary.byCode, { E_LEDGER_DRIFT: 2 })
   assert.equal(report.issues[0].file, ledger)
   assert.match(report.issues[0].message, /\bE_SILENT_CATCH\b/)
+  assert.match(report.issues[1].message, /\bE_SILENT_CATCH_OTHER\b/)
+})
+
+test('台账反查脚本和测试中的契约码，注释、数据和近似名称不能给幽灵码背书', context => {
+  const { write, read, check } = fixture(context)
+  const ghost = 'E_' + 'GHOST_RULE'
+  write(ledger, read(ledger) + '`' + ghost + '`\n')
+  write('scripts/tests/data.json', JSON.stringify([ghost]))
+  write(contractTest, read(contractTest) + `// ${ghost}\nconst other = '${ghost}_OTHER' /* ${ghost} */\n`)
+  const report = check(1)
+  assert.deepEqual(report.summary.byCode, { E_LEDGER_DRIFT: 1 })
+  assert.equal(report.issues[0].line, 4)
+  assert.ok(report.issues[0].message.includes(ghost))
+  write('scripts/verify', `print("${ghost}: diagnostic")\n`)
+  check(0)
+})
+
+test('文档检查器自身的文档码和地图码也须登记', context => {
+  const { write, read, check } = fixture(context)
+  write(ledger, read(ledger).replace('E_DOC_DEAD_PATH', '').replace('E_FEATURE_MAP', ''))
+  const report = check(1)
+  assert.deepEqual(report.summary.byCode, { E_LEDGER_DRIFT: 2 })
+  assert.ok(report.issues.every(issue => issue.file === ledger && issue.reason.includes('scripts/verify-docs.mjs')))
+  assert.match(report.issues.map(issue => issue.message).join(' '), /E_DOC_DEAD_PATH/)
+  assert.match(report.issues.map(issue => issue.message).join(' '), /E_FEATURE_MAP/)
+})
+
+test('功能地图支持多项、引号、注释及 CRLF，verify 只登记不执行', context => {
+  const { write, read, check } = fixture(context)
+  const second = feature.replace('contracts', 'other').replace('./scripts/verify quick', 'not-a-command')
+  write(featureMap, (read(featureMap) + '# 第二项\n' + second).replaceAll('\n', '\r\n'))
+  check(0)
+})
+
+test('功能地图逐行报告源码、测试和文档中的失效路径', context => {
+  const { write, read, check, run } = fixture(context)
+  write(featureMap, read(featureMap).replace(architecture, 'scripts/missing.mjs')
+    .replace(contractTest, 'scripts/missing.test.mjs').replace(server, 'docs/missing.md'))
+  const report = check(1)
+  assert.deepEqual(report.summary.byCode, { E_FEATURE_MAP: 3 })
+  assert.deepEqual(report.issues.map(issue => [issue.file, issue.line]), [[featureMap, 7], [featureMap, 9], [featureMap, 11]])
+  assert.match(run().stdout, /\[E_FEATURE_MAP\] docs\/feature-map.yaml:7\n  违规：.*missing\.mjs.*\n  原因：.+\n  怎么修：.+/)
+})
+
+test('功能地图拒绝绝对路径、上级跳转、指向仓库外的软链接和目录', context => {
+  const { root, write, read, check } = fixture(context)
+  symlinkSync(checker, join(root, 'outside.mjs'))
+  write(featureMap, read(featureMap).replace(architecture, [
+    join(root, architecture), '../' + basename(root) + '/' + architecture, 'outside.mjs', 'scripts/tests',
+  ].join('\n      - ')))
+  const report = check(1)
+  assert.deepEqual(report.summary.byCode, { E_FEATURE_MAP: 4 })
+  assert.deepEqual(report.issues.map(issue => issue.line), [7, 8, 9, 10])
+})
+
+test('功能地图重复 id 定位到后一条记录', context => {
+  const { write, read, check } = fixture(context)
+  write(featureMap, read(featureMap) + feature)
+  const report = check(1)
+  assert.deepEqual(report.summary.byCode, { E_FEATURE_MAP: 1 })
+  assert.equal(report.issues[0].line, 14)
+  assert.match(report.issues[0].message, /contracts/)
+})
+
+test('active 功能不能省略 tests、留空或用普通文件冒充测试', context => {
+  const { root, write, read, check } = fixture(context)
+  const original = read(featureMap)
+  symlinkSync('README.md', join(root, 'fake.test.mjs'))
+  for (const replacement of ['', '    tests:\n', '    tests: []\n', '    tests:\n      - README.md\n', '    tests:\n      - fake.test.mjs\n']) {
+    write(featureMap, original.replace('    tests:\n      - ' + contractTest + '\n', replacement))
+    assert.deepEqual(check(1).summary.byCode, { E_FEATURE_MAP: 1 })
+  }
+})
+
+test('功能地图拒绝未知版本、错误缩进、重复字段、损坏的引号和缺失的必填项', context => {
+  const { write, read, check } = fixture(context)
+  const original = read(featureMap)
+  for (const [from, to, line] of [
+    ['schemaVersion: 1', 'schemaVersion: 2', 1], ['features:', 'features', 2],
+    ['    sources:', '   sources:', 6], ['    docs:', '    sources:', 10],
+    ['"端口 #1: 共享契约"', '"未闭合', 4], ['status: active', 'status: null', 5],
+    ['id: contracts', 'id: " "', 3], ['    status: active\n', '', 3],
+  ]) {
+    write(featureMap, original.replace(from, to))
+    const report = check(1)
+    assert.deepEqual(report.summary.byCode, { E_FEATURE_MAP: 1 })
+    assert.equal(report.issues[0].line, line)
+  }
 })
 
 test('规则账本中纯文本、行内代码和链接里的失效入口均可定位', t => {
