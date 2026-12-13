@@ -174,16 +174,29 @@ export function apply(context: Context): void {
   })))
   ctx.effect(() => ctx.tools.register(createVirtuosoDismissDialogTool({ getWorkspaceDir })))
   ctx.effect(() => ctx.tools.register(createVirtuosoListInstancesTool({ getWorkspaceDir })))
-  ctx.effect(() => ctx.tools.register(createVirtuosoEnsureSessionTool({ pool: virtuosoPool, getWorkspaceDir })))
+  ctx.effect(() => ctx.tools.register(createVirtuosoEnsureSessionTool({
+    pool: virtuosoPool,
+    getWorkspaceDir,
+    resolveBoundCdsLib: async (sessionId, signal) => {
+      const clvCatalog = ctx.get('clvCatalog') as ClvCatalogLike | undefined
+      if (!clvCatalog) return undefined
+      const status = await clvCatalog.getWorkspaceStatus({ sessionId, signal }, { discover: false, startIndex: false }) as { binding?: { cdsLibPath?: string }; warnings?: Array<{ code?: string }> }
+      if (status.warnings?.some(w => w.code === 'unreadable')) return undefined
+      return status.binding?.cdsLibPath
+    },
+  })))
   ctx.effect(() => ctx.tools.register(createVirtuosoPreflightTool({ getWorkspaceDir })))
 
   ctx.effect(() => ctx.systemPrompt.section({
     name,
     order: 126,
     interpolate: false,
-    text: () => [
+    text: () => {
+      const disabledSkills = new Set((process.env.NOVOSENSE_DISABLED_SKILLS ?? '').split(',').map(s => s.trim()).filter(Boolean))
+      const hideSpectreSkillHint = process.env.NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS === '1' || disabledSkills.has('ns-spectre-run')
+      return [
       `## Simulation Runtime (novosense-sim)`,
-      `- Before writing netlists or running Spectre, load skill \`ns-spectre-run\` (keeps exploratory runs in single-point \`scratch\` mode without cluttering the workspace).`,
+      ...(hideSpectreSkillHint ? [] : [`- Before writing netlists or running Spectre, load skill \`ns-spectre-run\` (keeps exploratory runs in single-point \`scratch\` mode without cluttering the workspace).`]),
       `- For PDK transistors, call \`pdk_netlist_gen\` first to obtain CDF-computed \`as/ad/ps/pd\` and clamp checks instead of hand-writing bare MOS \`w/l\` lines.`,
       `- Before the first live Cadence Virtuoso GUI operation (schematic/symbol/layout/Maestro/SOS), call \`virtuoso_check_connection\` once; while subsequent GUI operations on the same instance succeed, do not re-check on every step. Never bypass a disconnected Bridge with raw \`virtuoso -nograph\`.`,
       `- Sandbox vs. Host boundary: \`bash\` runs inside an isolated \`bwrap\` sandbox with a per-command ephemeral \`/tmp\` (\`--tmpfs /tmp\`) and isolated \`/proc\` (\`--unshare-pid\`, so host Virtuoso PIDs are NOT visible to \`ps\` or \`virtuoso-bridge inspect-dialogs\`).`,
@@ -192,7 +205,8 @@ export function apply(context: Context): void {
       `- If no user Virtuoso GUI is open for the target \`cds.lib\`, call \`virtuoso_ensure_session\` (reuses matching user GUI first, otherwise spawns an isolated managed Xvfb Virtuoso that retires when idle).`,
       `- Before editing an existing CellView, call \`virtuoso_preflight_cellview\`; if locked or open in user GUI, operate on the auto-created side-by-side draft and ask the engineer to confirm merging back.`,
       `- Host-side dialog self-healing: when CIW times out or reports \`IPC lane is busy\`, call \`virtuoso_check_connection\` (runs on the host to read blocking X11 dialogs + the instance's CDS.log), then call \`virtuoso_dismiss_dialog(window_id, expected_title, action, instance_id)\` to close the blocking Virtuoso dialog, fix the root cause, and continue autonomously.`,
-    ].join('\n'),
+      ].join('\n')
+    },
   }))
 
   ctx.effect(() => async () => {
@@ -236,6 +250,7 @@ export {
 } from './virtuoso-registry.ts'
 export {
   createVirtuosoEnsureSessionTool,
+  hasActiveSimulationChild,
   resolveVirtualDisplayServer,
   VirtuosoPool,
 } from './virtuoso-pool.ts'

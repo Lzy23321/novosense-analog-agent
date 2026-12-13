@@ -7,12 +7,12 @@ import { fileURLToPath } from 'node:url'
 import { lintDirectory } from '../src/host/linter'
 import { SkillHub } from '../src/host/workflow'
 import { registerProviders } from '../src/host/provider'
-import { unpack } from '../src/host/tarball'
+import { pack, unpack } from '../src/host/tarball'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const corporateSrc = join(repoRoot, 'skills/corporate')
 const packerScript = join(repoRoot, 'scripts/pack-corporate-skills.mjs')
-const EXPECTED_SKILLS = ['ns-circuit-optimize', 'ns-spectre-run', 'ns-virtuoso-gui']
+const EXPECTED_SKILLS = ['ns-spectre-run', 'ns-virtuoso-gui']
 
 let tmpRoot: string, company: string, home: string, queue: string, cwd: string, packOut: string, hub: SkillHub
 
@@ -35,7 +35,7 @@ afterEach(async () => {
 })
 
 describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => {
-  it('全部 3 个公司 Skill 通过真实 skill-hub linter（0 error / 0 warning）', async () => {
+  it('全部 2 个公司核心 Skill 通过真实 skill-hub linter（0 error / 0 warning）', async () => {
     for (const name of EXPECTED_SKILLS) {
       const report = await lintDirectory(join(corporateSrc, name), 'corporate', name)
       expect(report.ok, `${name}: ${JSON.stringify(report.issues)}`).toBe(true)
@@ -70,16 +70,34 @@ describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => 
       const pending = (await hub.snapshot(cwd)).pendingReviews.find(s => s.targetName === name && s.status === 'pending')
       expect(pending).toBeTruthy()
       const sub = pending!
-      await hub.approve({ id: sub.id, targetScope: 'corporate', tier: (name === 'ns-spectre-run' || name === 'ns-virtuoso-gui') ? 'core' : 'catalog', cwd })
+      await hub.approve({ id: sub.id, targetScope: 'corporate', tier: 'core', cwd })
     }
+
+    // Import a temporary synthetic catalog skill to verify catalog tier, ns-index listing, and tier promotion
+    const catalogFixture = 'ns-test-catalog'
+    const catalogArchive = pack(new Map([
+      ['SKILL.md', `---\nname: ${catalogFixture}\ndescription: 用于验证技能中心 catalog 档位与升降级流转的临时测试样例。\nmetadata:\n  title: 临时目录档位测试样例\n  category: sim-verify\n  tier: catalog\n---\n# 临时测试样例\n\n用于验证目录档位权限与升级流程。\n`],
+    ]))
+    const catalogImported = await hub.import({
+      target: 'corporate-submission',
+      filename: `${catalogFixture}.novosense-skill.tgz`,
+      base64: catalogArchive.toString('base64'),
+      targetName: catalogFixture,
+      note: '测试 catalog 档位审批',
+      cwd,
+    })
+    expect(catalogImported.ok).toBe(true)
+    const catalogSub = (await hub.snapshot(cwd)).pendingReviews.find(s => s.targetName === catalogFixture && s.status === 'pending')
+    expect(catalogSub).toBeTruthy()
+    await hub.approve({ id: catalogSub!.id, targetScope: 'corporate', tier: 'catalog', cwd })
 
     const snap = await hub.snapshot(cwd)
     const corpNames = snap.skills.filter(s => s.scope === 'corporate').map(s => s.name).sort()
-    expect(corpNames).toEqual(['ns-circuit-optimize', 'ns-index', 'ns-skill-creator', 'ns-skill-creator-lite', 'ns-spectre-run', 'ns-virtuoso-gui'])
+    expect(corpNames).toEqual(['ns-index', 'ns-skill-creator', 'ns-skill-creator-lite', 'ns-spectre-run', catalogFixture, 'ns-virtuoso-gui'])
 
-    // Verify ns-index lists catalog skills (ns-circuit-optimize, ns-skill-creator) and excludes core skills
+    // Verify ns-index lists catalog skills and excludes core skills
     const indexDetail = await hub.detail('corporate', 'ns-index', cwd)
-    for (const name of ['ns-circuit-optimize']) {
+    for (const name of [catalogFixture]) {
       expect(indexDetail.body).toContain('/' + name)
       expect(indexDetail.body).toContain(join(company, 'current', name, 'SKILL.md'))
     }
@@ -104,12 +122,12 @@ describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => 
       expect(byName.get('ns-index')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
       expect(byName.get('ns-spectre-run')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
       expect(byName.get('ns-virtuoso-gui')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
-      expect(byName.get('ns-circuit-optimize')?.invocation).toEqual({ modelInvocable: false, userInvocable: true })
+      expect(byName.get(catalogFixture)?.invocation).toEqual({ modelInvocable: false, userInvocable: true })
 
-      // Promote ns-virtuoso-gui to core and verify provider updates invocation
-      await hub.setTier({ name: 'ns-circuit-optimize', tier: 'core' })
+      // Promote catalog fixture to core and verify provider updates invocation
+      await hub.setTier({ name: catalogFixture, tier: 'core' })
       const afterCore = new Map((await corpProvider.list({ cwd })).map(s => [s.name, s]))
-      expect(afterCore.get('ns-circuit-optimize')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
+      expect(afterCore.get(catalogFixture)?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
 
       // Toggle off personally and verify filtering
       await hub.toggle({ scope: 'corporate', name: 'ns-virtuoso-gui', enabled: false, cwd })

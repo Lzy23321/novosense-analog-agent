@@ -66,7 +66,7 @@ describe('VirtuosoPool managed child ownership', () => {
     return pool
   }
 
-  it('reuses canonical and sole GUI even when managed spawning is disabled', async () => {
+  it('reuses canonical or bound GUI without silently falling back from an empty directory', async () => {
     const first = project('first')
     register(first.workspaceDir)
     const alias = join(root, 'alias')
@@ -74,9 +74,68 @@ describe('VirtuosoPool managed child ownership', () => {
     env.NOVOSENSE_MANAGED_VIRTUOSO_MAX = '0'
     const pool = create()
     expect((await pool.acquire({ cdsLibPath: alias })).source).toBe('user_gui')
-    expect((await pool.acquire({ workspaceDir: root })).instance.pid).toBe(process.pid)
+    expect((await pool.acquire({ workspaceDir: root, boundCdsLibPath: join(first.workspaceDir, 'cds.lib') })).instance.pid).toBe(process.pid)
+    await expect(pool.acquire({ workspaceDir: root })).rejects.toThrow(/防跨工程串库/)
+    await expect(pool.acquire({ workspaceDir: root })).rejects.toThrow(join(first.workspaceDir, 'cds.lib'))
     await expect(pool.acquire(project('second'))).rejects.toThrow(/通道已满/)
     expect(launches).toHaveLength(0)
+  })
+
+  it('skips busy simulating GUIs, picks first idle GUI in order, and falls back to managed Xvfb when all GUIs are busy', async () => {
+    const proj = project('multi-gui')
+    const dummy1 = spawn('/bin/sleep', ['10'], { detached: true, stdio: 'ignore' })
+    const dummy2 = spawn('/bin/sleep', ['10'], { detached: true, stdio: 'ignore' })
+    if (!dummy1.pid || !dummy2.pid) throw new Error('sleep failed')
+    try {
+    const writeGui = (pid: number, port: number, display: string) => {
+      const ticks = readProcStartTicks(pid)
+      writeFileSync(join(registry, `${pid}.json`), JSON.stringify({
+        schema_version: 1, instance_id: `gui-${pid}-${ticks}`, kind: 'gui', pid, start_ticks: ticks,
+        boot_id: readCurrentBootId(), host: '127.0.0.1', port, cwd: proj.workspaceDir, display,
+        cds_lib_path: join(proj.workspaceDir, 'cds.lib'),
+        cds_log_path: '', identity_path: '', log_path: '', started_at: new Date(), updated_at: new Date(),
+      }), { mode: 0o600 })
+    }
+    writeGui(dummy1.pid, 28101, ':1')
+    writeGui(dummy2.pid, 28102, ':2')
+
+    const busyPids = new Set<number>([dummy1.pid])
+    const pool = create({
+      checkGuiBusy: async inst => busyPids.has(inst.pid) ? { busy: true, reason: 'ADE/Maestro 正在运行仿真' } : { busy: false },
+    })
+
+    // First GUI busy, second idle -> picks second idle GUI with notice
+    const picked = await pool.acquire(proj)
+    expect(picked.source).toBe('user_gui')
+    expect(picked.instance.pid).toBe(dummy2.pid)
+    expect(picked.notice).toContain('已跳过忙碌/仿真中的窗口')
+    expect(launches).toHaveLength(0)
+
+    // Both idle -> picks first in order with notice
+    busyPids.clear()
+    const ordered = await pool.acquire(proj)
+    expect(ordered.source).toBe('user_gui')
+    expect(ordered.notice).toContain('已按顺序选用')
+
+    // Both busy -> falls back to managed Xvfb without intruding on busy GUIs
+    busyPids.add(dummy1.pid)
+    busyPids.add(dummy2.pid)
+    const managed = await pool.acquire(proj)
+    expect(managed.source).toBe('managed_spawned')
+    expect(managed.notice).toContain('均正在忙碌/仿真中')
+    await managed.release()
+
+    // Both busy with maxManaged=0 -> clear busy error
+    const noManaged = create({
+      maxManaged: 0,
+      checkGuiBusy: async () => ({ busy: true, reason: '存在正在运行的仿真子进程' }),
+    })
+    await expect(noManaged.acquire(proj)).rejects.toThrow(/均正在忙碌\/仿真中/)
+    } finally {
+      for (const child of [dummy1, dummy2]) {
+        try { process.kill(-child.pid!, 'SIGKILL') } catch {}
+      }
+    }
   })
 
   it('fails closed on missing, unreadable or non-file cds.lib without directory pollution', async () => {

@@ -120,7 +120,16 @@ describe('paths and plugin lifecycle', () => {
       expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances', 'virtuoso_ensure_session', 'virtuoso_preflight_cellview'])
       expect(promptSections[0]).toContain('VB_REMOTE_SCRATCH_ROOT')
       expect(promptSections[0]).toContain('virtuoso_dismiss_dialog')
+      expect(promptSections[0]).toContain('ns-spectre-run')
       expect(promptSections[0]).toContain(join(base, 'sim'))
+      process.env.NOVOSENSE_DISABLED_SKILLS = 'ns-spectre-run'
+      try {
+        const promptFn = (fakeCtx.systemPrompt.section.mock.calls[0][0] as { text(): string }).text
+        expect(promptFn()).not.toContain('ns-spectre-run')
+        expect(promptFn()).toContain('VB_REMOTE_SCRATCH_ROOT')
+      } finally {
+        delete process.env.NOVOSENSE_DISABLED_SKILLS
+      }
 
       expect(registerWritableRoot.mock.calls.map(([, dir]) => dir)).toContain(join(base, 'sim', projectKey(restored.workingDirectory.get())))
       for (const fn of listeners.get('agent/created') ?? []) fn({ agent: { session: restored } })

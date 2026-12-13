@@ -1,4 +1,5 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { promisify } from 'node:util'
 import {
   accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
@@ -36,14 +37,21 @@ export interface VirtuosoPoolOptions {
   spawnProcess?: (launch: Launch) => ChildProcess
   displayReady?: (display: string) => boolean
   probe?: (instance: VirtuosoInstanceRecord, signal: AbortSignal) => Promise<boolean>
+  checkGuiBusy?: (instance: VirtuosoInstanceRecord, signal: AbortSignal) => Promise<GuiBusyCheck>
   useSystemd?: boolean
   readRssMb?: (pid: number) => number
   rssIntervalMs?: number
 }
 
+export interface GuiBusyCheck {
+  readonly busy: boolean
+  readonly reason?: string
+}
+
 export interface VirtuosoAcquireOptions {
   workspaceDir?: string
   cdsLibPath?: string
+  boundCdsLibPath?: string
   edaEnvScript?: string
   signal?: AbortSignal
 }
@@ -51,6 +59,7 @@ export interface VirtuosoAcquireOptions {
 export interface VirtuosoLease {
   readonly instance: VirtuosoInstanceRecord
   readonly source: 'user_gui' | 'managed_reused' | 'managed_spawned'
+  readonly notice?: string
   readonly terminationReason?: StopReason
   release(): Promise<void>
 }
@@ -102,12 +111,147 @@ function canonicalLibrary(path: string | undefined): string | undefined {
   }
 }
 
+const execFileAsync = promisify(execFile)
+const simChildPattern = /^(?:spectre|aps|xrun|icrp|mmsim)/i
+
+export function hasActiveSimulationChild(rootPid: number): boolean {
+  if (!Number.isSafeInteger(rootPid) || rootPid <= 0) return false
+  let entries: string[]
+  try {
+    entries = readdirSync('/proc')
+  } catch (error) {
+    if (error instanceof Error && 'code' in error) return false
+    throw error
+  }
+  const children = new Map<number, Array<{ pid: number; comm: string; state: string }>>()
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue
+    const pid = Number(name)
+    try {
+      const raw = readFileSync(`/proc/${pid}/stat`, 'utf8')
+      const open = raw.indexOf('(')
+      const close = raw.lastIndexOf(')')
+      if (open < 0 || close <= open) continue
+      const comm = raw.slice(open + 1, close)
+      const rest = raw.slice(close + 2).split(' ')
+      const state = rest[0] ?? ''
+      const ppid = Number(rest[1])
+      if (!Number.isSafeInteger(ppid) || ppid <= 0) continue
+      const list = children.get(ppid) ?? []
+      list.push({ pid, comm, state })
+      children.set(ppid, list)
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ESRCH' || error.code === 'EACCES'))) throw error
+    }
+  }
+  const queue: Array<{ pid: number; depth: number }> = [{ pid: rootPid, depth: 0 }]
+  const visited = new Set<number>([rootPid])
+  while (queue.length) {
+    const current = queue.shift()!
+    if (current.depth >= 6) continue
+    for (const child of children.get(current.pid) ?? []) {
+      if (visited.has(child.pid)) continue
+      visited.add(child.pid)
+      if (child.state !== 'Z' && simChildPattern.test(child.comm)) return true
+      queue.push({ pid: child.pid, depth: current.depth + 1 })
+    }
+  }
+  return false
+}
+
+const adeBusyProbeScript = `
+import json, sys
+from virtuoso_bridge import VirtuosoClient
+host, port = sys.argv[1], int(sys.argv[2])
+skill = """(let ((busy nil))
+  (when (and (isCallable 'hiGetWindowList) (isCallable 'axlGetWindowSession) (isCallable 'axlGetRunStatus))
+    (foreach win (hiGetWindowList)
+      (let ((sess (errset (axlGetWindowSession win))))
+        (when (and (listp sess) (car sess))
+          (let ((st (errset (axlGetRunStatus (car sess)))))
+            (when (and (listp st) (car st))
+              (setq busy t)))))))
+  busy)"""
+client = VirtuosoClient.local(host=host, port=port, timeout=2.5)
+try:
+    res = client.execute_skill(skill, timeout=2.5)
+    if not getattr(res, 'ok', False):
+        print(json.dumps({'busy': True, 'reason': 'CIW 执行探活失败或繁忙'}))
+    elif getattr(res, 'is_nil', False):
+        print(json.dumps({'busy': False}))
+    else:
+        out = (getattr(res, 'output', '') or '').strip().strip('"').lower()
+        busy = out not in ('', 'nil', 'false', '0')
+        print(json.dumps({'busy': busy}))
+finally:
+    client.close()
+`
+
+async function defaultCheckGuiBusy(
+  instance: VirtuosoInstanceRecord,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<GuiBusyCheck> {
+  if (hasActiveSimulationChild(instance.pid)) {
+    return { busy: true, reason: '存在正在运行的仿真子进程' }
+  }
+  if (!instance.identity_path || !existsSync(instance.identity_path) || !instance.port) {
+    return { busy: false }
+  }
+  try {
+    const probe = await probeVirtuosoConnection({ env, instanceId: instance.instance_id, signal })
+    if (!probe.connected) {
+      if (probe.dialog_status === 'blocked' || probe.dialogs?.length) return { busy: true, reason: '存在阻塞弹窗' }
+      return { busy: true, reason: probe.detail || 'CIW 繁忙或 Bridge 暂不可达' }
+    }
+  } catch (error) {
+    if (signal.aborted) throw error
+    return { busy: true, reason: 'CIW 探活失败或繁忙' }
+  }
+  const basePython = env.NOVOSENSE_BASE_DIR ? join(env.NOVOSENSE_BASE_DIR, 'runtime/python/bin/python3') : ''
+  const python = basePython && existsSync(basePython) ? basePython : 'python3'
+  try {
+    const { stdout } = await execFileAsync(python, ['-I', '-B', '-c', adeBusyProbeScript, instance.host || '127.0.0.1', String(instance.port)], {
+      env: { ...env, RB_IDENTITY_PATH: instance.identity_path, RB_VIRTUOSO_PID: String(instance.pid) },
+      timeout: 3500,
+      signal,
+    })
+    const parsed = JSON.parse(stdout.trim().split('\n').at(-1) || '{}') as { busy?: boolean; reason?: string }
+    if (parsed.busy) return { busy: true, reason: parsed.reason || 'ADE/Maestro 正在运行仿真' }
+    return { busy: false }
+  } catch (error) {
+    if (signal.aborted) throw error
+    return { busy: true, reason: 'CIW/ADE 状态探测异常或繁忙，保守跳过' }
+  }
+}
+
+function isInsideDir(parentDir: string, childPath: string): boolean {
+  try {
+    const parent = realpathSync(parentDir)
+    const child = realpathSync(childPath)
+    return child === parent || child.startsWith(parent.endsWith('/') ? parent : `${parent}/`)
+  } catch (error) {
+    if (error instanceof Error && 'code' in error) return false
+    throw error
+  }
+}
+
 function libraryFor(options: VirtuosoAcquireOptions, gui: VirtuosoInstanceRecord[]) {
   const workspace = options.workspaceDir ?? process.cwd()
-  const path = options.cdsLibPath !== undefined ? resolve(workspace, options.cdsLibPath)
-    : findCdsLibNear(workspace) ?? (gui.length === 1 ? gui[0].cds_lib_path : undefined)
+  let safeBound: string | undefined
+  if (options.boundCdsLibPath) {
+    const candidate = resolve(workspace, options.boundCdsLibPath)
+    if (isInsideDir(workspace, candidate)) safeBound = candidate
+  }
+  const path = options.cdsLibPath !== undefined
+    ? resolve(workspace, options.cdsLibPath)
+    : safeBound ?? findCdsLibNear(workspace)
   const library = canonicalLibrary(path)
   if (!library || basename(library) !== 'cds.lib') {
+    if (options.cdsLibPath === undefined && gui.length > 0) {
+      const candidates = gui.map(record => `${record.cds_lib_path}（PID ${record.pid}，${record.instance_id}）`).join('；')
+      throw new Error(`当前目录未找到 cds.lib，为防跨工程串库未自动连接。检测到本机已打开的 Virtuoso 工程：${candidates}。请确认要操作的工程，或显式指定 cds_lib_path。`)
+    }
     throw new Error('当前目录未找到 cds.lib，请指定目标工程的 cds.lib 路径后再操作')
   }
   return library
@@ -252,14 +396,50 @@ export class VirtuosoPool {
   async acquire(options: VirtuosoAcquireOptions = {}): Promise<VirtuosoLease> {
     const signal = options.signal ? AbortSignal.any([options.signal, this.shutdown.signal]) : this.shutdown.signal
     signal.throwIfAborted()
-    const cdsLibPath = libraryFor(options, this.registered().filter(record => record.kind === 'gui' && record.cds_lib_path))
+    const registeredGuis = this.registered().filter(record => record.kind === 'gui' && record.cds_lib_path)
+    const cdsLibPath = libraryFor(options, registeredGuis)
+    const matchingGuis = registeredGuis.filter(record => canonicalLibrary(record.cds_lib_path) === cdsLibPath)
+    let busyFallbackNotice: string | undefined
+    if (matchingGuis.length > 0) {
+      const checker = this.options.checkGuiBusy ?? ((inst, sig) => defaultCheckGuiBusy(inst, this.env, sig))
+      const idleGuis: VirtuosoInstanceRecord[] = []
+      const busyGuis: Array<{ instance: VirtuosoInstanceRecord; reason?: string }> = []
+      for (const candidate of matchingGuis) {
+        signal.throwIfAborted()
+        const status = await checker(candidate, signal)
+        if (status.busy) busyGuis.push({ instance: candidate, reason: status.reason })
+        else idleGuis.push(candidate)
+      }
+      if (idleGuis.length > 0) {
+        const chosen = idleGuis[0]
+        let notice: string | undefined
+        if (busyGuis.length > 0) {
+          const skipped = busyGuis.map(b => `${b.instance.instance_id}${b.reason ? `（${b.reason}）` : ''}`).join('、')
+          notice = `已跳过忙碌/仿真中的窗口（${skipped}），自动选用空闲 Virtuoso：${chosen.instance_id}（PID ${chosen.pid}，端口 ${chosen.port}）。`
+        } else if (idleGuis.length > 1) {
+          notice = `检测到同工程有 ${idleGuis.length} 个空闲 Virtuoso，已按顺序选用 ${chosen.instance_id}（PID ${chosen.pid}，端口 ${chosen.port}），如需切换请告知。`
+        }
+        return { instance: chosen, source: 'user_gui', notice, async release() {} }
+      }
+      if (this.maxManaged === 0) {
+        const reasons = busyGuis.map(b => `${b.instance.instance_id}${b.reason ? `（${b.reason}）` : ''}`).join('、')
+        throw new Error(`同工程的 ${busyGuis.length} 个用户 Virtuoso 均正在忙碌/仿真中（${reasons}），且当前禁用了后台受管 Virtuoso，请稍后再试`)
+      }
+      busyFallbackNotice = `检测到同工程的 ${busyGuis.length} 个用户 Virtuoso 均正在忙碌/仿真中，已自动启用隔离后台 Virtuoso 以避免干扰。`
+    }
+
     const root = privateDir(this.root)
     const deadline = performance.now() + this.acquireTimeoutMs
     for (;;) {
       signal.throwIfAborted()
-      const decision = withAdmissionLock(root, () => this.admit(cdsLibPath))
-      if (decision && 'lease' in decision) return decision.lease
-      if (decision && 'start' in decision) return this.start(decision.start, options, signal)
+      const decision = withAdmissionLock(root, () => this.admit(cdsLibPath, true))
+      if (decision && 'lease' in decision) {
+        return busyFallbackNotice ? { ...decision.lease, notice: busyFallbackNotice } : decision.lease
+      }
+      if (decision && 'start' in decision) {
+        const started = await this.start(decision.start, options, signal)
+        return busyFallbackNotice ? { ...started, notice: busyFallbackNotice } : started
+      }
       if (decision && 'evict' in decision) {
         await this.stop(decision.evict, 'evicted')
         continue
@@ -273,10 +453,12 @@ export class VirtuosoPool {
     }
   }
 
-  private admit(cdsLibPath: string): { lease: VirtuosoLease } | { start: Worker } | { evict: Worker } | { count: number } {
+  private admit(cdsLibPath: string, skipUserGui = false): { lease: VirtuosoLease } | { start: Worker } | { evict: Worker } | { count: number } {
     const records = this.registered()
-    const gui = records.find(record => record.kind === 'gui' && canonicalLibrary(record.cds_lib_path) === cdsLibPath)
-    if (gui) return { lease: { instance: gui, source: 'user_gui', async release() {} } }
+    if (!skipUserGui) {
+      const gui = records.find(record => record.kind === 'gui' && canonicalLibrary(record.cds_lib_path) === cdsLibPath)
+      if (gui) return { lease: { instance: gui, source: 'user_gui', async release() {} } }
+    }
     const idle = [...this.workers].filter(worker => worker.idleSince !== undefined && !worker.reason)
     const same = idle.find(worker => worker.cdsLibPath === cdsLibPath && worker.virtuoso && alive(worker.virtuoso)
       && worker.server && alive(worker.server) && records.some(record => record.instance_id === worker.instance?.instance_id))
@@ -450,10 +632,11 @@ export class VirtuosoPool {
 export function createVirtuosoEnsureSessionTool(options: {
   pool: VirtuosoPool
   getWorkspaceDir?: (sessionId: string, session?: { id: string }) => string | undefined
+  resolveBoundCdsLib?: (sessionId: string, signal: AbortSignal, session?: { id: string }) => Promise<string | undefined>
 }): ToolDefinition {
   return defineTool({
     name: 'virtuoso_ensure_session',
-    description: '复用目标 cds.lib 对应的用户 GUI，或启动隔离的后台 Virtuoso。返回可用于后续操作的 instance_id。',
+    description: '复用目标 cds.lib 对应的空闲用户 GUI（自动避开正在跑仿真的窗口），或启动隔离的后台 Virtuoso。返回可用于后续操作的 instance_id。',
     isConcurrencySafe: () => false,
     parameters: { cds_lib_path: { type: 'string', description: '目标工程的 cds.lib 路径' } },
     output: {
@@ -464,6 +647,7 @@ export function createVirtuosoEnsureSessionTool(options: {
           source: { type: 'string', required: true }, host: { type: 'string', required: true },
           port: { type: 'number', required: true }, pid: { type: 'number', required: true },
           cds_lib_path: { type: 'string', required: true }, display: { type: 'string', required: true },
+          notice: { type: 'string' },
           message: { type: 'string', required: true },
         },
       },
@@ -471,12 +655,27 @@ export function createVirtuosoEnsureSessionTool(options: {
     },
     async execute(args, exec: ToolRunContext) {
       const session = exec.agent?.session
+      const sessionId = session?.id ?? 'default'
+      const workspaceDir = options.getWorkspaceDir?.(sessionId, session)
+      let boundCdsLibPath: string | undefined
+      if (!args.cds_lib_path && options.resolveBoundCdsLib) {
+        try {
+          boundCdsLibPath = await options.resolveBoundCdsLib(sessionId, exec.signal, session)
+        } catch {
+          boundCdsLibPath = undefined
+        }
+      }
       const lease = await options.pool.acquire({
-        workspaceDir: options.getWorkspaceDir?.(session?.id ?? 'default', session), cdsLibPath: args.cds_lib_path, signal: exec.signal,
+        workspaceDir, cdsLibPath: args.cds_lib_path, boundCdsLibPath, signal: exec.signal,
       })
       try {
         const { instance_id, kind, host, port, pid, cds_lib_path, display } = lease.instance
-        return { instance_id, kind, source: lease.source, host, port, pid, cds_lib_path, display, message: `Virtuoso 已就绪：${instance_id}` }
+        const message = lease.notice ? `Virtuoso 已就绪：${instance_id}（${lease.notice}）` : `Virtuoso 已就绪：${instance_id}`
+        return {
+          instance_id, kind, source: lease.source, host, port, pid, cds_lib_path, display,
+          ...(lease.notice ? { notice: lease.notice } : {}),
+          message,
+        }
       } finally {
         await lease.release()
       }
