@@ -10,9 +10,9 @@ test('test-all checks Python without running it, rebuilds before tests and requi
   context.after(() => rmSync(root, { recursive: true, force: true }));
   const write = (file, content) => writeFileSync(join(root, file), content);
   execFileSync('git', ['init', '-q'], { cwd: root, timeout: 5000 });
-  for (const dir of ['scripts/tests', 'patches/dsh-branding', 'bin']) mkdirSync(join(root, dir), { recursive: true });
+  for (const dir of ['scripts/tests', 'patches/dsh-branding', 'patches/analog-canvas', 'bin']) mkdirSync(join(root, dir), { recursive: true });
   copyFileSync(new URL('../test-all.sh', import.meta.url), join(root, 'scripts/test-all.sh'));
-  for (const plugin of ['brand', 'design-library', 'account-admin', 'skill-hub', 'sim']) {
+  for (const plugin of ['brand', 'design-library', 'account-admin', 'skill-hub', 'sim', 'analog-canvas']) {
     mkdirSync(join(root, 'plugins/novosense-' + plugin), { recursive: true });
     write('plugins/novosense-' + plugin + '/artifact', 'stale');
   }
@@ -26,6 +26,7 @@ esac
 `);
   chmodSync(join(root, 'bin/pnpm'), 0o700);
   for (const name of ['dsh', 'dshmarket']) write(`patches/dsh-branding/test-${name}-branding.mjs`, '');
+  write('patches/analog-canvas/test-analog-canvas-runtime.mjs', '');
   write('scripts/tests/stub.test.mjs', '');
   const run = mode => {
     const result = spawnSync('bash', ['scripts/test-all.sh'], {

@@ -77,7 +77,7 @@ try {
   report.status = 'PASS'
   console.log(`PASS：${username} ${release}，${admin ? '管理员双主题、390px 窄屏和输入框聚焦' : '普通同事无管理入口，管理 API 拒绝访问'}，控制台错误 0，页面外联 0`)
 } catch (error) {
-  report.error = error.message.split('\n')[0].replace(/token=[^\s&]+/g, 'token=…')
+  report.error = error.message.split('\n')[0].replace(/(token|ticket)=[^\s&]+/g, '$1=…')
   throw error
 } finally {
   socket?.close()
@@ -118,8 +118,8 @@ async function verifyBrowser() {
       const { resolve, reject } = pending.get(m.id)
       if (m.error) reject(new Error(m.error + ': ' + m.message))
       else resolve(m.result)
-    } else if (m.method === 'log.entryAdded' && m.params.level === 'error') {
-      errors.push((m.params.text || m.params.type).replace(/token=[^\s&]+/g, 'token=…'))
+    } else if (m.method === 'log.entryAdded' && (m.params.level === 'error' || /slot entry crashed/i.test(m.params.text))) {
+      errors.push((m.params.text || m.params.type).replace(/(token|ticket)=[^\s&]+/g, '$1=…'))
     } else if (m.method === 'network.beforeRequestSent' && /^https?:/.test(m.params.request.url)) {
       const url = new URL(m.params.request.url)
       if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost') external.add(url.origin)
@@ -148,8 +148,8 @@ async function verifyBrowser() {
     await writeFile(join(output, name + '.png'), Buffer.from(data, 'base64'))
     report.screenshots.push(name + '.png')
   }
-  async function evaluate(expression) {
-    const result = await call('script.evaluate', { target: { context }, expression: `Promise.resolve(${expression}).then(value => JSON.stringify(value))`, awaitPromise: true })
+  async function evaluate(expression, targetContext = context) {
+    const result = await call('script.evaluate', { target: { context: targetContext }, expression: `Promise.resolve(${expression}).then(value => JSON.stringify(value))`, awaitPromise: true })
     if (result.type === 'exception') throw new Error(result.exceptionDetails.text)
     return result.result.value === undefined ? null : JSON.parse(result.result.value)
   }
@@ -199,6 +199,38 @@ async function verifyBrowser() {
   }
   const login = execFileSync(join(base, 'bin/novosense-dsh'), ['url'], { encoding: 'utf8' }).trim()
   const skillHub = '技能中心\n管理公司、项目与个人 Skill，支持单条启停、提报审核与一键引用'
+  async function canvasSmoke(theme) {
+    await viewport(1440, 900)
+    await click('button[aria-label="新标签页"]')
+    const entry = await until('模拟电路画布侧栏入口', () => evaluate(`
+      [...document.querySelectorAll('button')].find(el => el.offsetWidth && el.innerText.split('\\n')[0].trim() === '模拟电路画布')?.innerText.trim()`))
+    await button(entry)
+    const editor = await until('Analog Canvas 离线编辑器', async () => {
+      const origin = await evaluate(`(() => {
+        const frame = document.querySelector('.ns-canvas-panel iframe.ns-canvas-frame')
+        return frame?.offsetWidth && frame.offsetHeight && new URL(frame.src).origin
+      })()`)
+      if (!origin) return false
+      assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/)
+      const { contexts } = await call('browsingContext.getTree', { root: context, maxDepth: 1 })
+      return contexts[0].children?.find(child => child.url.startsWith(origin + '/editor?'))?.context
+    }, 20000)
+    for (const width of [1440, 390]) {
+      if (width === 390) await viewport(390, 844)
+      await widthCheck('.ns-canvas-panel')
+      await until(`Analog Canvas ${theme} ${width}px`, async () => {
+        const ready = await evaluate(`!!document.querySelector('#root main.app-shell')?.offsetHeight &&
+          document.documentElement.classList.contains('light') === ${theme === 'light'} &&
+          document.documentElement.scrollWidth <= innerWidth`, editor)
+        return ready && await evaluate(`innerWidth === ${width} && getComputedStyle(document.body).colorScheme === '${theme}' &&
+          !!document.querySelector('.ns-canvas-panel .ns-canvas-primary')?.offsetWidth &&
+          !!document.querySelector('.ns-canvas-frame')?.offsetHeight`)
+      })
+      assert.doesNotMatch(await evaluate('document.body.innerText'), /slot entry crashed/i)
+      assert.equal(await evaluate(`!!document.querySelector('.ns-canvas-panel [role="alert"]')`), false)
+      await screenshot(`${admin ? '' : 'member-'}analog-canvas-${theme}${width === 390 ? '-390' : ''}`)
+    }
+  }
   async function openWorkspace() {
     await until('工作区或输入栏就绪', () => evaluate(`!!document.querySelector('button[aria-label="引用电路"]') || document.body.innerText.includes('选择一个工作区开始')`))
     if (!await evaluate(`!!document.querySelector('button[aria-label="引用电路"]')`)) {
@@ -237,6 +269,7 @@ async function verifyBrowser() {
     await visibleText('ns skill creator lite')
     assert.doesNotMatch(await evaluate('document.querySelector(".nsh-panel").innerText'), /审核台/, '普通同事不应看到技能审核台')
     await screenshot('member-skill-hub-light')
+    await canvasSmoke('light')
     await call('session.end', {})
     return
   }
@@ -264,8 +297,8 @@ async function verifyBrowser() {
   const readManifest = async file => JSON.parse(await readFile(join(base, 'plugins-offline', file), 'utf8'))
   const { plugins, count } = await readManifest('plugins.json')
   const { plugins: installed } = await readManifest('installed-manifest.json')
-  const names = ['dsh-better-sidebar', 'dsh-context', 'novosense-design-library', 'novosense-sim', 'novosense-skill-hub']
-  assert.equal(count, 5)
+  const names = ['dsh-better-sidebar', 'dsh-context', 'novosense-analog-canvas', 'novosense-design-library', 'novosense-sim', 'novosense-skill-hub']
+  assert.equal(count, 6)
   assert.deepEqual(plugins.map(p => p.name).sort(), names)
   assert.deepEqual(installed.map(p => p.name).sort(), [...names, 'dshmarket', 'novosense-account-admin', 'novosense-brand'].sort())
   for (const { description } of plugins) assert.match(description.zh, /\p{Script=Han}/u)
@@ -404,5 +437,6 @@ async function verifyBrowser() {
   await screenshot('design-sidebar-dark-390')
   assert.deepEqual(await evaluate('[innerWidth, innerHeight, getComputedStyle(document.body).colorScheme]'), [390, 844, 'dark'], '设计库深色窄屏视口')
   assert.ok(await evaluate('document.documentElement.scrollWidth <= window.innerWidth'), '设计库 390px 整页横向溢出')
+  await canvasSmoke('dark')
   await call('session.end', {})
 }

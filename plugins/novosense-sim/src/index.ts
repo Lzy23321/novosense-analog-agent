@@ -7,6 +7,7 @@ import { OceanPool } from './ocean-pool.ts'
 import { createVirtuosoEnsureSessionTool, VirtuosoPool } from './virtuoso-pool.ts'
 import { projectKey, resolveUserSimDir } from './paths.ts'
 import { createPdkNetlistTool, PdkNetlistService, type ClvCatalogLike } from './pdk-netlist.ts'
+import { createScreenshotTool } from './screenshot.ts'
 import { createSpectreTool, resolveSpectreLimits, SpectreService } from './spectre.ts'
 import {
   createVirtuosoCheckTool,
@@ -186,6 +187,7 @@ export function apply(context: Context): void {
     },
   })))
   ctx.effect(() => ctx.tools.register(createVirtuosoPreflightTool({ getWorkspaceDir })))
+  ctx.effect(() => ctx.tools.register(createScreenshotTool(ctx, { userSimDir, getWorkspaceDir })))
 
   ctx.effect(() => ctx.systemPrompt.section({
     name,
@@ -195,16 +197,17 @@ export function apply(context: Context): void {
       const disabledSkills = new Set((process.env.NOVOSENSE_DISABLED_SKILLS ?? '').split(',').map(s => s.trim()).filter(Boolean))
       const hideSpectreSkillHint = process.env.NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS === '1' || disabledSkills.has('ns-spectre-run')
       return [
-      `## Simulation Runtime (novosense-sim)`,
-      ...(hideSpectreSkillHint ? [] : [`- Before writing netlists or running Spectre, load skill \`ns-spectre-run\` (keeps exploratory runs in single-point \`scratch\` mode without cluttering the workspace).`]),
-      `- For PDK transistors, call \`pdk_netlist_gen\` first to obtain CDF-computed \`as/ad/ps/pd\` and clamp checks instead of hand-writing bare MOS \`w/l\` lines.`,
-      `- Before the first live Cadence Virtuoso GUI operation (schematic/symbol/layout/Maestro/SOS), call \`virtuoso_check_connection\` once; while subsequent GUI operations on the same instance succeed, do not re-check on every step. Never bypass a disconnected Bridge with raw \`virtuoso -nograph\`.`,
-      `- Sandbox vs. Host boundary: \`bash\` runs inside an isolated \`bwrap\` sandbox with a per-command ephemeral \`/tmp\` (\`--tmpfs /tmp\`) and isolated \`/proc\` (\`--unshare-pid\`, so host Virtuoso PIDs are NOT visible to \`ps\` or \`virtuoso-bridge inspect-dialogs\`).`,
-      `- Shared file exchange with host Virtuoso: store cross-command files or files written by raw SKILL (\`execute_skill\`) in the current workspace or \`$VB_REMOTE_SCRATCH_ROOT\` (\`${vbIpcTmpDir}\`), never in \`/tmp\`. External writable storage: \`${userSimDir}\` (\`VB_CACHE_DIR\` and \`VB_REMOTE_SCRATCH_ROOT\` are preconfigured; default \`python3\` includes \`numpy\`, \`matplotlib\`, \`Pillow\`, and \`virtuoso_bridge\`).`,
-      `- If multiple instances are ambiguous, use \`virtuoso_list_instances\` and ask the user to select an \`instance_id\`. Reuse the same ID for checks and dialog dismissal.`,
-      `- If no user Virtuoso GUI is open for the target \`cds.lib\`, call \`virtuoso_ensure_session\` (reuses matching user GUI first, otherwise spawns an isolated managed Xvfb Virtuoso that retires when idle).`,
-      `- Before editing an existing CellView, call \`virtuoso_preflight_cellview\`; if locked or open in user GUI, operate on the auto-created side-by-side draft and ask the engineer to confirm merging back.`,
-      `- Host-side dialog self-healing: when CIW times out or reports \`IPC lane is busy\`, call \`virtuoso_check_connection\` (runs on the host to read blocking X11 dialogs + the instance's CDS.log), then call \`virtuoso_dismiss_dialog(window_id, expected_title, action, instance_id)\` to close the blocking Virtuoso dialog, fix the root cause, and continue autonomously.`,
+        `## 仿真运行环境（novosense-sim）`,
+        ...(hideSpectreSkillHint ? [] : [`- 写网表或运行 Spectre 前先加载 \`ns-spectre-run\` 技能。探索性仿真用单点 \`scratch\` 模式，不往工作区写入临时文件。`]),
+        `- 使用 PDK 晶体管时先调用 \`pdk_netlist_gen\`，获取 CDF 计算的 \`as/ad/ps/pd\` 和参数钳位检查结果，不要手写只有 \`w/l\` 的 MOS 实例。`,
+        `- 首次操作 Cadence Virtuoso 图形界面（原理图、符号、版图、Maestro、SOS）前调用一次 \`virtuoso_check_connection\`。同一实例后续操作正常时无需逐步复查。Bridge 断开时严禁用 \`virtuoso -nograph\` 绕过。`,
+        `- \`bash\` 在 \`bwrap\` 沙盒内运行：每条命令都有独立的临时 \`/tmp\`（\`--tmpfs /tmp\`）；\`/proc\` 也被隔离（\`--unshare-pid\`），\`ps\` 和 \`virtuoso-bridge inspect-dialogs\` 看不到宿主机上的 Virtuoso 进程号。`,
+        `- 跨命令传递或由原生 SKILL（\`execute_skill\`）写出的文件，放在当前工作区或 \`$VB_REMOTE_SCRATCH_ROOT\`（\`${vbIpcTmpDir}\`）与宿主机 Virtuoso 共享，切勿放在 \`/tmp\`。外置可写热盘：\`${userSimDir}\`。已配置 \`VB_CACHE_DIR\` 和 \`VB_REMOTE_SCRATCH_ROOT\`；默认 \`python3\` 含 \`numpy\`、\`matplotlib\`、\`Pillow\`、\`virtuoso_bridge\`。`,
+        `- 多个实例无法区分时，调用 \`virtuoso_list_instances\`，请用户选择 \`instance_id\`。检查连接和关闭弹窗时沿用同一 ID。`,
+        `- 若用户未打开目标 \`cds.lib\` 对应的 Virtuoso 界面，调用 \`virtuoso_ensure_session\`。它优先复用匹配的用户界面，否则在独立 Xvfb 中启动托管实例，空闲后自动退出。`,
+        `- 编辑已有 CellView 前先调用 \`virtuoso_preflight_cellview\`。若已锁定或已在用户界面打开，只编辑自动创建的并排草稿，合并回原件前请工程师确认。`,
+        `- CIW 超时或报告 \`IPC lane is busy\` 时，调用 \`virtuoso_check_connection\` 在宿主机读取阻塞的 X11 弹窗和该实例的 CDS.log，再用 \`virtuoso_dismiss_dialog(window_id, expected_title, action, instance_id)\` 关闭阻塞弹窗，修复根因后自主继续。`,
+        `- 需要目视检查 Analog Canvas 导出的 SVG、Virtuoso 原理图或版图、ViVA 波形或桌面窗口时，直接调用 \`capture_screenshot\`，不要在 \`bash\` 中自行拼装 \`rsvg-convert\`、\`firefox\`、\`scrot\` 等截图命令。`,
       ].join('\n')
     },
   }))

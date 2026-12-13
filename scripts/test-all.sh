@@ -31,12 +31,27 @@ git ls-files -co --exclude-standard -z -- '*.sh' '*.mjs' '*.cjs' '*.js' '*.py' s
     esac
   done
 
-for plugin in novosense-{brand,design-library,account-admin,skill-hub,sim}; do
+canvas_node=node
+if [[ -x $base/runtime/node/bin/node ]]; then canvas_node="$base/runtime/node/bin/node"; fi
+canvas_dist="$base/runtime/analog-canvas"
+if [[ $NOVOSENSE_TEST_MODE == dev && ! -d $canvas_dist ]]; then
+  canvas_dist="$PWD/.runtime/cache/analog-canvas-dist"
+  if [[ ! -d $canvas_dist ]]; then canvas_dist="$PWD/.runtime/cache/analog-canvas-build/dist"; fi
+  canvas_dist=${NOVOSENSE_ANALOG_CANVAS_DIST:-${ANALOG_CANVAS_DIST:-$canvas_dist}}
+fi
+for plugin in novosense-{brand,design-library,account-admin,skill-hub,sim,analog-canvas}; do
   printf '\n检查 %s\n' "$plugin"
-  (cd -- "plugins/$plugin" && pnpm typecheck && pnpm build && pnpm test)
+  (
+    if [[ $plugin == novosense-analog-canvas ]]; then
+      if [[ $canvas_node != node ]]; then export PATH="$base/runtime/node/bin:$PATH"; fi
+      export NOVOSENSE_ANALOG_CANVAS_DIST="$canvas_dist"
+    fi
+    cd -- "plugins/$plugin"
+    pnpm typecheck && pnpm build && pnpm test
+  )
 done
 
-node --test patches/dsh-branding/test-{dsh-branding,dshmarket-branding}.mjs
+ANALOG_CANVAS_DIST="$canvas_dist" "$canvas_node" --test patches/dsh-branding/test-{dsh-branding,dshmarket-branding}.mjs patches/analog-canvas/test-analog-canvas-runtime.mjs
 node --test scripts/tests/*.test.mjs
 if [[ -x $base/dsh/node_modules/.bin/dsh && -x $base/runtime/node/bin/node && -x $base/runtime/pnpm/bin/pnpm ]]; then
   if [[ $NOVOSENSE_TEST_MODE == release ]]; then

@@ -1,5 +1,30 @@
 schemaVersion: 1
 features:
+  - id: novosense-analog-canvas
+    name: 离线原理图侧栏、本地工程与会话授权电路工具
+    status: active
+    sources:
+      - patches/analog-canvas/build-offline-analog-canvas.mjs
+      - patches/analog-canvas/overlay/node-agent-relay.mjs
+      - plugins/novosense-analog-canvas/src/index.ts
+      - plugins/novosense-analog-canvas/src/host/canvas-listener.ts
+      - plugins/novosense-analog-canvas/src/host/tools.ts
+      - plugins/novosense-analog-canvas/src/client/index.tsx
+      - scripts/build-base.sh
+      - scripts/novosense-dsh
+    tests:
+      - patches/analog-canvas/test-analog-canvas-runtime.mjs
+      - plugins/novosense-analog-canvas/tests/canvas.test.mjs
+      - scripts/tests/launcher-and-skills.test.mjs
+      - scripts/tests/versions.test.mjs
+      - scripts/acceptance/firefox.mjs
+    docs:
+      - plugins/novosense-analog-canvas/README.md
+      - docs/engineering/backend-and-plugins.md
+      - docs/engineering/server-baseline.md
+    verify:
+      - ./scripts/verify quick
+      - ./scripts/verify ui --base <底座路径>
   - id: eda-verifier
     name: SMIC18 反相器网表、收敛与波形电气验收
     status: active

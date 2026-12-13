@@ -258,6 +258,13 @@ test('strings cannot grant an exemption and blank explanations do not count', t 
   })
   assert.deepEqual(issues.map(i => i.code).sort(), ['E_DOM_MOUNT', 'E_LD_ISOLATION', 'E_NFS_WATCH', 'E_SILENT_CATCH', 'E_TYPE_ESCAPE'])
 })
+test('analog-canvas iframe exception is scoped strictly to CanvasPanel.tsx', t => {
+  const allowedFile = 'plugins/novosense-analog-canvas/src/client/CanvasPanel.tsx'
+  const otherFile = 'plugins/novosense-analog-canvas/src/client/OtherPanel.tsx'
+  const files = Object.fromEntries(Object.entries(goodBundle).map(([key, value]) => [key.replace('novosense-fixture', 'novosense-analog-canvas'), value]))
+  assert.deepEqual(run(t, { ...files, [allowedFile]: 'export const Panel = () => <iframe title="Analog Canvas" />' }).issues, [])
+  assert.deepEqual(run(t, { ...files, [otherFile]: 'export const Other = () => <iframe title="Other" />' }).issues.map(i => i.code), ['E_DOM_MOUNT'])
+})
 test('clipboard exception requires a textarea and cleanup in the audited helper', t => {
   const file = 'plugins/novosense-design-library/src/client/clipboard.ts'
   const files = Object.fromEntries(Object.entries(goodBundle).map(([key, value]) => [key.replace('novosense-fixture', 'novosense-design-library'), value]))

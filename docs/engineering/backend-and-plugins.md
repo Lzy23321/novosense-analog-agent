@@ -69,10 +69,12 @@
    - 密钥通过 Loader `!!js` 从凭证引用，不把明文写死在配置或对话中；排错时修复同一个 Bundle，不制造重复 Bundle。
    - 涉及外部子进程或临时目录的测试/工具，必须使用独占临时目录、设置超时上限并等待清理完成。
 
-## 5. Analog Canvas 改造与集成规范 [M5 规划中·未开工]（源自 `upstream/analog-canvas`）
+## 5. Analog Canvas 改造与集成规范 [M5 实现中]（源自 `upstream/analog-canvas`）
 
 > [!NOTE]
-> [M5 规划中·未开工] 本节为后续 M5 里程碑接入 Analog Canvas 的预留规范，当前仓库尚未启动 Canvas 改造；日常开发其他插件无需套用本节。
+> [离线构建器](../../patches/analog-canvas/build-offline-analog-canvas.mjs) 对锁定的 `analog-canvas 0.9.2 @ 660e36cb` 应用补丁，生成静态编辑器与纯 Node 运行模块。[独立 Cordis 插件](../../plugins/novosense-analog-canvas/README.md) 复用个人 DSH 的 Node 26.13.1 进程，按需在 `127.0.0.1` 启动 HTTP/WebSocket 监听（默认 `22000–25999`），不启动 `workerd` 或第二个 Node 进程。
+>
+> 侧栏由 `DSH-better-sidebar` 承载，编辑器通过一次性票据打开。Host 按用户、会话和编辑器实例隔离工程与授权；助手访问工程前须获人工配对许可，不能把启动地址或票据写入会话、日志或工具结果。
 
 1. **外部插件优先，本体改动走最小补丁（Overlay）**
    - 与 Analog Canvas 集成时，优先作为外部插件只通过 Canvas 的 4 个公开稳定契约交互：`project-file`（`.icproj.json`）、`rnl`、`agent-api`、`eda-source`（版本统一登记在 `interfaces.json`）。

@@ -146,8 +146,34 @@ def main() -> int:
             else:
                 os.environ["VB_REMOTE_SCRATCH_ROOT"] = prev
 
+    # Verify direct Spectre execution is disabled while PSF waveform parsing stays intact
+    from virtuoso_bridge.spectre.psf import frequency_hz, read_psf_ascii, result_file, scalar, vector
+    from virtuoso_bridge.spectre.runner import (
+        SpectrePool,
+        SpectreSimulator,
+        _run_spectre_local,
+        _run_spectre_remote,
+    )
+    assert all(callable(fn) for fn in (frequency_hz, read_psf_ascii, result_file, scalar, vector))
+    for label, fn in (
+        ("SpectreSimulator()", lambda: SpectreSimulator()),
+        ("SpectreSimulator.local()", lambda: SpectreSimulator.local()),
+        ("SpectrePool(None)", lambda: SpectrePool(None)),
+        ("_run_spectre_local", lambda: _run_spectre_local(netlist=Path("/tmp/x.scs"))),
+        ("_run_spectre_remote", lambda: _run_spectre_remote(
+            netlist=Path("/tmp/x.scs"), params={}, runner=None,
+            remote_work_dir="/tmp", base_output_dir=Path("/tmp"),
+        )),
+    ):
+        try:
+            fn()
+        except RuntimeError as exc:
+            assert "spectre_run" in str(exc), f"{label} raised unexpected message: {exc}"
+        else:
+            raise AssertionError(f"{label} should be disabled and raise RuntimeError")
+
     verify_registry(py_dir, repo_root)
-    print(f"OK: verified patched virtuoso_bridge at {vb_file} with shared CDF engine ({packaged_il.name}), VB_REMOTE_SCRATCH_ROOT and registry")
+    print(f"OK: verified patched virtuoso_bridge at {vb_file} with shared CDF engine ({packaged_il.name}), VB_REMOTE_SCRATCH_ROOT, disabled direct Spectre runner and registry")
     return 0
 
 

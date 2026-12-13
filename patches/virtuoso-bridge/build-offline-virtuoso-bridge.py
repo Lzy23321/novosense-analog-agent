@@ -22,7 +22,7 @@ import shutil
 import tempfile
 import zipfile
 
-WHEEL_VERSION = "1.0.0+ns4"
+WHEEL_VERSION = "1.0.0+ns5"
 WHEEL_NAME = f"virtuoso_bridge-{WHEEL_VERSION}-py3-none-any.whl"
 DIST_INFO = f"virtuoso_bridge-{WHEEL_VERSION}.dist-info"
 
@@ -32,6 +32,7 @@ EXPECTED_UPSTREAM_SHA256 = {
     "virtuoso_bridge/virtuoso/schematic/editor.py": "b1d5de2681703c92d711be7c8b3e2bc0385fc81c2d5f068de4b0f0d78fc85324",
     "virtuoso_bridge/virtuoso/schematic/manifest.py": "bf5c4f5d239685e9eb38e55659ee098af382061993a2b245498d9a5ca4aab1d7",
     "virtuoso_bridge/virtuoso/schematic/__init__.py": "b6cde6267f0cb4dc1214c26c1176ffafa01736a1c0608dbc47ecb5a297f67448",
+    "virtuoso_bridge/spectre/runner.py": "216503eec4f882bb0a8e132803d7a82bb79792cb316ed13a1aca31bfd87e56dc",
 }
 
 PATCH_DIR = Path(__file__).resolve().parent
@@ -736,6 +737,59 @@ def apply_patches(pkg_root: Path) -> list[str]:
     )
     lifecycle_path.write_text(ltext, encoding="utf-8")
     applied.append("patch:maestro/lifecycle.py:open_gui_session_create_missing")
+
+    # Disable direct Spectre simulation execution in virtuoso_bridge so all runs go
+    # through novosense-sim's governed spectre_run tool, while keeping spectre.psf
+    # and parsers intact for strict waveform reading.
+    runner_path = pkg_root / "virtuoso_bridge" / "spectre" / "runner.py"
+    rtext = runner_path.read_text(encoding="utf-8")
+    disabled_msg = (
+        "Direct Spectre execution via virtuoso_bridge is disabled in Novosense; "
+        "use the DSH spectre_run tool instead "
+        "(virtuoso_bridge.spectre.psf remains available for waveform parsing)."
+    )
+    rtext = replace_once(
+        rtext,
+        '    """Run Spectre as a local subprocess."""\n    params = params or {}',
+        f'    """Run Spectre as a local subprocess."""\n    raise RuntimeError("{disabled_msg}")',
+        "spectre/runner.py:disable_local",
+    )
+    rtext = replace_once(
+        rtext,
+        '    """Run Spectre on a remote host: upload netlist, run, download results."""\n    run_id = uuid.uuid4().hex[:8]',
+        f'    """Run Spectre on a remote host: upload netlist, run, download results."""\n    raise RuntimeError("{disabled_msg}")',
+        "spectre/runner.py:disable_remote",
+    )
+    rtext = replace_once(
+        rtext,
+        '    def __init__(\n'
+        '        self,\n'
+        '        simulator: "SpectreSimulator",\n'
+        '        max_workers: int = DEFAULT_PARALLEL_WORKERS,\n'
+        '    ) -> None:\n'
+        '        self._simulator = simulator',
+        '    def __init__(\n'
+        '        self,\n'
+        '        simulator: "SpectreSimulator",\n'
+        '        max_workers: int = DEFAULT_PARALLEL_WORKERS,\n'
+        '    ) -> None:\n'
+        f'        raise RuntimeError("{disabled_msg}")',
+        "spectre/runner.py:disable_pool",
+    )
+    rtext = replace_once(
+        rtext,
+        '        ssh_runner: SSHRunner | None = None,\n'
+        '        profile: str | None = None,\n'
+        '    ) -> None:\n'
+        '        profile = resolve_profile(profile)',
+        '        ssh_runner: SSHRunner | None = None,\n'
+        '        profile: str | None = None,\n'
+        '    ) -> None:\n'
+        f'        raise RuntimeError("{disabled_msg}")',
+        "spectre/runner.py:disable_simulator",
+    )
+    runner_path.write_text(rtext, encoding="utf-8")
+    applied.append("patch:spectre/runner.py:disable_direct_spectre_execution")
 
     return applied
 

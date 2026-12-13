@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.check.json",
+  "compilerOptions": { "allowImportingTsExtensions": true },
+  "include": [
+    "apps/editor/src/entries/novosense.tsx",
+    "apps/editor/src/vite-env.d.ts",
+    "apps/editor/src/services/offline-formats.ts",
+    "apps/editor/vite.novosense.config.ts",
+    "apps/desktop/src/project-files.ts",
+    "apps/mcp-server/src/operations.ts",
+    "packages/agent-client/src/index.ts",
+    "worker/agent-session-do.ts",
+    "worker/worker-assets.d.ts"
+  ]
+}

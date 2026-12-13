@@ -1,15 +1,11 @@
-# Novosense Design Library
+# 纳芯智研设计库（Novosense Design Library）
 
-The Design Library panel discovers `cds.lib` files in the current workspace. Choose a file to bind, then browse by library, cell, and view. Pin frequently used libraries or turn on hidden libraries to see entries with `DISPLAY Invisible`. You can copy the selected directory path or insert an `@clv[lib/cell/view]` reference into the current draft.
+「设计库」面板会自动发现当前工作区内的 `cds.lib` 文件。选择并绑定后，即可按 Library、Cell、View 三级结构浏览电路库，支持置顶常用库、开启「显示隐藏库」查看标记为 `DISPLAY Invisible` 的库、复制目标目录路径，或将 `@clv[lib/cell/view]` 引用直接插入当前对话输入框。
 
-- A library defined in the primary `cds.lib` whose path resolves inside the workspace appears under **Design libraries**. Libraries from included files or outside the workspace appear under **Reference libraries**.
-- Use **Environment variables** to set paths for the current workspace. Overrides take precedence over the DSH process environment. Missing variables and unavailable paths appear in the catalog's parser notices.
-- Cell and view listings read the selected library on demand. Cross-library search builds a bounded local index in the background. **Refresh catalog** rebuilds it after changes such as adding a view to an existing cell.
-- **Switch / unbind** changes which file the workspace uses. Bindings and preferences live in the DSH storage domain. Minimal hosts use JSON files in profile or user state storage.
-- The read-only `virtuoso_design_library` Agent tool can report workspace status, list libraries, cells or views, and search. It resolves references within the calling session's workspace.
+## 核心能力
 
-## 使用说明
-
-在「设计库」面板选择当前工作区的 `cds.lib` 并绑定。展开库、Cell、View 后可复制目录路径，或将 `@clv[库/Cell/View]` 插入当前对话。可置顶常用库，也可开启「显示隐藏库」查看标记为 Invisible 的库。
-
-如果 PDK 目录用了环境变量，可在「环境变量」中填写当前工作区的值。扫描提示会显示缺失的变量、文件和不可访问的库路径。跨库搜索在后台建立索引。如果在现有 Cell 下新增了 View，使用「刷新目录」可以立即触发重建。
+- **设计库与参考库自动分层**：在主 `cds.lib` 中定义且目录位于当前工作区内的库归类到 **设计库（Design libraries）**；来自 `INCLUDE` 文件或位于工作区外部的库归类到 **参考库（Reference libraries）**。
+- **工作区环境变量覆盖**：如果 PDK 或库路径依赖环境变量，可在「环境变量」面板为当前工作区单独设置，优先级高于 DSH 进程环境；缺失的变量、不存在的文件或不可访问的库路径会在扫描提示中明确展示。
+- **按需展开与后台跨库索引**：展开某个库时按需读取其 Cell 与 View 列表；跨库搜索会在后台构建有界本地索引。如果在现有 Cell 下新增了 View，点击「刷新目录」可立即重建索引。
+- **切换与解绑**：支持随时切换工作区绑定的 `cds.lib` 或解除绑定。绑定关系与界面偏好保存在 DSH 存储域中（精简宿主环境回退为 profile 或用户状态目录下的 JSON 文件）。
+- **只读智能体工具**：提供只读的 `virtuoso_design_library` 工具，可供智能体查询工作区绑定状态、列出 Library/Cell/View 或执行跨库检索，所有引用均限定在当前会话工作区范围内。

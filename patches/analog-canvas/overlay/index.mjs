@@ -1,0 +1,15 @@
+export { createNodeAgentRelay } from './node-agent-relay.mjs';
+export * from '@icm/agent-client';
+export * from '@icm/edit-engine';
+export * from '@icm/project-protocol';
+export * from '@icm/project-protocol/eda-source';
+export * from './packages/project-protocol/src/eda-source-v3.ts';
+export * as model from '@icm/model';
+export { InMemorySymbolResolver, builtInSymbols } from '@icm/symbols';
+export * as agentAdapter from '@icm/agent-adapter';
+export { executeOperation, describeToolContract, operationDefinitions, toolInputSchema, toolGroups } from './apps/mcp-server/src/operations.ts';
+export { editContract } from './apps/mcp-server/src/edit-contracts.ts';
+export { commitProjectFile, FileConflict } from './apps/desktop/src/project-files.ts';
+export { createProjectLibrary } from './apps/desktop/src/project-library.ts';
+export { projectHistory } from './apps/desktop/src/project-history.ts';
+export * from './apps/desktop/src/durable-files.ts';

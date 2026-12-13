@@ -2,13 +2,38 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { entryFrom } from './apply-dsh-branding.mjs'
 
 const npmCache = fileURLToPath(new URL('../../.runtime/cache/npm/', import.meta.url))
 const script = fileURLToPath(new URL('./apply-dsh-branding.mjs', import.meta.url))
+
+function checkVoiceBundles(source, client) {
+  const names = ['EXTENSION_BUNDLES', 'EXPERIMENTAL_BUNDLES']
+  if (!client) names.push('OPTIONAL_BUNDLES')
+  for (const name of ['HIDDEN_BUNDLES', ...names]) {
+    const contents = new RegExp(`const ${name}\\s*=\\s*(?:new Set\\()?\\[([^\\]]*)\\]`).exec(source)?.[1]
+    assert.ok(contents, name)
+    for (const suffix of ['experimental-voice-input-bundle', 'read-aloud-bundle']) {
+      const pkg = '@deepseek-ai/dsh-' + suffix
+      assert.equal(contents.split(pkg).length - 1, name === 'HIDDEN_BUNDLES' ? 1 : 0, name + ': ' + pkg)
+    }
+  }
+}
+
+function checkFirefoxMenus(menu, model) {
+  assert.ok(menu.includes('(0,react.useLayoutEffect)(()=>{if(!open||!portal||anchorRef===void 0){setExternalAnchor(null);return}'))
+  assert.ok(menu.includes('element.style.setProperty(`anchor-name`,previous,priority)}},[open,portal,anchorRef,anchorName]);'))
+  assert.ok(menu.includes('position-try-fallbacks:--dsh-menu-above, --dsh-menu-wide-below, --dsh-menu-wide-above,'))
+  assert.ok(menu.includes('position-try-fallbacks:--dsh-menu-below, --dsh-menu-wide-above, --dsh-menu-wide-below,'))
+  assert.ok(model.includes('position-anchor:var(--dsh-model-anchor);position-try-fallbacks:--dsh-model-below, --dsh-model-wide-above, --dsh-model-wide-below, --dsh-model-window;'))
+  assert.ok(model.includes('@position-try --dsh-model-below{top:calc(anchor(bottom) + 8px);bottom:12px;align-self:start}'))
+  assert.ok(model.includes('@position-try --dsh-model-wide-above{left:12px;right:12px;align-self:end}'))
+  assert.ok(model.includes('@position-try --dsh-model-wide-below{left:12px;right:12px;top:calc(anchor(bottom) + 8px);'))
+  assert.ok(model.includes('@position-try --dsh-model-window{left:12px;right:12px;top:max(12px, var(--dsh-frame-overlay-top,12px));bottom:12px;'))
+}
 
 test('DSH 0.2.3-alpha.3 real artifacts: preflight, apply, syntax, idempotence, and drift', () => {
   const root = mkdtempSync(join(tmpdir(), 'novosense-brand-test-'))
@@ -40,6 +65,11 @@ test('DSH 0.2.3-alpha.3 real artifacts: preflight, apply, syntax, idempotence, a
       ['dsh-client-ui-conversation', 'lib/client.js'],
       ['dsh-client-ui-plugin-manager', 'lib/client.js'],
       ['dsh-official-bundles', 'lib/index.js'],
+      ['dsh-web-app', 'presets/standard.patch.yml'],
+      ['dsh-web-app', 'presets/ptc.patch.yml'],
+      ['dsh-web-app', 'presets/cordis.patch.yml'],
+      ['dsh-client-ui-primitives', 'lib/client.js'],
+      ['dsh-client-ui-model-selection', 'lib/client.js'],
     ]
     const files = targets.map(([pkg, path]) => {
       copy(pkg, 'package.json')
@@ -50,18 +80,18 @@ test('DSH 0.2.3-alpha.3 real artifacts: preflight, apply, syntax, idempotence, a
     assert.deepEqual(files.map(read), originals)
 
     // Drift in the final target must fail before the first target is modified.
-    const chat = files[4]
-    chmodSync(chat, 0o644)
-    writeFileSync(chat, originals[4].replace('function RunningWhaleTail()', 'function ChangedTail()'))
+    const model = files.at(-1)
+    chmodSync(model, 0o644)
+    writeFileSync(model, originals.at(-1).replace('position-anchor:var(--dsh-model-anchor)', 'position-anchor:auto'))
     const rejected = run()
     assert.equal(rejected.status, 1)
     assert.match(rejected.stderr, /Expected one original or branded match/)
-    assert.deepEqual(files.slice(0, 4).map(read), originals.slice(0, 4))
-    writeFileSync(chat, originals[4])
+    assert.deepEqual(files.slice(0, -1).map(read), originals.slice(0, -1))
+    writeFileSync(model, originals.at(-1))
 
     const first = run()
     assert.equal(first.status, 0, first.stderr)
-    assert.equal(first.stdout.match(/^patched /gm)?.length, 8)
+    assert.equal(first.stdout.match(/^patched /gm)?.length, targets.length)
     const branded = files.map(read)
     assert.match(branded[0], /const productTitle=`纳芯智研 · NovaLab`/)
     assert.match(branded[1], /this\.wordmark=di\(fi\.wordmark,"NovaLab"\)/)
@@ -81,17 +111,28 @@ test('DSH 0.2.3-alpha.3 real artifacts: preflight, apply, syntax, idempotence, a
       assert.ok(branded[6].includes('`' + core + '`'), 'client HIDDEN_BUNDLES missing ' + core)
       assert.equal(branded[7].split('"' + core + '"').length - 1, 2, 'official bundles missing ' + core)
     }
-    for (const file of files) execFileSync(process.execPath, ['--check', file], { timeout: 30_000 })
+    checkVoiceBundles(branded[6], true)
+    checkVoiceBundles(branded[7], false)
+    for (const index of [8, 9, 10]) {
+      assert.equal(branded[index], originals[index].replace('          - id: tool-web\n', '          - id: tool-web\n            disabled: true\n'))
+    }
+    checkFirefoxMenus(branded[11], branded[12])
+    for (const file of files.filter(file => file.endsWith('.js'))) execFileSync(process.execPath, ['--check', file], { timeout: 30_000 })
 
     const stat = () => files.map(file => statSync(file, { bigint: true }).mtimeNs)
     const times = stat()
     for (const flags of [[], ['--check']]) {
       const again = run(...flags)
       assert.equal(again.status, 0, again.stderr)
-      assert.equal(again.stdout.match(/^verified /gm)?.length, 8)
+      assert.equal(again.stdout.match(/^verified /gm)?.length, targets.length)
       assert.deepEqual(files.map(read), branded)
       assert.deepEqual(stat(), times)
     }
+    chmodSync(files[8], 0o644)
+    writeFileSync(files[8], originals[8])
+    assert.match(run('--check').stderr, /Branding missing: dsh-web-app\/presets\/standard.patch.yml/)
+    assert.equal(read(files[8]), originals[8])
+    writeFileSync(files[8], branded[8])
     // A duplicated branded anchor is also ambiguous.
     chmodSync(files[0], 0o644)
     writeFileSync(files[0], branded[0] + 'const productTitle=`纳芯智研 · NovaLab`;')

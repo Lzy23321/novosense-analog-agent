@@ -11,17 +11,17 @@
 | 类别 | 项目 | 公司内网生产服务器基线（实测） | 本机 WSL（Rocky 8.10） | 开发兼容要点 |
 |---|---|---|---|---|
 | 操作系统 | Linux 发行版 / 内核 | Rocky Linux **8.9** (Green Obsidian) / `4.18.0-513.5.1.el8_9.x86_64` | Rocky Linux 8.10（`x86_64`） | 同属 RHEL 8 系 |
-| 底层库与硬件 | `glibc` / GCC / 配置 | `glibc 2.28` / `GCC 8.5.0` / 12 核 63 GB 内存 | `glibc 2.28` / `GCC 8.5.0` | 所有原生二进制与 `workerd` 必须兼容 `glibc 2.28`，不依赖高版本 `libstdc++` |
+| 底层库与硬件 | `glibc` / GCC / 配置 | `glibc 2.28` / `GCC 8.5.0` / 12 核 63 GB 内存 | `glibc 2.28` / `GCC 8.5.0` | 所有原生二进制必须兼容 `glibc 2.28`，不依赖高版本 `libstdc++` |
 | 运行时 | DSH 用 Node.js | **26.13.1**（由只读底座内置） | 24.19.0（`~/.nvm` 按需加载） | 仅使用稳定标准 JS/Node API，零依赖系统全局 Node |
-| 运行时 | Canvas 配套栈 | Node **24.22.3** / pnpm **11.16.0** / Vite **8.2.1** / Wrangler **4.131.1** / workerd **1.20260911.1** | Node 24.19.0 | Canvas 必须通过 `start.sh` 加载匹配 `workerd` 和 `glibc 2.28` |
+| 运行时 | Canvas 配套栈 | 复用底座 Node **26.13.1**，静态编辑器与纯 Node 模块位于 `runtime/analog-canvas` | 使用底座 Node 26.13.1、pnpm 11.16.0 构建 | 在个人 DSH 进程内按需监听回环地址，无 Wrangler、`workerd` 或第二套 Node |
 | 运行时 | 系统 Python 3 | **3.6.8**（系统自带，版本很老） | Python 3.11.13 / npm 11.17.0 | 严禁依赖系统 Python 3.6；Python 工具须自带独立运行环境与离线 wheel |
 | 权限与网络 | 外网 / npm 源 / Git / `sudo` | **全部无** | 有外网、有 Git | 交付物必须自包含离线包，普通用户可装可用 |
 | 客户端 | 浏览器 | 底座内置绿色中文版 **Firefox 153.8.0esr** + 便携雾凇拼音（锁定值见 `config/versions.lock.yaml`） | — | 默认以底座内置 Firefox `153.8.0esr` 为统一目标浏览器，无需依赖系统旧版浏览器 |
 | DSH 生态 | DSH / Cordis / Schemastery | **0.2.3-alpha.3** / 4.2.0-alpha.2 / 3.20.0-alpha.2 | `upstream/` 0.2.3-alpha.3 | `engines.dsh` 写 `^0.2.3-alpha.3` |
 | 插件 | `dshmarket` / `DSH-better-sidebar` | `dshmarket 1.85.2` / `DSH-better-sidebar 0.34.0-alpha.2` | `upstream/` `1.86.0` / `0.34.0-alpha.3` | 遵循离线打包与 `dshmarket` 规范，侧栏作为统一扩展载体 |
-| 画布 | `analog-canvas` | **0.9.2**（提交 `edfcf1f`，MCP `0.17.135`，`overlayVersion: 3`） | `upstream/` 0.9.2 | 本地工程 API 需每用户独立令牌 |
+| 画布 | `analog-canvas` | M5 锁定 **0.9.2**（提交 `660e36cb`） | `upstream/analog-canvas` 只作源快照，补丁在 `patches/analog-canvas/` | 每用户独立鉴权，助手按会话与编辑器实例配对 |
 | 文件系统 | 家目录 / `/apps` / 临时目录 | `/home`（`/nashome/<user>` 指向 `/home/<user>`）为 **NFS v3**（`192.168.5.241:/nfs01/home`，130 TB）；`/apps` 为 **NFS v3**（`192.168.5.241:/nfs03/apps`）；`/tmp`、`/var/tmp` 为**本地 xfs**（86 GB，`1777`） | ext4 本地盘 | NFS 上 `inotify` 不可靠须轮询兜底；锁、PID、Socket 与高频缓存必须放本地 `/tmp/novosense-analog-agent-$USER/` |
-| 端口与监听 | 监听地址 / 端口段 / 防火墙 | 仅绑 `127.0.0.1`；系统临时端口为 **`32768–60999`**；`firewalld` 未运行（存在 `/etc/sysconfig/nftables.conf`，本机回环现有服务未见拦截） | ext4 本地盘 | **避开 `32768–60999` 系统临时端口段！** 三段按用户号派生，DSH `16000–21999`、Analog Canvas（M5 预留）`22000–25999`、Virtuoso Bridge `26000–31999` |
+| 端口与监听 | 监听地址 / 端口段 / 防火墙 | 仅绑 `127.0.0.1`；系统临时端口为 **`32768–60999`**；`firewalld` 未运行（存在 `/etc/sysconfig/nftables.conf`，本机回环现有服务未见拦截） | ext4 本地盘 | **避开 `32768–60999` 系统临时端口段！** 三段按用户号派生，DSH `16000–21999`、Analog Canvas `22000–25999`、Virtuoso Bridge `26000–31999` |
 | 团队只读底座 | 公共只读目录候选 | `/apps/ai_studio/`（属主 `root`，全员只读，已有 `agents/skills/mcp/tools/knowledgeBase/memory`）；现行临时做法放 `/nashome/ns503/...` 设全员可读 | `/var/tmp/novosense-analog-agent-base` | 建议向管理员申请组可写目录 `/apps/ai_studio/dsh/`（组 `analog`，权限 `2775`） |
 | 账号命名 | Linux 用户名格式 | **`ns` + 数字**（如 `ns503`、`ns502`、`ns342`），账号描述字段为姓名拼音 | `mortal` / `colleague1` / `colleague2` | 严禁读取或公开 `/home/.cshrc/nsname.list` 等含员工个人信息的文件 |
 | 模型接入 | 内网中转网关与额度平台 | **速石 fastHub**：`http://192.168.6.44:8080`（纯 HTTP，无 HTTPS） | — | 见第 2 节详表；地址与密钥一律外置配置，零硬编码 |
@@ -113,7 +113,7 @@
 ## 4. 六条公司落地硬约束
 
 1. **只读共享底座 + 个人独立目录**：公共软件/Canvas 底座安装后设为只读，每个同事的配置、工程、会话、日志、Token 只写各自家目录。
-2. **端口按用户隔离且避开系统临时端口段**：自动端口位于 `10000–32767`，系统临时端口从 `32768` 开始。`ns` 加纯数字的账号取数字部分，其他账号取 UID。设该值为 `n`，DSH 默认 `16000 + n % 6000`，Analog Canvas（M5 预留）为 `22000 + n % 4000`，Virtuoso Bridge 默认 `26000 + n % 6000`。
+2. **端口按用户隔离且避开系统临时端口段**：自动端口位于 `10000–32767`，系统临时端口从 `32768` 开始。`ns` 加纯数字的账号取数字部分，其他账号取 UID。设该值为 `n`，DSH 默认 `16000 + n % 6000`，Analog Canvas 默认候选为 `22000 + n % 4000`，Virtuoso Bridge 默认 `26000 + n % 6000`。
 3. **NFS v3 家目录适配**：`/home` 与 `/apps` 均为 NFS v3，文件监控必须支持轮询兜底；锁文件、PID、Socket 与高频缓存必须放到本机 xfs 临时目录（`/tmp/novosense-analog-agent-$USER/`，`0700`），严禁在 NFS 家目录使用 SQLite WAL。
 4. **鉴权边界清晰**：本机服务默认仅监听 `127.0.0.1`；个人模型密钥统一存各自 `$DSH_HOME/.credentials.yaml`（`0600`），零明文进命令行参数、日志或 Git；Canvas 本地工程接口校验每用户独立令牌。
 5. **离线自包含**：插件以含运行依赖的 `.tgz` 交付并支持 `--offline --ignore-scripts` 验证；绝不依赖外网 CDN、在线图标、外网价格表或系统自带的旧版 Python 3.6。
@@ -160,4 +160,4 @@
 
 站点配置可设置 `NOVOSENSE_FASTHUB_URL`、`NOVOSENSE_ADMIN_USERS`、`NOVOSENSE_TELEMETRY_DIR`、`NOVOSENSE_SHARED_SKILLS_DIR`、`NOVOSENSE_SKILL_SUBMISSIONS_DIR`、`NOVOSENSE_PROJECT_SKILLS_DIR`、`NOVOSENSE_NFS_POLLING` 与 `NOVOSENSE_CHOKIDAR_INTERVAL`。生产站点应按管理员身份配置共享目录的操作系统读取权限，普通员工仅需向目录发布自己的快照。修改 `NOVOSENSE_FASTHUB_URL` 后启动器将默认模型模板渲染为本用户运行目录中的 `site-models.patch.yml`（`0600`），使绑定、余额与三类模型使用同一地址。`NOVOSENSE_SITE_MODELS_PATCH` 可指向自定义补丁，启动器直接传入该文件。`NOVOSENSE_DEFAULT_LOCALE` 控制新配置的默认语言，`NOVOSENSE_ALLOW_NATIVE_PICKER=true` 允许 DSH 使用图形环境中的原生选择器。新会话默认走 fastHub Chat 的 `deepseek/deepseek-v4-pro`。模板关闭 DeepSeek 官方 API Key 和账号两个公网入口。
 
-离线包随 `plugins-offline/installed-manifest.json` 全量预装（含 `novosense-sim` 共 8 个标配插件）；市场「发现」展示 `plugins-offline/plugins.json` 中的五个工程工具（增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎、上下文洞察）。底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–31999` 段 Virtuoso Bridge 隔离端口。
+离线包按 `plugins-offline/installed-manifest.json` 预装 9 个插件；市场「发现」展示 `plugins-offline/plugins.json` 中的 6 个工程工具（增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎、Analog Canvas、上下文洞察）。启动器将 `NOVOSENSE_ANALOG_CANVAS_DIST` 默认指向底座 `runtime/analog-canvas`，显式覆盖只应指向可信产物，Host 会在进程内加载其中的代码。底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–31999` 段 Virtuoso Bridge 隔离端口。

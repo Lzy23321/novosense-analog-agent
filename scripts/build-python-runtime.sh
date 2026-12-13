@@ -315,7 +315,7 @@ with Image.open(png) as im:
     assert im.size[0] > 0 and im.size[1] > 0
 
 import subprocess, virtuoso_bridge
-from virtuoso_bridge.spectre.runner import SpectreSimulator
+from virtuoso_bridge.spectre.psf import read_psf_ascii, result_file
 vb_file = pathlib.Path(virtuoso_bridge.__file__).resolve()
 assert str(vb_file).startswith(str(py_dir)), f"virtuoso_bridge must be self-contained inside {py_dir}, got {vb_file}"
 assert "/opt/virtuoso-bridge-lite" not in str(vb_file), f"virtuoso_bridge fell back to /opt: {vb_file}"

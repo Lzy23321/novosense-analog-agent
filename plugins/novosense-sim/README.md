@@ -1,13 +1,21 @@
 # novosense-sim
 
-The DSH host runs `spectre_run` and `pdk_netlist_gen` with the site's EDA environment. Configure the setup script with `NOVOSENSE_EDA_ENV_SCRIPT`.
+DSH 宿主机使用站点 EDA 环境运行 `spectre_run` 和 `pdk_netlist_gen`。用 `NOVOSENSE_EDA_ENV_SCRIPT` 指定环境初始化脚本。
 
-Sessions can write to the current project's simulation directory, the shared per-user `scratch` directory and the Virtuoso Bridge cache. OCEAN and si work in a separate private host directory. Successful PDK jobs publish `netlist.scs` and `cdf_report.tsv` to the project's simulation directory.
+会话可写入当前项目的仿真目录、同一用户各会话共享的 `scratch` 目录和 Virtuoso Bridge 缓存。OCEAN 与 si 在独立的宿主机私有目录中运行。PDK 任务成功后，`netlist.scs` 和 `cdf_report.tsv` 会发布到项目仿真目录。
 
-Spectre runs up to eight jobs concurrently by default. Set `NOVOSENSE_SPECTRE_MAX_CONCURRENCY` to change that limit. The default wall-clock timeout is unlimited. A positive `NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC` sets a site ceiling. For a long silent solve, pass `stall_timeout_sec: 0` to disable the inactivity watchdog.
+## Spectre 仿真
 
-A successful Spectre run requires non-empty waveform output. For multi-point jobs, `point_states` stays `unverified` until an engineer or a post-processing step checks each point's waveforms and measurements.
+默认最多并发 8 个任务，可用 `NOVOSENSE_SPECTRE_MAX_CONCURRENCY` 调整。默认不限制总运行时间；将 `NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC` 设为正数可设置站点时限。求解期间预计长时间没有输出时，传入 `stall_timeout_sec: 0` 可关闭无活动看门狗。
 
-File-based Spectre decks may be up to 512 MiB. Relative includes resolve from the source deck directory. Each `run.json` records the Spectre arguments, site environment script, and static fingerprints for up to two levels of include files. The scan samples up to 64 references and reads up to 1 MiB per file. Oversized dependencies have status `unreadable` and a null hash. Diagnostic counts include repeated log messages, with distinct samples and the path to the full log.
+仿真成功必须有非空波形输出。多点任务的 `point_states` 保持为 `unverified`，直到工程师或后处理程序逐点核对波形和测量结果。
 
-Request up to 50 devices in each `pdk_netlist_gen` call. When the device or clamp summary is truncated, use `netlist_path` for complete instance lines and `report_path` for the CDF readbacks.
+文件形式的 Spectre 网表最大为 512 MiB，相对 `include` 路径以源网表所在目录为基准。`run.json` 记录 Spectre 参数、站点环境脚本和最多两层 `include` 文件的静态指纹。最多抽查 64 个引用，每个文件最多读取 1 MiB；超限依赖标记为 `unreadable`，哈希值为 `null`。诊断计数包含重复日志，另附去重样例和完整日志路径。
+
+## PDK 网表
+
+每次调用 `pdk_netlist_gen` 最多请求 50 个器件。器件或钳位摘要被截断时，从 `netlist_path` 查看完整实例行，从 `report_path` 查看 CDF 参数回读值。
+
+## 离线截图
+
+`capture_screenshot` 可将 Analog Canvas 导出的本地 SVG 渲染为 PNG，也能截取 Virtuoso、ViVA、指定 X11 窗口或整个桌面。默认写入个人仿真热盘的 `screenshots/`，返回文件路径、像素尺寸和字节数。模型支持图片时自动附图；纯文本模型也能保存截图。参数与示例见[功能说明](docs/DETAIL.md)。

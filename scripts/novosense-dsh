@@ -11,7 +11,7 @@ usage() {
 用法：novosense-dsh [--base DIR] <命令> [选项]
   open [--port PORT] [--workspace DIR]     一键启动 DSH 并用内置绿色中文 Firefox 打开（推荐）
   init [--reinit-plugins]                 初始化个人配置和离线插件
-  sync-plugins                           同步八个标配离线插件
+  sync-plugins                           同步九个标配离线插件
   start|restart [--foreground] [--port PORT] [--workspace DIR]
   stop                                   停止个人服务
   status [--json]                         查看 DSH 和存活的 Virtuoso 实例（不输出登录令牌）
@@ -74,6 +74,10 @@ else
   export PATH="$BASE_DIR/runtime/node/bin:$BASE_DIR/runtime/pnpm/bin:$PATH"
 fi
 export NOVOSENSE_BASE_DIR="$BASE_DIR"
+if [[ -n $BASE_ARG ]]; then unset NOVOSENSE_ANALOG_CANVAS_DIST; fi
+if [[ -d $BASE_DIR/runtime/analog-canvas ]]; then
+  export NOVOSENSE_ANALOG_CANVAS_DIST="${NOVOSENSE_ANALOG_CANVAS_DIST:-$BASE_DIR/runtime/analog-canvas}"
+fi
 USER_KEY=$(id -un) || die 3 '无法识别当前用户'
 [[ $USER_KEY =~ ^[a-zA-Z0-9_.-]+$ ]] || die 3 '用户名无法安全用于临时目录'
 USER_UID=$(id -u)
@@ -206,6 +210,7 @@ trap 'exit 143' TERM HUP
 
 # Treat env files as data; never execute their contents.
 SITE_PORT= USER_PORT= SITE_LEGACY_PORT= USER_LEGACY_PORT= SITE_BRIDGE_PORT= USER_BRIDGE_PORT= SITE_WORKSPACE= USER_WORKSPACE= SITE_PATCH= USER_PATCH=
+SITE_CANVAS_PORT= USER_CANVAS_PORT=
 declare -A file_env=()
 expand_value() {
   local value=$1
@@ -230,6 +235,7 @@ read_env() {
     if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:${#value}-2}; else value=${value%%[[:space:]]#*}; fi
     value=$(expand_value "$value")
     case $key in
+      NOVOSENSE_CANVAS_PORT_BASE|NOVOSENSE_CANVAS_PORT_SPAN|\
       NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE|NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN|\
       NOVOSENSE_MANAGED_VIRTUOSO_MAX|NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC|NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB|\
       NOVOSENSE_DEFAULT_LOCALE|NOVOSENSE_ALLOW_NATIVE_PICKER|NOVOSENSE_FASTHUB_URL|NOVOSENSE_ADMIN_USERS|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_SHARED_SKILLS_DIR|NOVOSENSE_SKILL_SUBMISSIONS_DIR|NOVOSENSE_PROJECT_SKILLS_DIR|NOVOSENSE_NFS_POLLING|NOVOSENSE_CHOKIDAR_INTERVAL|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN|NOVOSENSE_BRIDGE_PORT_BASE|NOVOSENSE_BRIDGE_PORT_SPAN|NOVOSENSE_SIM_SCRATCH|NOVOSENSE_EDA_ENV_SCRIPT|NOVOSENSE_OCEAN_IDLE_TTL_SEC|NOVOSENSE_SPECTRE_MAX_CONCURRENCY|NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC)
@@ -237,6 +243,7 @@ read_env() {
           file_env[$key]=$value
         fi ;;
       NOVOSENSE_PORT) printf -v "${prefix}_PORT" '%s' "$value" ;;
+      NOVOSENSE_CANVAS_PORT) printf -v "${prefix}_CANVAS_PORT" '%s' "$value" ;;
       NOVOSENSE_BRIDGE_PORT) printf -v "${prefix}_BRIDGE_PORT" '%s' "$value" ;;
       NOVOSENSE_DSH_PORT) printf -v "${prefix}_LEGACY_PORT" '%s' "$value" ;;
       NOVOSENSE_DEFAULT_WORKSPACE) printf -v "${prefix}_WORKSPACE" '%s' "$value" ;;
@@ -324,7 +331,7 @@ const items = plugins.map(({ name, version, tarball }) => {
   if (!version || !/^\.\/tarballs\/[\w.+-]+\.tgz$/.test(tarball)) throw new Error('Invalid offline tarball');
   return { name, version, tarball: path.join(dir, tarball) };
 });
-const required = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'dsh-context'];
+const required = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context'];
 if (items.length !== required.length || !required.every(name => items.some(item => item.name === name))) process.exit(1);
 process.stdout.write(JSON.stringify(items));
 JS
@@ -364,7 +371,7 @@ check_plugins() {
     rm -f -- "$dump"; die 5 'DSH 最终配置校验失败，请检查个人配置和插件'
   fi
   local plugin
-  for plugin in better-sidebar dsh-market novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim dsh-context; do
+  for plugin in better-sidebar dsh-market novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context; do
     grep -Fq -- "$plugin" "$dump" || { rm -f -- "$dump"; die 5 "最终配置缺少 $plugin"; }
   done
   rm -f -- "$dump"
@@ -436,14 +443,14 @@ JS
     for tb in "${tarballs[@]}"; do
       [[ -r ${tb#*@file:} ]] || die 3 "缺少离线插件包：${tb#*@file:}"
     done
-    printf '正在从本地离线包同步八个标配插件……\n'
+    printf '正在从本地离线包同步九个标配插件……\n'
     (cd -- "$DSH_HOME" && timeout 180s "$DSH_BIN" plugin --profile web add --offline --ignore-scripts "${tarballs[@]}") ||
       die 5 '离线插件安装失败'
   fi
   ensure_default_locale
   check_plugins
   sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS" > "$DSH_HOME/profiles/web/.novosense-plugins"
-  printf '个人初始化完成：%s（八个标配插件已校验）\n' "$DSH_HOME"
+  printf '个人初始化完成：%s（九个标配插件已校验）\n' "$DSH_HOME"
 }
 valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1024 && 10#$1 < 32768)); }
 check_range() {
@@ -464,6 +471,20 @@ user_offset() {
     offset=$((USER_UID % span))
   fi
   printf '%s' "$offset"
+}
+resolve_canvas_port() {
+  local explicit=${NOVOSENSE_CANVAS_PORT:-${USER_CANVAS_PORT:-$SITE_CANVAS_PORT}}
+  local base=${NOVOSENSE_CANVAS_PORT_BASE:-22000} span=${NOVOSENSE_CANVAS_PORT_SPAN:-4000}
+  check_range "$base" "$span" 22000 25999
+  CANVAS_PORT_BASE=$((10#$base)); CANVAS_PORT_SPAN=$((10#$span))
+  if [[ -n $explicit ]]; then
+    valid_port "$explicit" || die 2 "Canvas 端口须为 1024 至 32767 的整数：$explicit"
+    CANVAS_PORT=$((10#$explicit))
+    CANVAS_PORT_SOURCE=configured
+  else
+    CANVAS_PORT=$((CANVAS_PORT_BASE + $(user_offset "$CANVAS_PORT_SPAN")))
+    CANVAS_PORT_SOURCE=derived
+  fi
 }
 local_bridge() {
   case ${VB_DAEMON_HOST:-${VB_REMOTE_HOST:-localhost}} in
@@ -666,6 +687,9 @@ start_user() {
   base=$((10#$base)); span=$((10#$span))
   [[ -n $requested ]] || requested=$((base + $(user_offset "$span")))
   export_bridge_env
+  resolve_canvas_port
+  export NOVOSENSE_CANVAS_PORT="$CANVAS_PORT"
+  export NOVOSENSE_CANVAS_PORT_BASE="$CANVAS_PORT_BASE" NOVOSENSE_CANVAS_PORT_SPAN="$CANVAS_PORT_SPAN"
   local -a web=("$DSH_BIN" web) WEB_ARGS
   [[ -z $PATCH_FILE ]] || web+=(--patch "$PATCH_FILE")
   secure_file "$LOG_FILE"
@@ -865,6 +889,7 @@ JS
 status_user() {
   load_config 2>/dev/null || true
   resolve_bridge_port
+  resolve_canvas_port
   local running=false healthy=false pid=null port=null rc=1 stale=0
   if read_pid && is_our_process "$PID"; then
     running=true; pid=$PID; rc=0
@@ -881,6 +906,7 @@ status_user() {
     json_string "$USER_KEY"
     printf ',"dsh_home":'; json_string "$DSH_HOME"
     printf ',"runtime_dir":'; json_string "$RUNTIME_DIR"
+    printf ',"canvas_port":%s,"canvas_port_source":' "$CANVAS_PORT"; json_string "$CANVAS_PORT_SOURCE"
     printf ',"bridge_port":%s,"bridge_port_source":' "${BRIDGE_PORT:-null}"; json_string "${BRIDGE_PORT_SOURCE:-derived}"
     printf ',"log":'; json_string "$LOG_FILE"
     printf ',"virtuoso_instances":'
@@ -894,6 +920,7 @@ status_user() {
     else
       printf 'DSH 未运行。\n'
     fi
+    printf 'Canvas 隔离端口（候选）：%s（来源 %s）\n' "$CANVAS_PORT" "$CANVAS_PORT_SOURCE"
     printf 'Bridge 隔离端口（候选）：%s（来源 %s，零预启）\n' "$BRIDGE_PORT" "$BRIDGE_PORT_SOURCE"
     virtuoso_instances || printf '已发现 Virtuoso 实例：0 个（可运行 novosense-dsh virtuoso-hook install 开启自动连接）\n'
     printf '个人目录：%s\n临时目录：%s\n日志：%s\n' "$DSH_HOME" "$RUNTIME_DIR" "$LOG_FILE"
@@ -907,7 +934,7 @@ open_user() {
   local ff_cli="$BASE_DIR/bin/novosense-firefox"
   [[ -x $ff_cli ]] || ff_cli="$SELF_DIR/novosense-firefox"
   [[ -x $ff_cli ]] || die 3 "未找到内置浏览器启动器：$ff_cli"
-  exec "$ff_cli" --base "$BASE_DIR" --dsh
+  exec "$ff_cli" --base "$BASE_DIR" --dsh --detach
 }
 case $COMMAND in
   open) open_user ;;

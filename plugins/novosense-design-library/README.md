@@ -1,10 +1,10 @@
-# Novosense Design Library
+# 纳芯智研设计库（Novosense Design Library）
 
-Bind a Virtuoso workspace's `cds.lib` in the DSH Design Library panel. Browse design and reference libraries, expand cells and views, and cite a circuit in chat with `@clv[lib/cell/view]`.
+在 DSH 的「设计库」侧栏面板中绑定 Virtuoso 工作区的 `cds.lib`，分层浏览设计库与参考库、展开 Cell 与 View，并在对话中一键插入 `@clv[lib/cell/view]` 电路引用。
 
-The bundle targets DeepSeek Harness `0.2.3-alpha.3` and later compatible releases. The panel uses Better Sidebar. Node.js 20 or newer is supported by the shipped host bundle. Development uses the repository's Node.js 24 and pnpm environment.
+本插件面向 DeepSeek Harness `0.2.3-alpha.3` 及兼容版本，侧栏基于 Better Sidebar 承载；运行态兼容 Node.js 20+，本地开发使用仓库锁定的 Node.js 24 与 pnpm 环境。
 
-## Build and package
+## 构建与打包
 
 ```sh
 pnpm install
@@ -15,6 +15,6 @@ npm pack --dry-run
 npm pack
 ```
 
-Use the resulting tarball with the DSH profile's plugin manager. Install Better Sidebar for the panel. Tables in the plugin's storage domain hold workstation bindings. The plugin keeps the derived search index in a private local directory under `/tmp`.
+将生成的 `.tgz` 安装到 DSH profile 即可使用（需同时启用 Better Sidebar）。工作区绑定关系存储在插件的 DSH 存储域中，派生检索索引存放在本机 `/tmp` 下的个人私有目录。
 
-[Plugin details](docs/DETAIL.md) · [中文说明](README_ZH.md)
+[插件详情](docs/DETAIL.md) · [详细中文说明](README_ZH.md)

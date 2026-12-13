@@ -11,6 +11,8 @@ lock="$repo/config/versions.lock.yaml"
 node_version=$(locked_value "$lock" node)
 dsh_version=$(locked_value "$lock" dsh)
 pnpm_version=$(locked_value "$lock" pnpm)
+canvas_version=$(locked_value "$lock" analogCanvas)
+canvas_commit=$(locked_value "$lock" analogCanvasCommit)
 locked_plugin_version() {
   local version
   version=$(locked_value "$lock" "$1" plugins) || return 1
@@ -60,6 +62,7 @@ done
 
 [[ $node_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid Node version: $node_version"
 [[ $pnpm_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid pnpm version: $pnpm_version"
+[[ $canvas_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $canvas_commit =~ ^[0-9a-f]{40}$ ]] || die 'invalid Analog Canvas lock'
 [[ $dsh_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] ||
   die "invalid DSH version: $dsh_version"
 [[ $firefox_version =~ ^[0-9]+(\.[0-9]+)+([a-z][a-z0-9]*)?$ ]] ||
@@ -280,6 +283,15 @@ if [[ $offline == true ]]; then
 fi
 bounded() { timeout --kill-after=10s 15m "$@"; }
 
+canvas_install() {
+  if [[ $offline == true && $cache == "$repo/.runtime/cache" && -d ${HOME:-}/.local/share/pnpm/store ]]; then
+    log 'trying the local development pnpm cache for the offline Canvas build'
+    if bounded env -u PNPM_CONFIG_STORE_DIR -u XDG_DATA_HOME -u XDG_CACHE_HOME "$@"; then return 0; fi
+    log 'retrying with the base builder cache'
+  fi
+  bounded "$@"
+}
+
 actual_node=$(timeout 30s node --version)
 [[ $actual_node == "v$node_version" ]] || die "unexpected Node version: $actual_node"
 log "installing pnpm $pnpm_version and DSH $dsh_version"
@@ -356,7 +368,11 @@ build_plugin() (
       pkg.packageManager = "pnpm@" + process.argv[1];
       fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
     ' "$pnpm_version"
-    bounded pnpm install --frozen-lockfile --ignore-scripts "${offline_args[@]}"
+    if [[ $name == novosense-analog-canvas ]]; then
+      canvas_install pnpm install --frozen-lockfile --ignore-scripts --fetch-retries=0 "${offline_args[@]}"
+    else
+      bounded pnpm install --frozen-lockfile --ignore-scripts "${offline_args[@]}"
+    fi
     bounded pnpm run build
     local has_client
     has_client=$(node -e 'const p = JSON.parse(require("node:fs").readFileSync("package.json", "utf8")); process.stdout.write(p.dsh?.client ? "1" : "0");')
@@ -401,6 +417,9 @@ if (Object.hasOwn(descriptions, name)) {
   const locale = JSON.parse(fs.readFileSync('locale/zh.json', 'utf8'));
   locale.meta.description = pkg.description;
   fs.writeFileSync('locale/zh.json', JSON.stringify(locale, null, 2) + '\n');
+}
+if (name === 'novosense-analog-canvas') {
+  pkg.description = JSON.parse(fs.readFileSync('locale/zh.json', 'utf8')).meta.description;
 }
 if (name === 'dshmarket') {
   pkg.engines = { ...pkg.engines, dsh: '^0.2.3-alpha.3' };
@@ -467,7 +486,51 @@ for (const script of lifecycle.split(' ')) {
 NODE
 )
 
-names=(dsh-better-sidebar dshmarket novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim dsh-context)
+canvas_checksums() (
+  cd -- "$1"
+  [[ -z $(find runtime dist-novosense ! -type f ! -type d -print -quit) ]] || die 'invalid Canvas file type'
+  find runtime dist-novosense -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum --
+)
+
+build_canvas() (
+  local patch_dir="$repo/patches/analog-canvas" upstream="$repo/upstream/analog-canvas"
+  local target="$dist/runtime/analog-canvas" key cached
+  key=$({
+    printf '%s\n' "$canvas_version" "$canvas_commit" "$actual_node" "$actual_pnpm"
+    cd -- "$patch_dir"
+    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum --
+  } | sha256sum)
+  cached="$cache/analog-canvas-${key%% *}"
+  exec {canvas_lock}<"$cache"
+  flock -x -w 960 "$canvas_lock" || die 'timed out waiting for the Analog Canvas cache'
+  if [[ ! -f $cached/SHA256SUMS ]]; then
+    [[ $(git -C "$upstream" rev-parse HEAD) == "$canvas_commit" &&
+       $(node -p 'require(process.argv[1]).version' "$upstream/package.json") == "$canvas_version" ]] ||
+      die 'Analog Canvas checkout does not match config/versions.lock.yaml'
+    log "building Analog Canvas $canvas_version @ $canvas_commit"
+    export NOVOSENSE_PNPM_BIN="$dist/runtime/pnpm/node_modules/pnpm/bin/pnpm.cjs"
+    canvas_install node "$patch_dir/build-offline-analog-canvas.mjs" --stage-dir "$work/canvas-stage" \
+      --out "$work/canvas-dist" "${offline_args[@]}"
+    mkdir -p -- "$cached"
+    cp -a -- "$work/canvas-dist/"{runtime,dist-novosense} "$cached/"
+    canvas_checksums "$work/canvas-dist" > "$cached/SHA256SUMS.tmp"
+    mv -- "$cached/SHA256SUMS.tmp" "$cached/SHA256SUMS"
+  fi
+  log "checking Analog Canvas $canvas_version cache and offline editor"
+  mkdir -- "$target"
+  cp -a -- "$cached/"{runtime,dist-novosense} "$target/"
+  canvas_checksums "$target" | cmp -- - "$cached/SHA256SUMS" || die "invalid Canvas cache: $cached"
+  [[ -f $target/runtime/index.mjs && -f $target/runtime/node-agent-relay.mjs ]] || die 'missing Canvas runtime'
+  node --input-type=module - "$patch_dir" "$target" <<'NODE'
+const [patchDir, target] = process.argv.slice(2);
+const { verifyEditor } = await import(`${patchDir}/verify-editor.mjs`);
+verifyEditor(`${target}/dist-novosense`);
+NODE
+  chmod -R a+rX,go-w -- "$target"
+)
+build_canvas
+
+names=(dsh-better-sidebar dshmarket novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context)
 archives=()
 for name in "${names[@]}"; do
   version=$(locked_plugin_version "$name")
@@ -509,6 +572,8 @@ const entries = [
     'Enterprise skill governance and hub'],
   ['novosense-sim', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-sim',
     'Host-managed Spectre runner and headless PDK CDF netlist engine'],
+  ['novosense-analog-canvas', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-analog-canvas',
+    'Offline schematic editor and session-authorized circuit tools'],
   ['dsh-context', 'bowenliang123', 'https://github.com/bowenliang123/dsh-context',
     'Balance and context usage'],
 ];
@@ -523,7 +588,7 @@ const plugins = entries.map(([name, owner, url, en], index) => {
   };
 });
 fs.writeFileSync(path.join(dir, 'installed-manifest.json'), JSON.stringify({ plugins }, null, 2) + '\n');
-const discoverable = new Set(['dsh-better-sidebar', 'novosense-design-library', 'novosense-skill-hub', 'novosense-sim', 'dsh-context']);
+const discoverable = new Set(['dsh-better-sidebar', 'novosense-design-library', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context']);
 const marketPlugins = plugins.filter(plugin => discoverable.has(plugin.name));
 const catalog = {
   updated, count: marketPlugins.length, label: { zh: '纳芯智研离线插件库', en: 'Novosense offline plugins' },
@@ -625,6 +690,8 @@ builtAt: "$built_at"
 node: "${actual_node#v}"
 pnpm: "$actual_pnpm"
 dsh: "$dsh_version"
+analogCanvas: "$canvas_version"
+analogCanvasCommit: "$canvas_commit"
 plugins:
 EOF
 {

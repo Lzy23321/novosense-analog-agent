@@ -3,7 +3,12 @@
 set -euo pipefail
 unset LD_LIBRARY_PATH LD_PRELOAD
 umask 077
-fail() { printf '错误：%s\n' "$*" >&2; exit 3; }
+READY_FILE=
+fail() {
+  if [[ -n ${READY_FILE:-} && -w $READY_FILE ]]; then printf 'ERR %s\n' "$*" > "$READY_FILE" 2>/dev/null || true; fi
+  printf '错误：%s\n' "$*" >&2
+  exit 3
+}
 SELF_PATH=$(readlink -f -- "$0")
 SELF_DIR=${SELF_PATH%/*}
 BASE_DIR=${NOVOSENSE_BASE_DIR:-/var/tmp/novosense-analog-agent-base}
@@ -15,7 +20,8 @@ USER_KEY=$(id -un)
 USER_KEY=$(printf '%s' "$USER_KEY" | LC_ALL=C tr -c 'a-zA-Z0-9_-' '_')
 RUN_ROOT=/tmp/novosense-analog-agent-$USER_KEY
 PROFILE_DIR=${NOVOSENSE_FIREFOX_PROFILE:-$RUN_ROOT/firefox-profile}
-SYSTEM_IME=0 SYSTEM_FIREFOX=0 OPEN_DSH=0 DRY_RUN=0
+SYSTEM_IME=0 SYSTEM_FIREFOX=0 OPEN_DSH=0 DRY_RUN=0 DETACH=0
+ORIG_ARGS=("$@")
 PASS_ARGS=()
 usage() {
   cat <<'HELP'
@@ -27,6 +33,7 @@ usage() {
   --firefox BIN   显式指定 Firefox，优先于配置和自动发现
   --system-firefox 跳过底座浏览器，回退系统 firefox / firefox-esr
   --profile DIR   独立 profile（默认 /tmp/novosense-analog-agent-<USER>/firefox-profile，可设 NOVOSENSE_FIREFOX_PROFILE）
+  --detach        后台脱离当前终端启动（关闭终端不会中断浏览器，关浏览器后自动释放输入法）
   --dry-run       打印模式、路径、环境和命令，不创建文件或启动服务
   -h, --help      显示帮助
 默认使用 <BASE>/runtime/firefox/firefox 和 runtime/ime/IME_MARKER 标记的便携输入法。
@@ -45,6 +52,10 @@ while (($#)); do
         --firefox) FIREFOX_BIN=$2 ;; --profile) PROFILE_DIR=$2 ;;
       esac
       shift 2 ;;
+    --detach) DETACH=1; shift ;;
+    --ready-file)
+      (($# >= 2)) && [[ -n $2 ]] || fail "$1 需要参数"
+      READY_FILE=$2; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; PASS_ARGS+=("$@"); break ;;
@@ -352,10 +363,45 @@ launch_firefox() {
   env "${FF_ENV[@]}" "${FF_CMD[@]}" 9>&- &
   FF_PID=$!
   if [[ $MODE == portable ]]; then printf '%s\n' "$FF_PID" > "$IME_RUN_DIR/lock/firefox.pid"; fi
+  if [[ -n ${READY_FILE:-} && -w $READY_FILE ]]; then printf 'OK %s\n' "$FF_PID" > "$READY_FILE" 2>/dev/null || true; fi
   wait "$FF_PID" || status=$?
   FF_PID=
   return "$status"
 }
+if ((DETACH && !DRY_RUN)) && [[ -z $READY_FILE ]]; then
+  check_x11_display
+  secure_dir "$RUN_ROOT"
+  ready_tmp=$(mktemp "$RUN_ROOT/.firefox-ready.XXXXXX") || fail '无法创建浏览器就绪标记'
+  chmod 0600 -- "$ready_tmp"
+  ff_log="$RUN_ROOT/firefox.log"
+  [[ ! -L $ff_log ]] || fail "拒绝软链日志：$ff_log"
+  touch -- "$ff_log" && chmod 0600 -- "$ff_log"
+  child_args=()
+  for arg in "${ORIG_ARGS[@]}"; do [[ $arg == --detach ]] || child_args+=("$arg"); done
+  child_args+=(--ready-file "$ready_tmp")
+  if command -v setsid >/dev/null; then
+    setsid "$SELF_PATH" "${child_args[@]}" </dev/null >>"$ff_log" 2>&1 &
+  else
+    nohup "$SELF_PATH" "${child_args[@]}" </dev/null >>"$ff_log" 2>&1 &
+  fi
+  child_pid=$!
+  deadline=$((SECONDS+25))
+  ready_line=
+  while ((SECONDS < deadline)); do
+    if [[ -s $ready_tmp ]]; then IFS= read -r ready_line < "$ready_tmp" || true; break; fi
+    kill -0 "$child_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  [[ -n $ready_line || ! -s $ready_tmp ]] || IFS= read -r ready_line < "$ready_tmp" || true
+  rm -f -- "$ready_tmp"
+  if [[ $ready_line == OK\ * ]]; then
+    printf '内置 Firefox 已在后台启动（PID %s）；关闭本终端不会影响浏览器，关闭浏览器后便携输入法自动释放。\n' "${ready_line#OK }" >&2
+    printf '浏览器日志：%s\n' "$ff_log" >&2
+    exit 0
+  fi
+  if [[ $ready_line == ERR\ * ]]; then fail "${ready_line#ERR }"; fi
+  fail "内置 Firefox 后台启动未就绪，请查看日志：$ff_log"
+fi
 check_x11_display
 trap cleanup_firefox EXIT
 trap 'exit 130' INT
@@ -374,19 +420,62 @@ exec 9>"$IME_RUN_DIR/session.guard"
 flock -n 9 || fail "此用户、此 DISPLAY 已有 Firefox/IBus 会话：$IME_RUN_DIR（请先关闭该 Firefox）"
 [[ ! -L $IME_RUN_DIR/lock ]] || fail 'lock 不可为软链'
 if [[ -d $IME_RUN_DIR/lock ]]; then
-  for record in "$IME_RUN_DIR/lock/"*.pid; do
+  # flock 已拿到说明旧启动器已不在；先确认旧 Firefox 确实已退出，再自动回收残留便携输入法进程。
+  if [[ -f $IME_RUN_DIR/lock/firefox.pid ]]; then
+    read -r oldff < "$IME_RUN_DIR/lock/firefox.pid" || true
+    if [[ ${oldff:-} =~ ^[0-9]+$ ]] && kill -0 "$oldff" 2>/dev/null \
+      && [[ $(stat -c %u -- "/proc/$oldff" 2>/dev/null || true) == "$USER_UID" ]] \
+      && grep -zFxq "NOVOSENSE_IME_SESSION=$IME_RUN_DIR" "/proc/$oldff/environ" 2>/dev/null; then
+      fail "发现仍在运行的旧内置 Firefox（PID $oldff），请先关闭该浏览器窗口后再启动：$IME_RUN_DIR"
+    fi
+  fi
+  declare -A orphan_set=()
+  for proc in /proc/[0-9]*/environ; do
+    pid=${proc#/proc/}; pid=${pid%/environ}
+    [[ $pid != "$$" && -r $proc ]] || continue
+    [[ $(stat -c %u -- "/proc/$pid" 2>/dev/null || true) == "$USER_UID" ]] || continue
+    if grep -zFxq "NOVOSENSE_IME_SESSION=$IME_RUN_DIR" "$proc" 2>/dev/null; then orphan_set[$pid]=1; fi
+  done
+  for record in "$IME_RUN_DIR/lock/dbus.pid" "$IME_RUN_DIR/lock/ibus.pid"; do
     [[ -f $record ]] || continue
     read -r oldpid < "$record" || true
-    if [[ ${oldpid:-} =~ ^[0-9]+$ ]] && kill -0 "$oldpid" 2>/dev/null; then
-      fail "发现尚未退出的旧会话 PID $oldpid，请确认后再启动：$IME_RUN_DIR"
+    if [[ ${oldpid:-} =~ ^[0-9]+$ && $oldpid != "$$" ]] && kill -0 "$oldpid" 2>/dev/null \
+      && [[ $(stat -c %u -- "/proc/$oldpid" 2>/dev/null || true) == "$USER_UID" ]] \
+      && { grep -zFxq "NOVOSENSE_IME_SESSION=$IME_RUN_DIR" "/proc/$oldpid/environ" 2>/dev/null \
+        || grep -Fq "$IME_RUN_DIR" "/proc/$oldpid/cmdline" 2>/dev/null; }; then
+      orphan_set[$oldpid]=1
     fi
   done
-  for proc in /proc/[0-9]*/environ; do
-    [[ -r $proc ]] || continue
-    if grep -zFxq "NOVOSENSE_IME_SESSION=$IME_RUN_DIR" "$proc" 2>/dev/null; then
-      fail "发现旧会话残留进程 ${proc#/proc/}，请先退出该会话，避免争用 Rime 数据库"
-    fi
-  done
+  if ((${#orphan_set[@]})); then
+    printf '检测到上次异常退出残留的便携输入法进程，正在自动清理……\n' >&2
+    for oldpid in "${!orphan_set[@]}"; do kill -TERM "$oldpid" 2>/dev/null || true; done
+    pid_running() {
+      local p=$1 raw state
+      kill -0 "$p" 2>/dev/null || return 1
+      [[ -r /proc/$p/stat ]] || return 1
+      IFS= read -r raw < "/proc/$p/stat" 2>/dev/null || return 1
+      raw=${raw##*) }; state=${raw%% *}
+      [[ $state != Z && $state != X ]]
+    }
+    deadline=$((SECONDS+3))
+    while ((SECONDS < deadline)); do
+      still=0
+      for oldpid in "${!orphan_set[@]}"; do
+        if pid_running "$oldpid"; then still=1; break; fi
+      done
+      ((still)) || break
+      sleep 0.1
+    done
+    for oldpid in "${!orphan_set[@]}"; do
+      if pid_running "$oldpid"; then kill -KILL "$oldpid" 2>/dev/null || true; fi
+    done
+    sleep 0.1
+    for oldpid in "${!orphan_set[@]}"; do
+      if pid_running "$oldpid"; then
+        fail "无法自动清理残留进程 PID $oldpid，请手动确认：$IME_RUN_DIR"
+      fi
+    done
+  fi
   rm -f -- "$IME_RUN_DIR/lock/launcher.pid" "$IME_RUN_DIR/lock/firefox.pid" "$IME_RUN_DIR/lock/ibus.pid" "$IME_RUN_DIR/lock/dbus.pid"
   rmdir -- "$IME_RUN_DIR/lock" || fail '无法回收旧会话锁'
 fi

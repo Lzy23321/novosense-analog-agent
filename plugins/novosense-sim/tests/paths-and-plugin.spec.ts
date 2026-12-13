@@ -70,10 +70,13 @@ describe('paths and plugin lifecycle', () => {
     expect(csh.args.at(-1)).toBe('-nograph')
   })
 
-  it('registers writable root on agent/created, revokes on agent/disposed, and registers both tools', async () => {
+  it('registers the tools and Chinese prompt and scopes writable roots to each session', async () => {
     const base = makeTemp()
-    const prevScratch = process.env.NOVOSENSE_SIM_SCRATCH
-    process.env.NOVOSENSE_SIM_SCRATCH = join(base, 'sim')
+    vi.stubEnv('NOVOSENSE_SIM_SCRATCH', join(base, 'sim'))
+    vi.stubEnv('VB_CACHE_DIR', undefined)
+    vi.stubEnv('VB_REMOTE_SCRATCH_ROOT', undefined)
+    vi.stubEnv('NOVOSENSE_DISABLED_SKILLS', undefined)
+    vi.stubEnv('NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS', undefined)
     try {
       const listeners = new Map<string, Array<(payload: unknown) => void>>()
       const effects: Array<() => void | Promise<void>> = []
@@ -117,19 +120,26 @@ describe('paths and plugin lifecycle', () => {
       }
 
       apply(fakeCtx as never)
-      expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances', 'virtuoso_ensure_session', 'virtuoso_preflight_cellview'])
+      expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances', 'virtuoso_ensure_session', 'virtuoso_preflight_cellview', 'capture_screenshot'])
+      expect(promptSections[0]).toContain('仿真运行环境（novosense-sim）')
+      expect(promptSections[0]).toContain('探索性仿真用单点 `scratch`')
+      expect(promptSections[0]).toContain('`--tmpfs /tmp`')
+      expect(promptSections[0]).toContain('`--unshare-pid`')
+      expect(promptSections[0]).toContain('直接调用 `capture_screenshot`')
+      expect(promptSections[0]).toContain(join(base, 'sim', 'vb-cache', 'ipc-tmp'))
       expect(promptSections[0]).toContain('VB_REMOTE_SCRATCH_ROOT')
       expect(promptSections[0]).toContain('virtuoso_dismiss_dialog')
       expect(promptSections[0]).toContain('ns-spectre-run')
       expect(promptSections[0]).toContain(join(base, 'sim'))
-      process.env.NOVOSENSE_DISABLED_SKILLS = 'ns-spectre-run'
-      try {
-        const promptFn = (fakeCtx.systemPrompt.section.mock.calls[0][0] as { text(): string }).text
-        expect(promptFn()).not.toContain('ns-spectre-run')
-        expect(promptFn()).toContain('VB_REMOTE_SCRATCH_ROOT')
-      } finally {
-        delete process.env.NOVOSENSE_DISABLED_SKILLS
-      }
+      const promptFn = fakeCtx.systemPrompt.section.mock.calls[0][0].text
+      vi.stubEnv('NOVOSENSE_DISABLED_SKILLS', 'other, ns-spectre-run')
+      const withoutHint = promptSections[0].split('\n').filter(line => !line.includes('ns-spectre-run')).join('\n')
+      expect(promptFn()).toBe(withoutHint)
+      vi.stubEnv('NOVOSENSE_DISABLED_SKILLS', 'other')
+      vi.stubEnv('NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS', '1')
+      expect(promptFn()).toBe(withoutHint)
+      vi.stubEnv('NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS', '0')
+      expect(promptFn()).toBe(promptSections[0])
 
       expect(registerWritableRoot.mock.calls.map(([, dir]) => dir)).toContain(join(base, 'sim', projectKey(restored.workingDirectory.get())))
       for (const fn of listeners.get('agent/created') ?? []) fn({ agent: { session: restored } })
@@ -170,8 +180,7 @@ describe('paths and plugin lifecycle', () => {
       for (const d of effects) await d()
       expect(revokeMock).toHaveBeenCalledTimes(6)
     } finally {
-      if (prevScratch === undefined) delete process.env.NOVOSENSE_SIM_SCRATCH
-      else process.env.NOVOSENSE_SIM_SCRATCH = prevScratch
+      vi.unstubAllEnvs()
     }
   })
 })

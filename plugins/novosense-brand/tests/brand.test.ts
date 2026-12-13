@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { type ReactElement, createElement } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apply as client, syncDocumentTitle } from '../src/client.ts'
-import { apply as host } from '../src/index.ts'
+import { apply as host, inject } from '../src/index.ts'
 import manifest from '../package.json'
 import en from '../locale/en.json'
 import zh from '../locale/zh.json'
@@ -13,7 +13,7 @@ vi.mock('react', async importOriginal => ({
   ...await importOriginal<typeof import('react')>(),
   useSyncExternalStore: store,
 }))
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); store.mockReset() })
+afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); store.mockReset() })
 
 function lifecycle() {
   const effects: (() => void)[] = []
@@ -170,6 +170,63 @@ it('transforms the index and registers exactly two offline DSH resources', async
   life.dispose()
   expect(routes.size).toBe(0)
   expect(transform).toBeUndefined()
+})
+
+it('disables only the offline web and official plugin recommendation rows', () => {
+  const rows = readFileSync('cordis.patch.yml', 'utf8').trim().split('\n- id: ')
+  expect(rows.shift()).toBe('- insert:\n    - id: novosense-brand\n      name: novosense-brand')
+  expect(rows.sort()).toEqual([
+    'web-search-deepseek', 'web-deepseek-api', 'web-fetch-http', 'tool-web', 'ui-settings-web-search',
+    'plugin-recommendations', 'client-ui-plugin-recommendations',
+  ].map(id => `${id}\n  disabled: true`).sort())
+})
+
+it('scopes the NovaLab identity and reevaluates only the skill hint at prompt assembly', () => {
+  expect(inject).toEqual(['webServer'])
+  const life = lifecycle()
+  const prompts = lifecycle()
+  const sections = new Map<string, { order: number; interpolate: boolean; text: string | (() => string) }>()
+  host({
+    effect: life.effect,
+    webServer: { register: () => vi.fn(), tapIndex: () => vi.fn() },
+    inject(services, mount) {
+      expect(services).toEqual(['systemPrompt'])
+      mount({
+        effect: prompts.effect,
+        systemPrompt: {
+          section(definition) {
+            sections.set(definition.name, definition)
+            return () => { sections.delete(definition.name) }
+          },
+        },
+      })
+    },
+  })
+  const identity = sections.get('harness:identity')
+  expect(identity).toMatchObject({ order: -1000, interpolate: false })
+  for (const term of ['纳芯智研（NovaLab）模拟芯片设计智能体', '离线内网', '纳芯微模拟 IC 工程师', '电路设计', 'Analog Canvas', 'Virtuoso/PDK', 'Spectre']) {
+    expect(identity?.text).toContain(term)
+  }
+  const workflow = sections.get('novosense-brand:workflow')
+  expect(workflow).toMatchObject({ order: 120, interpolate: false })
+  const render = workflow?.text
+  if (typeof render !== 'function') throw new Error('Expected a dynamic workflow section')
+  vi.stubEnv('NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS', undefined)
+  vi.stubEnv('NOVOSENSE_DISABLED_SKILLS', undefined)
+  const normal = render()
+  expect(normal).toMatch(/同一阶段的 5–15 个相关操作.*单次事务.*无需凑数.*按模块分批提交.*核对/)
+  expect(normal).toMatch(/Analog Canvas.*原理图.*网表.*SVG.*先按需加载 `ns-analog-canvas`.*再调用 `canvas_\*`/)
+  const batch = normal.split('\n')[0]
+  vi.stubEnv('NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS', '1')
+  expect(render()).toBe(batch)
+  vi.stubEnv('NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS', '0')
+  vi.stubEnv('NOVOSENSE_DISABLED_SKILLS', 'ns-spectre-run, ns-analog-canvas ,other')
+  expect(render()).toBe(batch)
+  vi.stubEnv('NOVOSENSE_DISABLED_SKILLS', 'ns-analog-canvas-extra,ns-spectre-run')
+  expect(render()).toBe(normal)
+  prompts.dispose()
+  expect(sections.size).toBe(0)
+  life.dispose()
 })
 
 it('packs only the two runtime bundles, local metadata, icon, and docs', () => {

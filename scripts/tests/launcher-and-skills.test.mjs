@@ -225,7 +225,7 @@ function prepareDsh(base, web = 'env > "$HOME/child.env"\nsleep 0.2') {
   fs.mkdirSync(path.join(base, 'runtime/node/bin'), { recursive: true });
   fs.symlinkSync(process.execPath, path.join(base, 'runtime/node/bin/node'));
   write(path.join(base, 'runtime/pnpm/bin/pnpm'), '#!/bin/sh\nexit 0\n', 0o700);
-  const bundles = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'dsh-context'];
+  const bundles = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context'];
   const plugins = bundles.map(name => ({ name, version: '1', tarball: './tarballs/' + name + '.tgz' }));
   for (const { tarball } of plugins) write(path.join(base, 'plugins-offline', tarball), '');
   write(path.join(base, 'plugins-offline/installed-manifest.json'), JSON.stringify({ plugins }));
@@ -336,12 +336,16 @@ test('status lists only owned live Virtuoso identities without changing DSH stat
   write(entry, JSON.stringify({ ...live, token: 'do-not-print' }));
   write(path.join(registry, '99999999.json'), JSON.stringify({ ...live, pid: 99999999 }));
   write(path.join(registry, '1.json'), '{broken');
+  const user = runtime.slice('/tmp/novosense-analog-agent-'.length);
+  const canvasPort = 22000 + Number(user.slice(2)) % 4000;
   assert.deepEqual(report(), {
-    running: false, healthy: false, pid: null, port: null, user: runtime.slice('/tmp/novosense-analog-agent-'.length),
+    running: false, healthy: false, pid: null, port: null, user,
     dsh_home: path.join(home, '.novosense-analog-agent/dsh'), runtime_dir: runtime,
+    canvas_port: canvasPort, canvas_port_source: 'derived',
     bridge_port: 31999, bridge_port_source: 'derived', log: path.join(runtime, 'dsh.log'), virtuoso_instances: [live],
   });
   const human = status();
+  assert.ok(human.includes(`Canvas 隔离端口（候选）：${canvasPort}（来源 derived）`));
   assert.match(human, /已发现 Virtuoso 实例：1 个/);
   assert.ok(human.includes(`gui PID ${pid} 端口 27001`));
   assert.ok(human.includes(live.cds_lib_path));
@@ -408,6 +412,68 @@ test('E_PORT_CONTRACT: launcher matches the shared Bridge vectors and configurat
   write(path.join(home, '.novosense-analog-agent/user.env'), 'NOVOSENSE_BRIDGE_PORT=27011\n');
   assert.equal(JSON.parse(status({}, 1).stdout).bridge_port, 27011);
   assert.equal(JSON.parse(status({ RB_PORT: '27012' }, 1).stdout).bridge_port, 27012);
+});
+
+test('Canvas candidate follows shared account, port and band vectors', t => {
+  const { base, bin, env, runtime } = launcherFixture(t);
+  const cases = JSON.parse(fs.readFileSync(new URL('./canvas-ports.json', import.meta.url), 'utf8'));
+  write(path.join(bin, 'id'), `#!/bin/sh
+case "$1" in
+  -un) echo "$TEST_USERNAME" ;;
+  -u) echo "$TEST_UID" ;;
+  *) exec /usr/bin/id "$@" ;;
+esac
+`, 0o700);
+  for (const entry of cases) {
+    const result = run(script('novosense-dsh'), ['--base', base, 'status', '--json'], {
+      ...env, ...entry.env, TEST_USERNAME: entry.username, TEST_UID: String(entry.uid),
+      NOVOSENSE_VIRTUOSO_REGISTRY_DIR: path.join(runtime, 'virtuoso-instances'),
+    }, entry.port === null ? 2 : 1);
+    if (entry.port === null) {
+      assert.match(result.stderr, /Canvas 端口|自动端口段必须位于 22000 至 25999/);
+      assert.equal(result.stdout, '');
+    } else {
+      const status = JSON.parse(result.stdout);
+      assert.equal(status.canvas_port, entry.port, JSON.stringify(entry));
+      assert.equal(status.canvas_port_source, entry.env.NOVOSENSE_CANVAS_PORT ? 'configured' : 'derived');
+    }
+  }
+});
+
+test('DSH inherits the Canvas candidate and band with process, user and site precedence', t => {
+  const { base, home, env } = launcherFixture(t);
+  prepareDsh(base);
+  const canvas = path.join(base, 'runtime/analog-canvas');
+  fs.mkdirSync(canvas, { recursive: true });
+  env.NOVOSENSE_ANALOG_CANVAS_DIST = path.join(home, 'old-base/runtime/analog-canvas');
+  const cli = script('novosense-dsh');
+  const args = ['--base', base, 'start', '--foreground', '--workspace', home];
+  const child = path.join(home, 'child.env');
+  env.NOVOSENSE_SIM_SCRATCH = path.join(home, 'scratch');
+  run(cli, args.slice(2), { ...env, NOVOSENSE_BASE_DIR: base });
+  assert.ok(fs.readFileSync(child, 'utf8').split('\n').includes(`NOVOSENSE_ANALOG_CANVAS_DIST=${env.NOVOSENSE_ANALOG_CANVAS_DIST}`));
+  fs.unlinkSync(child);
+  const launch = (port, low, span) => {
+    run(cli, args, env);
+    const lines = fs.readFileSync(child, 'utf8').split('\n');
+    assert.ok(lines.includes(`NOVOSENSE_CANVAS_PORT=${port}`));
+    assert.ok(lines.includes(`NOVOSENSE_CANVAS_PORT_BASE=${low}`));
+    assert.ok(lines.includes(`NOVOSENSE_CANVAS_PORT_SPAN=${span}`));
+    assert.ok(lines.includes(`NOVOSENSE_ANALOG_CANVAS_DIST=${canvas}`));
+    fs.unlinkSync(child);
+  };
+  launch(22000 + process.getuid() % 4000, 22000, 4000);
+  write(path.join(base, 'config/site.env'), 'NOVOSENSE_CANVAS_PORT=23011\nNOVOSENSE_CANVAS_PORT_BASE=23000\nNOVOSENSE_CANVAS_PORT_SPAN=1000\n');
+  launch(23011, 23000, 1000);
+  write(path.join(home, '.novosense-analog-agent/user.env'), 'NOVOSENSE_CANVAS_PORT=24012\nNOVOSENSE_CANVAS_PORT_BASE=24000\nNOVOSENSE_CANVAS_PORT_SPAN=500\n');
+  launch(24012, 24000, 500);
+  env.NOVOSENSE_CANVAS_PORT = '1024';
+  env.NOVOSENSE_CANVAS_PORT_BASE = '25000';
+  env.NOVOSENSE_CANVAS_PORT_SPAN = '00010';
+  launch(1024, 25000, 10);
+  env.NOVOSENSE_CANVAS_PORT = 'abc';
+  assert.match(run(cli, args, env, 2).stderr, /Canvas 端口/);
+  assert.ok(!fs.existsSync(child));
 });
 
 test('launcher normalizes the local child connection but preserves an SSH tunnel', t => {
@@ -648,4 +714,72 @@ if (fs.existsSync(home + '/collide')) {
   }
   run(cli, [...flags, 'start'], { ...env, NOVOSENSE_PORT_BASE: '21999', NOVOSENSE_PORT_SPAN: '2' }, 2);
   run(cli, [...flags, 'status', '--json'], { ...env, NOVOSENSE_BRIDGE_PORT_BASE: '25999' }, 2);
+});
+
+
+// --detach and orphaned IME self-healing regression tests
+test('novosense-firefox --detach returns promptly while detached Firefox stays alive', async t => {
+  const { home, base, bin, runtime, env } = launcherFixture(t);
+  write(path.join(bin, 'python3.11'), '#!/bin/sh\nexit 0\n', 0o700);
+  const pidFile = path.join(home, 'ff.pid');
+  const stubFf = path.join(home, 'fake-firefox');
+  write(stubFf, `#!/bin/sh\necho $$ > "${pidFile}"\nsleep 30\n`, 0o700);
+
+  const res = run(script('novosense-firefox'), [
+    '--base', base, '--firefox', stubFf, '--system-ime', '--detach', 'http://127.0.0.1:17000/',
+  ], { ...env, DISPLAY: ':99' });
+  assert.match(res.stderr, /已在后台启动/);
+  assert.ok(fs.existsSync(pidFile), 'detached firefox stub must have started');
+  const ffPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+  assert.ok(ffPid > 0);
+  t.after(() => { try { process.kill(ffPid, 'SIGKILL'); } catch {} });
+  process.kill(ffPid, 0);
+  assert.ok(fs.existsSync(path.join(runtime, 'firefox.log')));
+});
+
+test('novosense-firefox self-heals orphaned portable IME daemons but refuses live Firefox', async t => {
+  const { home, base, bin, runtime, env } = launcherFixture(t);
+  write(path.join(bin, 'python3.11'), '#!/bin/sh\nexit 0\n', 0o700);
+  const imeDir = path.join(base, 'runtime/ime');
+  write(path.join(imeDir, 'IME_MARKER'), 'portable\n');
+  for (const exe of ['ibus-daemon', 'ibus', 'ibus-ui-gtk3', 'ibus-engine-rime', 'dbus-daemon']) {
+    write(path.join(imeDir, 'bin', exe), '#!/bin/sh\nexit 1\n', 0o700);
+  }
+  for (const rel of ['immodules/im-ibus.so', 'share/dbus/session.conf.template', 'share/ibus/component/rime.xml.template', 'share/glib-2.0/schemas/gschemas.compiled']) {
+    write(path.join(imeDir, rel), 'stub\n', 0o600);
+  }
+  const display = ':88';
+  const imeRunDir = path.join(runtime, 'ime', 'disp-_88');
+  fs.mkdirSync(path.join(imeRunDir, 'lock'), { recursive: true, mode: 0o700 });
+
+  // 1. Spawn a truly orphaned portable IME dummy process (reparented to init/subreaper, no launcher flock, no live Firefox)
+  const orphanPid = Number(run('/bin/sh', ['-c', 'NOVOSENSE_IME_SESSION="$1" /bin/sleep 60 </dev/null >/dev/null 2>&1 & echo $!', '--', imeRunDir], env).stdout.trim());
+  assert.ok(orphanPid > 0);
+  t.after(() => { try { process.kill(orphanPid, 'SIGKILL'); } catch {} });
+  write(path.join(imeRunDir, 'lock/dbus.pid'), `${orphanPid}\n`, 0o600);
+
+  const stubFf = path.join(home, 'fake-firefox');
+  write(stubFf, '#!/bin/sh\nexit 0\n', 0o700);
+  const res = run(script('novosense-firefox'), [
+    '--base', base, '--ime-dir', imeDir, '--firefox', stubFf, 'http://127.0.0.1:17000/',
+  ], { ...env, DISPLAY: display }, 3);
+  assert.match(res.stderr, /自动清理/);
+  assert.doesNotMatch(res.stderr, /发现尚未退出的旧会话/);
+  let alive = true;
+  try { process.kill(orphanPid, 0); } catch { alive = false; }
+  assert.equal(alive, false, 'orphaned portable IME process must be cleaned up automatically');
+
+  // 2. When lock/firefox.pid points to a live Firefox of the same session, refuse instead of killing it
+  fs.mkdirSync(path.join(imeRunDir, 'lock'), { recursive: true, mode: 0o700 });
+  const liveFf = spawn('/bin/sleep', ['60'], {
+    env: { ...env, NOVOSENSE_IME_SESSION: imeRunDir },
+    stdio: 'ignore',
+  });
+  t.after(() => { try { liveFf.kill('SIGKILL'); } catch {} });
+  write(path.join(imeRunDir, 'lock/firefox.pid'), `${liveFf.pid}\n`, 0o600);
+  const blocked = run(script('novosense-firefox'), [
+    '--base', base, '--ime-dir', imeDir, '--firefox', stubFf, 'http://127.0.0.1:17000/',
+  ], { ...env, DISPLAY: display }, 3);
+  assert.match(blocked.stderr, /仍在运行的旧内置 Firefox/);
+  process.kill(liveFf.pid, 0);
 });

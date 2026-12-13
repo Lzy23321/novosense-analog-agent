@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { baseDir, lockedValue } from './test-environment.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
-const plugins = ['brand', 'account-admin', 'design-library', 'skill-hub', 'sim'].map(id => `novosense-${id}`);
+const plugins = ['brand', 'account-admin', 'design-library', 'skill-hub', 'sim', 'analog-canvas'].map(id => `novosense-${id}`);
+const runtimeKeys = ['node', 'pnpm', 'dsh', 'python', 'firefox', 'firefoxLang', 'analogCanvas', 'analogCanvasCommit'];
 
 function fixture(context, scripts) {
   const root = mkdtempSync(join(tmpdir(), 'ns-versions-'));
@@ -20,7 +21,7 @@ function fixture(context, scripts) {
   return root;
 }
 
-test('five local plugin manifests match the DSH and plugin locks', () => {
+test('six local plugin manifests match the DSH and plugin locks', () => {
   const engine = '^' + lockedValue('dsh');
   for (const name of plugins) {
     const pkg = JSON.parse(readFileSync(join(repo, 'plugins', name, 'package.json'), 'utf8'));
@@ -30,7 +31,7 @@ test('five local plugin manifests match the DSH and plugin locks', () => {
 });
 
 function checkReleaseVersions(manifest) {
-  for (const key of ['node', 'pnpm', 'dsh', 'python', 'firefox', 'firefoxLang']) {
+  for (const key of runtimeKeys) {
     const delivered = lockedValue(key, key === 'python' ? 'python' : '', manifest);
     assert.equal(delivered, lockedValue(key), `E_STALE_BASE: 交付清单的 ${key} 与仓库锁定值不同`);
   }
@@ -38,9 +39,12 @@ function checkReleaseVersions(manifest) {
 
 test('release rejects a self-consistent runtime upgrade outside the source lock', context => {
   const manifest = join(fixture(context, []), 'versions.lock.yaml');
-  const settings = ['node', 'pnpm', 'dsh', 'firefox', 'firefoxLang'].map(key => `${key}: "${lockedValue(key)}"`);
+  const settings = runtimeKeys.filter(key => key !== 'python').map(key => `${key}: "${lockedValue(key)}"`);
   writeFileSync(manifest, [...settings, 'python:', '  python: "3.11.999"'].join('\n'));
   assert.throws(() => checkReleaseVersions(manifest), /E_STALE_BASE: .*python/);
+  writeFileSync(manifest, [...settings, 'python:', `  python: "${lockedValue('python')}"`].join('\n')
+    .replace(/^analogCanvasCommit: .*$/m, `analogCanvasCommit: "${'0'.repeat(40)}"`));
+  assert.throws(() => checkReleaseVersions(manifest), /E_STALE_BASE: .*analogCanvasCommit/);
 });
 
 if (process.env.NOVOSENSE_TEST_MODE === 'release') {
@@ -48,7 +52,7 @@ if (process.env.NOVOSENSE_TEST_MODE === 'release') {
     checkReleaseVersions(join(baseDir, 'manifest/versions.lock.yaml'));
   });
 
-  test('release base ships the current launchers, checks and five rebuilt plugins', () => {
+  test('release base ships the current launchers, checks and six rebuilt plugins', () => {
     const stale = file => `E_STALE_BASE: ${file} 与本次构建不同，请重新构建或检查 NOVOSENSE_BASE_DIR`;
     for (const file of ['bin/novosense-dsh', 'bin/novosense-firefox', 'scripts/check-env.sh', 'scripts/version-lock.sh']) {
       assert.ok(readFileSync(join(baseDir, file)).equals(readFileSync(join(repo, 'scripts', file.split('/')[1]))), stale(file));

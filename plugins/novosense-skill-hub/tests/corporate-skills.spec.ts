@@ -12,7 +12,7 @@ import { pack, unpack } from '../src/host/tarball'
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const corporateSrc = join(repoRoot, 'skills/corporate')
 const packerScript = join(repoRoot, 'scripts/pack-corporate-skills.mjs')
-const EXPECTED_SKILLS = ['ns-spectre-run', 'ns-virtuoso-gui']
+const EXPECTED_SKILLS = ['ns-analog-canvas', 'ns-spectre-run', 'ns-virtuoso-gui']
 
 let tmpRoot: string, company: string, home: string, queue: string, cwd: string, packOut: string, hub: SkillHub
 
@@ -35,7 +35,7 @@ afterEach(async () => {
 })
 
 describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => {
-  it('全部 2 个公司核心 Skill 通过真实 skill-hub linter（0 error / 0 warning）', async () => {
+  it('全部 3 个公司核心 Skill 通过真实 skill-hub linter（0 error / 0 warning）', async () => {
     for (const name of EXPECTED_SKILLS) {
       const report = await lintDirectory(join(corporateSrc, name), 'corporate', name)
       expect(report.ok, `${name}: ${JSON.stringify(report.issues)}`).toBe(true)
@@ -93,7 +93,7 @@ describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => 
 
     const snap = await hub.snapshot(cwd)
     const corpNames = snap.skills.filter(s => s.scope === 'corporate').map(s => s.name).sort()
-    expect(corpNames).toEqual(['ns-index', 'ns-skill-creator', 'ns-skill-creator-lite', 'ns-spectre-run', catalogFixture, 'ns-virtuoso-gui'])
+    expect(corpNames).toEqual(['ns-analog-canvas', 'ns-index', 'ns-skill-creator', 'ns-skill-creator-lite', 'ns-spectre-run', catalogFixture, 'ns-virtuoso-gui'])
 
     // Verify ns-index lists catalog skills and excludes core skills
     const indexDetail = await hub.detail('corporate', 'ns-index', cwd)
@@ -102,6 +102,7 @@ describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => 
       expect(indexDetail.body).toContain(join(company, 'current', name, 'SKILL.md'))
     }
     expect(indexDetail.body).toContain('/ns-skill-creator')
+    expect(indexDetail.body).not.toContain('/ns-analog-canvas')
     expect(indexDetail.body).not.toContain('/ns-spectre-run')
     expect(indexDetail.body).not.toContain('/ns-virtuoso-gui')
 
@@ -120,6 +121,7 @@ describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => 
       const listed = await corpProvider.list({ cwd })
       const byName = new Map(listed.map(s => [s.name, s]))
       expect(byName.get('ns-index')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
+      expect(byName.get('ns-analog-canvas')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
       expect(byName.get('ns-spectre-run')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
       expect(byName.get('ns-virtuoso-gui')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
       expect(byName.get(catalogFixture)?.invocation).toEqual({ modelInvocable: false, userInvocable: true })

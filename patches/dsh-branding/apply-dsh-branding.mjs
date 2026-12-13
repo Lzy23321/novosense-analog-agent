@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve, sep } from 'node:path'
+import { dirname, extname, join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const release = '0.2.3-alpha.3'
@@ -73,6 +73,53 @@ export function entryFrom(html) {
   return 'dist/' + entries[0]
 }
 
+function hideVoiceBundles(source, client) {
+  const quote = client ? '`' : '"'
+  const separator = client ? ',' : ',\n\t'
+  const bundle = suffix => quote + '@deepseek-ai/dsh-' + suffix + quote
+  const voice = [bundle('experimental-voice-input-bundle'), bundle('read-aloud-bundle')].join(separator) + separator
+  const hidden = client ? 'const HIDDEN_BUNDLES=new Set([' : 'const HIDDEN_BUNDLES = new Set([\n\t'
+  const extensions = client ? 'const EXTENSION_BUNDLES=[' : 'const EXTENSION_BUNDLES = [\n\t'
+  source = replaceOnce(source, hidden + bundle('base'), hidden + voice + bundle('base'))
+  const remove = (before, after) => {
+    source = replaceOnce(source, before + voice + after, before + after)
+  }
+  if (!client) remove(bundle('experimental-session-titles-bundle') + separator, bundle('experimental-cot-translation-bundle'))
+  remove(extensions, bundle('experimental-plugin-market-bundle'))
+  remove(bundle('experimental-terminal-bundle') + separator, bundle('experimental-auto-review'))
+  return source
+}
+
+function disableWeb(source) {
+  const row = '          - id: tool-web\n'
+  const plugin = "            name: '@deepseek-ai/dsh-tool-web'\n"
+  return replaceOnce(source, row + plugin, row + '            disabled: true\n' + plugin)
+}
+
+function anchorMenu(source) {
+  const effect = '(()=>{if(!open||!portal||anchorRef===void 0){setExternalAnchor(null);return}const element=anchorRef.current;setExternalAnchor(element);if(element===null)return;const previous=element.style.getPropertyValue(`anchor-name`);const priority=element.style.getPropertyPriority(`anchor-name`);element.style.setProperty(`anchor-name`,anchorName);return()=>{element.style.setProperty(`anchor-name`,previous,priority)}}'
+  source = replaceOnce(source, '(0,react.useEffect)' + effect + ');',
+    '(0,react.useLayoutEffect)' + effect + ',[open,portal,anchorRef,anchorName]);')
+  source = replaceOnce(source, 'position-try-fallbacks:--dsh-menu-wide-below, --dsh-menu-above,',
+    'position-try-fallbacks:--dsh-menu-above, --dsh-menu-wide-below,')
+  return replaceOnce(source, 'position-try-fallbacks:--dsh-menu-wide-above, --dsh-menu-below,',
+    'position-try-fallbacks:--dsh-menu-below, --dsh-menu-wide-above,')
+}
+
+function anchorModelSelect(source) {
+  const selector = '._7KE1Ra_menu{box-sizing:border-box;position-anchor:var(--dsh-model-anchor);'
+  const windowTop = 'top:max(12px, var(--dsh-frame-overlay-top,12px));'
+  const below = 'top:calc(anchor(bottom) + 8px);bottom:12px;align-self:start'
+  const wide = 'left:12px;right:12px;'
+  return replaceOnce(source, selector + windowTop, [
+    `@position-try --dsh-model-below{${below}}`,
+    `@position-try --dsh-model-wide-above{${wide}align-self:end}`,
+    `@position-try --dsh-model-wide-below{${wide}${below}}`,
+    `@position-try --dsh-model-window{${wide}${windowTop}bottom:12px;align-self:safe end}`,
+    selector + 'position-try-fallbacks:--dsh-model-below, --dsh-model-wide-above, --dsh-model-wide-below, --dsh-model-window;' + windowTop,
+  ].join(''))
+}
+
 const changes = [
   ['dsh-client-ui-layout', 'lib/client.js', s => replaceOnce(s,
     'const productTitle=`DeepSeek Harness`;', 'const productTitle=`纳芯智研 · NovaLab`;')],
@@ -94,11 +141,12 @@ const changes = [
     )
   }],
   ['dsh-client-ui-plugin-manager', 'lib/client.js', s => replaceOnce(
-    s,
-    'const HIDDEN_BUNDLES=new Set([`@deepseek-ai/dsh-base`,`@deepseek-ai/dsh-web-app`,`@deepseek-ai/dsh-headless`,`@deepseek-ai/dsh-sdk-app`,`@deepseek-ai/dsh-acp-app`,`@deepseek-ai/dsh-sdk-minimal`,`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`]);',
-    'const HIDDEN_BUNDLES=new Set([`@deepseek-ai/dsh-base`,`@deepseek-ai/dsh-web-app`,`@deepseek-ai/dsh-headless`,`@deepseek-ai/dsh-sdk-app`,`@deepseek-ai/dsh-acp-app`,`@deepseek-ai/dsh-sdk-minimal`,`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`,`novosense-brand`,`novosense-account-admin`,`dshmarket`]);',
+    hideVoiceBundles(s, true),
+    '`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`]);',
+    '`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`,`novosense-brand`,`novosense-account-admin`,`dshmarket`]);',
   )],
   ['dsh-official-bundles', 'lib/index.js', s => {
+    s = hideVoiceBundles(s, false)
     s = replaceOnce(
       s,
       '\t"@deepseek-ai/dsh-tools",\n\t"@deepseek-ai/dsh-hmr"\n]);',
@@ -110,9 +158,13 @@ const changes = [
       '\t"@deepseek-ai/dsh-experimental-tool-worktree",\n\t"@deepseek-ai/dsh-cua-mcp",\n\t"novosense-brand",\n\t"novosense-account-admin",\n\t"dshmarket"\n]);',
     )
   }],
+  ...['standard', 'ptc', 'cordis'].map(preset => ['dsh-web-app', `presets/${preset}.patch.yml`, disableWeb]),
+  ['dsh-client-ui-primitives', 'lib/client.js', anchorMenu],
+  ['dsh-client-ui-model-selection', 'lib/client.js', anchorModelSelect],
 ]
 
 function checkSyntax(file) {
+  if (extname(file) !== '.js') return
   execFileSync(process.execPath, ['--check', file], { timeout: 30_000, stdio: 'pipe' })
 }
 
@@ -150,7 +202,7 @@ export function applyBranding(dir, checkOnly) {
         continue
       }
       if (checkOnly) throw new Error('Branding missing: ' + plan.label)
-      const temporary = join(dirname(plan.file), '.novosense-' + randomUUID() + '.js')
+      const temporary = join(dirname(plan.file), '.novosense-' + randomUUID() + extname(plan.file))
       writeFileSync(temporary, plan.output, { flag: 'wx', mode: 0o600 })
       staged.set(plan.file, temporary)
       checkSyntax(temporary)
