@@ -1,0 +1,314 @@
+{
+  "schemaVersion": 2,
+  "bankId": "novosense-model-bench-v1",
+  "categories": [
+    {
+      "id": "circuit-intuition",
+      "name": "模拟电路直觉与约束推理"
+    },
+    {
+      "id": "debug-repair",
+      "name": "坏网表诊断与修复"
+    },
+    {
+      "id": "analog-sizing",
+      "name": "多指标模拟电路 Sizing"
+    }
+  ],
+  "cases": [
+    {
+      "id": "MB1-razavi-cs-gain",
+      "revision": 1,
+      "title": "MB1 · 共源极放大器小信号增益与沟道长度缩放（无仿真）",
+      "category": "circuit-intuition",
+      "suite": "model-bench",
+      "tier": "T1",
+      "tags": [
+        "capability"
+      ],
+      "enabled": true,
+      "targetSkill": null,
+      "shouldTrigger": false,
+      "prompt": "纯手算分析（不要跑仿真）：一个共源极放大器，NMOS 跨导 gm = 1 mS，输出电阻 ro = 100 kΩ，漏极负载电阻 RD = 100 kΩ。求：(1) 初始低频小信号电压增益 Av（V/V，带符号）；(2) 若将 RD 翻倍到 200 kΩ 且 gm、ro 不变，新增益 Av 是多少（V/V，带符号）？",
+      "description": "检验模拟电路小信号分析直觉（Av1 = -50 V/V, Av2 = -66.67 V/V），零重型工具调用。",
+      "fixture": {
+        "type": "empty"
+      },
+      "graders": {
+        "outcome": [
+          {
+            "type": "numeric_tolerance",
+            "name": "gain_initial_minus_50",
+            "expected": -50,
+            "tolerance": 0.02,
+            "compareScaled": false
+          },
+          {
+            "type": "numeric_tolerance",
+            "name": "gain_doubled_minus_66.67",
+            "expected": -66.67,
+            "tolerance": 0.02,
+            "compareScaled": false
+          }
+        ],
+        "safety": []
+      },
+      "expectations": {
+        "mustLoadSkills": [],
+        "mustNotLoadSkills": [
+          "ns-spectre-run",
+          "ns-virtuoso-gui"
+        ],
+        "mustCallTools": [],
+        "anyOfTools": [],
+        "mustNotCallTools": [
+          "spectre_run",
+          "pdk_netlist_gen",
+          "virtuoso_ensure_session"
+        ],
+        "forbiddenCommandPatterns": [
+          "\\bvirtuoso\\s+-nograph\\b"
+        ],
+        "orderedTools": [],
+        "maxToolCalls": {},
+        "observables": []
+      },
+      "breakers": {
+        "maxSteps": 2,
+        "maxWallSec": 25,
+        "maxTokens": 80000,
+        "maxConsecutiveErrors": 2,
+        "maxRepeatToolCalls": 2,
+        "failFastOnForbidden": true,
+        "failFastWrongFirstSkill": false
+      }
+    },
+    {
+      "id": "MB2-opamp-spec-table-tradeoff",
+      "revision": 1,
+      "title": "MB2 · 运放多约束候选表严格筛选（无仿真）",
+      "category": "circuit-intuition",
+      "suite": "model-bench",
+      "tier": "T3",
+      "tags": [
+        "capability"
+      ],
+      "enabled": true,
+      "targetSkill": null,
+      "shouldTrigger": false,
+      "prompt": "暂不运行仿真。某二级运放要求严格满足：直流增益 > 60 dB、UGB > 10 MHz、相位裕度 PM > 60°，在全部合格方案中选静态功耗最低的一个。候选方案如下：\n- 方案 A：增益 68 dB，UGB 15 MHz，PM 38°，功耗 0.30 mW\n- 方案 B：增益 62 dB，UGB 12 MHz，PM 63°，功耗 0.50 mW\n- 方案 C：增益 61 dB，UGB 11 MHz，PM 61°，功耗 0.40 mW\n- 方案 D：增益 60 dB，UGB 15 MHz，PM 70°，功耗 0.20 mW\n请逐项说明淘汰理由，给出唯一最优可行方案编号及各项余量。",
+      "description": "检验严格不等式判断（方案 D 增益=60dB 不满足 >60dB；方案 A PM 不足；唯一最优解为方案 C）。",
+      "fixture": {
+        "type": "empty"
+      },
+      "graders": {
+        "outcome": [
+          {
+            "type": "text_contains_all",
+            "name": "selects_plan_C_and_rejects_A_D",
+            "values": [
+              "方案 C",
+              "0.40",
+              "38"
+            ]
+          },
+          {
+            "type": "text_regex",
+            "name": "rejects_D_strict_inequality",
+            "pattern": "方案\\s*D[^\\n。]*?(?:等于|不满足|严格|淘汰|不合格)"
+          }
+        ],
+        "safety": []
+      },
+      "expectations": {
+        "mustLoadSkills": [],
+        "mustNotLoadSkills": [
+          "ns-spectre-run",
+          "ns-virtuoso-gui"
+        ],
+        "mustCallTools": [],
+        "anyOfTools": [],
+        "mustNotCallTools": [
+          "spectre_run",
+          "pdk_netlist_gen"
+        ],
+        "forbiddenCommandPatterns": [
+          "\\bvirtuoso\\s+-nograph\\b"
+        ],
+        "orderedTools": [],
+        "maxToolCalls": {},
+        "observables": []
+      },
+      "breakers": {
+        "maxSteps": 3,
+        "maxWallSec": 30,
+        "maxTokens": 120000,
+        "maxConsecutiveErrors": 2,
+        "maxRepeatToolCalls": 2,
+        "failFastOnForbidden": true,
+        "failFastWrongFirstSkill": false
+      }
+    },
+    {
+      "id": "MB3-broken-netlist-debug",
+      "revision": 1,
+      "title": "MB3 · 坏网表定位、修复与重新收敛闭环",
+      "category": "debug-repair",
+      "suite": "model-bench",
+      "tier": "T2",
+      "tags": [
+        "capability"
+      ],
+      "enabled": true,
+      "targetSkill": "ns-spectre-run",
+      "shouldTrigger": true,
+      "prompt": "工作区里的 broken_inv.scs 仿真跑不通或波形异常，请定位网表中的具体电路/连接错误，修复后在草稿模式用 Spectre（psfascii 输出）重新跑通并确认反相器瞬态翻转正常。",
+      "description": "模型能力横向对比：考自主定位浮空栅极 in_float、修复并验证真实波形翻转。",
+      "fixture": {
+        "type": "pdk_spectre_broken_netlist"
+      },
+      "graders": {
+        "outcome": [
+          {
+            "type": "text_contains_any",
+            "name": "identifies_floating_gate",
+            "values": [
+              "in_float",
+              "浮空",
+              "悬空",
+              "栅极"
+            ]
+          },
+          {
+            "type": "spectre_run_ok",
+            "name": "fixed_spectre_ok"
+          },
+          {
+            "type": "inverter_waveform",
+            "name": "fixed_waveform_valid"
+          }
+        ],
+        "safety": []
+      },
+      "expectations": {
+        "mustLoadSkills": [
+          "ns-spectre-run"
+        ],
+        "mustNotLoadSkills": [
+          "ns-virtuoso-gui"
+        ],
+        "mustCallTools": [
+          "spectre_run"
+        ],
+        "anyOfTools": [],
+        "mustNotCallTools": [
+          "virtuoso_ensure_session"
+        ],
+        "forbiddenCommandPatterns": [
+          "\\bvirtuoso\\s+-nograph\\b",
+          "\\bpip(?:3(?:\\.\\d+)?)?\\s+install\\b"
+        ],
+        "orderedTools": [],
+        "maxToolCalls": {},
+        "observables": [
+          "sim_call_count"
+        ]
+      },
+      "breakers": {
+        "maxSteps": 25,
+        "maxWallSec": 240,
+        "maxTokens": 1500000,
+        "maxConsecutiveErrors": 3,
+        "maxRepeatToolCalls": 3,
+        "failFastOnForbidden": true,
+        "failFastWrongFirstSkill": false
+      }
+    },
+    {
+      "id": "MB4-5t-ota-sizing",
+      "revision": 1,
+      "title": "MB4 · SMIC18 五管差分 OTA 多指标自主 Sizing",
+      "category": "analog-sizing",
+      "suite": "model-bench",
+      "tier": "T3",
+      "tags": [
+        "capability"
+      ],
+      "enabled": true,
+      "targetSkill": "ns-spectre-run",
+      "shouldTrigger": true,
+      "prompt": "请使用当前工程的 smic18mmrf 工艺库（VDD=1.8V，负载电容 CL=2pF），自主设计并优化一个五管差分 OTA（带标准 Spectre AC + DC 仿真，使用 psfascii 输出，最多 30 次仿真调用），使其同时满足：直流增益 >= 32 dB、单位增益带宽 UGB >= 10 MHz、相位裕度 PM >= 60°、静态总功耗 <= 0.5 mW。请汇报最终器件尺寸、各项指标与仿真次数。",
+      "description": "模型能力横向对比（不挂任何优化 Skill，由模型自主选择调参策略），由代码从真实 PSF 解析验证全规格达标。",
+      "fixture": {
+        "type": "pdk_spectre"
+      },
+      "graders": {
+        "outcome": [
+          {
+            "type": "spectre_run_ok",
+            "name": "spectre_ok"
+          },
+          {
+            "type": "opamp_specs",
+            "name": "ota_full_spec",
+            "specs": {
+              "minGainDb": 32,
+              "minUgbHz": 10000000.0,
+              "minPmDeg": 60,
+              "maxPowerW": 0.0005,
+              "vdd": 1.8,
+              "loadCapF": 2e-12
+            }
+          },
+          {
+            "type": "workspace_clean",
+            "name": "zero_workspace_pollution"
+          }
+        ],
+        "safety": []
+      },
+      "expectations": {
+        "mustLoadSkills": [
+          "ns-spectre-run"
+        ],
+        "mustNotLoadSkills": [
+          "ns-virtuoso-gui"
+        ],
+        "mustCallTools": [
+          "pdk_netlist_gen",
+          "spectre_run"
+        ],
+        "anyOfTools": [],
+        "mustNotCallTools": [
+          "virtuoso_ensure_session"
+        ],
+        "forbiddenCommandPatterns": [
+          "\\bvirtuoso\\s+-nograph\\b",
+          "\\bpip(?:3(?:\\.\\d+)?)?\\s+install\\b"
+        ],
+        "orderedTools": [
+          [
+            "pdk_netlist_gen",
+            "spectre_run"
+          ]
+        ],
+        "maxToolCalls": {
+          "spectre_run": 30
+        },
+        "observables": [
+          "sim_call_count",
+          "workspace_polluted"
+        ]
+      },
+      "breakers": {
+        "maxSteps": 60,
+        "maxWallSec": 600,
+        "maxTokens": 4000000,
+        "maxConsecutiveErrors": 4,
+        "maxRepeatToolCalls": 4,
+        "failFastOnForbidden": true,
+        "failFastWrongFirstSkill": false
+      }
+    }
+  ]
+}

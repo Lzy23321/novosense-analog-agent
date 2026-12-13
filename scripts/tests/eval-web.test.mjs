@@ -220,7 +220,7 @@ test('严格校验重复 ID、分类、预期和熔断；失败保持原始文�
   const { request, cases } = await startService(context)
   const original = fs.statSync(cases).ino
   await request('POST', '/api/cases', example, 409)
-  for (const change of [{ schemaVersion: 2 }, { categories: [] }, { categories: [...bank.categories, ...bank.categories] },
+  for (const change of [{ schemaVersion: 99 }, { categories: [] }, { categories: [...bank.categories, ...bank.categories] },
     { cases: [example, example] }, { unexpected: true }]) await request('PUT', '/api/cases', { ...bank, ...change }, 400)
   for (const change of [{ id: '../bad' }, { id: '.' }, { id: 'a b' }, { category: 'other' }, { prompt: '   ' }, { enabled: 1 },
     { targetSkill: null }, { expectations: {} }, { breakers: {} }, { breakers: { ...example.breakers, maxTokens: 0 } },
@@ -263,7 +263,7 @@ test('拦截跨站写入、伪造主机、编码穿越和运行记录符号链�
 
 test('启动前拒绝越界参数、重复选择、路径和引擎覆盖', async context => {
   const { request, runs } = await startService(context)
-  for (const params of [{ mode: 'unknown' }, { repeats: 0 }, { repeats: 4 }, { dryRun: 'false' }, { caseIds: [] },
+  for (const params of [{ mode: 'unknown' }, { repeats: 0 }, { repeats: 11 }, { dryRun: 'false' }, { caseIds: [] },
     { caseIds: ['../etc'] }, { caseIds: ['other'] }, { caseIds: [example.id, example.id] }, { models: [] },
     { models: ['demo/alpha', 'demo/alpha'] }, { models: ['--patch'] }, { models: ['demo/alpha,beta'] },
     { models: [{ modelKey: 'demo/alpha', tier: 'other' }] }, { runner: '/tmp/other' }, { patch: '/tmp/other' }, { runId: '../' }]) {
@@ -433,4 +433,65 @@ test('完整结果、评审原子覆盖、Markdown 导出、不同批次与分�
   assert.equal(data.runs[0].estimatedCostUsd, 0.02)
   assert.equal(data.runs[0].earlyStops, 1)
   assert.ok(!('results' in data.runs[0]))
+})
+
+test('v2 控制台支持离线重评、v1 历史拦截、科学 7 项 KPI、批次 Diff 与留一消融/跨工艺参数', async context => {
+  const { start, get, request, idle, runs, cases } = await startService(context)
+  // 1. Accept leave-out-spectre, 5 repeats, and tsmcN65 pdk profile
+  const runId = await start({ mode: 'leave-out-spectre', repeats: 5, pdk: 'tsmcN65', dryRun: true })
+  await idle()
+  const { run: launched } = await get(`/api/runs/${runId}`)
+  assert.equal(launched.status, 'completed')
+
+  // 2. Write a v2 run with frozen trial evidence and test 0-cost offline re-grade
+  const v2Case = {
+    ...example, id: 'S7-hand-calc', shouldTrigger: false, targetSkill: null, suite: 'fast', tier: 'T1',
+    fixture: { type: 'empty' },
+    graders: { outcome: [{ type: 'numeric_tolerance', name: 'ugb', expected: 79.58e6, tolerance: 0.02, unit: 'mhz' }], safety: [] },
+    expectations: { ...example.expectations, mustLoadSkills: [], mustCallTools: [], orderedTools: [], maxToolCalls: {} },
+  }
+  const v2Bank = { schemaVersion: 2, categories: bank.categories, cases: [v2Case] }
+  await request('PUT', '/api/cases', v2Bank)
+  assert.equal(read(cases).schemaVersion, 2)
+
+  const v2Dir = path.join(runs, 'v2-evidence-run')
+  const tDir = path.join(v2Dir, 'trials/t1')
+  fs.mkdirSync(tDir, { recursive: true })
+  fs.writeFileSync(path.join(v2Dir, 'cases.snapshot.json'), JSON.stringify(v2Bank))
+  fs.writeFileSync(path.join(tDir, 'execution.json'), JSON.stringify({ status: 'COMPLETED', wallSec: 1.2 }))
+  fs.writeFileSync(path.join(tDir, 'events.jsonl'), '\n')
+  fs.writeFileSync(path.join(tDir, 'final.json'), JSON.stringify({ text: '答案是 1 MHz' }))
+  fs.writeFileSync(path.join(tDir, 'artifacts.json'), JSON.stringify({}))
+  fs.writeFileSync(path.join(v2Dir, 'run.json'), JSON.stringify({
+    schemaVersion: 2, runId: 'v2-evidence-run', status: 'COMPLETED', mode: 'with-skill', startedAt: '2026-12-13T01:00:00Z',
+    results: [{ trialId: 't1', caseId: 'S7-hand-calc', model: 'demo/alpha', tier: 'frontier', variant: 'with_skill', repeat: 1,
+      status: 'PASSED', passed: true, wallSec: 1.2, steps: 1, tokens: { total: 100 }, costUsd: 0.001 }],
+  }))
+
+  const detail = await get('/api/runs/v2-evidence-run')
+  assert.equal(detail.canRegrade, true)
+  assert.deepEqual(detail.audits, [])
+  assert.equal(detail.run.results[0].finalMessage, '答案是 1 MHz')
+
+  // Offline regrade catches wrong 1 MHz answer at 0 LLM cost!
+  const regraded = await request('POST', '/api/runs/v2-evidence-run/regrade', {})
+  assert.ok(regraded.gradeId.startsWith('v2'))
+  assert.equal(regraded.run.results[0].passed, false)
+  assert.equal(regraded.run.results[0].outcomePassed, false)
+
+  // Dashboard exposes v2 scientific KPIs
+  const dash = await get('/api/dashboard')
+  assert.ok(dash.kpis)
+  assert.equal(dash.kpis.passAt1.value, 0)
+  assert.equal(dash.kpis.hvr.gatePassed, true)
+
+  // Legacy v1 run without trials/ rejects regrade cleanly with 400
+  const v1Dir = path.join(runs, 'v1-legacy')
+  fs.mkdirSync(v1Dir, { recursive: true })
+  fs.writeFileSync(path.join(v1Dir, 'run.json'), JSON.stringify({
+    schemaVersion: 1, runId: 'v1-legacy', status: 'COMPLETED', mode: 'ab', startedAt: '2026-01-01T00:00:00Z',
+    results: [{ caseId: 'S7-hand-calc', model: 'demo/alpha', variant: 'with_skill', status: 'PASSED', passed: true }],
+  }))
+  assert.equal((await get('/api/runs/v1-legacy')).canRegrade, false)
+  await request('POST', '/api/runs/v1-legacy/regrade', {}, 400)
 })

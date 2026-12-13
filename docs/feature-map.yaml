@@ -161,16 +161,25 @@ features:
     verify:
       - ./scripts/verify quick
   - id: eval-hub
-    name: 内部研发 Agent 评测平台、实时熔断引擎与 Benchmark 账本
+    name: 内部研发 Agent 评测平台 v2（三轨判分、离线重评、科学统计、AI 复盘与双赛道题库）
     status: active
     sources:
       - scripts/bench-session-report.mjs
       - scripts/eval-agent.mjs
       - scripts/novosense-eval-web
+      - scripts/lib/eval-schema.mjs
+      - scripts/lib/eval-grader.mjs
+      - scripts/lib/eval-stats.mjs
+      - scripts/lib/eval-fixtures.mjs
+      - scripts/lib/eval-audit.mjs
       - docs/evals/cases.json
+      - docs/evals/model-bench/cases.json
+      - docs/evals/prompts/audit-session.md
     tests:
       - scripts/tests/bench-session-report.test.mjs
       - scripts/tests/eval-agent.test.mjs
+      - scripts/tests/eval-grader.test.mjs
+      - scripts/tests/eval-stats.test.mjs
       - scripts/tests/eval-web.test.mjs
     docs:
       - docs/engineering/release-benchmark.md

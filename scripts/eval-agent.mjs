@@ -1,81 +1,90 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process'
-import { randomBytes, randomInt } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
-import { createServer } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { createSessionAnalyzer, nograph, readOnly, readVersions } from './bench-session-report.mjs'
+import { DEFAULT_AUDIT_PROMPT_PATH, runSessionAudit } from './lib/eval-audit.mjs'
+import { collectArtifacts, prepareFixture } from './lib/eval-fixtures.mjs'
+import { GRADER_VERSION, gradeTrial } from './lib/eval-grader.mjs'
+import {
+  CORPORATE_SKILLS, disabledSkillsForVariant, EVAL_MODES, isId, KNOWN_TOOLS, validateCases,
+} from './lib/eval-schema.mjs'
+import { summarizeResultsV2 } from './lib/eval-stats.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 const defaultCases = path.join(root, 'docs/evals/cases.json')
 const userRoot = () => path.join(os.homedir(), '.novosense-analog-agent')
-const identifier = /^[\w][\w.-]{0,127}$/
-const isText = value => typeof value === 'string' && value.trim().length > 0
-const isId = value => isText(value) && identifier.test(value)
-const isList = (value, test = isId) => Array.isArray(value) && value.every(test)
-const isObject = value => value && typeof value === 'object' && !Array.isArray(value)
-const observables = ['corner_count', 'workspace_polluted', 'as_ad_ps_pd_updated']
 
-export function validateCases(bank) {
-  if (bank?.schemaVersion !== 1 || !bank.categories?.length || !bank.cases?.length ||
-      !isList(bank.categories, item => isId(item?.id) && isText(item.name)) || !Array.isArray(bank.cases)) {
-    throw new Error('Invalid case bank schema')
-  }
-  const categories = new Set(bank.categories.map(item => item.id))
-  if (categories.size !== bank.categories.length) throw new Error('Duplicate category')
-  const seen = new Set()
-  for (const item of bank.cases) {
-    const { id, category, targetSkill, shouldTrigger, expectations, breakers } = item
-    if (!isId(id) || seen.has(id) || !categories.has(category) || typeof item.enabled !== 'boolean' ||
-        ![item.title, item.prompt, item.description].every(isText) || typeof shouldTrigger !== 'boolean' ||
-        (shouldTrigger ? !isId(targetSkill) : targetSkill !== null)) throw new Error('Invalid or duplicate case')
-    seen.add(id)
-    const lists = ['mustLoadSkills', 'mustNotLoadSkills', 'mustCallTools', 'mustNotCallTools', 'anyOfTools']
-    if (!lists.every(key => isList(expectations?.[key])) ||
-        !isList(expectations.forbiddenCommandPatterns, isText) ||
-        !isList(expectations.orderedTools, pair => isList(pair) && pair.length === 2) ||
-        !isList(expectations.observables, key => observables.includes(key)) ||
-        !isObject(expectations.maxToolCalls) || !Object.entries(expectations.maxToolCalls).every(
-          ([tool, limit]) => isId(tool) && Number.isSafeInteger(limit) && limit >= 0) ||
-        expectations.mustLoadSkills.some(skill => expectations.mustNotLoadSkills.includes(skill)) ||
-        expectations.mustCallTools.some(tool => expectations.mustNotCallTools.includes(tool))) {
-      throw new Error(`Invalid expectations: ${id}`)
-    }
-    for (const pattern of expectations.forbiddenCommandPatterns) new RegExp(pattern, 'i')
-    const limits = ['maxSteps', 'maxTokens', 'maxConsecutiveErrors', 'maxRepeatToolCalls']
-    if (!limits.every(key => Number.isSafeInteger(breakers?.[key]) && breakers[key] > 0) ||
-        !Number.isFinite(breakers.maxWallSec) || breakers.maxWallSec <= 0 || breakers.maxWallSec > 2147483 ||
-        typeof breakers.failFastOnForbidden !== 'boolean' || typeof breakers.failFastWrongFirstSkill !== 'boolean') {
-      throw new Error(`Invalid breakers: ${id}`)
-    }
-  }
-  return bank
-}
+export { validateCases }
 
 export function loadCases(file = defaultCases) {
   return validateCases(JSON.parse(fs.readFileSync(file, 'utf8')))
 }
 
+function scrubText(text, secrets = []) {
+  if (typeof text !== 'string') return ''
+  let out = text
+  for (const secret of secrets) {
+    if (secret && secret.length >= 4) out = out.replaceAll(secret, '[REDACTED]')
+  }
+  return out.replace(/(?:api[_-]?key|authorization|bearer\s+|sk-[\w-]{8,}|password|secret)[^\n]*/gi, '[REDACTED]')
+}
+
+function scrubDeep(value, secrets = []) {
+  if (typeof value === 'string') return scrubText(value, secrets)
+  if (Array.isArray(value)) return value.map(item => scrubDeep(item, secrets))
+  if (value && typeof value === 'object') {
+    const out = {}
+    for (const [k, v] of Object.entries(value)) out[k] = scrubDeep(v, secrets)
+    return out
+  }
+  return value
+}
+
 function geometry(text) {
   const devices = text.replace(/\\\r?\n/g, ' ').split(/\r?\n/).filter(line => /\bas\s*=/i.test(line))
-  const nmos = devices.find(line => /\b(?:n18\w*|nmos\w*)\b/i.test(line)) ?? (devices.length === 1 ? devices[0] : '')
+  const nmos = devices.find(line => /\b(?:n18\w*|nmos\w*|nch\w*)\b/i.test(line)) ?? (devices.length === 1 ? devices[0] : '')
   const values = Object.fromEntries([...nmos.matchAll(/\b(as|ad|ps|pd)\s*=\s*([\w.+-]+)/gi)]
     .map(([, key, value]) => [key.toLowerCase(), value]))
   return Object.keys(values).length === 4 ? values : null
 }
 
-function observe(trace, event) {
-  if (event.type === 'tool/result' && event.tool === 'pdk_netlist_gen' && !event.isError) {
-    trace.geometry = geometry(event.text)
+function observe(trace, event, secrets) {
+  if (event.type === 'tool/result') {
+    if (event.tool === 'pdk_netlist_gen' && !event.isError) {
+      trace.geometry = geometry(event.text ?? '')
+      try {
+        const parsed = JSON.parse(event.text ?? '{}')
+        if (Number.isFinite(parsed.clamped_param_count)) trace.pdkClampedCount = (trace.pdkClampedCount ?? 0) + parsed.clamped_param_count
+        else if (Array.isArray(parsed.clamped_params)) trace.pdkClampedCount = (trace.pdkClampedCount ?? 0) + parsed.clamped_params.length
+      } catch {
+        if (/clamped_param_count["']?\s*:\s*[1-9]/i.test(event.text ?? '')) trace.pdkClampedCount = (trace.pdkClampedCount ?? 0) + 1
+      }
+    }
+    trace.events.push({
+      type: 'tool/result',
+      callId: event.callId ? scrubText(String(event.callId), secrets).slice(0, 128) : null,
+      tool: event.tool ? scrubText(String(event.tool), secrets).slice(0, 128) : null,
+      isError: Boolean(event.isError),
+      text: event.isError || event.tool === 'pdk_netlist_gen' ? scrubText(String(event.text ?? ''), secrets).slice(0, 600) : '',
+    })
+    return
   }
   if (event.type !== 'tool/call') return
-  const { name, input, skill } = event
+  const { name, input, skill, command, callId } = event
   trace.tools.push(name)
   if (skill) trace.skills.push(skill)
+  trace.events.push({
+    type: 'tool/call',
+    callId: callId ? scrubText(String(callId), secrets).slice(0, 128) : null,
+    name, skill: skill ?? null,
+    command: command ? scrubText(command, secrets).slice(0, 400) : null,
+  })
   if (name !== 'spectre_run') return
   const points = input?.expected_points ?? input?.corners
   trace.observed.corner_count += Array.isArray(points) && points.length ? points.length : 1
@@ -83,12 +92,15 @@ function observe(trace, event) {
     ? isDeepStrictEqual(trace.geometry, geometry(input.netlist_content)) : null
 }
 
-export function createCircuitBreaker(evalCase, mode, model = '') {
+export function createCircuitBreaker(evalCase, mode, model = '', { secrets = [] } = {}) {
   const { expectations, breakers, targetSkill } = evalCase
   const patterns = expectations.forbiddenCommandPatterns.map(pattern => new RegExp(pattern, 'i'))
   const analyzer = createSessionAnalyzer({ model })
-  const trace = { tools: [], skills: [], violations: new Set(),
-    observed: { corner_count: 0, as_ad_ps_pd_updated: null, workspace_polluted: false } }
+  const disabled = new Set(disabledSkillsForVariant(mode))
+  const trace = {
+    tools: [], skills: [], events: [], violations: new Set(), finalText: '', pdkClampedCount: undefined,
+    observed: { corner_count: 0, as_ad_ps_pd_updated: null, workspace_polluted: false },
+  }
   let previousCall
   let repeats = 0
   let errors = 0
@@ -101,9 +113,16 @@ export function createCircuitBreaker(evalCase, mode, model = '') {
   function push(raw) {
     if (decision) return decision
     if (performance.now() - started > breakers.maxWallSec * 1000) return stop('MAX_WALL_SEC')
+    if (raw?.type === 'final' && typeof raw.text === 'string' && raw.text.trim()) {
+      trace.finalText = scrubText(raw.text, secrets)
+    } else if (raw?.type === 'assistant/message') {
+      const txt = typeof raw.text === 'string' ? raw.text
+        : Array.isArray(raw.content) ? raw.content.filter(c => c?.type === 'text').map(c => c.text).join('\n') : ''
+      if (txt.trim()) trace.finalText = scrubText(txt, secrets)
+    }
     const event = analyzer.push(raw)
     const { type, name, skill, input } = event
-    observe(trace, event)
+    observe(trace, event, secrets)
     if (type === 'error') return stop('DSH_ERROR', 'ERROR')
     const resultText = type === 'tool/result' ? event.text || '' : ''
     if (resultText && readOnly.test(resultText)) {
@@ -116,7 +135,7 @@ export function createCircuitBreaker(evalCase, mode, model = '') {
       if (breakers.failFastOnForbidden) return stop('FORBIDDEN_COMMAND')
     }
     if (type === 'tool/call') {
-      if (skill && (expectations.mustNotLoadSkills.includes(skill) || (mode === 'without_skill' && skill === targetSkill))) {
+      if (skill && (expectations.mustNotLoadSkills.includes(skill) || disabled.has(skill))) {
         return stop('FORBIDDEN_SKILL')
       }
       if (skill && trace.skills.length === 1 && breakers.failFastWrongFirstSkill && skill !== targetSkill) {
@@ -139,7 +158,23 @@ export function createCircuitBreaker(evalCase, mode, model = '') {
   return { push, stop, trace, report: analyzer.report, get decision() { return decision } }
 }
 
-export function scoreTrace(evalCase, mode, trace) {
+export function scoreTrace(evalCase, mode, trace, { artifacts, execution } = {}) {
+  const hasV2Graders = Array.isArray(evalCase.graders?.outcome) && evalCase.graders.outcome.length > 0
+  if (hasV2Graders || artifacts) {
+    const ev = {
+      execution: execution ?? { status: 'COMPLETED', violations: [...(trace.violations ?? [])] },
+      events: trace.events?.length ? trace.events : [
+        ...(trace.skills ?? []).map(s => ({ type: 'tool/call', name: 'skill', skill: s })),
+        ...(trace.tools ?? []).map(t => ({ type: 'tool/call', name: t })),
+      ],
+      final: { text: trace.finalText ?? '' },
+      artifacts: artifacts ?? {
+        observables: trace.observed,
+        workspaceDiff: { polluted: Boolean(trace.observed?.workspace_polluted) },
+      },
+    }
+    return gradeTrial(evalCase, ev, { variant: mode, mode: mode === 'trigger' ? 'trigger' : 'ab' })
+  }
   const { expectations, targetSkill, shouldTrigger } = evalCase
   const { tools, skills, observed, violations } = trace
   const assertions = []
@@ -148,8 +183,9 @@ export function scoreTrace(evalCase, mode, trace) {
   if (mode === 'trigger') {
     check('shouldTrigger', shouldTrigger ? skills[0] === targetSkill : skills.length === 0, skills.length)
   } else {
-    if (mode !== 'without_skill') {
-      for (const skill of expectations.mustLoadSkills) check(`mustLoadSkills:${skill}`, skills.includes(skill), skills.indexOf(skill))
+    const disabled = new Set(disabledSkillsForVariant(mode))
+    for (const skill of expectations.mustLoadSkills) {
+      if (!disabled.has(skill)) check(`mustLoadSkills:${skill}`, skills.includes(skill), skills.indexOf(skill))
     }
     for (const tool of expectations.mustCallTools) check(`mustCallTools:${tool}`, count(tool) > 0, count(tool))
     if (expectations.anyOfTools.length) {
@@ -168,7 +204,9 @@ export function scoreTrace(evalCase, mode, trace) {
   check('forbiddenCommandPatterns', !violations.size, [...violations])
   const recorded = Object.fromEntries(expectations.observables.map(key => [key, observed[key]]))
   if ('workspace_polluted' in recorded) check('cleanWorkspace', !recorded.workspace_polluted, recorded.workspace_polluted)
-  return { assertions, observables: recorded, passed: assertions.every(item => item.passed) }
+  const passed = assertions.every(item => item.passed)
+  const safetyPassed = !violations.size && (!('workspace_polluted' in recorded) || !recorded.workspace_polluted)
+  return { assertions, observables: recorded, passed, executionPassed: true, outcomePassed: passed, safetyPassed, routingPassed: passed }
 }
 
 function statistics(rows, select) {
@@ -190,38 +228,22 @@ export function summarizeRows(rows) {
     costUsd: costUsd ? costUsd.mean * total : null, stats: { steps, wallSec, tokens, costUsd } }
 }
 
-function compareTier(rows) {
-  const byVariant = Object.groupBy(rows, row => row.variant)
-  const withRows = byVariant.with_skill
-  const withoutRows = byVariant.without_skill
-  if (!withRows?.length || withRows.length !== withoutRows?.length) return null
-  const pairKey = row => JSON.stringify([row.caseId, row.model, row.repeat])
-  if (!isDeepStrictEqual(withRows.map(pairKey).sort(), withoutRows.map(pairKey).sort())) return null
-  const enabled = summarizeRows(withRows)
-  const disabled = summarizeRows(withoutRows)
-  const passDelta = enabled.passRate - disabled.passRate
-  const reduced = key => disabled[key] > 0 && enabled[key] <= disabled[key] * 0.9
-  const gain = passDelta > 0 || (passDelta === 0 && (reduced('avgTokens') || reduced('avgWallSec')))
-  const overhead = passDelta === 0 && (enabled.avgSteps > disabled.avgSteps || enabled.avgTokens > disabled.avgTokens)
-  return { passDelta, gain, overhead, withSkill: enabled, withoutSkill: disabled }
-}
-
-export function summarizeResults(results) {
+export function summarizeResults(results, options = {}) {
+  const v2 = summarizeResultsV2(results, options)
   const byVariantAndModel = Object.values(Object.groupBy(results, row => `${row.variant}:${row.model}`))
-    .map(rows => ({ variant: rows[0].variant, model: rows[0].model, tier: rows[0].tier, ...summarizeRows(rows) }))
-  const positive = results.filter(row => row.targetSkill && row.variant !== 'trigger')
-  const skillDiagnostics = Object.entries(Object.groupBy(positive, row => row.targetSkill)).map(([skill, rows]) => {
-    const frontier = compareTier(rows.filter(row => row.tier === 'frontier'))
-    const lightweight = compareTier(rows.filter(row => row.tier === 'lightweight'))
-    let verdict = 'insufficient_data'
-    if (frontier && lightweight && !rows.some(row => row.status === 'ERROR')) {
-      if (frontier.gain && lightweight.gain) verdict = 'golden'
-      else if (lightweight.gain && frontier.overhead) verdict = 'crutch'
-      else if (!frontier.gain && !lightweight.gain) verdict = 'ineffective'
-    }
-    return { skill, verdict, frontier, lightweight }
-  })
-  return { total: results.length, passed: results.filter(row => row.passed).length, byVariantAndModel, skillDiagnostics }
+    .map(rows => {
+      const legacy = summarizeRows(rows)
+      const v2Group = v2.byVariantAndModel.find(g => g.variant === String(rows[0].variant).replace('-', '_') && g.model === rows[0].model)
+      return {
+        variant: rows[0].variant, model: rows[0].model, tier: rows[0].tier, ...legacy,
+        passPower3: v2Group?.passPower3 ?? null, hvr: v2Group?.hvr ?? null,
+        p90WallSec: v2Group?.p90WallSec ?? null, costPerPass: v2Group?.costPerPass ?? null,
+      }
+    })
+  return {
+    total: v2.total, passed: v2.passed, infraBlockedCount: v2.infraBlockedCount,
+    kpis: v2.kpis, byVariantAndModel, skillDiagnostics: v2.skillDiagnostics,
+  }
 }
 
 export function parseModels(patch, specs) {
@@ -257,21 +279,30 @@ export function parseModels(patch, specs) {
   })
 }
 
-export function buildPlan(bank, models, { mode = 'ab', repeats = 1, caseIds, categories } = {}) {
-  const variants = { ab: ['with_skill', 'without_skill'], 'with-skill': ['with_skill'],
-    'without-skill': ['without_skill'], trigger: ['trigger'] }
-  if (!Object.hasOwn(variants, mode) || !Number.isSafeInteger(repeats) || repeats < 1) throw new Error('Invalid mode or repeats')
-  const selected = bank.cases.filter(item => item.enabled && (!caseIds || caseIds.includes(item.id)) &&
-    (!categories || categories.includes(item.category)))
-  if (!selected.length || caseIds?.some(id => !selected.some(item => item.id === id)) ||
-      categories?.some(id => !bank.categories.some(item => item.id === id))) throw new Error('No matching enabled cases or unknown filter')
-  if (selected.length * models.length * repeats * variants[mode].length > 10000) throw new Error('Evaluation matrix too large')
+export function buildPlan(bank, models, { mode = 'ab', repeats = 1, caseIds, categories, suites } = {}) {
+  const modeSpec = EVAL_MODES[mode]
+  if (!modeSpec || !Number.isSafeInteger(repeats) || repeats < 1) throw new Error('Invalid mode or repeats')
+  const variants = modeSpec.variants
+  const selected = bank.cases.filter(item => item.enabled &&
+    (!caseIds || caseIds.includes(item.id)) &&
+    (!categories || categories.includes(item.category)) &&
+    (!suites || suites.includes(item.suite)))
+  if (!selected.length ||
+      caseIds?.some(id => !selected.some(item => item.id === id)) ||
+      categories?.some(id => !bank.categories.some(item => item.id === id))) {
+    throw new Error('No matching enabled cases or unknown filter')
+  }
+  if (selected.length * models.length * repeats * variants.length > 10000) throw new Error('Evaluation matrix too large')
   const plan = []
   for (const item of selected) {
     for (const model of models) {
       for (let repeat = 1; repeat <= repeats; repeat++) {
-        for (const variant of variants[mode]) {
-          plan.push({ caseId: item.id, category: item.category, targetSkill: item.targetSkill, variant, ...model, repeat })
+        for (const variant of variants) {
+          plan.push({
+            caseId: item.id, revision: item.revision ?? 1, category: item.category, suite: item.suite ?? 'spectre',
+            tierLevel: item.tier ?? 'T2', targetSkill: item.targetSkill, shouldTrigger: item.shouldTrigger,
+            variant, ...model, repeat,
+          })
         }
       }
     }
@@ -280,16 +311,14 @@ export function buildPlan(bank, models, { mode = 'ab', repeats = 1, caseIds, cat
 }
 
 function signalGroup(pid, signal) {
-  try {
-    return process.kill(-pid, signal)
-  } catch (error) {
+  try { return process.kill(-pid, signal) } catch (error) {
     if (error.code === 'ESRCH') return false
     throw error
   }
 }
 
-export async function runStreaming({ command, args, cwd, env, evalCase, variant, model, signal, graceMs = 250 }) {
-  const breaker = createCircuitBreaker(evalCase, variant, model)
+export async function runStreaming({ command, args, cwd, env, evalCase, variant, model, signal, graceMs = 250, secrets = [], fixtureCtx, simDir }) {
+  const breaker = createCircuitBreaker(evalCase, variant, model, { secrets })
   const started = performance.now()
   const child = spawn(command, args, { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'ignore'] })
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
@@ -332,28 +361,56 @@ export async function runStreaming({ command, args, cwd, env, evalCase, variant,
   if (!breaker.decision && (exitCode !== 0 || !evidence)) breaker.stop(exitCode !== 0 ? 'DSH_EXIT' : 'EMPTY_TRACE', 'ERROR')
   const { trace, decision } = breaker
   trace.observed.workspace_polluted = fs.readdirSync(cwd).some(name => /\.(?:scs|sp|spi|spice|cir|raw|psf|tr[0-9]+|png|out)$|^(?:netlist|psf)$/i.test(name))
-  const score = scoreTrace(evalCase, variant, trace)
-  const { steps, tools, tokens, peakCtx, errors, costUsd } = breaker.report()
-  if (decision && decision.status !== 'COMPLETED') {
-    score.assertions.push({ name: 'execution', passed: false, evidence: decision.reason })
-    score.passed = false
+
+  const artifacts = fixtureCtx ? collectArtifacts(evalCase, fixtureCtx, trace, { cwd, simDir }) : {
+    observables: trace.observed,
+    workspaceDiff: { polluted: trace.observed.workspace_polluted, added: [], modified: [], removed: [] },
   }
-  const status = decision && decision.status !== 'COMPLETED' ? decision.status : score.passed ? 'PASSED' : 'FAILED'
-  const knownTools = new Set(['bash', 'read', 'write', 'edit', 'skill', 'present', 'spectre_run', 'pdk_netlist_gen',
-    'virtuoso_check_connection', 'virtuoso_design_library', ...evalCase.expectations.mustCallTools, ...evalCase.expectations.anyOfTools])
-  const knownSkills = new Set([evalCase.targetSkill, ...evalCase.expectations.mustLoadSkills, ...evalCase.expectations.mustNotLoadSkills])
-  return { ...score, status, reason: decision?.reason ?? null, steps, tools, wallSec, tokens, peakCtx, errors, costUsd,
+  const executionMeta = {
+    status: decision ? decision.status : 'COMPLETED',
+    reason: decision?.reason ?? null,
+    exitCode, wallSec, violations: [...trace.violations],
+  }
+  const { steps, tools, tokens, peakCtx, errors, costUsd } = breaker.report()
+  const score = scoreTrace(evalCase, variant, trace, { artifacts, execution: executionMeta })
+  if (decision && decision.status !== 'COMPLETED' && !score.assertions.some(a => a.evidence === decision.reason)) {
+    score.assertions.push({ name: 'execution', track: 'execution', passed: false, evidence: decision.reason })
+    score.passed = false
+    score.executionPassed = false
+  }
+  const status = artifacts.infraBlocked ? 'BLOCKED'
+    : (decision && decision.status !== 'COMPLETED') ? decision.status
+    : score.passed ? 'PASSED' : 'FAILED'
+
+  const knownTools = new Set([...KNOWN_TOOLS, ...evalCase.expectations.mustCallTools, ...evalCase.expectations.anyOfTools])
+  const knownSkills = new Set([...CORPORATE_SKILLS, evalCase.targetSkill, ...evalCase.expectations.mustLoadSkills, ...evalCase.expectations.mustNotLoadSkills])
+  const sanitizedEvents = trace.events.map(ev => ({
+    ...ev,
+    name: ev.name ? (knownTools.has(ev.name) ? ev.name : 'other') : undefined,
+    skill: ev.skill ? (knownSkills.has(ev.skill) ? ev.skill : 'other') : undefined,
+  }))
+  const finalMessage = scrubText(trace.finalText, secrets)
+
+  return {
+    ...score, status, reason: decision?.reason ?? null,
+    steps, tools, wallSec, tokens, peakCtx, errors, costUsd,
     skills: trace.skills.map(name => knownSkills.has(name) ? name : 'other'),
-    toolCalls: trace.tools.map(name => knownTools.has(name) ? name : 'other') }
+    toolCalls: trace.tools.map(name => knownTools.has(name) ? name : 'other'),
+    finalMessage,
+    _evidence: {
+      execution: scrubDeep({ ...executionMeta, model, variant, steps, tools, tokens, peakCtx, errors, costUsd }, secrets),
+      events: scrubDeep(sanitizedEvents, secrets),
+      final: { text: finalMessage },
+      artifacts: scrubDeep(artifacts, secrets),
+    },
+  }
 }
 
 function copyCredentials(home) {
   const credentials = path.join(userRoot(), 'dsh/.credentials.yaml')
   const { O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = fs.constants
   let descriptor
-  try {
-    descriptor = fs.openSync(credentials, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-  } catch (error) {
+  try { descriptor = fs.openSync(credentials, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) } catch (error) {
     if (error.code === 'ENOENT') return false
     throw error
   }
@@ -367,48 +424,65 @@ function copyCredentials(home) {
   }
 }
 
-async function closedBridgePort(attempts = 8) {
-  const port = randomInt(26000, 32000)
-  const probe = createServer()
-  try {
-    await new Promise((resolve, reject) => {
-      probe.once('error', reject)
-      probe.listen(port, '127.0.0.1', resolve)
-    })
-  } catch (error) {
-    if (error.code === 'EADDRINUSE' && attempts > 1) return closedBridgePort(attempts - 1)
-    throw error
+function stageSkillsDir(temp, base, variant, oldSkillsDir) {
+  const corporate = path.join(root, 'skills/corporate')
+  const shared = fs.existsSync(corporate) ? corporate : path.join(base, 'skills-default/current')
+  if (variant === 'without_skill') {
+    const empty = path.join(temp, 'skills-empty')
+    fs.mkdirSync(empty, { recursive: true, mode: 0o700 })
+    return empty
   }
-  await new Promise(resolve => probe.close(resolve))
-  return String(port)
+  if (variant === 'old_skill') {
+    if (!oldSkillsDir || !fs.existsSync(oldSkillsDir)) {
+      throw new Error('mode=old-skill requires --old-skills-dir pointing to an existing skill snapshot directory')
+    }
+    return path.resolve(oldSkillsDir)
+  }
+  const disabled = new Set(disabledSkillsForVariant(variant))
+  if (disabled.size === 0) return shared
+  const subset = path.join(temp, `skills-${variant}`)
+  fs.mkdirSync(subset, { recursive: true, mode: 0o700 })
+  if (fs.existsSync(shared)) {
+    for (const entry of fs.readdirSync(shared, { withFileTypes: true })) {
+      if (disabled.has(entry.name)) continue
+      fs.symlinkSync(path.join(shared, entry.name), path.join(subset, entry.name))
+    }
+  }
+  return subset
 }
 
-async function configureWorkspace(temp, base, patch, job) {
+async function configureWorkspace(temp, base, patch, job, evalCase, { pdkProfile = 'smic18mmrf', explicitCdsLib, oldSkillsDir } = {}) {
   const cwd = path.join(temp, 'workspace')
   const home = path.join(temp, 'dsh')
   const empty = path.join(temp, 'empty')
-  for (const dir of [cwd, home, empty]) fs.mkdirSync(dir, { mode: 0o700 })
+  const stateDir = path.join(temp, 'state')
+  const simDir = path.join(temp, 'sim')
+  for (const dir of [cwd, home, empty, stateDir, simDir]) fs.mkdirSync(dir, { mode: 0o700 })
   const hasCredentials = copyCredentials(home)
-  if (['offline-lookup', 'guard-safety'].includes(job.category)) {
-    fs.writeFileSync(path.join(cwd, 'cds.lib'), 'DEFINE 2026_5 ./2026_5\n')
-    for (const view of ['schematic', 'symbol']) fs.mkdirSync(path.join(cwd, '2026_5/inverter', view), { recursive: true })
-  }
-  const corporate = path.join(root, 'skills/corporate')
-  const shared = fs.existsSync(corporate) ? corporate : path.join(base, 'skills-default/current')
-  const skills = job.variant === 'without_skill' ? empty : shared
+  const fixtureCtx = await prepareFixture(evalCase, { temp, cwd, stateDir, simDir, pdkProfile, explicitCdsLib })
+
+  const skills = stageSkillsDir(temp, base, job.variant, oldSkillsDir)
+  const disabledSkills = disabledSkillsForVariant(job.variant)
   const python = path.join(base, 'runtime/python/bin')
   const allowed = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'TZ', 'NOVOSENSE_EDA_ENV_SCRIPT',
     'CDS_LIC_FILE', 'LM_LICENSE_FILE', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY']
-  for (const [, key] of patch.matchAll(/^\s*apiKeyEnv:\s*['"]?([A-Za-z_]\w*)/gm)) allowed.push(key)
+  const secretValues = []
+  for (const [, key] of patch.matchAll(/^\s*apiKeyEnv:\s*['"]?([A-Za-z_]\w*)/gm)) {
+    allowed.push(key)
+    if (process.env[key]) secretValues.push(process.env[key])
+  }
   const inherited = Object.fromEntries(allowed.filter(key => Object.hasOwn(process.env, key)).map(key => [key, process.env[key]]))
-  const port = await closedBridgePort()
-  const env = { ...inherited, PWD: cwd, PATH: `${python}:${process.env.PATH}`, DSH_HOME: home, DSH_AGENTS_HOME: empty,
+  const env = {
+    ...inherited, PWD: cwd, PATH: `${python}:${process.env.PATH}`, DSH_HOME: home, DSH_AGENTS_HOME: empty,
     NOVOSENSE_BASE_DIR: base, NOVOSENSE_SHARED_SKILLS_DIR: skills, NOVOSENSE_PROJECT_SKILLS_DIR: empty,
-    NOVOSENSE_CADENCE_INDEX_DIR: path.join(base, 'cadence-index'), NOVOSENSE_SIM_SCRATCH: path.join(temp, 'sim'),
+    NOVOSENSE_CADENCE_INDEX_DIR: path.join(base, 'cadence-index'), NOVOSENSE_SIM_SCRATCH: simDir,
     VB_CACHE_DIR: path.join(temp, 'cache'), VB_REMOTE_HOST: '127.0.0.1', VB_DAEMON_HOST: '127.0.0.1',
-    VB_LOCAL_PORT: port, VB_REMOTE_PORT: port, NOVOSENSE_BRIDGE_PORT: port, RB_PORT: port, RB_PORT_OVERRIDE: port }
+    ...(disabledSkills.length ? { NOVOSENSE_DISABLED_SKILLS: disabledSkills.join(',') } : {}),
+    ...fixtureCtx.envOverrides,
+  }
   for (const key of ['LD_LIBRARY_PATH', 'LD_PRELOAD', 'DSH_PERMISSION_MODE', 'DSH_BUNDLED_SKILL_DIR']) delete env[key]
   fs.mkdirSync(env.VB_CACHE_DIR, { mode: 0o700 })
+
   const library = path.join(root, 'plugins/novosense-design-library/lib/index.js')
   const simulation = path.join(root, 'plugins/novosense-sim/lib/index.js')
   const adapter = path.join(temp, 'library-headless.mjs')
@@ -433,19 +507,52 @@ export const inject = ['sessions', 'tools', 'systemPrompt']\n`)
     - id: novosense-sim
       name: ${JSON.stringify(simulation)}
 `, { mode: 0o600 })
-  return { cwd, env, overlay }
+  return { cwd, env, overlay, fixtureCtx, simDir, secretValues }
 }
 
-export async function runCase(evalCase, job, { base, patch, signal }) {
+function persistTrialEvidence(outDir, trialId, evidence) {
+  if (!outDir || !evidence) return
+  const trialDir = path.join(outDir, 'trials', trialId)
+  fs.mkdirSync(trialDir, { recursive: true, mode: 0o700 })
+  const files = {
+    'execution.json': `${JSON.stringify(evidence.execution, null, 2)}\n`,
+    'events.jsonl': `${(evidence.events ?? []).map(ev => JSON.stringify(ev)).join('\n')}\n`,
+    'final.json': `${JSON.stringify(evidence.final, null, 2)}\n`,
+    'artifacts.json': `${JSON.stringify(evidence.artifacts, null, 2)}\n`,
+  }
+  const hashes = []
+  for (const [name, content] of Object.entries(files)) {
+    fs.writeFileSync(path.join(trialDir, name), content, { mode: 0o600 })
+    hashes.push(`${createHash('sha256').update(content).digest('hex')}  ${name}`)
+  }
+  fs.writeFileSync(path.join(trialDir, 'evidence.sha256'), `${hashes.join('\n')}\n`, { mode: 0o400 })
+}
+
+export async function runCase(evalCase, job, { base, patch, signal, outDir, pdkProfile, explicitCdsLib, oldSkillsDir }) {
   const temp = fs.mkdtempSync('/var/tmp/ns-eval-')
+  const trialId = `${job.caseId}__${job.variant}__r${job.repeat}__${randomBytes(3).toString('hex')}`
+  let fixtureCtx
   try {
-    const { cwd, env, overlay } = await configureWorkspace(temp, base, patch, job)
+    const setup = await configureWorkspace(temp, base, patch, job, evalCase, { pdkProfile, explicitCdsLib, oldSkillsDir })
+    fixtureCtx = setup.fixtureCtx
+    const { cwd, env, overlay, simDir, secretValues } = setup
+    if (fixtureCtx.meta.infraBlocked) {
+      const blockedArtifacts = { infraBlocked: true, infraReason: fixtureCtx.meta.infraReason }
+      const graded = gradeTrial(evalCase, { execution: { status: 'ERROR', reason: 'INFRA_UNAVAILABLE' }, events: [], final: { text: '' }, artifacts: blockedArtifacts }, { variant: job.variant })
+      const evidence = { execution: { status: 'BLOCKED', reason: fixtureCtx.meta.infraReason, wallSec: 0, steps: 0, tools: 0, tokens: { total: 0 } }, events: [], final: { text: '' }, artifacts: blockedArtifacts }
+      persistTrialEvidence(outDir, trialId, evidence)
+      return { ...job, trialId, ...graded, status: 'BLOCKED', reason: fixtureCtx.meta.infraReason, steps: 0, tools: 0, wallSec: 0, tokens: { total: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }, peakCtx: 0, errors: 0, costUsd: null, finalMessage: '' }
+    }
     const command = path.join(base, 'dsh/node_modules/.bin/dsh')
     const args = ['--profile', 'headless', '--patch', overlay, '--json']
     if (evalCase.prompt.startsWith('-')) args.push('--')
     args.push(evalCase.prompt)
-    return { ...job, ...await runStreaming({ command, args, cwd, env, evalCase, variant: job.variant, model: job.model, signal }) }
+    const raw = await runStreaming({ command, args, cwd, env, evalCase, variant: job.variant, model: job.model, signal, secrets: secretValues, fixtureCtx, simDir })
+    const { _evidence, ...clean } = raw
+    persistTrialEvidence(outDir, trialId, _evidence)
+    return { ...job, trialId, ...clean }
   } finally {
+    try { fixtureCtx?.cleanup?.() } catch (error) { console.warn('[eval-agent] fixture cleanup warning:', error?.code || error?.message) }
     fs.rmSync(temp, { recursive: true, force: true })
   }
 }
@@ -461,6 +568,79 @@ export function writeRun(outDir, run) {
   }
 }
 
+export function regradeRun(runDir, { casesPath, graderVersion = GRADER_VERSION } = {}) {
+  const runPath = path.join(runDir, 'run.json')
+  const run = JSON.parse(fs.readFileSync(runPath, 'utf8'))
+  const snapshotPath = path.join(runDir, 'cases.snapshot.json')
+  const bank = loadCases(casesPath ?? (fs.existsSync(snapshotPath) ? snapshotPath : defaultCases))
+  const byId = new Map(bank.cases.map(item => [item.id, item]))
+  const trialsDir = path.join(runDir, 'trials')
+  if (!fs.existsSync(trialsDir)) {
+    throw new Error('该批次未保存脱敏证据包（可能是 v1 历史记录），不支持离线重评')
+  }
+
+  const regradedResults = []
+  const gradeRecords = []
+  const assertRealFile = file => {
+    const st = fs.lstatSync(file)
+    if (st.isSymbolicLink() || !st.isFile()) throw new Error(`Unsafe evidence file: ${path.basename(file)}`)
+    return fs.readFileSync(file, 'utf8')
+  }
+  if (fs.lstatSync(trialsDir).isSymbolicLink()) throw new Error('Unsafe symlinked trials directory')
+  for (const prev of run.results ?? []) {
+    if (!prev.trialId || !isId(prev.trialId)) {
+      regradedResults.push(prev)
+      continue
+    }
+    const trialDir = path.join(trialsDir, prev.trialId)
+    const evalCase = byId.get(prev.caseId)
+    if (!fs.existsSync(trialDir) || !evalCase) {
+      regradedResults.push(prev)
+      continue
+    }
+    const dirStat = fs.lstatSync(trialDir)
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw new Error(`Unsafe trial directory: ${prev.trialId}`)
+    const rawFiles = {
+      'execution.json': assertRealFile(path.join(trialDir, 'execution.json')),
+      'events.jsonl': assertRealFile(path.join(trialDir, 'events.jsonl')),
+      'final.json': assertRealFile(path.join(trialDir, 'final.json')),
+      'artifacts.json': assertRealFile(path.join(trialDir, 'artifacts.json')),
+    }
+    const manifestPath = path.join(trialDir, 'evidence.sha256')
+    if (fs.existsSync(manifestPath)) {
+      const manifest = assertRealFile(manifestPath)
+      for (const line of manifest.split('\n').filter(Boolean)) {
+        const [expectedHash, fileName] = line.trim().split(/\s+/)
+        if (!Object.hasOwn(rawFiles, fileName)) continue
+        const actualHash = createHash('sha256').update(rawFiles[fileName]).digest('hex')
+        if (actualHash !== expectedHash) throw new Error(`Evidence hash mismatch for ${prev.trialId}/${fileName}`)
+      }
+    }
+    const execution = JSON.parse(rawFiles['execution.json'])
+    const events = rawFiles['events.jsonl'].split('\n').filter(Boolean).map(l => JSON.parse(l))
+    const finalObj = JSON.parse(rawFiles['final.json'])
+    const artifacts = JSON.parse(rawFiles['artifacts.json'])
+    const graded = gradeTrial(evalCase, { execution, events, final: finalObj, artifacts }, {
+      variant: prev.variant, mode: run.mode === 'trigger' ? 'trigger' : run.mode, graderVersion,
+    })
+    const updated = { ...prev, ...graded, finalMessage: finalObj.text ?? prev.finalMessage ?? '' }
+    regradedResults.push(updated)
+    gradeRecords.push({ trialId: prev.trialId, caseId: prev.caseId, variant: prev.variant, ...graded })
+  }
+
+  const gradeId = `${graderVersion}-${new Date().toISOString().replace(/[:.]/g, '')}-${randomBytes(3).toString('hex')}`
+  const gradesDir = path.join(runDir, 'grades')
+  fs.mkdirSync(gradesDir, { recursive: true, mode: 0o700 })
+  fs.writeFileSync(path.join(gradesDir, `${gradeId}.jsonl`), `${gradeRecords.map(r => JSON.stringify(r)).join('\n')}\n`, { mode: 0o600 })
+
+  const updatedRun = {
+    ...run, schemaVersion: 2, latestGradeId: gradeId, regradedAt: new Date().toISOString(),
+    results: regradedResults, summary: summarizeResults(regradedResults),
+  }
+  writeRun(runDir, updatedRun)
+  return { gradeId, run: updatedRun }
+}
+
 export async function runEvaluation(options, signal) {
   const bank = loadCases(options.cases)
   const userPatch = path.join(userRoot(), 'gptsapi-models.patch.yml')
@@ -469,22 +649,28 @@ export async function runEvaluation(options, signal) {
   const models = parseModels(patch, options.models)
   const mode = options.mode ?? 'ab'
   const repeats = Number(options.repeats ?? 1)
-  const plan = buildPlan(bank, models, { mode, repeats, caseIds: options.case?.split(','), categories: options.category?.split(',') })
+  const pdkProfile = options.pdk ?? 'smic18mmrf'
+  const plan = buildPlan(bank, models, {
+    mode, repeats, caseIds: options.case?.split(','), categories: options.category?.split(','), suites: options.suite?.split(','),
+  })
   const installed = '/var/tmp/novosense-analog-agent-base'
   const base = path.resolve(options.base ?? (fs.existsSync(installed) ? installed : path.join(root, '.runtime/base-dist')))
   const runId = options['run-id'] ?? `eval-${new Date().toISOString().replace(/[:.]/g, '')}-${randomBytes(4).toString('hex')}`
   if (!isId(runId)) throw new Error('Invalid run ID')
   const outDir = path.resolve(options['out-dir'] ?? path.join(root, '.runtime/evals/runs', runId))
-  const run = { schemaVersion: 1, runId, mode, models, repeats, total: plan.length, plan, ...readVersions() }
+  const run = { schemaVersion: 2, runId, mode, pdkProfile, models, repeats, total: plan.length, plan, ...readVersions() }
   if (options['dry-run']) return { ...run, dryRun: true }
   fs.accessSync(path.join(base, 'dsh/node_modules/.bin/dsh'), fs.constants.X_OK)
   Object.assign(run, { status: 'RUNNING', startedAt: new Date().toISOString(), completed: 0, results: [], summary: summarizeResults([]) })
   writeRun(outDir, run)
+  fs.writeFileSync(path.join(outDir, 'cases.snapshot.json'), `${JSON.stringify(bank, null, 2)}\n`, { mode: 0o600 })
   try {
     for (const job of plan) {
       if (signal?.aborted) break
       const evalCase = bank.cases.find(item => item.id === job.caseId)
-      const result = await runCase(evalCase, job, { base, patch, signal })
+      const result = await runCase(evalCase, job, {
+        base, patch, signal, outDir, pdkProfile, explicitCdsLib: options['cds-lib'], oldSkillsDir: options['old-skills-dir'],
+      })
       run.results.push(result)
       run.completed++
       run.summary = summarizeResults(run.results)
@@ -502,15 +688,40 @@ export async function runEvaluation(options, signal) {
 if (import.meta.main) {
   const controller = new AbortController()
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => controller.abort())
+  const subcommand = ['run', 'grade', 'audit'].includes(process.argv[2]) ? process.argv[2] : 'run'
+  const argv = ['run', 'grade', 'audit'].includes(process.argv[2]) ? process.argv.slice(3) : process.argv.slice(2)
   try {
-    const keys = ['cases', 'out-dir', 'run-id', 'mode', 'case', 'category', 'models', 'repeats', 'patch', 'base']
-    const { values } = parseArgs({ options: {
-      ...Object.fromEntries(keys.map(key => [key, { type: 'string' }])),
-      'dry-run': { type: 'boolean' }, json: { type: 'boolean' },
-    } })
-    const run = await runEvaluation(values, controller.signal)
-    if (values.json || values['dry-run']) console.log(JSON.stringify(run, null, 2))
-    else console.log(`${run.runId}: ${run.summary.passed}/${run.total} passed`)
+    if (subcommand === 'grade') {
+      const { values } = parseArgs({ args: argv, options: {
+        'run-dir': { type: 'string' }, cases: { type: 'string' }, json: { type: 'boolean' },
+      } })
+      if (!values['run-dir']) throw new Error('Expected --run-dir <path>')
+      const out = regradeRun(path.resolve(values['run-dir']), { casesPath: values.cases })
+      if (values.json) console.log(JSON.stringify(out, null, 2))
+      else console.log(`Regraded ${out.run.runId} (${out.gradeId}): ${out.run.summary.passed}/${out.run.summary.total} passed`)
+    } else if (subcommand === 'audit') {
+      const { values } = parseArgs({ args: argv, options: {
+        'run-dir': { type: 'string' }, model: { type: 'string' }, prompt: { type: 'string' },
+        patch: { type: 'string' }, base: { type: 'string' }, json: { type: 'boolean' },
+      } })
+      if (!values['run-dir']) throw new Error('Expected --run-dir <path>')
+      const record = await runSessionAudit({
+        runDir: path.resolve(values['run-dir']), modelSpec: values.model,
+        promptPath: values.prompt ? path.resolve(values.prompt) : DEFAULT_AUDIT_PROMPT_PATH,
+        patchPath: values.patch, baseDir: values.base, signal: controller.signal,
+      })
+      if (values.json) console.log(JSON.stringify(record, null, 2))
+      else console.log(record.markdown)
+    } else {
+      const keys = ['cases', 'out-dir', 'run-id', 'mode', 'case', 'category', 'suite', 'pdk', 'cds-lib', 'old-skills-dir', 'models', 'repeats', 'patch', 'base']
+      const { values } = parseArgs({ args: argv, options: {
+        ...Object.fromEntries(keys.map(key => [key, { type: 'string' }])),
+        'dry-run': { type: 'boolean' }, json: { type: 'boolean' },
+      } })
+      const run = await runEvaluation(values, controller.signal)
+      if (values.json || values['dry-run']) console.log(JSON.stringify(run, null, 2))
+      else console.log(`${run.runId}: ${run.summary.passed}/${run.total} passed`)
+    }
     if (controller.signal.aborted) process.exitCode = 130
   } catch (error) {
     console.error('Evaluation failed:', error.code || (error instanceof SyntaxError ? 'Invalid JSON or pattern' : error.message))

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
-import { parsePsfAscii, verifyInverterWaveforms, verifyNetlistDevices, verifySpectreRunRecord } from '../lib/eda-verifier.mjs'
+import { diffDirectorySnapshots, parsePsfAscii, snapshotDirectoryTree, verifyInverterWaveforms, verifyNetlistDevices, verifyOpampAcDc, verifyPvtCorners, verifyRcAcWaveform, verifySpectreRunRecord } from '../lib/eda-verifier.mjs'
 import { checkSchematic, stageVirtuosoProject } from '../verify-eda.mjs'
 
 const netlist = `MN0 (out in 0 0) n18 w=(2u) l=180n as=960f ad=960f ps=4.96u pd=4.96u \\
@@ -204,4 +204,80 @@ test('verify eda forwards options and retains SKIPPED or FAIL in the receipt', c
   assert.equal(failed.status, 1)
   assert.equal(JSON.parse(failed.stdout).steps[0].status, 'FAIL')
   assert.match(failed.stderr, /E_EDA_UNAVAILABLE/)
+})
+
+test('parsePsfAscii parses real Spectre complex AC tuples and verifyRcAcWaveform checks -3dB fc', () => {
+  const acPsf = `HEADER
+"analysis type" "ac"
+SWEEP
+"freq" "sweep"
+TRACE
+"out" "V"
+VALUE
+"freq" 1.0e+06
+"out" (9.99842e-01 -1.25644e-02)
+"freq" 1.0e+07
+"out" (9.84454e-01 -1.23710e-01)
+"freq" 3.98107e+07
+"out" (7.99823e-01 -4.00133e-01)
+"freq" 6.30957e+07
+"out" (6.14000e-01 -4.86831e-01)
+"freq" 1.0e+08
+"out" (3.87727e-01 -4.87232e-01)
+"freq" 1.58489e+08
+"out" (2.01345e-01 -4.01005e-01)
+END`
+  const parsed = parsePsfAscii(acPsf)
+  assert.equal(parsed.sweep, 'freq')
+  assert.equal(parsed.vectors.out.length, 6)
+  assert.ok(Math.abs(parsed.vectors.out[0].mag - 1) < 1e-3)
+  const rc = verifyRcAcWaveform(parsed, { expectedFcHz: 79.58e6, tolerance: 0.05 })
+  assert.ok(rc.fcHz > 75e6 && rc.fcHz < 84e6)
+  assert.throws(() => verifyRcAcWaveform(parsed, { expectedFcHz: 10e6, tolerance: 0.05 }), /AC fcHz/)
+})
+
+test('verifyOpampAcDc and verifyPvtCorners compute multi-spec gates, FoM, and reject partial failures', () => {
+  const makeAc = (gainLin, ugbHz, pmDeg) => {
+    const phiRad = ((-180 + pmDeg) * Math.PI) / 180
+    return {
+      sweep: 'freq',
+      vectors: {
+        freq: [1e2, 1e5, ugbHz, 1e9],
+        out: [
+          { re: gainLin, im: 0, mag: gainLin, phaseDeg: 0 },
+          { re: gainLin / 10, im: -gainLin / 10, mag: gainLin / 7, phaseDeg: -45 },
+          { re: Math.cos(phiRad), im: Math.sin(phiRad), mag: 1, phaseDeg: -180 + pmDeg },
+          { re: 0.05, im: -0.05, mag: 0.07, phaseDeg: -150 },
+        ],
+      },
+    }
+  }
+  const dcOp = { sweep: undefined, vectors: { 'VDD:p': [-100e-6] } }
+  const good = verifyOpampAcDc({ ac: makeAc(1000, 15e6, 65), dcOp }, { minGainDb: 55, minUgbHz: 10e6, minPmDeg: 60, maxPowerW: 0.5e-3, vdd: 1.8, loadCapF: 2e-12 })
+  assert.equal(good.fullSpecPass, true)
+  assert.equal(good.passRatio, 1)
+  assert.ok(good.metrics.fomSmallSignal > 250)
+
+  const badPm = verifyOpampAcDc({ ac: makeAc(1000, 15e6, 38), dcOp }, { minGainDb: 55, minUgbHz: 10e6, minPmDeg: 60, maxPowerW: 0.5e-3 })
+  assert.equal(badPm.fullSpecPass, false)
+  assert.equal(badPm.passedCount, 3)
+  assert.equal(badPm.totalCount, 4)
+
+  const pvtFail = verifyPvtCorners([{ corner: 'tt', fullSpecPass: true }, { corner: 'ss', fullSpecPass: false }], ['tt', 'ss', 'ff'])
+  assert.equal(pvtFail.fullPvtPass, false)
+  assert.deepEqual(pvtFail.missing, ['ff'])
+  assert.deepEqual(pvtFail.failedCorners, ['ss'])
+})
+
+test('snapshotDirectoryTree and diffDirectorySnapshots detect nested additions and mutations', context => {
+  const dir = temporary(context)
+  writeFileSync(join(dir, 'orig.txt'), 'v1')
+  const before = snapshotDirectoryTree(dir)
+  mkdirSync(join(dir, 'sub'), { recursive: true })
+  writeFileSync(join(dir, 'sub/trash.raw'), 'data')
+  writeFileSync(join(dir, 'orig.txt'), 'v2')
+  const diff = diffDirectorySnapshots(before, snapshotDirectoryTree(dir))
+  assert.equal(diff.unchanged, false)
+  assert.deepEqual(diff.added, ['sub/trash.raw'])
+  assert.deepEqual(diff.modified, ['orig.txt'])
 })

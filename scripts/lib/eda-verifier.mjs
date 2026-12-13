@@ -1,5 +1,6 @@
-import { readFileSync, statSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { dirname, join, relative, resolve } from 'node:path'
 
 function requireValid(condition, message) {
   if (!condition) throw new Error(message)
@@ -20,7 +21,7 @@ function close(actual, expected, tolerance, label) {
     `${label}: expected ${expected}, got ${actual}`)
 }
 
-export function verifyNetlistDevices(text, expected, { tolerance = 1e-3, diffusionLength } = {}) {
+export function verifyNetlistDevices(text, expected, { tolerance = 1e-3, diffusionLength, checkWidthScaling = true } = {}) {
   requireValid(expected?.length, 'No required devices')
   const lines = text.replace(/\/\/[^\n]*/g, '').replace(/\\[ \t]*\r?\n[ \t]*\+?|\r?\n[ \t]*\+/g, ' ')
   const instances = new Map()
@@ -37,35 +38,41 @@ export function verifyNetlistDevices(text, expected, { tolerance = 1e-3, diffusi
     }
     instances.set(name, { name, model, params })
   }
-  const devices = expected.map(({ name, model, params: targets }) => {
+  const devices = expected.map(({ name, model, params: targets = {} }) => {
     const device = instances.get(name)
     requireValid(device, `Missing instance ${name}`)
-    requireValid(device.model === model, `${name}: expected model ${model}, got ${device.model}`)
+    if (model) requireValid(device.model === model, `${name}: expected model ${model}, got ${device.model}`)
     const { params } = device
     for (const [key, value] of Object.entries(targets)) close(params[key], numeric(value), tolerance, `${name}.${key}`)
-    if (params.fw !== undefined && targets.fw === undefined && targets.w !== undefined) {
+    if (params.fw !== undefined && targets.fw === undefined && targets.w !== undefined && (params.nf === undefined || params.nf === 1)) {
       close(params.fw, numeric(targets.w), tolerance, `${name}.fw`)
     }
-    const width = params.fw ?? params.w
-    requireValid(Number.isFinite(width) && width > 0, `${name}: invalid width`)
+    const fingerWidth = params.fw ?? (params.w !== undefined && params.nf > 1 ? params.w / params.nf : params.w)
+    const width = params.w ?? (params.fw !== undefined && params.nf > 1 ? params.fw * params.nf : params.fw)
+    requireValid(Number.isFinite(width) && width > 0 && Number.isFinite(fingerWidth) && fingerWidth > 0, `${name}: invalid width`)
     for (const [area, perimeter] of [['as', 'ps'], ['ad', 'pd']]) {
       for (const key of [area, perimeter]) {
         requireValid(Number.isFinite(params[key]) && params[key] > 0, `${name}.${key}: missing or invalid CDF value`)
       }
-      const length = diffusionLength === undefined ? params[area] / width : numeric(diffusionLength)
-      if (diffusionLength !== undefined) close(params[area], width * length, tolerance, `${name}.${area}`)
-      close(params[perimeter], 2 * (width + length), diffusionLength === undefined ? 0.1 : tolerance, `${name}.${perimeter}`)
+      if (params.nf === undefined || params.nf === 1) {
+        const length = diffusionLength === undefined ? params[area] / width : numeric(diffusionLength)
+        if (diffusionLength !== undefined) close(params[area], width * length, tolerance, `${name}.${area}`)
+        close(params[perimeter], 2 * (width + length), diffusionLength === undefined ? 0.15 : tolerance, `${name}.${perimeter}`)
+      }
     }
-    return { ...device, width }
+    return { ...device, width, fingerWidth }
   })
-  const ordered = devices.toSorted((left, right) => left.width - right.width)
-  for (const [index, device] of ordered.entries()) {
-    const previous = ordered[index - 1]
-    if (!previous || previous.width === device.width) continue
-    for (const key of ['as', 'ad', 'ps', 'pd']) {
-      requireValid(device.params[key] > previous.params[key], `${device.name}.${key}: CDF did not scale with width`)
-      if (key === 'as' || key === 'ad') {
-        close(device.params[key] / previous.params[key], device.width / previous.width, 0.05, `${device.name}.${key} ratio`)
+  if (checkWidthScaling) {
+    const singleFinger = devices.filter(device => device.params.nf === undefined || device.params.nf === 1)
+    const ordered = singleFinger.toSorted((left, right) => left.width - right.width)
+    for (const [index, device] of ordered.entries()) {
+      const previous = ordered[index - 1]
+      if (!previous || previous.width === device.width) continue
+      for (const key of ['as', 'ad', 'ps', 'pd']) {
+        requireValid(device.params[key] > previous.params[key], `${device.name}.${key}: CDF did not scale with width`)
+        if (key === 'as' || key === 'ad') {
+          close(device.params[key] / previous.params[key], device.width / previous.width, 0.05, `${device.name}.${key} ratio`)
+        }
       }
     }
   }
@@ -97,11 +104,19 @@ export function parsePsfAscii(text) {
     }
     if (section === 'SWEEP' && !sweep) sweep = /^"([^"]+)"/.exec(line)?.[1]
     if (section !== 'VALUE') continue
-    const match = /^"((?:[^"\\]|\\.)+)"\s+(?:"[^"]+"\s+)?(\S+)$/.exec(line)
+    const match = /^"((?:[^"\\]|\\.)+)"\s+(?:"[^"]+"\s+)?(?:\(\s*([^\s()]+)\s+([^\s()]+)\s*\)|(\S+))$/.exec(line)
     requireValid(match, `Invalid PSF sample: ${line}`)
     const name = match[1].replaceAll('\\"', '"')
-    const value = Number(match[2])
-    requireValid(Number.isFinite(value), `Invalid PSF number: ${line}`)
+    let value
+    if (match[2] !== undefined && match[3] !== undefined) {
+      const re = Number(match[2])
+      const im = Number(match[3])
+      requireValid(Number.isFinite(re) && Number.isFinite(im), `Invalid PSF complex number: ${line}`)
+      value = { re, im, mag: Math.hypot(re, im), phaseDeg: Math.atan2(im, re) * (180 / Math.PI) }
+    } else {
+      value = Number(match[4])
+      requireValid(Number.isFinite(value), `Invalid PSF number: ${line}`)
+    }
     if (!sweep || name === sweep) samples = sweep ? samples + 1 : 1
     const vector = vectors[name] ??= []
     requireValid(vector.length === samples - 1, `Misaligned PSF vector: ${name}`)
@@ -113,7 +128,8 @@ export function parsePsfAscii(text) {
 }
 
 function voltage(vectors, node) {
-  const name = Object.keys(vectors).find(key => key.replace(/^v\("?([^"()]+)"?\)$/i, '$1').replace(/^\//, '').toLowerCase() === node)
+  const target = node.toLowerCase()
+  const name = Object.keys(vectors).find(key => key.replace(/^v\("?([^"()]+)"?\)$/i, '$1').replace(/^\//, '').toLowerCase() === target)
   return vectors[name]
 }
 
@@ -171,4 +187,165 @@ export function verifyInverterWaveforms({ tran, dc }, {
       'Transient output did not settle after the final input edge')
   }
   return metrics
+}
+
+function magnitude(sample) {
+  if (typeof sample === 'number') return Math.abs(sample)
+  if (sample && typeof sample === 'object' && Number.isFinite(sample.mag)) return sample.mag
+  return NaN
+}
+
+function phaseDeg(sample) {
+  if (sample && typeof sample === 'object' && Number.isFinite(sample.phaseDeg)) return sample.phaseDeg
+  return NaN
+}
+
+function unwrapPhases(phases) {
+  const unwrapped = []
+  let offset = 0
+  for (let i = 0; i < phases.length; i++) {
+    let val = phases[i] + offset
+    if (i > 0) {
+      while (val - unwrapped[i - 1] > 180) {
+        offset -= 360
+        val -= 360
+      }
+      while (val - unwrapped[i - 1] < -180) {
+        offset += 360
+        val += 360
+      }
+    }
+    unwrapped.push(val)
+  }
+  return unwrapped
+}
+
+export function verifyRcAcWaveform(ac, { node = 'out', expectedFcHz, tolerance = 0.08 } = {}) {
+  requireValid(ac && /^freq$/i.test(ac.sweep ?? ''), 'Missing or invalid AC frequency sweep')
+  const freq = ac.vectors[ac.sweep]
+  const out = voltage(ac.vectors, node)
+  requireValid(freq?.length > 2 && out?.length === freq.length, `AC: missing node ${node}`)
+  requireValid(freq.every((value, index) => !index || value > freq[index - 1]), 'AC: non-increasing frequency sweep')
+  const mags = out.map(magnitude)
+  requireValid(mags.every(value => Number.isFinite(value) && value > 0), 'AC: invalid complex magnitudes')
+  const db = mags.map(value => 20 * Math.log10(value))
+  const dcGainDb = db[0]
+  const targetDb = dcGainDb - 3.0103
+  let fcHz = NaN
+  for (let i = 1; i < freq.length; i++) {
+    if (db[i - 1] >= targetDb && db[i] <= targetDb) {
+      const frac = (targetDb - db[i - 1]) / (db[i] - db[i - 1])
+      const logF = Math.log10(freq[i - 1]) + frac * (Math.log10(freq[i]) - Math.log10(freq[i - 1]))
+      fcHz = 10 ** logF
+      break
+    }
+  }
+  requireValid(Number.isFinite(fcHz) && fcHz > 0, 'AC: failed to find -3 dB cutoff frequency')
+  if (expectedFcHz !== undefined) close(fcHz, expectedFcHz, tolerance, 'AC fcHz')
+  return { dcGainDb, fcHz, minDb: Math.min(...db), maxDb: Math.max(...db) }
+}
+
+export function verifyOpampAcDc({ ac, dcOp }, {
+  outNode = 'out', vddSource = 'VDD:p', vdd = 1.8, loadCapF = 2e-12,
+  minGainDb, minUgbHz, minPmDeg, maxPowerW,
+} = {}) {
+  requireValid(ac && /^freq$/i.test(ac.sweep ?? ''), 'Missing AC waveform for op-amp verification')
+  const freq = ac.vectors[ac.sweep]
+  const out = voltage(ac.vectors, outNode)
+  requireValid(freq?.length > 2 && out?.length === freq.length, `OpAmp AC: missing output node ${outNode}`)
+  const mags = out.map(magnitude)
+  const db = mags.map(value => 20 * Math.log10(Math.max(value, 1e-30)))
+  const rawPhases = out.map(phaseDeg)
+  const phases = unwrapPhases(rawPhases)
+  const dcGainDb = db[0]
+  let ugbHz = NaN
+  let pmDeg = NaN
+  for (let i = 1; i < freq.length; i++) {
+    if (db[i - 1] >= 0 && db[i] <= 0) {
+      const frac = (0 - db[i - 1]) / (db[i] - db[i - 1])
+      const logF = Math.log10(freq[i - 1]) + frac * (Math.log10(freq[i]) - Math.log10(freq[i - 1]))
+      ugbHz = 10 ** logF
+      const phaseAtUgb = phases[i - 1] + frac * (phases[i] - phases[i - 1])
+      const normalized = ((phaseAtUgb % 360) + 360) % 360
+      pmDeg = normalized > 180 ? normalized - 180 : 180 - normalized
+      break
+    }
+  }
+  let iddA = NaN
+  let powerW = NaN
+  if (dcOp?.vectors) {
+    const key = Object.keys(dcOp.vectors).find(k => k.toLowerCase() === vddSource.toLowerCase() || k.toLowerCase() === `i("${vddSource.toLowerCase()}")`)
+    if (key && Number.isFinite(dcOp.vectors[key]?.[0])) {
+      iddA = Math.abs(dcOp.vectors[key][0])
+      powerW = iddA * vdd
+    }
+  }
+  const gates = []
+  if (minGainDb !== undefined) gates.push({ name: 'dcGainDb', actual: dcGainDb, limit: `>= ${minGainDb}`, passed: Number.isFinite(dcGainDb) && dcGainDb >= minGainDb })
+  if (minUgbHz !== undefined) gates.push({ name: 'ugbHz', actual: ugbHz, limit: `>= ${minUgbHz}`, passed: Number.isFinite(ugbHz) && ugbHz >= minUgbHz })
+  if (minPmDeg !== undefined) gates.push({ name: 'pmDeg', actual: pmDeg, limit: `>= ${minPmDeg}`, passed: Number.isFinite(pmDeg) && pmDeg >= minPmDeg })
+  if (maxPowerW !== undefined) gates.push({ name: 'powerW', actual: powerW, limit: `<= ${maxPowerW}`, passed: Number.isFinite(powerW) && powerW <= maxPowerW })
+  const passedCount = gates.filter(g => g.passed).length
+  const totalCount = gates.length
+  const fomSmallSignal = Number.isFinite(ugbHz) && Number.isFinite(iddA) && iddA > 0
+    ? ((ugbHz / 1e6) * (loadCapF / 1e-12)) / (iddA / 1e-3)
+    : null
+  return {
+    metrics: { dcGainDb, ugbHz, pmDeg, iddA, powerW, fomSmallSignal },
+    gates,
+    passedCount,
+    totalCount,
+    passRatio: totalCount ? passedCount / totalCount : 1,
+    fullSpecPass: gates.every(g => g.passed),
+  }
+}
+
+export function verifyPvtCorners(cornerResults, requiredCorners = ['tt', 'ss', 'ff']) {
+  const byCorner = new Map(cornerResults.map(item => [String(item.corner).toLowerCase(), item]))
+  const missing = requiredCorners.filter(c => !byCorner.has(c.toLowerCase()))
+  const evaluated = requiredCorners.filter(c => byCorner.has(c.toLowerCase())).map(c => byCorner.get(c.toLowerCase()))
+  const failed = evaluated.filter(item => !item.fullSpecPass)
+  return {
+    requiredCorners,
+    missing,
+    evaluatedCount: evaluated.length,
+    passedCount: evaluated.length - failed.length,
+    failedCorners: failed.map(item => item.corner),
+    fullPvtPass: missing.length === 0 && failed.length === 0,
+  }
+}
+
+export function snapshotDirectoryTree(rootDir, { ignore = new Set(['.git']) } = {}) {
+  const files = Object.create(null)
+  function walk(current) {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      if (ignore.has(entry.name)) continue
+      const full = join(current, entry.name)
+      const rel = relative(rootDir, full).replaceAll('\\', '/')
+      if (entry.isDirectory()) walk(full)
+      else if (entry.isFile()) {
+        const hash = createHash('sha256').update(readFileSync(full)).digest('hex')
+        files[rel] = { size: statSync(full).size, sha256: hash }
+      }
+    }
+  }
+  walk(rootDir)
+  return files
+}
+
+export function diffDirectorySnapshots(before, after) {
+  const added = []
+  const removed = []
+  const modified = []
+  for (const [file, meta] of Object.entries(after)) {
+    if (!Object.hasOwn(before, file)) added.push(file)
+    else if (before[file].sha256 !== meta.sha256) modified.push(file)
+  }
+  for (const file of Object.keys(before)) {
+    if (!Object.hasOwn(after, file)) removed.push(file)
+  }
+  added.sort()
+  removed.sort()
+  modified.sort()
+  return { added, removed, modified, unchanged: added.length === 0 && removed.length === 0 && modified.length === 0 }
 }

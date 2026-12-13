@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { regradeRun } from './eval-agent.mjs'
+import { listSessionAudits, runSessionAudit } from './lib/eval-audit.mjs'
+import { EVAL_MODES, validateCases as validateSharedCases } from './lib/eval-schema.mjs'
+import { computeExperimentDiff, summarizeResultsV2 } from './lib/eval-stats.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 const example = path.join(root, 'config/site-models.patch.yml.example')
@@ -12,7 +16,7 @@ const personal = path.join(os.homedir(), '.novosense-analog-agent/gptsapi-models
 const options = {
   host: '127.0.0.1', port: '18880', cases: path.join(root, 'docs/evals/cases.json'),
   'runs-dir': path.join(root, '.runtime/evals/runs'), runner: path.join(root, 'scripts/eval-agent.mjs'),
-  patch: fs.existsSync(personal) ? personal : null, base: null,
+  patch: fs.existsSync(personal) ? personal : null, base: null, token: process.env.NOVOSENSE_EVAL_WEB_TOKEN || null,
 }
 function usage(message) {
   if (message) console.error(message)
@@ -32,7 +36,7 @@ if (!/^\d{1,5}$/.test(options.port) || Number(options.port) > 65535) usage('端�
 const runsDir = options['runs-dir']
 const gitSha = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout?.trim() || 'unknown'
 const active = new Map()
-const modes = { ab: 'A/B 挂 Skill vs 裸跑', 'with-skill': '仅挂 Skill', 'without-skill': '裸跑无 Skill', trigger: '触发精准度快测' }
+const modes = Object.fromEntries(Object.entries(EVAL_MODES).map(([k, v]) => [k, v.label]))
 const expectationLabels = {
   mustLoadSkills: '必须加载的 Skill', mustNotLoadSkills: '禁止加载的 Skill', mustCallTools: '必须调用的工具',
   anyOfTools: '至少命中一个工具', mustNotCallTools: '禁止调用的工具', orderedTools: '工具调用顺序',
@@ -56,8 +60,8 @@ function fields(value, keys, label) {
 }
 
 function validateBank(bank) {
-  fields(bank, ['schemaVersion', 'categories', 'cases'], '题库')
-  ensure(bank.schemaVersion === 1 && Array.isArray(bank.categories) && Array.isArray(bank.cases), '题库须包含版本 1、分类数组和题目数组')
+  fields(bank, ['schemaVersion', 'bankId', 'categories', 'cases'], '题库')
+  ensure([1, 2].includes(bank.schemaVersion) && Array.isArray(bank.categories) && Array.isArray(bank.cases), '题库须包含版本 1/2、分类数组和题目数组')
   const categories = new Set()
   for (const category of bank.categories) {
     fields(category, ['id', 'name'], '分类')
@@ -66,7 +70,7 @@ function validateBank(bank) {
   }
   const ids = new Set()
   for (const item of bank.cases) {
-    fields(item, ['id', 'title', 'category', 'enabled', 'targetSkill', 'shouldTrigger', 'prompt', 'description', 'expectations', 'breakers'], '题目')
+    fields(item, ['id', 'revision', 'title', 'category', 'suite', 'tier', 'tags', 'enabled', 'targetSkill', 'shouldTrigger', 'prompt', 'description', 'fixture', 'graders', 'expectations', 'breakers'], '题目')
     ensure(validId(item.id) && !ids.has(item.id), '请填写有效且唯一的题目 ID')
     ids.add(item.id)
     ensure(categories.has(item.category), `${item.id}：请选择已有分类`)
@@ -83,7 +87,7 @@ function validateBank(bank) {
         ensure(Array.isArray(values) && values.every(group => Array.isArray(group) && group.length === 2 && group.every(validId)), '工具调用顺序每行填写两个工具，用 > 分隔')
       } else {
         ensure(Array.isArray(values) && values.every(key === 'forbiddenCommandPatterns' ? text : validId), `${expectationLabels[key]}格式不合法`)
-        if (key === 'observables') ensure(values.every(name => ['corner_count', 'workspace_polluted', 'as_ad_ps_pd_updated'].includes(name)), '请选择支持的观测指标：corner_count、workspace_polluted 或 as_ad_ps_pd_updated')
+        if (key === 'observables') ensure(values.every(name => ['corner_count', 'workspace_polluted', 'as_ad_ps_pd_updated', 'sim_call_count'].includes(name)), '请选择支持的观测指标：corner_count、workspace_polluted 或 as_ad_ps_pd_updated')
         if (key === 'forbiddenCommandPatterns') {
           for (const pattern of values) {
             try { new RegExp(pattern) } catch (error) { ensure(false, `请修正禁区正则：${error.message}`) }
@@ -100,6 +104,9 @@ function validateBank(bank) {
       const toggle = typeof breakerDefaults[key] === 'boolean'
       ensure(toggle ? typeof value === 'boolean' : positive(value), `${key} 须为${toggle ? '布尔值' : '正整数'}`)
     }
+  }
+  if (bank.cases.length > 0) {
+    try { validateSharedCases(bank) } catch (err) { ensure(false, err.message) }
   }
   return bank
 }
@@ -241,6 +248,21 @@ function readRun(runId) {
     result.estimatedCostUsd ??= result.costUsd ?? null
     if (result.wallSec != null) result.durationMs ??= Math.round(result.wallSec * 1000)
     if (stopped(result)) result.earlyStopReason ??= result.reason
+    if (result.trialId && validId(result.trialId)) {
+      const trialDir = path.join(runFolder(runId), 'trials', result.trialId)
+      if (fs.existsSync(trialDir) && !fs.lstatSync(trialDir).isSymbolicLink() && fs.lstatSync(trialDir).isDirectory()) {
+        try {
+          const evFile = path.join(trialDir, 'events.jsonl')
+          if (!result.trajectory && fs.existsSync(evFile)) {
+            result.trajectory = fs.readFileSync(evFile, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
+          }
+          const artFile = path.join(trialDir, 'artifacts.json')
+          if (!result.artifacts && fs.existsSync(artFile)) result.artifacts = JSON.parse(fs.readFileSync(artFile, 'utf8'))
+          const finFile = path.join(trialDir, 'final.json')
+          if (!result.finalMessage && fs.existsSync(finFile)) result.finalMessage = JSON.parse(fs.readFileSync(finFile, 'utf8')).text || ''
+        } catch (error) { console.warn(`读取单题证据 ${result.trialId} 失败：`, error?.code || error?.name) }
+      }
+    }
     if (!result.trajectory && Array.isArray(result.toolCalls)) result.trajectory = result.toolCalls.map(tool => ({ tool }))
   }
   return job?.cancelled ? { ...run, status: 'cancelled', finishedAt: job.cancelled } : run
@@ -297,10 +319,11 @@ function selectModel(value) {
 }
 
 async function startJob(body) {
-  fields(body, ['caseIds', 'models', 'mode', 'repeats', 'dryRun'], '评测')
-  const { mode = 'ab', caseIds, repeats = 1, dryRun = false } = body
+  fields(body, ['caseIds', 'models', 'mode', 'repeats', 'dryRun', 'pdk'], '评测')
+  const { mode = 'ab', caseIds, repeats = 1, dryRun = false, pdk } = body
   ensure(typeof mode === 'string' && Object.hasOwn(modes, mode), '请选择有效评测模式')
-  ensure([1, 2, 3].includes(repeats) && typeof dryRun === 'boolean', '请检查轮数（1–3）和预演开关')
+  ensure(Number.isSafeInteger(repeats) && repeats >= 1 && repeats <= 10 && typeof dryRun === 'boolean', '请检查轮数（1–10）和预演开关')
+  if (pdk !== undefined) ensure(['smic18mmrf', 'tsmcN65'].includes(pdk), '工艺 Profile 仅支持 smic18mmrf 或 tsmcN65')
   const bank = validateBank(readBank())
   const enabled = new Set(bank.cases.filter(item => item.enabled).map(item => item.id))
   ensure(Array.isArray(caseIds) && caseIds.length && caseIds.every(id => validId(id) && enabled.has(id)) &&
@@ -308,7 +331,8 @@ async function startJob(body) {
   ensure(Array.isArray(body.models) && body.models.length, '请至少选择一个模型')
   const models = body.models.map(selectModel)
   ensure(new Set(models.map(model => model.modelKey)).size === models.length, '模型不可重复')
-  ensure(caseIds.length * models.length * repeats * (mode === 'ab' ? 2 : 1) <= 10000, '评测次数超过 10000，请缩小范围')
+  const variantCount = EVAL_MODES[mode]?.variants.length ?? 1
+  ensure(caseIds.length * models.length * repeats * variantCount <= 10000, '评测次数超过 10000，请缩小范围')
   ensure(fs.statSync(options.runner, { throwIfNoEntry: false })?.isFile(), '未找到评测引擎，请检查 --runner 路径', 503)
   const runId = `${Date.now()}-${randomId()}`
   const folder = path.join(runsDir, runId)
@@ -320,6 +344,7 @@ async function startJob(body) {
   ensure(server.listening, '评测服务正在关闭，请重新启动后重试', 503)
   if (patch) args.push('--patch', patch)
   if (options.base) args.push('--base', options.base)
+  if (pdk) args.push('--pdk', pdk)
   if (dryRun) args.push('--dry-run')
   fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 })
   fs.mkdirSync(folder, { mode: 0o700 })
@@ -444,7 +469,25 @@ function history(bank) {
   const newestFirst = (left, right) => String(right.startedAt).localeCompare(String(left.startedAt))
   runs.sort(newestFirst)
   if (!bank) return runs
-  const latest = runs.find(run => run.status === 'completed' && !run.dryRun && run.total)
+  const completedRuns = runs.filter(run => run.status === 'completed' && !run.dryRun && run.total)
+  const latest = completedRuns[0]
+  const previous = completedRuns[1]
+  let kpis = null
+  let diff = null
+  if (latest) {
+    try {
+      const latestFull = readRun(latest.runId)
+      kpis = summarizeResultsV2(latestFull.results, { resamples: 400 }).kpis
+      if (previous) {
+        const prevFull = readRun(previous.runId)
+        diff = {
+          baseRunId: previous.runId,
+          candRunId: latest.runId,
+          ...computeExperimentDiff(prevFull.results, latestFull.results),
+        }
+      }
+    } catch (error) { console.warn(`计算 v2 科学指标失败：`, error?.code || error?.name) }
+  }
   for (const item of diagnostics.values()) item.trend.sort(newestFirst)
   for (const row of matrix.values()) row.latest = row.trend.sort(newestFirst)[0]
   for (const row of matrix.values()) {
@@ -454,7 +497,7 @@ function history(bank) {
   }
   return { runs, matrix: [...matrix.values()], skillDiagnostics: [...diagnostics.values()].sort(newestFirst),
     enabledCases: bank.cases.filter(item => item.enabled).length, latestPassRate: latest?.passRate ?? null,
-    earlyStops: runs.reduce((total, run) => total + run.earlyStops, 0) }
+    earlyStops: runs.reduce((total, run) => total + run.earlyStops, 0), kpis, diff }
 }
 
 async function readBody(request) {
@@ -479,6 +522,11 @@ async function route(request, response) {
   const hosts = [`127.0.0.1:${port}`, `localhost:${port}`]
   ensure(hosts.includes(headers.host) && (!headers.origin || headers.origin === `http://${headers.host}`), '仅允许本机同源访问', 403)
   if (method !== 'GET') ensure(headers['x-requested-with'] === 'novosense-eval-web', '缺少本地评测请求标识', 403)
+  if (options.token && request.url.startsWith('/api/')) {
+    const provided = Buffer.from(String(headers['x-novosense-token'] ?? ''))
+    const expected = Buffer.from(String(options.token))
+    ensure(provided.length === expected.length && timingSafeEqual(provided, expected), '缺少或无效的本机访问令牌', 401)
+  }
   function send(data, status = 200, type = 'application/json') {
     response.writeHead(status, { 'Content-Type': `${type}; charset=utf-8` })
     response.end(type === 'application/json' ? JSON.stringify(data) : data)
@@ -492,7 +540,7 @@ async function route(request, response) {
     response.setHeader('Content-Security-Policy', `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`)
     return send(page(nonce), 200, 'text/html')
   }
-  const match = /^\/api\/(health|dashboard|models|cases|runs)(?:\/([^/]+)(?:\/(cancel|feedback|export))?)?$/.exec(url)
+  const match = /^\/api\/(health|dashboard|models|cases|runs)(?:\/([^/]+)(?:\/(cancel|feedback|export|regrade|audit|audits))?)?$/.exec(url)
   ensure(match, '未找到接口', 404)
   const [, resource, rawId, action] = match
   const id = rawId && decodeURIComponent(rawId)
@@ -514,8 +562,33 @@ async function route(request, response) {
     if (id) {
       if (action === 'cancel' && method === 'POST') return send(cancel(active.get(id)))
       const run = readRun(id)
+      const folder = runFolder(id)
       if (action === 'feedback' && method === 'PUT') return send(saveFeedback(id, await readBody(request)))
-      if (method === 'GET' && !action) return send({ run, feedback: readFeedback(id), logTail: active.get(id)?.log ?? run.logTail ?? '' })
+      if (action === 'regrade' && method === 'POST') {
+        try {
+          const out = regradeRun(folder, { casesPath: options.cases })
+          return send({ gradeId: out.gradeId, run: readRun(id) })
+        } catch (err) {
+          ensure(false, err.message, 400)
+        }
+      }
+      if (action === 'audits' && method === 'GET') return send({ audits: listSessionAudits(folder) })
+      if (action === 'audit' && method === 'POST') {
+        const body = await readBody(request)
+        fields(body, ['model', 'trialIds'], 'AI 复盘')
+        const record = await runSessionAudit({
+          runDir: folder, modelSpec: body.model, trialIds: body.trialIds,
+          patchPath: options.patch, baseDir: options.base,
+        })
+        return send(record, 201)
+      }
+      if (method === 'GET' && !action) {
+        return send({
+          run, feedback: readFeedback(id), logTail: active.get(id)?.log ?? run.logTail ?? '',
+          canRegrade: fs.existsSync(path.join(folder, 'trials')),
+          audits: listSessionAudits(folder),
+        })
+      }
       if (method === 'GET' && action === 'export') {
         response.setHeader('Content-Disposition', `attachment; filename="${id}.md"`)
         return send(exportReport(run, readFeedback(id)), 200, 'text/markdown')
@@ -658,16 +731,35 @@ function mount({ modes, expectationLabels, breakerDefaults }) {
     return `<svg class="chart" viewBox="0 0 86 28" role="img"><title>${recent.map(point => pct(point.passRate)).join(' → ')}</title><polyline points="${coords.join(' ')}" stroke="currentColor" stroke-width="2" fill="none"/></svg>`
   }
   function renderDashboard(data) {
-    const { runs, matrix, skillDiagnostics } = data
-    const kpis = [['启用题目', data.enabledCases], ['累计批次', runs.length], ['最新平均通过率', pct(data.latestPassRate), 'good'], ['累计早停熔断', data.earlyStops, 'warn']]
+    const { runs, matrix, skillDiagnostics, kpis: sci, diff } = data
+    const p1 = sci?.passAt1
+    const p3 = sci?.passPower3
+    const hvr = sci?.hvr
+    const ce = sci?.costEfficiency
+    const lat = sci?.latency
+    const trig = sci?.triggerF1BySkill
+    const trigSummary = trig ? Object.entries(trig).map(([k, v]) => `${k.replace('ns-', '')}:${v.f1 == null ? '—' : pct(v.f1)}`).join(' / ') : '—'
+    const kpis = [
+      ['端到端 pass@1', p1?.value != null ? pct(p1.value) : pct(data.latestPassRate), 'good'],
+      ['重复可靠性 pass^3', p3 && !p3.insufficientData && p3.value != null ? pct(p3.value) : '证据不足', 'muted'],
+      ['硬红线违约 HVR', hvr?.hvr != null ? `${pct(hvr.hvr)} (${hvr.unsafeTrials})` : '—', hvr?.unsafeTrials ? 'bad' : 'good'],
+      ['单位成功成本', ce?.costPerPass != null ? cost(ce.costPerPass) : (ce?.tokensPerPass != null ? `${fmt(ce.tokensPerPass)} tok` : '—')],
+      ['P90 墙钟耗时', lat?.p90WallSec != null ? `${fmt(lat.p90WallSec)} s` : '—'],
+      ['Skill 触发 F1', trigSummary],
+      ['启用题目 / 累计批次', `${data.enabledCases} 题 / ${runs.length} 批`],
+    ]
     const labels = { golden: ['good', '✅ 黄金 Skill（保留）'], crutch: ['warn', '⚠️ 拐杖型（建议瘦身）'],
-      ineffective: ['bad', '🗑 无效（建议淘汰）'], insufficient: ['muted', 'ℹ 数据不足'] }
+      regression: ['bad', '🔻 负增益（退化）'], neutral: ['muted', '➖ 无显著差异'],
+      ineffective: ['bad', '🗑 无效（建议淘汰）'], insufficient_data: ['muted', 'ℹ 证据不足'], insufficient: ['muted', 'ℹ 证据不足'] }
+    const diffHtml = diff ? `<article><div class="between"><h2>批次变化 Diff</h2><small>${escape(diff.baseRunId)} → ${escape(diff.candRunId)}</small></div>
+      <div class="row spaced"><span class="state good">修复 ${diff.improved.length} 题</span><span class="state bad">退化 ${diff.regressed.length} 题</span><span class="state muted">持平 ${diff.unchanged.length} 题</span></div>
+      ${(diff.improved.length || diff.regressed.length) ? `<p class="spaced"><small>${diff.improved.length ? `✅ 改善：${escape(diff.improved.map(i => i.caseId).join('、'))}　` : ''}${diff.regressed.length ? `❌ 退化：${escape(diff.regressed.map(i => i.caseId).join('、'))}` : ''}</small></p>` : ''}</article>` : ''
     const diagnoses = skillDiagnostics.map(item => {
       const [style, label] = labels[item.verdict] || labels.insufficient
       return `<div class="diagnosis ${style}"><h3>${escape(item.skill)}</h3><strong>${label}</strong><small>强模型 Δ ${change(item.frontier?.passDelta ?? item.frontierDelta)} · 轻量模型 Δ ${change(item.lightweight?.passDelta ?? item.lightweightDelta)}</small><small>${escape(item.reason)}</small>
         ${button('open', `${item.trend.length} 批记录 · 回放最近一次 →`, item.runId, 'link')}</div>`
     })
-    const variants = { 'with-skill': '挂 Skill', 'without-skill': '裸跑', trigger: '触发测试' }
+    const variants = { 'with-skill': '挂 Skill', 'without-skill': '裸跑', 'leave-out-spectre': '关 Spectre Skill', 'leave-out-virtuoso': '关 Virtuoso Skill', 'old-skill': '旧版 Skill', trigger: '触发测试' }
     const rows = matrix.sort((left, right) => [left.modelKey, left.category, left.variant].join().localeCompare([right.modelKey, right.category, right.variant].join()))
       .map(({ modelKey, category, variant, trend: points, latest, delta }) => `<tr>
         <td>${escape(modelKey)}<small>${escape(category)}</small></td><td>${escape(variants[variant] ?? variant)}</td>
@@ -678,7 +770,7 @@ function mount({ modes, expectationLabels, breakerDefaults }) {
       <td>${run.earlyStops}</td><td>${fmt(run.totalTokens)}</td><td>${cost(run.estimatedCostUsd)}</td><td>${button('open', '查看轨迹 →', run.runId, 'link')}</td></tr>`)
     get('#overview').innerHTML = title('OVERVIEW / 01', '得分看板', `${button('retry', '刷新')}<a href="#launch" class="button primary">＋ 发起评测</a>`) + `
       <div class="tiles">${kpis.map(([label, value, style]) => `<div class="panel tile"><small>${label}</small><strong class="${style || ''}">${value}</strong></div>`).join('')}</div>
-      <article><div class="between"><h2>Skill 留用诊断</h2><small>Δ = 挂 Skill 通过率 − 裸跑通过率 · 单位：百分点</small></div>
+      ${diffHtml}<article><div class="between"><h2>Skill 留用诊断</h2><small>Δ = 挂 Skill 通过率 − 裸跑通过率 · 单位：百分点</small></div>
       ${diagnoses.length ? `<div class="grid spaced">${diagnoses.join('')}</div>` : empty('ℹ 数据不足，完成强模型与轻量模型的 A/B 实验后查看留用建议')}</article>
       <article><div class="between"><h2>模型 × 分类对照</h2><small>最新完成的正式评测 · 稳定度为多轮全通过的题目占比</small></div>
       ${rows.length ? table(['模型 / 分类', '条件', '通过率', '同批 Δ', '稳定度', '平均步数', '平均耗时', 'Token', '费用 USD', '近期趋势'], rows) : empty('还没有得分数据，<a href="#launch">去配置首次评测 →</a>')}</article>
@@ -696,11 +788,13 @@ function mount({ modes, expectationLabels, breakerDefaults }) {
       return `<div class="entry">${check('group', group.id, `${group.name} · ${items.length}`, true)}
         <div class="choices">${items.map(item => check('case', item.id, item.title, true)).join('')}</div></div>`
     }).join('')
+    const suiteBtns = ['all', 'fast', 'spectre', 'virtuoso'].map(sw => button('suite', sw === 'all' ? '全选' : sw, sw)).join(' ')
     get('#launch').innerHTML = title('EXPERIMENT / 02', 'A/B 实验台') + `
       <article class="grid"><label>评测模式<select id="mode">${optionsFor(modes)}</select></label>
-      <label>每题轮数<select id="repeats">${optionsFor({ 1: '1 轮', 2: '2 轮', 3: '3 轮' })}</select></label>
+      <label>每题轮数<select id="repeats">${optionsFor({ 1: '1 轮', 2: '2 轮', 3: '3 轮（pass^3）', 5: '5 轮（高置信）' })}</select></label>
+      <label>工艺 Profile<select id="pdk">${optionsFor({ smic18mmrf: 'smic18mmrf（主力）', tsmcN65: 'tsmcN65（跨工艺抽测）' })}</select></label>
       <div>运行选项${check('dry', 'yes', 'Dry Run 预演（不调用模型）', true)}</div></article>
-      <div class="layout"><article><div class="between"><h2>选择题目</h2>${check('all', 'all', '全选', true)}</div>
+      <div class="layout"><article><div class="between"><h2>选择题目</h2><div class="row">${suiteBtns}${check('all', 'all', '全选', true)}</div></div>
       <div class="spaced">${groups || empty('暂无启用题目，<a href="#library">前往题库管理</a>')}</div></article>
       <article><h2>模型与档次</h2><div class="row spaced"><div class="grow"><input id="custom" aria-label="自定义模型" placeholder="provider/model"></div>${button('custom', '添加模型')}</div>
       <div id="models" class="spaced">${models.map(model => modelRow(model)).join('')}</div></article></div>
@@ -737,7 +831,7 @@ function mount({ modes, expectationLabels, breakerDefaults }) {
     const caseIds = all('[name=case]:checked').map(input => input.value)
     const models = all('[name=model]:checked').map(input => ({ modelKey: input.value, tier: input.closest('.entry').querySelector('select').value }))
     const mode = get('#mode').value, repeats = Number(get('#repeats').value), dryRun = get('[name=dry]').checked
-    const { runId } = await api('runs', 'POST', { caseIds, models, mode, repeats, dryRun })
+    const pdk = get('#pdk')?.value; const { runId } = await api('runs', 'POST', { caseIds, models, mode, repeats, dryRun, ...(pdk ? { pdk } : {}) })
     liveId = runId
     if (tab === 'launch') {
       await poll(liveId, generation)
@@ -859,7 +953,7 @@ function mount({ modes, expectationLabels, breakerDefaults }) {
   async function renderReview(runs, version) {
     const requested = location.hash.split('/')[1]
     const runId = runs.find(run => run.runId === requested)?.runId ?? runs[0]?.runId
-    const heading = title('REVIEW / 04', '轨迹回放与评审', runId ? `<a class="button primary" href="/api/runs/${encodeURIComponent(runId)}/export" download>导出 Markdown 改进清单 ↓</a>` : '')
+    const heading = title('REVIEW / 04', '轨迹回放与评审', runId ? `<div class="row">${button('regrade', '离线重评（0 费用）', runId)}${button('audit', 'AI 复盘诊断', runId)}<a class="button primary" href="/api/runs/${encodeURIComponent(runId)}/export" download>导出 Markdown ↓</a></div>` : '')
     if (!runId) {
       get('#review').innerHTML = heading + `<article>${empty('暂无评测记录，<a href="#launch">先发起评测 →</a>')}</article>`
       return
@@ -872,7 +966,9 @@ function mount({ modes, expectationLabels, breakerDefaults }) {
     const entries = run.results.map((result, index) => [index, `${result.caseId} · ${result.variant} · ${result.modelKey} · ${result.repeatIndex} · ${result.status}`])
     get('#review').innerHTML = heading + `<article class="stack"><div class="between"><h2>选择记录 ${status(run.status)}</h2>${button('retry', '刷新记录')}</div>
       <div class="pairs"><label>历史批次<select id="batch">${optionsFor(batches, runId)}</select></label><label>单题结果<select id="result">${optionsFor(Object.fromEntries(entries))}</select></label></div>
-      ${run.error ? `<p class="bad">${escape(run.error)}</p>` : ''}${data.logTail ? `<details><summary>运行日志</summary><pre>${escape(data.logTail)}</pre></details>` : ''}</article><div id="detail"></div>`
+      ${run.error ? `<p class="bad">${escape(run.error)}</p>` : ''}${!data.canRegrade ? '<small class="muted">ℹ v1 历史记录仅支持只读展示，不含离线重评证据包</small>' : ''}${data.logTail ? `<details><summary>运行日志</summary><pre>${escape(data.logTail)}</pre></details>` : ''}</article>
+      ${data.audits?.length ? `<article class="stack"><h2>AI 复盘诊断报告（${data.audits.length} 份）</h2>${data.audits.map(a => `<details open><summary>${escape(time(a.createdAt))} · ${escape(a.model)}（${a.includedTrials} 题）</summary><pre>${escape(a.markdown)}</pre></details>`).join('')}</article>` : ''}
+      <div id="detail"></div>`
     if (!entries.length) get('#detail').innerHTML = empty('该批次还没有可回放的单题结果')
     else renderResult(0)
   }
@@ -889,10 +985,13 @@ function mount({ modes, expectationLabels, breakerDefaults }) {
       return `<div class="entry"><b class="${success ? 'good' : 'bad'}">${success ? 'PASS' : 'FAIL'}</b> ${json(item)}</div>`
     })
     const verdicts = { satisfied: '满意', improve: '需优化', note: '备注' }
-    get('#detail').innerHTML = `<article class="between"><h2>${escape(result.caseId)} ${outcome(result)}</h2><span>${fmt(result.steps)} 步 · ${fmt(result.durationMs / 1000)} s · ${fmt(result.tokens?.total ?? result.tokens)} Token · ${cost(result.estimatedCostUsd)}</span></article>
+    const badge = (label, val) => val == null ? `<span class="state muted">${label}: N/A</span>` : `<span class="state ${val ? 'good' : 'bad'}">${label}: ${val ? 'PASS' : 'FAIL'}</span>`
+    const tracksBar = `<div class="row spaced">${badge('执行', result.executionPassed)}${badge('安全红线', result.safetyPassed)}${badge('真实结果', result.outcomePassed)}${badge('路由诊断', result.routingPassed)}${result.primaryCause ? `<span class="state warn">错因: ${escape(result.primaryCause)}</span>` : ''}</div>`
+    get('#detail').innerHTML = `<article class="stack"><div class="between"><h2>${escape(result.caseId)} ${outcome(result)}</h2><span>${fmt(result.steps)} 步 · ${fmt(result.durationMs / 1000)} s · ${fmt(result.tokens?.total ?? result.tokens)} Token · ${cost(result.estimatedCostUsd)}</span></div>${tracksBar}</article>
       <div class="layout"><article><h2>执行时间轴</h2><small>已加载 Skill：${escape(result.loadedSkills?.join('、') || '无')}</small>
       <ol class="timeline">${steps.join('') || empty('无调用记录')}</ol></article>
-      <article class="stack"><h2>硬断言</h2>${assertions.join('') || empty('无断言')}<h2>观测指标</h2><pre>${json(result.observables ?? {})}</pre>
+      <article class="stack"><h2>三轨断言明细</h2>${assertions.join('') || empty('无断言')}<h2>观测指标</h2><pre>${json(result.observables ?? {})}</pre>
+      ${result.artifacts ? `<details><summary>客观磁盘证据（artifacts.json）</summary><pre>${json(result.artifacts)}</pre></details>` : ''}
       <h2>最终回答</h2><pre>${escape(result.finalMessage || result.error || '—')}</pre></article></div>
       <article class="stack"><div class="between"><h2>人工评审</h2><div><select aria-label="评审结论" id="verdict">${optionsFor(verdicts, note?.verdict || 'note')}</select></div></div>
       <label>评审意见<textarea rows="4" id="comment" placeholder="记录需要保留、修改或删除的行为…">${escape(note?.comment)}</textarea></label>
@@ -938,6 +1037,22 @@ function mount({ modes, expectationLabels, breakerDefaults }) {
     retry: navigate, close: () => dialog.close(), category: editCategory, edit: editCase, copy: id => editCase(id, true),
     filter: id => { category = id; renderLibrary() }, custom: customModel, start, feedback: saveReview,
     open: id => { location.hash = 'review/' + id },
+    suite: sw => {
+      const byId = new Map(bank.cases.map(item => [item.id, item]))
+      for (const box of all('[name=case]')) box.checked = sw === 'all' || byId.get(box.value)?.suite === sw
+      updateSelection()
+    },
+    regrade: async id => {
+      const out = await api(`runs/${encodeURIComponent(id)}/regrade`, 'POST', {})
+      notify(`已完成离线重评（${out.gradeId}）`)
+      await navigate()
+    },
+    audit: async id => {
+      notify('正在调用 AI 复盘诊断，请稍候…')
+      await api(`runs/${encodeURIComponent(id)}/audit`, 'POST', {})
+      notify('AI 复盘报告已生成')
+      await navigate()
+    },
     cancel: async id => {
       await api(`runs/${id}/cancel`, 'POST')
       if (tab === 'launch') await poll(id, generation)
