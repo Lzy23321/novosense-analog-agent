@@ -6,18 +6,19 @@
 
 面向纳芯微模拟电路工程师打造公司内网可落地的 **Agent 工作台**（基于 DeepSeek Harness），分**两大阶段**持续演进：
 
-- **第一阶段（Phase 1｜近期 1 ～ 1.5 个月主攻落地）**：打通零 `sudo` 离线底座、Virtuoso 设计库浏览、**Virtuoso/Spectre 仿真闭环 + Skill 分层记忆治理 + 品牌/账号/Token 用量配套**、**DSH Workflow Canvas 标准化工程报告自动生成**与 Analog Canvas 集成，完成全离线打包与内网实机灰度。
-- **第二阶段（Phase 2｜中长期能力深化）**：构建模拟电路**企业级知识库**（论文/IP 库/Datasheet）、**电路设计与信息检索双领域 Benchmark**，并探索结合 **Cadence 工具链 + Agent 代码与 AI 的工艺迁移（Porting）自动化**。
+- **第一阶段（Phase 1｜近期主攻落地）**：打通零 `sudo` 离线底座、Virtuoso 设计库浏览、**Virtuoso/Spectre 仿真闭环 + Skill 分层记忆治理 + 品牌/账号/Token 用量配套 + Eval Hub v2**；短期后半段聚焦 **Analog Canvas 原理图集成（M5）**，完成后再统一重打全离线底座、集中实机测试与内网灰度。
+- **第二阶段（Phase 2｜中长期能力深化）**：引入 **DSH Workflow Canvas 标准化工程报告自动生成（M4，2026-12-13 调至中长期）**、构建模拟电路**企业级知识库（M8）**、完善**电路设计与信息检索双领域 Benchmark（M9）**，并探索结合 **Cadence 工具链 + Agent 代码与 AI 的工艺迁移（Porting）自动化（M10）**。
 
 ```text
-Phase 1（1 ～ 1.5 个月落地闭环）：
+Phase 1（近期落地闭环）：
   零 sudo 离线底座 (M1) → 设计库侧栏与电路引用 (M2)
-  → Virtuoso 仿真闭环 + Skill 分层治理 + 品牌/账号/Token 看板 (M3)
-  → Workflow Canvas 标准化报告自动生成 (M4) → Analog Canvas 原理图集成 (M5)
-  → 全离线整包验收 (M6) → 内网实机灰度上线 (M7)
+  → Virtuoso 仿真闭环 + Skill 分层治理 + 品牌/账号/Token 看板 + Eval Hub v2 (M3)
+  → Analog Canvas 原理图集成 (M5·当前下一项)
+  → 全离线整包验收与集中实机测试 (M6) → 内网实机灰度上线 (M7)
 
 Phase 2（中长期战略演进）：
-  企业级知识库 (M8) → 电路设计 & 信息检索双 Benchmark (M9) → Cadence + AI Porting 自动化 (M10)
+  Workflow Canvas 标准化报告自动生成 (M4·后置) → 企业级知识库 (M8)
+  → 电路设计 & 信息检索双 Benchmark (M9) → Cadence + AI Porting 自动化 (M10)
 ```
 
 ### 公司内网落地关键特征（设计时必须兜底）
@@ -35,16 +36,16 @@ Phase 2（中长期战略演进）：
 |---|---|---|---|
 | **M1** | 底座与多用户隔离脚手架 | 跑通零 `sudo` 只读底座：Node 26 + DSH + 侧栏 + 离线商城 + 绿色中文 Firefox + 便携雾凇拼音 + 双用户并发验收 | ✅ 已完成（`v0.1.0`） |
 | **M2** | 设计库侧边栏与工作区 `cds.lib` 绑定插件 | 工作区可选自动扫描绑定区内 `cds.lib`，右侧 `DSH-better-sidebar` 提供 Library Manager 风格浏览、聊天框电路快捷引用与复制路径 | ✅ 已完成（`v0.2.0`） |
-| **M3** | Virtuoso 仿真闭环、Skill 分层治理与品牌/账号/Token 配套 | **M3a 已验收**（`v0.3.0-m3a`）：`NovaLab / 纳芯智研` 品牌化、速石 fastHub 首次绑定与全公司用量总览、`dsh-context@0.90.1` 离线净化与速石余额融合；**M3b 核心已落地收尾中**：`novosense-skill-hub`、`novosense-sim`、离线 Python 3.11 与 Cadence 索引、3 套公司级 Skill（余 CDF 修正、安全加固与全量 UAT 收尾） | 🚧 M3a 已验收，M3b 核心已落地收尾中 |
-| **M4** | DSH Workflow Canvas 与标准化工程报告自动生成 | 配置并离线接入 DSH Workflow Canvas，构建模拟研发自定义 Flow，实现 Agent 自主产出固定高质量格式的架构 Review / 前仿最终 / Spec 定义等报告 | ⏳ 待开始 |
-| **M5** | Analog Canvas 内网适配与 DSH 深度集成 | 落地 Canvas 最小补丁与自研 Cordis 插件，实现侧栏内打开/管理本地原理图工程与每用户独立令牌隔离 | ⏳ 待开始 |
-| **M6** | 全离线自包含打包与多用户全量验收 | 产出无外网/无 `sudo` 完整离线交付包（含全部插件/共享 Skill/Workflow/浏览器/输入法/`workerd`），完成多账号并发与浏览器全量验收 | ⏳ 待开始 |
+| **M3** | Virtuoso 仿真闭环、Skill 分层治理、品牌/账号/Token 配套与 Eval Hub v2 | 已完成多 Virtuoso 自动接入、后台受控 `Xvfb` 池、防撞锁草稿、多 GUI 避忙择优与空目录防串库、核心 Skill 收敛为 2 套（`ns-spectre-run` / `ns-virtuoso-gui`），并升级 NovaLab Eval Hub v2 与双赛道题库 | ✅ 代码已落地（待 M5 后与底座统一测试） |
+| **M5** | Analog Canvas 内网适配与 DSH 深度集成 | **近期下一项**：落地 Canvas 最小补丁与自研 Cordis 插件，实现侧栏内打开/管理本地原理图工程与每用户独立令牌隔离 | ⏳ 下一阶段主攻 |
+| **M6** | 全离线自包含打包与多用户/实机全量验收 | M5 完成后重打无外网/无 `sudo` 完整离线交付包（含全部插件/2 套共享 Skill/浏览器/输入法/`workerd`），集中跑 Eval Hub v2 实测、多账号并发与浏览器全量验收 | ⏳ 待 M5 完成后执行 |
 | **M7** | 文档收口与公司内网实机灰度上线 | 完善管理员与工程师上手手册，补齐公司 Rocky 8.9 实机基线参数并完成首批模拟工程师实机灰度 | ⏳ 待开始 |
 
-### 第二阶段（Phase 2：中长期演进｜知识底座、评测基准与 Porting 自动化）
+### 第二阶段（Phase 2：中长期演进｜Workflow 报告、知识底座、评测基准与 Porting 自动化）
 
 | 里程碑 | 名称 | 核心目标 | 当前状态 |
 |---|---|---|---|
+| **M4** | DSH Workflow Canvas 与标准化工程报告自动生成（已后置） | 配置并离线接入 DSH Workflow Canvas，构建模拟研发自定义 Flow，实现 Agent 自主产出固定高质量格式的架构 Review / 前仿最终 / Spec 定义等报告 | 🗺️ 中长期规划（2026-12-13 从近期移入） |
 | **M8** | 模拟电路企业级知识库构建 | 沉淀并结构化接入论文、公司内部 IP 库、器件/竞品 Datasheet、工艺设计规则与历史复盘文档，提供可溯源 RAG 检索能力 | 🗺️ 中长期规划 |
 | **M9** | 电路设计与信息检索双领域 Benchmark 构建 | 建立可回归的电路设计领域 Benchmark 与信息检索领域 Benchmark，量化评测模型、Skill、Workflow 与知识库效果 | 🗺️ 中长期规划 |
 | **M10** | 工艺迁移（Porting）自动化 | 结合 Cadence 原生迁移/脚本工具链与 Agent 确定性代码 + AI 尺寸重算与仿真闭环调优，实现工艺 Porting 自动化 | 🗺️ 中长期规划 |
@@ -108,7 +109,7 @@ Phase 2（中长期战略演进）：
 
 ---
 
-### 里程碑 4（M4）：DSH Workflow Canvas 配置与模拟研发标准化报告自动生成（⏳ 待开始）
+### 里程碑 4（M4）：DSH Workflow Canvas 配置与模拟研发标准化报告自动生成（🗺️ 已调至 Phase 2 中长期规划）
 
 **目标**：引入并离线配置 **DSH Workflow Canvas** 插件，将模拟电路研发中最耗时的评审与总结文档沉淀为可复用、可编排的标准化工作流，让 Agent 按固定工程模板自动产出高质量报告。
 
@@ -126,7 +127,7 @@ Phase 2（中长期战略演进）：
 
 ---
 
-### 里程碑 5（M5）：Analog Canvas 内网适配与 DSH 深度集成（⏳ 待开始）
+### 里程碑 5（M5）：Analog Canvas 内网适配与 DSH 深度集成（🎯 当前下一阶段主攻）
 
 **目标**：把 `analog-canvas`（0.9.2）适配到公司内网环境，并以独立 Cordis 插件接入 DSH 与 `DSH-better-sidebar`，补齐可视化原理图绘制与编辑体验。
 
