@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "releases": [
+    {
+      "releaseId": "20261215-deepseek-v4.1-flash-4-9-3-a-b-83b270",
+      "title": "deepseek-v4.1-flash 等 4 模型 · 9题×3 · A/B 对照",
+      "subtitle": "deepseek-v4.1-flash 等 4 模型 · 手算放大器单位增益带宽、离线查询 Cadence SKILL 函数用法 等 9 题×3",
+      "tags": [
+        "ab"
+      ],
+      "pinned": true,
+      "publishedAt": "2026-12-15T07:25:33.450Z",
+      "sourceRunId": "1797315238819-a92e5f6ad425bdd3",
+      "mode": "ab",
+      "sha": "422e649",
+      "modelCount": 4,
+      "caseCount": 5,
+      "totalTrials": 104,
+      "passRate": 0.7352941176470589,
+      "totalTokens": 4162370,
+      "avgWallSec": 36.46026789317306,
+      "totalCostUsd": 5.833481456,
+      "hasAiSummary": false
+    },
+    {
+      "releaseId": "20261215-deepseek-deepseek-v4.1-flash-3-1-a-b-a9e39c",
+      "title": "deepseek/deepseek-v4.1-flash 等 3 模型 · 1题 · A/B 对照",
+      "subtitle": "deepseek/deepseek-v4.1-flash 等 3 模型 · 离线查询 Cadence SKILL 函数用法 (1题)",
+      "tags": [
+        "ab"
+      ],
+      "pinned": true,
+      "publishedAt": "2026-12-15T05:19:26.064Z",
+      "sourceRunId": "1797310852683-f37992093a983d30",
+      "mode": "ab",
+      "sha": "422e649",
+      "modelCount": 3,
+      "caseCount": 1,
+      "totalTrials": 6,
+      "passRate": 0.8333333333333334,
+      "totalTokens": 493199,
+      "avgWallSec": 37.05965252033334,
+      "totalCostUsd": 0.24320171000000002,
+      "hasAiSummary": false
+    }
+  ]
+}

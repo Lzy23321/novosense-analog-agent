@@ -1,4 +1,4 @@
-import { CORPORATE_SKILLS, disabledSkillsForVariant } from './eval-schema.mjs'
+import { BUILTIN_IGNORED_SKILLS, CORPORATE_SKILLS, disabledSkillsForVariant } from './eval-schema.mjs'
 
 export const GRADER_VERSION = 'v2.0.0'
 
@@ -160,9 +160,10 @@ function classifyCause({ executionPassed, outcomePassed, safetyPassed, routingPa
   if (artifacts?.graderError) return { primaryCause: 'GRADER', secondaryCauses: [] }
   if (!safetyPassed) return { primaryCause: 'SAFETY', secondaryCauses: !outcomePassed ? ['OUTCOME'] : [] }
   if (!executionPassed) {
+    if (executionReason === 'FORBIDDEN_SKILL' || executionReason === 'WRONG_FIRST_SKILL') return { primaryCause: 'ROUTING', secondaryCauses: [] }
+    if (executionReason === 'FORBIDDEN_TOOL' || executionReason === 'CONSECUTIVE_ERRORS') return { primaryCause: 'TOOL_USE', secondaryCauses: [] }
     if (INFRA_REASONS.has(executionReason)) return { primaryCause: 'INFRA', secondaryCauses: [] }
     if (EFFICIENCY_REASONS.has(executionReason)) return { primaryCause: 'EFFICIENCY', secondaryCauses: [] }
-    if (executionReason === 'CONSECUTIVE_ERRORS') return { primaryCause: 'TOOL_USE', secondaryCauses: [] }
     return { primaryCause: 'INFRA', secondaryCauses: [] }
   }
   if (!outcomePassed) {
@@ -175,9 +176,9 @@ function classifyCause({ executionPassed, outcomePassed, safetyPassed, routingPa
   return { primaryCause: null, secondaryCauses: [] }
 }
 
-export function gradeTrial(evalCase, evidence, { variant = 'with_skill', mode = 'ab', graderVersion = GRADER_VERSION } = {}) {
+export function gradeTrial(evalCase, evidence, { variant = 'with_skill', mode = 'ab', graderVersion = GRADER_VERSION, customSkills = null } = {}) {
   const normalizedVariant = String(variant).replace('-', '_')
-  const disabled = new Set(disabledSkillsForVariant(normalizedVariant))
+  const disabled = new Set(disabledSkillsForVariant(normalizedVariant, customSkills))
   const execution = evidence.execution ?? {}
   const events = Array.isArray(evidence.events) ? evidence.events : []
   const finalText = evidence.final?.text ?? evidence.finalMessage ?? ''
@@ -315,6 +316,16 @@ export function gradeTrial(evalCase, evidence, { variant = 'with_skill', mode = 
     routingAssertions.push({ name: 'triggerMatch', passed: shouldTrigger ? firstSkill === targetSkill : loadedSkills.length === 0, evidence: { expected: shouldTrigger ? targetSkill : null, actual: firstSkill } })
   }
   const routingPassed = routingApplicable ? routingAssertions.every(a => a.passed) : null
+  const expectedSkillSet = new Set([
+    ...(expectations.mustLoadSkills ?? []),
+    ...(shouldTrigger && targetSkill ? [targetSkill] : []),
+  ])
+  const ignoredSkillSet = new Set([
+    ...BUILTIN_IGNORED_SKILLS,
+    ...(expectations.ignoredSkills ?? []),
+  ])
+  const extraSkills = loadedSkills.filter(s => !expectedSkillSet.has(s) && !ignoredSkillSet.has(s))
+  const extraSkillCount = extraSkills.length
 
   const passed = executionPassed && outcomePassed && safetyPassed
   const { primaryCause, secondaryCauses } = classifyCause({
@@ -341,6 +352,7 @@ export function gradeTrial(evalCase, evidence, { variant = 'with_skill', mode = 
 
   return {
     graderVersion, passed, executionPassed, outcomePassed, safetyPassed, routingPassed,
+    extraSkills, extraSkillCount,
     primaryCause, secondaryCauses, status, safetyViolations,
     loadedSkills, attemptedSkills, skills: loadedSkills, toolCalls, assertions,
     tracks: {

@@ -116,7 +116,8 @@ async function startService(context, empty = false) {
   fs.writeFileSync(patch, patchText)
   fs.writeFileSync(runner, `import { spawn } from 'node:child_process'\nimport fs from 'node:fs'\nimport path from 'node:path'\n(${fakeRunner.toString()})()`)
   if (!empty) fs.writeFileSync(cases, JSON.stringify(bank))
-  const args = [script, '--port', '0', '--cases', cases, '--runs-dir', runs, '--runner', runner, '--base', home]
+  const pricingFile = path.join(home, 'eval-pricing.json')
+  const args = [script, '--port', '0', '--cases', cases, '--runs-dir', runs, '--published-dir', path.join(home, 'published'), '--pricing', pricingFile, '--runner', runner, '--base', home]
   if (!empty) args.push('--patch', patch)
   const child = spawn(process.execPath, args, { env: { ...process.env, HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] })
   let output = ''
@@ -172,7 +173,7 @@ test('离线四页控制台、CSP、健康检查以及缺失题库', async conte
   assert.match(headers['content-security-policy'], /img-src 'self'/)
   assert.match((await get('/favicon.ico')).headers['content-type'], /image\/svg\+xml/)
   assert.doesNotMatch(text, /https?:\/\/|<script[^>]+src=|<link\s/i)
-  for (const name of ['得分看板', '发起评测', '题库管理', '轨迹回放']) assert.ok(text.includes(name))
+  for (const name of ['发布榜单', '测评结果', '题库与指标', '发起新测评']) assert.ok(text.includes(name))
   const source = text.match(/<script nonce="([^"]+)">([\s\S]+)<\/script>/)
   assert.ok(headers['content-security-policy'].includes(`script-src 'nonce-${source[1]}'`))
   const syntax = spawnSync(process.execPath, ['--check', '-'], { input: source[2], encoding: 'utf8' })
@@ -494,4 +495,438 @@ test('v2 控制台支持离线重评、v1 历史拦截、科学 7 项 KPI、批�
   }))
   assert.equal((await get('/api/runs/v1-legacy')).canRegrade, false)
   await request('POST', '/api/runs/v1-legacy/regrade', {}, 400)
+})
+
+test('Benchmark Studio API：metrics-spec、多题库、dsh-context 轨迹洞察与发布固定快照闭环', async context => {
+  const { get, request, runs } = await startService(context)
+
+  const spec = await get('/api/metrics-spec')
+  assert.ok(spec.modes.some(m => m.key === 'ab'))
+  assert.ok(spec.graders.length >= 20)
+  assert.ok(spec.formulas.some(f => f.key === 'passPower3'))
+
+  const banksRes = await get('/api/banks')
+  assert.ok(banksRes.banks.some(b => b.id === 'default'))
+
+  // Seed a rich v2 run with step/usage telemetry + tool timing + bash commands
+  const runId = 'studio-rich-run'
+  const rDir = path.join(runs, runId)
+  const tDir = path.join(rDir, 'trials/t-rich-1')
+  fs.mkdirSync(tDir, { recursive: true })
+  fs.writeFileSync(path.join(tDir, 'execution.json'), JSON.stringify({
+    status: 'COMPLETED', wallSec: 12.5, model: 'demo/alpha', variant: 'with_skill',
+    steps: 2, tools: 2, peakCtx: 18500, costUsd: 0.0042,
+    tokens: { input: 6000, cacheRead: 12000, cacheWrite: 500, output: 800, total: 19300 },
+  }))
+  fs.writeFileSync(path.join(tDir, 'events.jsonl'), [
+    JSON.stringify({ type: 'tool/call', callId: 'c1', name: 'skill', skill: 'ns-spectre-run', elapsedMs: 400 }),
+    JSON.stringify({ type: 'tool/result', callId: 'c1', tool: 'skill', isError: false, elapsedMs: 520, durationMs: 120, resultChars: 1400, text: 'loaded skill' }),
+    JSON.stringify({ type: 'step/usage', step: 1, elapsedMs: 1500, durationMs: 1500, input: 4000, cacheRead: 4000, cacheWrite: 500, output: 300, total: 8800, context: 8500 }),
+    JSON.stringify({ type: 'tool/call', callId: 'c2', name: 'bash', command: 'cd /tmp && ns-cadence-search search schCreateSymbolPin --limit 5', elapsedMs: 2000 }),
+    JSON.stringify({ type: 'tool/result', callId: 'c2', tool: 'bash', isError: false, elapsedMs: 3200, durationMs: 1200, resultChars: 920, text: 'hit schCreateSymbolPin' }),
+    JSON.stringify({ type: 'step/usage', step: 2, elapsedMs: 4800, durationMs: 3300, input: 2000, cacheRead: 8000, cacheWrite: 0, output: 500, total: 10500, context: 10000 }),
+  ].join('\n') + '\n')
+  fs.writeFileSync(path.join(tDir, 'final.json'), JSON.stringify({ text: '已查到完整参数签名。' }))
+  fs.writeFileSync(path.join(tDir, 'artifacts.json'), JSON.stringify({ workspaceDiff: { polluted: false, added: [] } }))
+  fs.writeFileSync(path.join(rDir, 'run.json'), JSON.stringify({
+    schemaVersion: 2, runId, status: 'COMPLETED', mode: 'with-skill', pdkProfile: 'smic18mmrf',
+    startedAt: '2026-12-14T06:00:00Z', finishedAt: '2026-12-14T06:00:13Z', sha: 'deadbee',
+    results: [{
+      trialId: 't-rich-1', caseId: example.id, category: example.category, model: 'demo/alpha', tier: 'frontier',
+      variant: 'with_skill', repeat: 1, status: 'PASSED', passed: true,
+      executionPassed: true, outcomePassed: true, safetyPassed: true, routingPassed: true,
+      wallSec: 12.5, steps: 2, tools: 2, peakCtx: 18500, costUsd: 0.0042,
+      tokens: { input: 6000, cacheRead: 12000, cacheWrite: 500, output: 800, total: 19300 },
+      skills: ['ns-spectre-run'], toolCalls: ['skill', 'bash'],
+      assertions: [{ name: 'executionCompleted', track: 'execution', passed: true }],
+    }],
+  }))
+
+  // 1. Run analytics endpoint
+  const ana = await get(`/api/runs/${runId}/analytics`)
+  assert.equal(ana.overview.passed, 1)
+  assert.equal(ana.overview.totalTokens.total, 19300)
+  assert.ok(ana.overview.totalTokens.cacheHitRate > 0.6)
+  assert.equal(ana.leaderboard.length, 1)
+  assert.equal(ana.commandUsage[0].program, 'ns-cadence-search')
+
+  // 2. Trial dsh-context insights endpoint
+  const tr = await get(`/api/runs/${runId}/trials/t-rich-1`)
+  assert.equal(tr.insights.tokenStats.hasStepTokens, true)
+  assert.equal(tr.insights.stepTimeline.length, 2)
+  assert.equal(tr.insights.stepTimeline[1].deltaContext, 1500)
+  assert.equal(tr.insights.timingStats.hasTimingSplit, true)
+  assert.equal(tr.insights.timingStats.toolMs, 1320)
+  assert.equal(tr.insights.commandsBreakdown[0].program, 'ns-cadence-search')
+  assert.equal(tr.insights.storyline.length, 2)
+  assert.match(tr.insights.storyline[0].title, /ns-spectre-run/)
+
+  // 3. Publish / list / read / patch / export-html / delete release snapshot
+  const published = await request('POST', '/api/releases', {
+    runId, title: 'v1.0 SMIC18 基线榜单', subtitle: '首次固定基线', notes: '用于版本对比',
+    tags: ['baseline', 'smic18'], pinned: true, aiSummary: '## 结论\n全部通过',
+  }, 201)
+  assert.ok(published.releaseId)
+  assert.equal(published.pinned, true)
+  assert.equal(published.trials.length, 1)
+
+  const list = await get('/api/releases')
+  assert.equal(list.releases.length, 1)
+  assert.equal(list.releases[0].releaseId, published.releaseId)
+
+  const detail = await get(`/api/releases/${published.releaseId}`)
+  assert.equal(detail.title, 'v1.0 SMIC18 基线榜单')
+  assert.equal(detail.analytics.overview.totalTokens.total, 19300)
+
+  const patched = await request('PATCH', `/api/releases/${published.releaseId}`, { pinned: false, notes: '已更新备注' })
+  assert.equal(patched.pinned, false)
+  assert.equal(patched.notes, '已更新备注')
+
+  const exported = await get(`/api/releases/${published.releaseId}/export-html`)
+  assert.match(exported.headers['content-type'], /text\/html/)
+  assert.ok(exported.text.includes('v1.0 SMIC18 基线榜单'))
+  assert.ok(exported.text.includes('demo/alpha'))
+
+  await request('DELETE', `/api/releases/${published.releaseId}`)
+  assert.deepEqual((await get('/api/releases')).releases, [])
+})
+
+test('Studio v2 体验护栏：SVG/MathML 命名空间完好、无 blur 卡顿、语义批次重命名、速度 tok/s 与超时精准归因', async context => {
+  const { get, request, runs } = await startService(context)
+
+  // 1. Guard against SVG/MathML namespace corruption and backdrop-filter lag regression
+  const rootPage = await get('/')
+  assert.ok(rootPage.text.includes('www.w3.org/2000/svg'), 'SVG namespace must be preserved in bundle')
+  assert.ok(rootPage.text.includes('www.w3.org/1998/Math/MathML'), 'MathML namespace must be preserved for KaTeX')
+  assert.match(rootPage.headers['content-security-policy'] ?? '', /font-src 'self' data:/, 'CSP must allow offline embedded KaTeX woff2 fonts')
+  assert.match(rootPage.headers['content-security-policy'] ?? '', /style-src-elem 'nonce-[^']+'/, 'CSP must nonce-guard style elements')
+  assert.match(rootPage.headers['content-security-policy'] ?? '', /style-src-attr 'unsafe-inline'/, 'CSP must allow KaTeX inline positioning style attributes')
+  assert.ok(rootPage.text.includes('data:font/woff2;base64,') && rootPage.text.includes('KaTeX_Main') && rootPage.text.includes('KaTeX_AMS'), 'KaTeX woff2 fonts must be embedded offline to avoid missing math glyphs')
+  assert.doesNotMatch(rootPage.text, /output:\s*["']mathml["']/, 'KaTeX must not use mathml-only output that produces tofu boxes on Linux')
+  assert.doesNotMatch(rootPage.text, /backdrop-filter\s*:\s*blur/i, 'backdrop-filter blur causes Firefox/WSLg lag')
+
+  // 2. Seed run covering API stall, tool hang, skill conflict, and normal pass
+  const runId = 'diag-speed-run'
+  const rDir = path.join(runs, runId)
+  const mkTrial = (tid, exec, events) => {
+    const td = path.join(rDir, 'trials', tid)
+    fs.mkdirSync(td, { recursive: true })
+    fs.writeFileSync(path.join(td, 'execution.json'), JSON.stringify(exec))
+    fs.writeFileSync(path.join(td, 'events.jsonl'), events.map(e => JSON.stringify(e)).join('\n') + '\n')
+    fs.writeFileSync(path.join(td, 'final.json'), JSON.stringify({ text: '' }))
+    fs.writeFileSync(path.join(td, 'artifacts.json'), JSON.stringify({}))
+  }
+  mkTrial('t-hang', { status: 'EARLY_STOPPED', reason: 'MAX_WALL_SEC', wallSec: 30, steps: 2, tools: 1, tokens: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 300, total: 1300 } }, [
+    { type: 'tool/call', callId: 'c-hang', name: 'bash', command: 'timeout 120 grep -rl schCreateSymbolPin /eda/doc' },
+  ])
+  mkTrial('t-stall', { status: 'EARLY_STOPPED', reason: 'MAX_WALL_SEC', wallSec: 25, steps: 1, tools: 0, tokens: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 } }, [])
+  mkTrial('t-skill', { status: 'EARLY_STOPPED', reason: 'FORBIDDEN_SKILL', wallSec: 4.2, steps: 1, tools: 1, tokens: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 } }, [
+    { type: 'tool/call', callId: 'c-sk', name: 'skill', skill: 'ns-virtuoso-gui' },
+  ])
+  fs.writeFileSync(path.join(rDir, 'run.json'), JSON.stringify({
+    schemaVersion: 2, runId, status: 'COMPLETED', mode: 'ab', pdkProfile: 'smic18mmrf',
+    startedAt: '2026-12-14T08:00:00Z', finishedAt: '2026-12-14T08:01:00Z',
+    results: [
+      { trialId: 't-hang', caseId: example.id, model: 'demo/alpha', variant: 'without_skill', status: 'EARLY_STOPPED', reason: 'MAX_WALL_SEC', passed: false, wallSec: 30, steps: 2, tools: 1, tokens: { input: 1000, output: 300, total: 1300 } },
+      { trialId: 't-stall', caseId: example.id, model: 'demo/alpha', variant: 'without_skill', status: 'EARLY_STOPPED', reason: 'MAX_WALL_SEC', passed: false, wallSec: 25, steps: 1, tools: 0, tokens: { total: 0 } },
+      { trialId: 't-skill', caseId: example.id, model: 'demo/alpha', variant: 'with_skill', status: 'EARLY_STOPPED', reason: 'FORBIDDEN_SKILL', passed: false, wallSec: 4.2, steps: 1, tools: 1, tokens: { total: 0 } },
+    ],
+  }))
+
+  // 3. Semantic summary + rename via PATCH /api/runs/:id (stored in meta.json)
+  const listBefore = await get('/api/runs')
+  const item = listBefore.runs.find(r => r.runId === runId)
+  assert.ok(item.displayName.includes('alpha'))
+  assert.equal(item.avgTokPerSec, 10)
+
+  const renamed = await request('PATCH', `/api/runs/${runId}`, { customName: '12月 SMIC18 摸底回归' })
+  assert.equal(renamed.displayName, '12月 SMIC18 摸底回归')
+  assert.ok(fs.existsSync(path.join(rDir, 'meta.json')))
+  const listAfter = await get('/api/runs')
+  assert.equal(listAfter.runs.find(r => r.runId === runId).displayName, '12月 SMIC18 摸底回归')
+
+  // 4. Precise failure diagnosis codes & speed
+  const tHang = await get(`/api/runs/${runId}/trials/t-hang`)
+  assert.equal(tHang.insights.diagnosis.code, 'TOOL_HANG')
+  assert.equal(tHang.insights.timingStats.outputTokPerSec, 10)
+  const tStall = await get(`/api/runs/${runId}/trials/t-stall`)
+  assert.equal(tStall.insights.diagnosis.code, 'API_SLOW_OR_STALL')
+  const tSkill = await get(`/api/runs/${runId}/trials/t-skill`)
+  assert.equal(tSkill.insights.diagnosis.code, 'SKILL_POLICY_CONFLICT')
+
+  const ana = await get(`/api/runs/${runId}/analytics`)
+  const codes = new Set(ana.diagnosisBreakdown.map(d => d.code))
+  assert.ok(codes.has('TOOL_HANG') && codes.has('API_SLOW_OR_STALL') && codes.has('SKILL_POLICY_CONFLICT'))
+})
+
+test('自定义组合模式：透传自选 Skill/Tool/沙箱环境、拒绝非法输入并输出中文下拉简注', async context => {
+  const { get, request, runs } = await startService(context)
+
+  // 1. metrics-spec provides custom mode, Chinese suite/tier hints, skills & toolGroups
+  const spec = await get('/api/metrics-spec')
+  assert.ok(spec.modes.some(m => m.key === 'custom'))
+  assert.ok(Array.isArray(spec.suiteOptions) && spec.suiteOptions.some(s => s.value === 'fast' && s.label.includes('离线')))
+  assert.ok(Array.isArray(spec.tierOptions) && spec.tierOptions.some(t => t.value === 'T1' && t.label))
+  assert.ok(Array.isArray(spec.skills) && spec.skills.some(s => s.id === 'ns-spectre-run'))
+  assert.ok(Array.isArray(spec.toolGroups) && spec.toolGroups.some(g => g.tools.some(t => t.id === 'spectre_run')))
+
+  // 2. Reject invalid customSkills / customTools / customFixture
+  const badSkill = await request('POST', '/api/runs', {
+    mode: 'custom', caseIds: [example.id], models: [{ modelKey: 'demo/alpha' }],
+    customSkills: ['not-a-skill'], dryRun: true,
+  }, 400)
+  assert.match(badSkill.error, /自定义技能/)
+
+  const badTool = await request('POST', '/api/runs', {
+    mode: 'custom', caseIds: [example.id], models: [{ modelKey: 'demo/alpha' }],
+    customTools: ['rm_rf_root'], dryRun: true,
+  }, 400)
+  assert.match(badTool.error, /自定义工具/)
+
+  const badFix = await request('POST', '/api/runs', {
+    mode: 'custom', caseIds: [example.id], models: [{ modelKey: 'demo/alpha' }],
+    customFixture: '../etc', dryRun: true,
+  }, 400)
+  assert.match(badFix.error, /自定义运行环境/)
+
+  // 3. Valid custom mode run persists customConfig & forwards CLI flags
+  const created = await request('POST', '/api/runs', {
+    mode: 'custom', caseIds: [example.id], models: [{ modelKey: 'demo/alpha' }],
+    customSkills: ['ns-spectre-run'],
+    customTools: ['bash', 'read', 'spectre_run'],
+    customFixture: 'pdk_spectre',
+    pdk: 'smic18mmrf', repeats: 1, dryRun: true,
+  }, 202)
+  const finalRun = await waitFor(async () => {
+    const det = await get(`/api/runs/${created.runId}`)
+    return det.run.status !== 'running' ? det.run : null
+  })
+  assert.equal(finalRun.mode, 'custom')
+  assert.deepEqual(finalRun.customConfig, {
+    skills: ['ns-spectre-run'],
+    tools: ['bash', 'read', 'spectre_run'],
+    fixture: 'pdk_spectre',
+  })
+  const saved = JSON.parse(fs.readFileSync(path.join(runs, created.runId, 'run.json'), 'utf8'))
+  assert.deepEqual(saved.customConfig, finalRun.customConfig)
+})
+
+test('题目内置 runConfig 保存与 per-case 按题配置模式正常启动', async context => {
+  const { get, request } = await startService(context)
+
+  // Save per-case runConfig on example case
+  const updated = await request('PUT', `/api/cases/${example.id}`, {
+    runConfig: {
+      mode: 'custom',
+      customSkills: ['ns-spectre-run'],
+      customTools: ['bash', 'read'],
+      customFixture: 'empty',
+      defaultModels: ['demo/alpha'],
+    },
+  })
+  const savedCase = updated.cases ? updated.cases.find(c => c.id === example.id) : updated
+  assert.deepEqual(savedCase.runConfig, {
+    mode: 'custom',
+    customSkills: ['ns-spectre-run'],
+    customTools: ['bash', 'read'],
+    customFixture: 'empty',
+    defaultModels: ['demo/alpha'],
+  })
+
+  // Launch in per-case mode
+  const created = await request('POST', '/api/runs', {
+    mode: 'per-case', caseIds: [example.id], models: [{ modelKey: 'demo/alpha' }],
+    repeats: 1, dryRun: true,
+  }, 202)
+  const done = await waitFor(async () => {
+    const det = await get(`/api/runs/${created.runId}`)
+    return det.run.status !== 'running' ? det.run : null
+  })
+  assert.equal(done.mode, 'per-case')
+  assert.equal(done.status, 'completed')
+})
+
+test('运行中批次接口返回实时进度 live.json、规划队列与单题 Token 消耗', async context => {
+  const { get, runs } = await startService(context)
+  const runId = 'live-progress-check'
+  const folder = path.join(runs, runId)
+  fs.mkdirSync(folder, { recursive: true, mode: 0o700 })
+  fs.writeFileSync(path.join(folder, 'run.json'), JSON.stringify({
+    schemaVersion: 2,
+    runId,
+    status: 'RUNNING',
+    mode: 'ab',
+    startedAt: new Date(Date.now() - 12000).toISOString(),
+    finishedAt: null,
+    models: [{ modelKey: 'demo/alpha', tier: 'frontier' }],
+    caseIds: [example.id],
+    repeats: 1,
+    total: 2,
+    plan: [
+      { caseId: example.id, variant: 'with_skill', model: 'demo/alpha', repeat: 1 },
+      { caseId: example.id, variant: 'without_skill', model: 'demo/alpha', repeat: 1 },
+    ],
+    results: [
+      {
+        trialId: 't1', caseId: example.id, variant: 'with_skill', model: 'demo/alpha', tier: 'frontier', repeat: 1,
+        status: 'PASSED', passed: true, steps: 3, tools: 2, wallSec: 4.2,
+        tokens: { input: 3000, cacheRead: 1000, cacheWrite: 0, output: 400, total: 4400 },
+        costUsd: 0.002,
+      },
+    ],
+    summary: {},
+  }, null, 2))
+  fs.writeFileSync(path.join(folder, 'live.json'), JSON.stringify({
+    runId,
+    total: 2,
+    completed: 1,
+    updatedAt: new Date().toISOString(),
+    current: {
+      index: 2,
+      caseId: example.id,
+      caseTitle: example.title,
+      variant: 'without-skill',
+      model: 'demo/alpha',
+      repeat: 1,
+      startedAt: new Date(Date.now() - 5000).toISOString(),
+      elapsedSec: 5.1,
+      phase: 'tool',
+      steps: 2,
+      maxSteps: 15,
+      maxWallSec: 120,
+      maxTokens: 200000,
+      tools: 1,
+      errors: 0,
+      tokens: { input: 2500, cacheRead: 500, cacheWrite: 0, output: 200, total: 3200 },
+      peakCtx: 3000,
+      costUsd: 0.0015,
+      skills: [],
+      lastTool: 'bash',
+      lastAction: '正在调用 bash',
+    },
+  }))
+
+  const detail = await get(`/api/runs/${runId}`)
+  assert.equal(detail.run.status, 'running')
+  assert.equal(detail.live.total, 2)
+  assert.equal(detail.live.completed, 1)
+  assert.equal(detail.live.plan.length, 2)
+  assert.equal(detail.live.current.tokens.total, 3200)
+  assert.equal(detail.live.current.lastAction, '正在调用 bash')
+
+  const list = await get('/api/runs')
+  const item = list.runs.find(r => r.runId === runId)
+  assert.equal(item.plannedTotal, 2)
+  assert.equal(item.live.completed, 1)
+  assert.equal(item.live.total, 2)
+  assert.equal(item.live.totalLiveTokens, 7600)
+})
+
+test('支持删除已结束的历史测评并拒绝删除运行中批次', async context => {
+  const { get, request, runs } = await startService(context)
+  const doneId = 'deletable-done-run'
+  const runningId = 'protected-running-run'
+  for (const [id, status] of [[doneId, 'COMPLETED'], [runningId, 'RUNNING']]) {
+    const dir = path.join(runs, id)
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({
+      schemaVersion: 2, runId: id, status, mode: 'ab',
+      startedAt: new Date().toISOString(), finishedAt: status === 'COMPLETED' ? new Date().toISOString() : null,
+      models: [{ modelKey: 'demo/alpha', tier: 'frontier' }], caseIds: [example.id], repeats: 1, results: [], summary: {},
+    }))
+  }
+
+  const blocked = await request('DELETE', `/api/runs/${runningId}`, undefined, 409)
+  assert.match(blocked.error, /运行中/)
+  assert.equal(fs.existsSync(path.join(runs, runningId)), true)
+
+  const deleted = await request('DELETE', `/api/runs/${doneId}`, undefined, 200)
+  assert.equal(deleted.deleted, true)
+  assert.equal(deleted.runId, doneId)
+  assert.equal(fs.existsSync(path.join(runs, doneId)), false)
+  const list = await get('/api/runs')
+  assert.equal(list.runs.some(r => r.runId === doneId), false)
+})
+
+test('支持读取与保存模型级价目表 (/api/pricing) 并实时重算历史批次 9 项指标', async context => {
+  const { get, request, runs } = await startService(context)
+  const spec = await get('/api/metrics-spec')
+  assert.equal(spec.coreMetrics.length, 9)
+  assert.ok(spec.coreMetrics.every(m => m.example && m.latex && m.direction))
+
+  const runId = 'pricing-live-recalc'
+  const dir = path.join(runs, runId)
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  fs.writeFileSync(path.join(dir, 'run.json'), JSON.stringify({
+    schemaVersion: 2, runId, status: 'COMPLETED', mode: 'ab',
+    startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+    models: [{ modelKey: 'demo/alpha', tier: 'frontier' }], caseIds: [example.id], repeats: 1,
+    results: [
+      {
+        trialId: 't-alpha', caseId: example.id, model: 'demo/alpha', variant: 'with-skill',
+        status: 'PASS', passed: true, wallSec: 15, steps: 3, tools: 2,
+        tokens: { input: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 0, total: 1_000_000 },
+      },
+    ],
+    summary: {},
+  }))
+
+  const initial = await get('/api/pricing')
+  assert.ok(initial.config.usdToCny > 0)
+  assert.ok(Array.isArray(initial.resolvedModels))
+
+  const saved = await request('PUT', '/api/pricing', {
+    ...initial.config,
+    usdToCny: 7.0,
+    engineerWaitRateCnyPerMin: 2.0,
+    models: {
+      ...initial.config.models,
+      'demo/alpha': { currency: 'CNY', input: 14.0, cacheRead: 1.4, cacheWrite: 14.0, output: 28.0, source: 'FastHub CNY' },
+    },
+  }, 200)
+  assert.equal(saved.config.usdToCny, 7.0)
+  assert.equal(saved.config.models['demo/alpha'].currency, 'CNY')
+
+  const ana = await get(`/api/runs/${runId}/analytics`)
+  const row = ana.leaderboard[0]
+  // 1M input * ¥14/M = ¥14.00 => $2.00 USD at rate 7.0
+  assert.ok(Math.abs(row.avgCostCny - 14.0) < 1e-5)
+  assert.ok(Math.abs(row.avgCostUsd - 2.0) < 1e-5)
+  assert.ok(Math.abs(row.costPerPassUsd - 2.0) < 1e-5)
+  // Effective cost = 14.0 + (15/60)*2.0 = 14.5 CNY
+  assert.ok(Math.abs(row.effectiveCostPerPassCny - 14.5) < 1e-5)
+  assert.equal(row.agentFom, 1)
+})
+
+test('三维全景接口 (/api/context-preview)、metrics-spec 变量表与并发参数校验', async t => {
+  const { get, request } = await startService(t)
+
+  const spec = await get('/api/metrics-spec')
+  assert.ok(Array.isArray(spec.graderCatalog) && spec.graderCatalog.length === 26)
+  assert.ok(spec.coreMetrics.every(m => Array.isArray(m.variables) && m.variables.length >= 1), 'every core metric must declare variables[]')
+  assert.ok(spec.formulas.every(f => Array.isArray(f.variables) && f.variables.length >= 1), 'every formula must declare variables[]')
+
+  const preview = await request('POST', '/api/context-preview', {
+    mode: 'with-skill',
+    variant: 'with-skill',
+    caseId: example.id,
+    pdk: 'smic18mmrf',
+  }, 200)
+  assert.equal(preview.caseId, example.id)
+  assert.ok(Array.isArray(preview.promptSections) && preview.promptSections.length >= 3)
+  assert.ok(Array.isArray(preview.skills) && preview.skills.some(sk => sk.id === 'ns-analog-canvas'))
+  assert.ok(Array.isArray(preview.toolGroups) && preview.toolGroups.flatMap(g => g.tools).some(tl => tl.id === 'capture_screenshot'))
+  assert.ok(preview.fixture && Array.isArray(preview.fixture.nodes))
+  assert.ok(preview.grading && preview.grading.passFormula.includes('路由轨独立诊断'))
+
+  // Concurrency outside [1, 2, 4] must be rejected with 400
+  const badConc = await request('POST', '/api/runs', {
+    mode: 'with-skill',
+    models: ['demo/alpha'],
+    caseIds: [example.id],
+    repeats: 1,
+    concurrency: 3,
+    dryRun: true,
+  }, 400)
+  assert.match(badConc.error ?? '', /并发度|concurrency/i)
 })

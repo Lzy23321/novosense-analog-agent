@@ -1,0 +1,25 @@
+{
+  "name": "novosense-eval-studio",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 18881",
+    "typecheck": "tsc --noEmit",
+    "build": "vite build && node scripts/emit-singlefile.mjs"
+  },
+  "dependencies": {
+    "@types/katex": "^0.16.8",
+    "katex": "^0.19.1",
+    "lucide-react": "^0.511.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.2.0"
+  }
+}

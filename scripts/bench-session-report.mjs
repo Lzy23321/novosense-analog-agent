@@ -13,6 +13,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { spawnSync } from 'node:child_process'
 import { parseArgs } from 'node:util'
+import { estimateCost, TOKEN_BUCKETS as buckets } from './lib/eval-pricing.mjs'
 
 function findLatestSessionFile(sessionsRoot) {
   let latest = null
@@ -53,27 +54,9 @@ function fmtTokens(n) {
 }
 
 const root = path.resolve(import.meta.dirname, '..')
-const buckets = ['input', 'cacheRead', 'cacheWrite', 'output']
-const ratesPerMillion = {
-  deepseek: [0.28, 0.028, 0.28, 0.42],
-  'claude-opus': [5, 0.5, 6.25, 25],
-  claude: [3, 0.3, 3.75, 15],
-  gemini: [1.25, 0.125, 1.25, 10],
-  gpt: [1.25, 0.125, 1.25, 10],
-}
 
-export function estimateCostUsd(tokens, model = '', prices = {}) {
-  if (tokens.total && !buckets.some(key => tokens[key])) return null
-  const family = Object.keys(ratesPerMillion).find(key => model.toLowerCase().includes(key))
-  let cost = 0
-  for (const [index, key] of buckets.entries()) {
-    const rate = prices[key] ?? ratesPerMillion[family]?.[index]
-    if (rate === undefined && !tokens[key]) continue
-    if (rate === undefined) return null
-    if (!Number.isFinite(rate) || rate < 0) throw new Error(`Invalid price for ${key}`)
-    cost += (tokens[key] ?? 0) * rate
-  }
-  return cost / 1_000_000
+export function estimateCostUsd(tokens, model = '', prices = {}, pricingConfig = null) {
+  return estimateCost(tokens, model, pricingConfig, prices).costUsd
 }
 
 export function readVersions(repo = root) {

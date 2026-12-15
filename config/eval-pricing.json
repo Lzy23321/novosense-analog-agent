@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "usdToCny": 7.2,
+  "engineerWaitRateCnyPerMin": 1.5,
+  "updatedAt": "2026-12-15T00:00:00.000Z",
+  "familyDefaults": {
+    "deepseek": {
+      "currency": "USD",
+      "input": 0.28,
+      "cacheRead": 0.028,
+      "cacheWrite": 0.28,
+      "output": 0.42,
+      "source": "DeepSeek 家族默认兜底（美元/百万 Token）"
+    },
+    "claude-opus": {
+      "currency": "USD",
+      "input": 5,
+      "cacheRead": 0.5,
+      "cacheWrite": 6.25,
+      "output": 25,
+      "source": "Claude Opus 家族默认兜底（美元/百万 Token）"
+    },
+    "claude": {
+      "currency": "USD",
+      "input": 3,
+      "cacheRead": 0.3,
+      "cacheWrite": 3.75,
+      "output": 15,
+      "source": "Claude 家族默认兜底（美元/百万 Token）"
+    },
+    "gemini": {
+      "currency": "USD",
+      "input": 1.25,
+      "cacheRead": 0.125,
+      "cacheWrite": 1.25,
+      "output": 10,
+      "source": "Gemini 家族默认兜底（美元/百万 Token）"
+    },
+    "gpt": {
+      "currency": "USD",
+      "input": 1.25,
+      "cacheRead": 0.125,
+      "cacheWrite": 1.25,
+      "output": 10,
+      "source": "GPT 家族默认兜底（美元/百万 Token）"
+    }
+  },
+  "models": {
+    "deepseek/deepseek-v4.1-flash": {
+      "currency": "USD",
+      "input": 0.28,
+      "cacheRead": 0.028,
+      "cacheWrite": 0.28,
+      "output": 0.42,
+      "source": "DeepSeek V4.1 Flash（可按 FastHub 实价切换 CNY 编辑）"
+    },
+    "deepseek-v4.1-flash-1017": {
+      "currency": "USD",
+      "input": 0.28,
+      "cacheRead": 0.028,
+      "cacheWrite": 0.28,
+      "output": 0.42,
+      "source": "DeepSeek V4.1 Flash 1017"
+    },
+    "deepseek/deepseek-v4-pro": {
+      "currency": "USD",
+      "input": 0.55,
+      "cacheRead": 0.055,
+      "cacheWrite": 0.55,
+      "output": 1.68,
+      "source": "DeepSeek V4 Pro（可按 FastHub 实价切换 CNY 编辑）"
+    },
+    "claude-opus-5-5": {
+      "currency": "USD",
+      "input": 5,
+      "cacheRead": 0.5,
+      "cacheWrite": 6.25,
+      "output": 25,
+      "source": "Claude Opus 5.5"
+    },
+    "anthropic/claude-opus-5": {
+      "currency": "USD",
+      "input": 5,
+      "cacheRead": 0.5,
+      "cacheWrite": 6.25,
+      "output": 25,
+      "source": "Claude Opus 5"
+    },
+    "gpt-6.3-astra": {
+      "currency": "USD",
+      "input": 2.5,
+      "cacheRead": 0.25,
+      "cacheWrite": 2.5,
+      "output": 15,
+      "source": "GPT-6.3 Astra"
+    },
+    "gpt-6.2-sol": {
+      "currency": "USD",
+      "input": 1.25,
+      "cacheRead": 0.125,
+      "cacheWrite": 1.25,
+      "output": 10,
+      "source": "GPT-6.2 Sol"
+    },
+    "openai/gpt-6-sol": {
+      "currency": "USD",
+      "input": 1.25,
+      "cacheRead": 0.125,
+      "cacheWrite": 1.25,
+      "output": 10,
+      "source": "GPT-6 Sol"
+    },
+    "gemini-4-neon": {
+      "currency": "USD",
+      "input": 1.25,
+      "cacheRead": 0.125,
+      "cacheWrite": 1.25,
+      "output": 10,
+      "source": "Gemini 4 Neon"
+    },
+    "google/gemini-4-carbon": {
+      "currency": "USD",
+      "input": 2,
+      "cacheRead": 0.2,
+      "cacheWrite": 2,
+      "output": 12,
+      "source": "Gemini 4 Carbon"
+    },
+    "google/gemini-4-argon": {
+      "currency": "USD",
+      "input": 0.5,
+      "cacheRead": 0.05,
+      "cacheWrite": 0.5,
+      "output": 3,
+      "source": "Gemini 4 Argon"
+    }
+  }
+}

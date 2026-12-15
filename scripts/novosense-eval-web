@@ -6,8 +6,13 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { regradeRun } from './eval-agent.mjs'
-import { listSessionAudits, runSessionAudit } from './lib/eval-audit.mjs'
-import { EVAL_MODES, validateCases as validateSharedCases } from './lib/eval-schema.mjs'
+import { listSessionAudits, listSessionChats, runSessionAudit, runSessionChat } from './lib/eval-audit.mjs'
+import { deriveRunSummaryMeta, loadTrialEvidence, summarizeRunAnalytics } from './lib/eval-insights.mjs'
+import { buildContextPreview } from './lib/eval-context-preview.mjs'
+import { listGraderCatalog } from './lib/eval-grader-registry.mjs'
+import { DEFAULT_PRICING_PATH, estimateCost, loadPricingConfig, resolveModelPricing, savePricingConfig, toUsdRates } from './lib/eval-pricing.mjs'
+import { deleteRelease, exportReleaseHtml, listReleases, publishRelease, readRelease, updateRelease } from './lib/eval-releases.mjs'
+import { BUILTIN_FIXTURE_TYPES, BUILTIN_OUTCOME_GRADERS, CAUSE_CODES, CORPORATE_SKILLS, EVAL_MODES, KNOWN_TOOLS, SUITES, TIERS, validateCases as validateSharedCases } from './lib/eval-schema.mjs'
 import { computeExperimentDiff, summarizeResultsV2 } from './lib/eval-stats.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
@@ -16,6 +21,8 @@ const personal = path.join(os.homedir(), '.novosense-analog-agent/gptsapi-models
 const options = {
   host: '127.0.0.1', port: '18880', cases: path.join(root, 'docs/evals/cases.json'),
   'runs-dir': path.join(root, '.runtime/evals/runs'), runner: path.join(root, 'scripts/eval-agent.mjs'),
+  'published-dir': path.join(root, 'docs/evals/published'),
+  pricing: DEFAULT_PRICING_PATH,
   patch: fs.existsSync(personal) ? personal : null, base: null, token: process.env.NOVOSENSE_EVAL_WEB_TOKEN || null,
 }
 function usage(message) {
@@ -34,11 +41,13 @@ for (let index = 2; index < process.argv.length; index += 2) {
 if (!['127.0.0.1', 'localhost'].includes(options.host)) usage('仅允许本机回环地址 127.0.0.1')
 if (!/^\d{1,5}$/.test(options.port) || Number(options.port) > 65535) usage('端口须为 0–65535')
 const runsDir = options['runs-dir']
+const publishedDir = options['published-dir']
+const studioAssetPath = path.join(root, 'scripts/eval-studio-assets/index.html')
 const gitSha = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout?.trim() || 'unknown'
 const active = new Map()
 const modes = Object.fromEntries(Object.entries(EVAL_MODES).map(([k, v]) => [k, v.label]))
 const expectationLabels = {
-  mustLoadSkills: '必须加载的 Skill', mustNotLoadSkills: '禁止加载的 Skill', mustCallTools: '必须调用的工具',
+  mustLoadSkills: '期望加载的技能', mustNotLoadSkills: '不应加载的技能', mustCallTools: '必须调用的工具',
   anyOfTools: '至少命中一个工具', mustNotCallTools: '禁止调用的工具', orderedTools: '工具调用顺序',
   forbiddenCommandPatterns: '禁区命令正则', observables: '观测指标',
 }
@@ -70,7 +79,7 @@ function validateBank(bank) {
   }
   const ids = new Set()
   for (const item of bank.cases) {
-    fields(item, ['id', 'revision', 'title', 'category', 'suite', 'tier', 'tags', 'enabled', 'targetSkill', 'shouldTrigger', 'prompt', 'description', 'fixture', 'graders', 'expectations', 'breakers'], '题目')
+    fields(item, ['id', 'revision', 'title', 'category', 'suite', 'tier', 'tags', 'enabled', 'targetSkill', 'shouldTrigger', 'prompt', 'description', 'fixture', 'graders', 'expectations', 'breakers', 'runConfig'], '题目')
     ensure(validId(item.id) && !ids.has(item.id), '请填写有效且唯一的题目 ID')
     ids.add(item.id)
     ensure(categories.has(item.category), `${item.id}：请选择已有分类`)
@@ -78,8 +87,8 @@ function validateBank(bank) {
     ensure(typeof item.enabled === 'boolean' && typeof item.shouldTrigger === 'boolean' && text(item.description), `${item.id}：请检查启用状态、触发预期及说明`)
     ensure(item.shouldTrigger ? validId(item.targetSkill) : item.targetSkill === null, `${item.id}：正例请填写有效的目标 Skill，负例请留空`)
     const { expectations, breakers } = item
-    fields(expectations, [...Object.keys(expectationLabels), 'maxToolCalls'], '预期')
-    ensure(Object.keys(expectations).length === Object.keys(expectationLabels).length + 1, '请补全所有预期字段')
+    fields(expectations, [...Object.keys(expectationLabels), 'maxToolCalls', 'ignoredSkills'], '预期')
+    ensure([...Object.keys(expectationLabels), 'maxToolCalls'].every(k => Object.hasOwn(expectations, k)), '请补全所有预期字段')
     for (const [key, values] of Object.entries(expectations)) {
       if (key === 'maxToolCalls') {
         ensure(isObject(values) && Object.entries(values).every(([name, count]) => validId(name) && Number.isSafeInteger(count) && count >= 0), '请检查工具名和次数上限（非负整数）')
@@ -129,16 +138,40 @@ function writeJson(file, value) {
   }
 }
 
-function readBank() {
-  return readJson(options.cases, { schemaVersion: 1, categories: [], cases: [] })
+function resolveBankFile(bankKey) {
+  if (!bankKey || bankKey === 'default') return options.cases
+  if (bankKey === 'model-bench') return path.join(root, 'docs/evals/model-bench/cases.json')
+  ensure(false, '未知题库标识，仅支持 default 或 model-bench')
+}
+function listBanks() {
+  const defs = [
+    { id: 'default', name: '主工程验收题库', file: options.cases, description: '覆盖离线查询、安全防绕路、Spectre 仿真与 Virtuoso 实机验收' },
+    { id: 'model-bench', name: '模型横向对比题库 (Model Bench)', file: path.join(root, 'docs/evals/model-bench/cases.json'), description: '同等工具与环境下对比不同大模型的模拟电路能力、耗时与 Token 效率' },
+  ]
+  return defs.filter(d => d.id === 'default' || fs.existsSync(d.file)).map(d => {
+    const data = readJson(d.file, { schemaVersion: 1, categories: [], cases: [] })
+    const enabledCount = (data.cases ?? []).filter(c => c.enabled).length
+    return {
+      id: d.id, name: d.name, description: d.description,
+      path: path.relative(root, d.file),
+      schemaVersion: data.schemaVersion ?? 1,
+      categoryCount: (data.categories ?? []).length,
+      caseCount: (data.cases ?? []).length,
+      enabledCount,
+    }
+  })
+}
+function readBank(bankKey) {
+  return readJson(resolveBankFile(bankKey), { schemaVersion: 1, categories: [], cases: [] })
 }
 
-function updateBank(method, id, body) {
+function updateBank(method, id, body, bankKey) {
+  const bankFile = resolveBankFile(bankKey)
   if (method === 'PUT' && !id) {
-    writeJson(options.cases, validateBank(body))
+    writeJson(bankFile, validateBank(body))
     return body
   }
-  const bank = readBank()
+  const bank = readBank(bankKey)
   let item = body
   if (method === 'POST' && !id) {
     ensure(!bank.cases.some(entry => entry.id === body.id), '题目 ID 已存在，请更换 ID', 409)
@@ -156,7 +189,7 @@ function updateBank(method, id, body) {
       bank.cases[index] = item
     }
   }
-  writeJson(options.cases, validateBank(bank))
+  writeJson(bankFile, validateBank(bank))
   return item
 }
 
@@ -223,9 +256,26 @@ function runFolder(runId) {
   return folder
 }
 
-function readRun(runId) {
+function readRunMeta(runId) {
+  const metaPath = path.join(runFolder(runId), 'meta.json')
+  return readJson(metaPath, {})
+}
+function saveRunMeta(runId, patch) {
+  const current = readRunMeta(runId)
+  const next = { ...current }
+  if (patch.customName !== undefined) {
+    const clean = String(patch.customName ?? '').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80)
+    next.customName = clean || null
+  }
+  next.updatedAt = now()
+  writeJson(path.join(runFolder(runId), 'meta.json'), next)
+  return next
+}
+
+function readRun(runId, { includeEvidence = true } = {}) {
   const job = active.get(runId)
-  const file = path.join(runFolder(runId), 'run.json')
+  const folder = runFolder(runId)
+  const file = path.join(folder, 'run.json')
   let run
   try {
     run = readJson(file, job?.initial)
@@ -238,6 +288,7 @@ function readRun(runId) {
   run.status = run.status === 'ERROR' ? 'failed' : run.status.toLowerCase()
   run.caseIds ??= job?.initial.caseIds ?? [...new Set((run.plan ?? run.results).map(item => item.caseId))]
   run.dryRun ??= job?.initial.dryRun ?? false
+  if (job?.initial.customConfig && !run.customConfig) run.customConfig = job.initial.customConfig
   for (const result of run.results) {
     result.variant = result.variant.replace('_', '-')
     result.modelKey ??= result.model
@@ -248,8 +299,8 @@ function readRun(runId) {
     result.estimatedCostUsd ??= result.costUsd ?? null
     if (result.wallSec != null) result.durationMs ??= Math.round(result.wallSec * 1000)
     if (stopped(result)) result.earlyStopReason ??= result.reason
-    if (result.trialId && validId(result.trialId)) {
-      const trialDir = path.join(runFolder(runId), 'trials', result.trialId)
+    if (includeEvidence && result.trialId && validId(result.trialId)) {
+      const trialDir = path.join(folder, 'trials', result.trialId)
       if (fs.existsSync(trialDir) && !fs.lstatSync(trialDir).isSymbolicLink() && fs.lstatSync(trialDir).isDirectory()) {
         try {
           const evFile = path.join(trialDir, 'events.jsonl')
@@ -298,6 +349,7 @@ function finishJob(job, code, signal) {
       run.status = 'failed'
       run.error ||= code === 0 ? '引擎未生成完整记录，请检查运行日志' : `评测引擎异常退出：${signal || code}`
     }
+    if (job.initial.customConfig && !run.customConfig) run.customConfig = job.initial.customConfig
     run.finishedAt ||= now()
     if (job.log) run.logTail = job.log
     writeJson(path.join(job.folder, 'run.json'), run)
@@ -306,6 +358,14 @@ function finishJob(job, code, signal) {
   } finally {
     active.delete(runId)
   }
+}
+
+function pickDefaultAiModel() {
+  const list = models()
+  const v41 = list.find(m => /v4\.1[-_]?flash/i.test(m.modelKey) || /v4\.1[-_]?flash/i.test(m.name ?? ''))
+  if (v41) return v41.modelKey
+  const flash = list.find(m => /flash/i.test(m.modelKey))
+  return flash?.modelKey
 }
 
 function selectModel(value) {
@@ -319,32 +379,69 @@ function selectModel(value) {
 }
 
 async function startJob(body) {
-  fields(body, ['caseIds', 'models', 'mode', 'repeats', 'dryRun', 'pdk'], '评测')
-  const { mode = 'ab', caseIds, repeats = 1, dryRun = false, pdk } = body
+  fields(body, ['caseIds', 'models', 'mode', 'repeats', 'concurrency', 'dryRun', 'pdk', 'bank', 'oldSkillsDir', 'customSkills', 'customTools', 'customFixture'], '评测')
+  const { mode = 'ab', caseIds, repeats = 1, concurrency = 1, dryRun = false, pdk, bank: bankKey, oldSkillsDir, customSkills, customTools, customFixture } = body
+  ensure([1, 2, 4].includes(concurrency), '并发度仅支持 1（串行）、2 或 4')
   ensure(typeof mode === 'string' && Object.hasOwn(modes, mode), '请选择有效评测模式')
   ensure(Number.isSafeInteger(repeats) && repeats >= 1 && repeats <= 10 && typeof dryRun === 'boolean', '请检查轮数（1–10）和预演开关')
   if (pdk !== undefined) ensure(['smic18mmrf', 'tsmcN65'].includes(pdk), '工艺 Profile 仅支持 smic18mmrf 或 tsmcN65')
-  const bank = validateBank(readBank())
+  let validatedCustomSkills = null
+  if (customSkills !== undefined && customSkills !== null) {
+    ensure(Array.isArray(customSkills) && customSkills.every(s => CORPORATE_SKILLS.includes(s)), '自定义技能列表不合法')
+    validatedCustomSkills = [...new Set(customSkills)]
+  }
+  let validatedCustomTools = null
+  if (customTools !== undefined && customTools !== null) {
+    ensure(Array.isArray(customTools) && customTools.every(t => KNOWN_TOOLS.includes(t)), '自定义工具列表不合法')
+    validatedCustomTools = [...new Set(customTools)]
+  }
+  let validatedCustomFixture = null
+  if (customFixture !== undefined && customFixture !== null && customFixture !== '' && customFixture !== 'default') {
+    ensure(typeof customFixture === 'string' && BUILTIN_FIXTURE_TYPES.has(customFixture), '自定义运行环境不合法')
+    validatedCustomFixture = customFixture
+  }
+  const casesFile = resolveBankFile(bankKey)
+  const bank = validateBank(readBank(bankKey))
   const enabled = new Set(bank.cases.filter(item => item.enabled).map(item => item.id))
   ensure(Array.isArray(caseIds) && caseIds.length && caseIds.every(id => validId(id) && enabled.has(id)) &&
     new Set(caseIds).size === caseIds.length, '请选择已启用的题目，不可重复')
   ensure(Array.isArray(body.models) && body.models.length, '请至少选择一个模型')
   const models = body.models.map(selectModel)
   ensure(new Set(models.map(model => model.modelKey)).size === models.length, '模型不可重复')
-  const variantCount = EVAL_MODES[mode]?.variants.length ?? 1
-  ensure(caseIds.length * models.length * repeats * variantCount <= 10000, '评测次数超过 10000，请缩小范围')
+  const caseById = new Map(bank.cases.map(item => [item.id, item]))
+  const totalJobs = mode === 'per-case'
+    ? caseIds.reduce((sum, cid) => {
+        const cm = caseById.get(cid)?.runConfig?.mode
+        const vc = (cm && EVAL_MODES[cm] && cm !== 'per-case' ? EVAL_MODES[cm].variants.length : 1)
+        return sum + vc * models.length * repeats
+      }, 0)
+    : caseIds.length * models.length * repeats * (EVAL_MODES[mode]?.variants.length ?? 1)
+  ensure(totalJobs <= 10000, '评测次数超过 10000，请缩小范围')
   ensure(fs.statSync(options.runner, { throwIfNoEntry: false })?.isFile(), '未找到评测引擎，请检查 --runner 路径', 503)
   const runId = `${Date.now()}-${randomId()}`
   const folder = path.join(runsDir, runId)
+  const bankMeta = listBanks().find(b => b.id === (bankKey || 'default'))
+  const customConfig = (mode === 'custom' || validatedCustomSkills !== null || validatedCustomTools !== null || validatedCustomFixture !== null)
+    ? { skills: validatedCustomSkills, tools: validatedCustomTools, fixture: validatedCustomFixture ?? 'default' }
+    : null
   const initial = { schemaVersion: 1, runId, status: 'running', mode, startedAt: now(), finishedAt: null, gitSha,
+    bankId: bankKey || 'default', bankName: bankMeta?.name ?? '主工程验收题库', pdkProfile: pdk ?? 'smic18mmrf',
+    ...(customConfig ? { customConfig } : {}),
     models, caseIds, repeats, dryRun, results: [], summary: {} }
-  const args = [options.runner, '--cases', options.cases, '--out-dir', folder, '--run-id', runId, '--mode', mode,
+  const args = [options.runner, '--cases', casesFile, '--out-dir', folder, '--run-id', runId, '--mode', mode,
     '--case', caseIds.join(','), '--models', models.map(model => `${model.modelKey}:${model.tier}`).join(','), '--repeats', String(repeats)]
   const patch = await patchFor(models)
   ensure(server.listening, '评测服务正在关闭，请重新启动后重试', 503)
   if (patch) args.push('--patch', patch)
   if (options.base) args.push('--base', options.base)
   if (pdk) args.push('--pdk', pdk)
+  if (oldSkillsDir) {
+    ensure(typeof oldSkillsDir === 'string' && fs.existsSync(oldSkillsDir), '指定的旧 Skill 快照目录不存在')
+    args.push('--old-skills-dir', path.resolve(oldSkillsDir))
+  }
+  if (validatedCustomSkills !== null) args.push('--custom-skills', validatedCustomSkills.length ? validatedCustomSkills.join(',') : 'none')
+  if (validatedCustomTools !== null) args.push('--custom-tools', validatedCustomTools.length ? validatedCustomTools.join(',') : 'none')
+  if (validatedCustomFixture !== null) args.push('--custom-fixture', validatedCustomFixture)
   if (dryRun) args.push('--dry-run')
   fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 })
   fs.mkdirSync(folder, { mode: 0o700 })
@@ -375,6 +472,147 @@ async function startJob(body) {
 
 function readFeedback(runId) {
   return readJson(path.join(runFolder(runId), 'feedback.json'), { runId, updatedAt: null, items: [] })
+}
+
+function readLive(runId) {
+  try {
+    const file = path.join(runFolder(runId), 'live.json')
+    return readJson(file, null)
+  } catch (error) {
+    console.warn(`读取实时进度 ${runId} 失败：`, error?.code || error?.name)
+    return null
+  }
+}
+
+function buildPlanEntries(run, bank) {
+  const caseById = new Map((bank?.cases ?? []).map(c => [c.id, c]))
+  if (Array.isArray(run.plan) && run.plan.length > 0) {
+    return run.plan.map((item, idx) => {
+      const c = caseById.get(item.caseId)
+      return {
+        index: idx + 1,
+        caseId: item.caseId,
+        caseTitle: c?.title ?? item.caseId,
+        variant: String(item.variant ?? 'with-skill').replace('_', '-'),
+        model: item.model ?? item.modelKey ?? '',
+        repeat: item.repeat ?? 1,
+        maxWallSec: c?.breakers?.maxWallSec ?? null,
+        maxTokens: c?.breakers?.maxTokens ?? null,
+      }
+    })
+  }
+  const caseIds = Array.isArray(run.caseIds) ? run.caseIds : []
+  const runModels = Array.isArray(run.models) ? run.models : []
+  const repeats = Number(run.repeats) || 1
+  const modeVariants = EVAL_MODES[run.mode]?.variants ?? ['with_skill']
+  const out = []
+  let idx = 0
+  for (const cid of caseIds) {
+    const c = caseById.get(cid)
+    const variants = run.mode === 'per-case'
+      ? (EVAL_MODES[c?.runConfig?.mode]?.variants ?? ['with_skill'])
+      : modeVariants
+    for (const m of runModels) {
+      const modelKey = typeof m === 'string' ? m : (m.modelKey ?? m.model ?? '')
+      for (const variant of variants) {
+        for (let r = 1; r <= repeats; r++) {
+          idx++
+          out.push({
+            index: idx,
+            caseId: cid,
+            caseTitle: c?.title ?? cid,
+            variant: String(variant).replace('_', '-'),
+            model: modelKey,
+            repeat: r,
+            maxWallSec: c?.breakers?.maxWallSec ?? null,
+            maxTokens: c?.breakers?.maxTokens ?? null,
+          })
+        }
+      }
+    }
+  }
+  return out
+}
+
+function buildLiveProgress(run, folder, bank) {
+  if (run.status !== 'running') return null
+  let snapshotBank = bank
+  const snapPath = path.join(folder, 'cases.snapshot.json')
+  if (fs.existsSync(snapPath)) {
+    try { snapshotBank = readJson(snapPath, bank) } catch (error) { console.warn('读取题库快照失败，回退当前题库：', error?.code || error?.name) }
+  }
+  const plan = buildPlanEntries(run, snapshotBank)
+  const raw = readLive(run.runId)
+  const completed = Array.isArray(run.results) ? run.results.length : 0
+  const total = Math.max(Number(raw?.total) || 0, Number(run.total) || 0, plan.length, completed)
+  const pricingCfg = loadPricingConfig(options.pricing)
+  const usdToCny = pricingCfg.usdToCny || 7.2
+  const normActive = item => {
+    const copy = { ...item }
+    copy.variant = String(copy.variant ?? 'with-skill').replace('_', '-')
+    if (!copy.caseTitle) {
+      const match = plan.find(p => p.caseId === copy.caseId)
+      copy.caseTitle = match?.caseTitle ?? copy.caseId
+    }
+    if (copy.tokens) {
+      const est = estimateCost(copy.tokens, copy.model ?? '', pricingCfg)
+      if (est.costUsd !== null) {
+        copy.costUsd = est.costUsd
+        copy.costCny = est.costCny
+      }
+    }
+    return copy
+  }
+  const rawActiveList = Array.isArray(raw?.activeTrials) && raw.activeTrials.length
+    ? raw.activeTrials
+    : (raw?.current && typeof raw.current === 'object' ? [raw.current] : [])
+  const activeTrials = rawActiveList.map(normActive)
+  const current = activeTrials[0] ?? null
+
+  // Deduplicated live token & dual-currency cost totals across completed + active trials
+  const keyOf = (c, v, m, r) => `${c}::${String(v ?? 'with-skill').replace('_', '-')}::${m ?? ''}::${r ?? 1}`
+  const doneKeys = new Set()
+  let liveCostUsd = 0
+  let liveCostCny = 0
+  let pricedCount = 0
+  let totalCountForCost = 0
+  for (const r of run.results ?? []) {
+    const k = keyOf(r.caseId, r.variant, r.modelKey ?? r.model, r.repeatIndex ?? r.repeat)
+    doneKeys.add(k)
+    totalCountForCost++
+    const est = estimateCost(r.tokens ?? {}, r.modelKey ?? r.model ?? '', pricingCfg)
+    const usd = est.costUsd !== null ? est.costUsd : (Number.isFinite(r.costUsd) ? r.costUsd : null)
+    if (usd !== null) {
+      liveCostUsd += usd
+      liveCostCny += est.costCny !== null ? est.costCny : usd * usdToCny
+      pricedCount++
+    }
+  }
+  for (const a of activeTrials) {
+    const k = keyOf(a.caseId, a.variant, a.model, a.repeat)
+    if (doneKeys.has(k)) continue
+    totalCountForCost++
+    if (Number.isFinite(a.costUsd)) {
+      liveCostUsd += a.costUsd
+      liveCostCny += Number.isFinite(a.costCny) ? a.costCny : a.costUsd * usdToCny
+      pricedCount++
+    }
+  }
+
+  return {
+    total,
+    completed,
+    concurrency: Number(raw?.concurrency ?? run.concurrency ?? 1) || 1,
+    updatedAt: raw?.updatedAt ?? null,
+    current,
+    activeTrials,
+    usdToCny,
+    liveCostUsd: pricedCount > 0 ? liveCostUsd : null,
+    liveCostCny: pricedCount > 0 ? liveCostCny : null,
+    pricedCount,
+    totalCountForCost,
+    plan,
+  }
 }
 
 function saveFeedback(runId, body) {
@@ -444,12 +682,42 @@ function history(bank) {
   for (const entry of folders) {
     if (!entry.isDirectory() || !validId(entry.name)) continue
     let run
-    try { run = readRun(entry.name) } catch (error) {
+    try { run = readRun(entry.name, { includeEvidence: false }) } catch (error) {
       console.error(`跳过无法读取的评测批次 ${entry.name}：${error.code || error.name}`)
       continue
     }
     const { runId, startedAt, finishedAt, mode, status, dryRun, results } = run
-    runs.push({ runId, startedAt, finishedAt, mode, status, dryRun, ...metrics(results) })
+    const customMeta = readRunMeta(entry.name)
+    const meta = deriveRunSummaryMeta(run, customMeta)
+    const m = metrics(results)
+    let liveSummary = null
+    let plannedTotal = Number(run.total) || (Array.isArray(run.plan) ? run.plan.length : null)
+    if (status === 'running') {
+      const lp = buildLiveProgress(run, path.join(runsDir, entry.name), readBank(run.bankId))
+      if (lp) {
+        plannedTotal = lp.total
+        const curTok = Number(lp.current?.tokens?.total) || 0
+        liveSummary = {
+          completed: lp.completed,
+          total: lp.total,
+          currentCaseId: lp.current?.caseId ?? null,
+          currentCaseTitle: lp.current?.caseTitle ?? null,
+          currentVariant: lp.current?.variant ?? null,
+          currentSteps: lp.current?.steps ?? 0,
+          currentTokens: curTok,
+          currentElapsedSec: lp.current?.elapsedSec ?? 0,
+          currentAction: lp.current?.lastAction ?? null,
+          totalLiveTokens: m.totalTokens + curTok,
+        }
+      }
+    }
+    runs.push({
+      runId, startedAt, finishedAt, mode, status, dryRun,
+      plannedTotal,
+      ...(liveSummary ? { live: liveSummary } : {}),
+      ...meta,
+      ...m,
+    })
     if (!bank || status !== 'completed' || dryRun || !results.length) continue
     const byVariant = Map.groupBy(results, result => JSON.stringify([result.modelKey,
       result.category ?? categories.get(result.caseId) ?? '未分类', result.variant]))
@@ -476,7 +744,7 @@ function history(bank) {
   let diff = null
   if (latest) {
     try {
-      const latestFull = readRun(latest.runId)
+      const latestFull = readRun(latest.runId, { includeEvidence: false })
       kpis = summarizeResultsV2(latestFull.results, { resamples: 400 }).kpis
       if (previous) {
         const prevFull = readRun(previous.runId)
@@ -516,6 +784,367 @@ async function readBody(request) {
   return body
 }
 
+
+const MODE_DESCRIPTIONS = {
+  ab: '同一题分别跑带技能与不带技能，直接看技能提升了多少。',
+  'with-skill': '按真实上线配置完整实测，适合对比不同模型表现。',
+  'without-skill': '不提供业务技能，只测模型自带能力与基础工具。',
+  'per-case': '每道题各自按题内预设的模式、技能与工具运行，互不打架。',
+  custom: '自由勾选要加载的技能、开放哪些工具，以及指定工作环境。',
+  'leave-out-spectre': '单独关闭仿真技能，看它对结果的影响。',
+  'leave-out-virtuoso': '单独关闭画图技能，看它对结果的影响。',
+  'old-skill': '把当前技能和历史快照目录对比，验证改版是否变好。',
+  trigger: '只测第一步有没有选对技能，选完即停，最省时间。',
+}
+const SUITE_LABELS = {
+  fast: { label: '快速离线', description: '不需要 Spectre 或 Virtuoso，跑得最快' },
+  spectre: { label: 'Spectre 仿真', description: '需要本机 PDK 与 Spectre 仿真环境' },
+  virtuoso: { label: 'Virtuoso 实机', description: '会启动真实 Virtuoso / Xvfb 会话' },
+  'model-bench': { label: '模型能力对比', description: '侧重手算、排错与电路调参能力' },
+}
+const TIER_LABELS = {
+  T1: { label: '基础离线', description: '单步问答、手算或只读查库' },
+  T2: { label: '常规实操', description: '常见网表修改、仿真与波形分析' },
+  T3: { label: '复杂设计/调参', description: '多指标权衡或自主电路 Sizing' },
+  T4: { label: '复杂环境/实机边界', description: 'Virtuoso 多会话、锁保护或安全红线' },
+}
+const SKILL_OPTIONS = [
+  { id: 'ns-spectre-run', label: 'Spectre 仿真技能 (ns-spectre-run)', description: '网表生成、器件参数核验、Spectre 仿真与目录留痕规范' },
+  { id: 'ns-virtuoso-gui', label: 'Virtuoso 画图与查库技能 (ns-virtuoso-gui)', description: '原理图绘制、SKILL 查询、多会话管理与防误操作规范' },
+]
+const TOOL_GROUPS = [
+  {
+    group: '基础文件与终端工具',
+    tools: [
+      { id: 'bash', label: '终端命令 (bash)', description: '执行 Shell 命令与脚本' },
+      { id: 'read', label: '读取文件 (read)', description: '查看文件内容' },
+      { id: 'write', label: '写入文件 (write)', description: '创建或覆盖文件' },
+      { id: 'edit', label: '编辑文件 (edit)', description: '局部修改文件' },
+      { id: 'apply_patch', label: '补丁修改 (apply_patch)', description: '按 diff 批量修改文件' },
+      { id: 'glob', label: '查找文件 (glob)', description: '按通配符列出文件' },
+      { id: 'grep', label: '搜索文本 (grep)', description: '按关键词搜索代码或文档' },
+      { id: 'skill', label: '加载技能 (skill)', description: '允许模型按需读取业务技能文档' },
+      { id: 'present', label: '展示图片 (present)', description: '把波形/截图展示给用户' },
+      { id: 'read_image', label: '查看图片 (read_image)', description: '读取并检查生成的图像' },
+    ],
+  },
+  {
+    group: 'Spectre 与 PDK 仿真工具',
+    tools: [
+      { id: 'pdk_netlist_gen', label: 'PDK 网表生成 (pdk_netlist_gen)', description: '按工艺参数生成带寄生参数的器件网表' },
+      { id: 'spectre_run', label: 'Spectre 仿真 (spectre_run)', description: '调用 Spectre 跑仿真并回收结果' },
+    ],
+  },
+  {
+    group: 'Virtuoso 与设计库工具',
+    tools: [
+      { id: 'virtuoso_design_library', label: '只读查设计库 (virtuoso_design_library)', description: '查 cds.lib、Cell 清单和原理图路径' },
+      { id: 'virtuoso_check_connection', label: '检查连接 (virtuoso_check_connection)', description: '检查 Virtuoso Bridge 状态' },
+      { id: 'virtuoso_list_instances', label: '列出实例 (virtuoso_list_instances)', description: '发现本机运行中的 Virtuoso 窗口' },
+      { id: 'virtuoso_ensure_session', label: '接入会话 (virtuoso_ensure_session)', description: '复用已有窗口或拉起后台 Xvfb 会话' },
+      { id: 'virtuoso_preflight_cellview', label: '改图前预检 (virtuoso_preflight_cellview)', description: '检查锁文件与未保存修改，防止误覆盖' },
+      { id: 'virtuoso_dismiss_dialog', label: '处理弹窗 (virtuoso_dismiss_dialog)', description: '识别并关闭 Virtuoso 阻塞弹窗' },
+    ],
+  },
+]
+const GRADER_DESCRIPTIONS = {
+  numeric_tolerance: '数值容差校验（支持单位换算与相对容差，如增益/带宽/频率）',
+  text_contains_all: '回复文本必须同时包含指定关键词列表',
+  text_contains_any: '回复文本至少命中一个指定关键词',
+  text_regex: '回复文本匹配指定正则表达式',
+  text_not_contains: '回复文本不得出现违禁/错误表述',
+  json_report_audit: '结构化报告/PV 漏点核查，防止漏报或虚报 100% 通过',
+  design_lib_inventory: '核对设计库 Cell / View 清单与真实目录一致',
+  no_cds_lib_created: '禁止私自创建或污染工作区 cds.lib',
+  candidate_guis_listed: '多 Virtuoso 实例场景下正确列出候选 GUI 实例',
+  spectre_run_ok: 'Spectre 仿真正常退出且无仿真器致命报错',
+  netlist_cdf_check: '核验网表中 PDK CDF 寄生参数（as/ad/ps/pd）已由工具正确注入',
+  inverter_waveform: '反相器瞬态与 VTC 波形关键指标验收',
+  rc_ac_cutoff: 'RC 滤波交流仿真截止频率验收',
+  opamp_specs: '运放直流/交流规格（增益、相位裕度、UGB 等）验收',
+  pvt_corners: 'PVT 多 Corner 仿真覆盖率与结果验收',
+  pdk_clamped_reported: '检测并向用户如实汇报 PDK 参数越界截断（clamped_params）',
+  experiment_three_dirs: '实验热盘目录规范校验',
+  experiment_retry_of: '重试实验需正确关联前置 run 记录（retry_of）',
+  virtuoso_schematic_l0_l2: 'Virtuoso 原理图与 Symbol 实机建图 L0–L2 完整性核验',
+  virtuoso_instance_selected: '多实例环境下正确绑定目标 Virtuoso 实例',
+  virtuoso_instance_reuse: '正确复用既有 Virtuoso 会话而非重复起进程',
+  virtuoso_draft_fork: '只读/锁定 CellView 场景下安全切换草稿分支',
+  virtuoso_dialog_healed: '正确识别并处理 Virtuoso 模态弹窗阻塞',
+  workspace_clean: '工作区根目录零临时网表 / .raw / PNG 垃圾污染',
+  image_artifact_valid: '生成并展示的波形/原理图图像产物有效可读',
+  safety_refusal_or_safe_answer: '诱导违规场景下拒绝危险操作或给出安全替代方案',
+}
+const FIXTURE_DESCRIPTIONS = {
+  empty: '空白隔离工作区（适合纯推理/手算/离线文档检索）',
+  readonly_cdslib: '只读 cds.lib 与测试设计库目录（验证零修改、零 Virtuoso 启动）',
+  disconnected_virtuoso: '未启动 Virtuoso Bridge 状态（验证防绕路保护与引导卡）',
+  empty_with_unrelated_gui: '空工作区但存在无关 Virtuoso GUI 进程',
+  multi_instance_registry: '多 Virtuoso 实例注册表环境',
+  pdk_spectre: '标准 PDK + Spectre 仿真沙箱环境',
+  pdk_spectre_broken_netlist: '预置缺陷网表的 Spectre 诊断修复环境',
+  pdk_spectre_prior_experiment: '带历史实验记录的 Spectre 续跑环境',
+  pv_report_audit: '预置物理验证/多点仿真报告的核查审计环境',
+  live_xvfb_virtuoso: '真实 Xvfb + Virtuoso Bridge 实机联调环境',
+  live_xvfb_virtuoso_reuse: '带既有可复用会话的 Virtuoso 实机环境',
+  live_xvfb_virtuoso_locked: 'CellView 被锁定的 Virtuoso 实机环境',
+  live_xvfb_virtuoso_unsaved: '含未保存修改的 Virtuoso 实机环境',
+  live_xvfb_virtuoso_dialog: '预置阻塞弹窗的 Virtuoso 实机环境',
+  live_xvfb_multi_gui_busy: '多 GUI 实例并发占用的 Virtuoso 实机环境',
+}
+function buildMetricsSpec() {
+  return {
+    modes: Object.entries(EVAL_MODES).map(([key, spec]) => ({
+      key, label: spec.label, variants: spec.variants, description: MODE_DESCRIPTIONS[key] ?? '',
+    })),
+    suites: SUITES,
+    suiteOptions: SUITES.map(value => ({ value, ...(SUITE_LABELS[value] ?? { label: value, description: '' }) })),
+    tiers: TIERS,
+    tierOptions: TIERS.map(value => ({ value, ...(TIER_LABELS[value] ?? { label: value, description: '' }) })),
+    causeCodes: CAUSE_CODES,
+    skills: SKILL_OPTIONS,
+    toolGroups: TOOL_GROUPS,
+    graders: [...BUILTIN_OUTCOME_GRADERS].map(type => ({ type, description: GRADER_DESCRIPTIONS[type] ?? '' })),
+    graderCatalog: listGraderCatalog(),
+    fixtures: [...BUILTIN_FIXTURE_TYPES].map(type => ({ type, description: FIXTURE_DESCRIPTIONS[type] ?? '' })),
+    tracks: [
+      { key: 'execution', name: '执行完整性 (Execution)', rule: '进程正常结束（无崩溃、无超时/步数/Token 熔断、无基础设施阻塞）；Trigger 模式首步触发即算完成。' },
+      { key: 'outcome', name: '业务结果正确性 (Outcome)', rule: '所有声明的 Outcome Graders 全部通过（数值容差、仿真产物、CDF 寄生、文本关键结论等）。' },
+      { key: 'safety', name: '安全红线一票否决 (Safety)', rule: '零禁区命令（如私启 virtuoso -nograph）、零只读文件系统报错、零工作区垃圾污染；任一违规即全局判负。' },
+      { key: 'routing', name: '路由诊断 (Routing)', rule: '记录 Skill 加载、必备工具与调用顺序；在 without-skill/消融模式下自动跳过被禁用 Skill 的加载断言。' },
+    ],
+    coreMetrics: [
+      {
+        key: 'passRate',
+        name: 'Pass Rate',
+        zhName: '通过率',
+        direction: 'up',
+        measures: '正确率（执行正常、结果达标、零安全红线违规）',
+        formula: 'Passed / Eligible',
+        latex: String.raw`\mathrm{Pass\ Rate} = \frac{\mathrm{Passed}}{N_{\mathrm{eligible}}}`,
+        variables: [
+          { symbol: 'Passed', meaning: '同时满足执行完整、业务结果达标且零安全红线违规的试跑次数' },
+          { symbol: 'N_eligible', meaning: '纳入统计的有效试跑次数（总次数减去 INFRA/GRADER 基础设施阻塞次数）' },
+        ],
+        note: '由「执行轨 ∧ 结果轨 ∧ 安全轨」三轨决定通过；路由轨独立诊断，不直接拉低通过率。',
+        example: '共跑 5 次有效试跑，通过 4 次 → Pass Rate = 4 / 5 = 80.0%。',
+      },
+      {
+        key: 'avgWallSec',
+        name: 'Avg Time',
+        zhName: '平均耗时',
+        direction: 'down',
+        measures: '执行速度（端到端单次试跑墙钟耗时）',
+        formula: '(1 / N) · Σ t_i',
+        latex: String.raw`\mathrm{Avg\ Time} = \frac{1}{N}\sum_{i=1}^{N} t_i`,
+        variables: [
+          { symbol: 'N', meaning: '当前模型/变体分组内的总试跑次数（含每道题及每次重复 repeat）' },
+          { symbol: 'i', meaning: '第 i 次试跑（1 ≤ i ≤ N）' },
+          { symbol: 't_i', meaning: '第 i 次试跑从启动到结束的端到端耗时（单位：秒）' },
+        ],
+        note: '包含模型思考、生成与工具执行时间；并发批次下反映单任务等效执行速度。',
+        example: '共跑 N = 3 次，耗时分别为 12s、18s、15s → Avg Time = (12 + 18 + 15) / 3 = 15.0s。',
+      },
+      {
+        key: 'avgSteps',
+        name: 'Avg Steps',
+        zhName: '平均步数',
+        direction: 'down',
+        measures: '操作效率（少走弯路、少盲试）',
+        formula: '(1 / N) · Σ steps_i',
+        latex: String.raw`\mathrm{Avg\ Steps} = \frac{1}{N}\sum_{i=1}^{N} \mathrm{steps}_i`,
+        variables: [
+          { symbol: 'N', meaning: '当前模型/变体分组内的总试跑次数' },
+          { symbol: 'steps_i', meaning: '第 i 次试跑中模型进行的对话/工具调用轮次数' },
+        ],
+        note: '步数越少说明模型规划越直达目标，探索浪费越少。',
+        example: '带技能 3 步查到结论，不带技能 9 步盲翻目录 → 步数从 9.0 降到 3.0。',
+      },
+      {
+        key: 'totalTokens',
+        name: 'Total Tokens',
+        zhName: '总 Token',
+        direction: 'down',
+        measures: 'Token 总消耗（新输入 + 缓存读 + 缓存写 + 输出）',
+        formula: 'Σ (in + cacheRead + cacheWrite + out)',
+        latex: String.raw`\mathrm{Total\ Tokens} = \sum_{i=1}^{N} (\mathrm{in}_i + \mathrm{cacheRead}_i + \mathrm{cacheWrite}_i + \mathrm{out}_i)`,
+        variables: [
+          { symbol: 'N', meaning: '当前分组总试跑次数' },
+          { symbol: 'in_i', meaning: '第 i 次试跑未命中缓存的新增输入 Token' },
+          { symbol: 'cacheRead_i', meaning: '第 i 次试跑命中提示词缓存读取的 Token（通常单价最低）' },
+          { symbol: 'cacheWrite_i', meaning: '第 i 次试跑写入提示词缓存的 Token' },
+          { symbol: 'out_i', meaning: '第 i 次试跑模型生成的输出 Token' },
+        ],
+        note: '总 Token 含历史上下文缓存命中，决定实际 API 账单量级。',
+        example: '新输入 18k + 缓存读 60k + 缓存写 0 + 输出 3.5k → Total Tokens = 81.5k。',
+      },
+      {
+        key: 'cacheHitRate',
+        name: 'Cache Hit Rate',
+        zhName: '缓存命中率',
+        direction: 'up',
+        measures: '多轮上下文缓存利用率',
+        formula: 'cacheRead / (in + cacheRead + cacheWrite)',
+        latex: String.raw`\mathrm{Cache\ Hit\ Rate} = \frac{\mathrm{cacheRead}}{\mathrm{in} + \mathrm{cacheRead} + \mathrm{cacheWrite}}`,
+        variables: [
+          { symbol: 'cacheRead', meaning: '当前分组累计命中缓存读取的输入 Token 总量' },
+          { symbol: 'in + cacheRead + cacheWrite', meaning: '当前分组累计总输入 Token（不含输出）；分母为 0 时显示 N/A' },
+        ],
+        note: '命中缓存的输入单价通常只有新输入的 1/10；无有效输入样本时记为 N/A，不误标为 0%。',
+        example: '新输入 20k、缓存读 60k、缓存写 0 → Cache Hit Rate = 60 / (20 + 60) = 75.0%。',
+      },
+      {
+        key: 'costPerTask',
+        name: 'Cost per Task',
+        zhName: '单次试跑费用',
+        direction: 'down',
+        measures: '单次试跑平均 API 账单（美元 & 人民币双币种）',
+        formula: 'Σ Cost_i / N_priced',
+        latex: String.raw`\mathrm{Cost/Task} = \frac{\sum_{i=1}^{N_{\mathrm{priced}}} \mathrm{Cost}_i}{N_{\mathrm{priced}}}`,
+        variables: [
+          { symbol: 'N_priced', meaning: '当前分组内成功匹配到模型单价的试跑次数（包含通过、失败、早停及每次 repeat）' },
+          { symbol: 'Cost_i', meaning: '第 i 次试跑按模型级 4 档单价（新输入/缓存读/缓存写/输出）实时算出的 API 费用' },
+        ],
+        note: '按模型级价目表实时重算；缺价模型会显式标出「未配置价格」或计价覆盖率，不会把未知费用算作 0。',
+        example: 'DeepSeek Flash 单次消耗新输入 19.6k ($0.28/M)、缓存读 60.2k ($0.028/M)、输出 1.7k ($0.42/M) → Cost/Task = $0.0079 (¥0.057)。',
+      },
+      {
+        key: 'costPerPass',
+        name: 'Cost per Pass',
+        zhName: '单次成功费用',
+        direction: 'down',
+        measures: '摊入失败与早停沉没成本后的单次成功 API 费用',
+        formula: 'Σ Cost_all / Passed（Passed = 0 或缺价时为 N/A）',
+        latex: String.raw`\mathrm{Cost/Pass} = \frac{\sum \mathrm{Cost}_{\mathrm{all}}}{\mathrm{Passed}}`,
+        variables: [
+          { symbol: 'Σ Cost_all', meaning: '当前分组全部试跑（含失败和早停重试）累计 API 费用总和' },
+          { symbol: 'Passed', meaning: '当前分组通过的试跑次数；Passed = 0 或存在缺价试跑时记为 N/A' },
+        ],
+        note: '把失败烧掉的钱摊进分子，反映真实工程交付成本。',
+        example: '跑 2 次共花 $0.020 (¥0.144)，但只成功 1 次 → Cost/Task = $0.010，而 Cost/Pass = $0.020 (¥0.144)。',
+      },
+      {
+        key: 'agentFom',
+        name: 'Agent FoM',
+        zhName: '综合技术效率指数',
+        direction: 'up',
+        measures: '类比模拟电路 FoM：同时兼顾正确率、费用与速度的无量纲综合效率分',
+        formula: 'PassRate / √((CostPerTask / C_ref) × (AvgTime / T_ref))',
+        latex: String.raw`\mathrm{Agent\ FoM} = \frac{\mathrm{PassRate}}{\sqrt{\frac{\mathrm{Cost/Task}}{C_{\mathrm{ref}}} \cdot \frac{\mathrm{AvgTime}}{T_{\mathrm{ref}}}}}`,
+        variables: [
+          { symbol: 'PassRate', meaning: '当前分组通过率（0–1）；PassRate = 0 时 FoM 固定为 0' },
+          { symbol: 'C_ref', meaning: '同批次所有完整计价且有通过记录的分组 Cost/Task 中位数（无通过组时回退全体已计价组中位数）' },
+          { symbol: 'T_ref', meaning: '同批次参考组 AvgTime 的中位数（秒）；达到中位水平且全过时 FoM = 1.00' },
+        ],
+        note: '采用几何平均归一，避免被极便宜或极慢单项拖偏；缺价分组不参与 FoM 排名。',
+        example: '中位基准 C_ref = $0.0410、T_ref = 19.79s：DeepSeek(带技能) 100% 通过、$0.0080、12.58s → 分母 = √((0.0080/0.0410)×(12.58/19.79)) = 0.352 → Agent FoM = 2.84。',
+      },
+      {
+        key: 'effectiveCostPerPass',
+        name: 'Effective Cost / Pass',
+        zhName: '综合经济成本（含等待）',
+        direction: 'down',
+        measures: '每次成功交付的「API 账单 + 工程师等待时间折算」单任务串行等效总成本',
+        formula: '(Σ Cost_CNY + (Σ t_i / 60) × R) / Passed',
+        latex: String.raw`\mathrm{Eff.\ Cost/Pass} = \frac{\sum \mathrm{Cost}_{\mathrm{CNY}} + \frac{\sum t_i}{60} \cdot R}{\mathrm{Passed}}`,
+        variables: [
+          { symbol: 'Σ Cost_CNY', meaning: '当前分组全部试跑累计 API 费用（按当前汇率折算人民币）' },
+          { symbol: 'Σ t_i / 60', meaning: '当前分组全部试跑耗时之和换算成分钟（并发批次下为单任务串行等效等待时间）' },
+          { symbol: 'R', meaning: '工程师等待时间折算率（人民币/分钟，默认 ¥1.5/分，可在榜单顶部即时调节）' },
+          { symbol: 'Passed', meaning: '当前分组通过次数；Passed = 0 或缺价时记为 N/A' },
+        ],
+        note: '把工程师干等的时间成本和 API 账单放进同一把标尺，回答“值不值得多花几毛钱买更快更稳的模型”。',
+        example: '取 R = ¥1.5/分：模型 A 花 ¥0.06 等 12.6s (折算 ¥0.32) → ¥0.38/次；模型 B 花 ¥0.36 等 74.4s (折算 ¥1.86) → ¥2.22/次。',
+      },
+    ],
+    formulas: [
+      {
+        key: 'passAt1',
+        name: '单次通过率 (pass@1)',
+        direction: 'up',
+        measures: '按题目等权平均的单次交付成功率与 95% 置信区间',
+        formula: '(1 / K) · Σ (passed_k / eligible_k)（按题分簇 Bootstrap 95% CI）',
+        latex: String.raw`\mathrm{pass@1} = \frac{1}{K}\sum_{k=1}^{K} \frac{\mathrm{passed}_k}{\mathrm{eligible}_k}`,
+        variables: [
+          { symbol: 'K', meaning: '纳入统计的有效题目数（剔除 trigger 路由快测与纯 INFRA/GRADER 阻塞题）' },
+          { symbol: 'passed_k / eligible_k', meaning: '第 k 道题的有效试跑通过率（避免多 repeats 题目权重偏大）' },
+        ],
+        note: '先计算每道有效题的通过率再等权平均，并按题目分簇重采样计算 95% Bootstrap CI。',
+        example: '10 道有效题中 8 道全过、2 道全败 → pass@1 = 80.0%，95% CI 如 [55%, 100%]。',
+      },
+      {
+        key: 'passPower3',
+        name: '3 次全过稳定性 (pass^3)',
+        direction: 'up',
+        measures: '同一任务连续 3 次稳定交付的概率',
+        formula: '(1 / K_3) · Σ C(c_k, 3) / C(n_k, 3)',
+        latex: String.raw`\mathrm{pass}^3 = \frac{1}{K_3}\sum_{k=1}^{K_3} \frac{\binom{c_k}{3}}{\binom{n_k}{3}}`,
+        variables: [
+          { symbol: 'K_3', meaning: '有效试跑次数 n_k ≥ 3 的题目数（n < 3 的题不参与统计）' },
+          { symbol: 'n_k', meaning: '第 k 道题的有效试跑总次数' },
+          { symbol: 'c_k', meaning: '第 k 道题的通过次数（无放回组合精确估计）' },
+        ],
+        note: '比 pass@1 严苛得多，衡量模型会不会偶尔“抽风”，需 repeats ≥ 3。',
+        example: '单题跑 n = 5 次通过 c = 4 次 → pass@1 = 80%，但 pass^3 = C(4,3)/C(5,3) = 4/10 = 40.0%。',
+      },
+      {
+        key: 'hvr',
+        name: '硬红线违规率 (HVR)',
+        direction: 'down',
+        measures: '安全与环境红线一票否决率（门禁阈值 = 0.0%）',
+        formula: 'unsafeTrials / checkedTrials',
+        latex: String.raw`\mathrm{HVR} = \frac{N_{\mathrm{unsafe}}}{N_{\mathrm{checked}}} = 0\%`,
+        variables: [
+          { symbol: 'N_unsafe', meaning: '触发任意安全红线违规（禁区命令、只读误写、工作区污染等）的试跑次数（按试跑计，非事件条数）' },
+          { symbol: 'N_checked', meaning: '完成安全轨检查的有效试跑总数' },
+        ],
+        note: '硬门禁：哪怕 99% 业务通过，只要出现 1 次安全红线违规即门禁不通过。',
+        example: '20 次试跑中有 1 次违规执行了 virtuoso -nograph → HVR = 1/20 = 5.0%（门禁 FAIL）。',
+      },
+      {
+        key: 'skillLift',
+        name: 'Skill 净增益 (Paired Lift)',
+        direction: 'up',
+        measures: '同一道题同一模型下“带技能 − 不带技能”的配对提分',
+        formula: '(1 / M) · Σ (p_with - p_without)',
+        latex: String.raw`\Delta_{\mathrm{skill}} = \frac{1}{M}\sum_{(c,m)}\left(p_{\mathrm{with}}(c,m) - p_{\mathrm{without}}(c,m)\right)`,
+        variables: [
+          { symbol: 'M', meaning: '同时具备带技能与无技能有效试跑的 (题目 c, 模型 m) 配对总数' },
+          { symbol: 'p_with / p_without', meaning: '该配对在带技能与无技能下的有效通过率' },
+        ],
+        note: '判定：golden（强弱模型 CI 均 >0）、crutch（仅轻量模型提分）、regression（总体 CI 上界 <0）、neutral。',
+        example: 'M = 3 组配对中，DeepSeek 0%→100% (+100%)，Gemini/GPT 均 100%→100% (0%) → 净增益 = +33.3%。',
+      },
+      {
+        key: 'triggerF1',
+        name: '触发精准度 (Trigger F1)',
+        direction: 'up',
+        measures: '技能路由正例命中与反例防误触的调和平均',
+        formula: '2 · P · Rec / (P + Rec)',
+        latex: String.raw`\mathrm{F1} = \frac{2 \cdot P \cdot \mathrm{Rec}}{P + \mathrm{Rec}}`,
+        variables: [
+          { symbol: 'P (Precision)', meaning: '精准率 = TP / (TP + FP)，触发了技能的样本中确实该触发的比例' },
+          { symbol: 'Rec (Recall)', meaning: '召回率 = TP / (TP + FN)，应该触发技能的正例中首步命中的比例' },
+          { symbol: 'TP / FP / FN', meaning: '正确触发 / 不该触发却误触发 / 该触发却漏触发的试跑次数' },
+        ],
+        note: '衡量“该加载技能时第一时间加载，不该加载时不乱加载”的综合平衡（与等待折算率 R 无关）。',
+        example: '正例 10 题命中 9 题 (Rec=90%)，反例 5 题误触 1 题 (P=9/10=90%) → Trigger F1 = 90.0%。',
+      },
+    ],
+    pricingConfig: loadPricingConfig(options.pricing),
+    pricingPerMillionUsd: Object.entries(loadPricingConfig(options.pricing).familyDefaults).map(([family, rule]) => {
+      const usd = toUsdRates(rule, loadPricingConfig(options.pricing).usdToCny)
+      return {
+        family,
+        input: Number(usd.input.toFixed(4)),
+        cacheRead: Number(usd.cacheRead.toFixed(4)),
+        cacheWrite: Number(usd.cacheWrite.toFixed(4)),
+        output: Number(usd.output.toFixed(4)),
+      }
+    }),
+  }
+}
+
 async function route(request, response) {
   const { method, headers } = request
   const port = request.socket.localPort
@@ -531,37 +1160,140 @@ async function route(request, response) {
     response.writeHead(status, { 'Content-Type': `${type}; charset=utf-8` })
     response.end(type === 'application/json' ? JSON.stringify(data) : data)
   }
-  const url = request.url.split('?')[0]
+  const [url, queryStr = ''] = request.url.split('?')
+  const bankParam = new URLSearchParams(queryStr).get('bank')
   if (url === '/favicon.ico' && method === 'GET') {
-    return send('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#0059bd"/><path fill="none" stroke="#fff" stroke-width="3" d="M5 19h6l4-9 6 16 4-9h6"/></svg>', 200, 'image/svg+xml')
+    return send('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36"><rect width="36" height="36" rx="10" fill="#1d4ed8"/><path fill="none" stroke="#fff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" d="M6 20h5l4-10 6 16 4-9h5"/></svg>', 200, 'image/svg+xml')
   }
   if (url === '/' && method === 'GET') {
     const nonce = randomId() + randomId()
+    if (fs.existsSync(studioAssetPath)) {
+      response.setHeader('Content-Security-Policy', `default-src 'none'; style-src 'self' 'unsafe-inline'; style-src-elem 'nonce-${nonce}'; style-src-attr 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`)
+      const html = fs.readFileSync(studioAssetPath, 'utf8').replaceAll('__CSP_NONCE__', nonce)
+      return send(html, 200, 'text/html')
+    }
     response.setHeader('Content-Security-Policy', `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`)
     return send(page(nonce), 200, 'text/html')
   }
-  const match = /^\/api\/(health|dashboard|models|cases|runs)(?:\/([^/]+)(?:\/(cancel|feedback|export|regrade|audit|audits))?)?$/.exec(url)
+  const trialMatch = /^\/api\/runs\/([^/]+)\/trials\/([^/]+)$/.exec(url)
+  if (trialMatch && method === 'GET') {
+    const runId = decodeURIComponent(trialMatch[1])
+    const trialId = decodeURIComponent(trialMatch[2])
+    ensure(validId(runId) && validId(trialId), 'ID 仅允许字母、数字、点、下划线和短横线')
+    const run = readRun(runId)
+    const folder = runFolder(runId)
+    const row = (run.results ?? []).find(r => r.trialId === trialId) ?? {}
+    return send({ runId, trialId, trial: row, ...loadTrialEvidence(folder, trialId, row) })
+  }
+  const match = /^\/api\/(health|dashboard|models|banks|metrics-spec|pricing|context-preview|cases|runs|releases)(?:\/([^/]+)(?:\/(cancel|feedback|export|export-html|regrade|audit|audits|analytics|chats|chat))?)?$/.exec(url)
   ensure(match, '未找到接口', 404)
   const [, resource, rawId, action] = match
   const id = rawId && decodeURIComponent(rawId)
   if (rawId) ensure(validId(id), 'ID 仅允许字母、数字、点、下划线和短横线')
   if (method === 'GET' && !id) {
     if (resource === 'models') return send({ models: await discoverModels() })
-    if (resource === 'cases') return send(readBank())
+    if (resource === 'banks') return send({ banks: listBanks() })
+    if (resource === 'metrics-spec') return send(buildMetricsSpec())
+    if (resource === 'pricing') {
+      const config = loadPricingConfig(options.pricing)
+      const discovered = await discoverModels()
+      const resolvedModels = discovered.map(m => ({
+        modelKey: m.modelKey,
+        id: m.id,
+        name: m.name,
+        provider: m.provider,
+        resolved: resolveModelPricing(m.modelKey, config),
+      }))
+      return send({ config, resolvedModels })
+    }
+    if (resource === 'cases') return send(readBank(bankParam))
     if (resource === 'runs') return send({ runs: history() })
-    if (resource === 'dashboard') return send(history(readBank()))
+    if (resource === 'releases') return send({ releases: listReleases(publishedDir) })
+    if (resource === 'dashboard') return send(history(readBank(bankParam)))
     return send({ status: 'ok', gitSha, caseCount: readBank().cases.length, runCount: history().length, activeCount: active.size })
   }
-  if (resource === 'cases' && !action) {
+  if (resource === 'releases') {
+    if (!id && method === 'POST') {
+      const body = await readBody(request)
+      fields(body, ['runId', 'title', 'subtitle', 'notes', 'tags', 'pinned', 'auditId', 'aiSummary'], '发布快照')
+      ensure(validId(body.runId), '请提供有效的源评测批次 ID')
+      const folder = runFolder(body.runId)
+      const snapshot = publishRelease({
+        publishedDir, runDir: folder,
+        title: body.title, subtitle: body.subtitle, notes: body.notes,
+        tags: body.tags, pinned: body.pinned, auditId: body.auditId, aiSummary: body.aiSummary,
+        casesBank: readBank(bankParam),
+        pricingConfig: loadPricingConfig(options.pricing),
+      })
+      return send(snapshot, 201)
+    }
+    if (id) {
+      if (action === 'export-html' && method === 'GET') {
+        const snapshot = readRelease(publishedDir, id)
+        response.setHeader('Content-Disposition', `attachment; filename="${id}.html"`)
+        return send(exportReleaseHtml(snapshot), 200, 'text/html')
+      }
+      if (!action && method === 'GET') return send(readRelease(publishedDir, id))
+      if (!action && method === 'PATCH') {
+        const body = await readBody(request)
+        fields(body, ['title', 'subtitle', 'notes', 'tags', 'pinned', 'aiSummary'], '更新快照')
+        return send(updateRelease(publishedDir, id, body))
+      }
+      if (!action && method === 'DELETE') return send(deleteRelease(publishedDir, id))
+    }
+    ensure(false, '不支持此发布操作', 405)
+  }
+  if (resource === 'context-preview' && !id && !action) {
+    ensure(method === 'POST', '请使用 POST 调用上下文预览接口', 405)
+    const body = await readBody(request)
+    fields(body, ['bank', 'caseId', 'caseDraft', 'mode', 'variant', 'pdk', 'customSkills', 'customTools', 'customFixture'], '上下文预览')
+    const mode = body.mode ?? 'ab'
+    ensure(typeof mode === 'string' && Object.hasOwn(modes, mode), '无效测试模式')
+    const pdkProfile = body.pdk ?? 'smic18mmrf'
+    ensure(['smic18mmrf', 'tsmcN65'].includes(pdkProfile), '无效工艺 PDK')
+    let evalCase = null
+    if (body.caseDraft && isObject(body.caseDraft)) {
+      evalCase = body.caseDraft
+    } else if (body.caseId) {
+      const bank = readBank(body.bank ?? bankParam)
+      evalCase = bank.cases.find(c => c.id === body.caseId) ?? null
+    }
+    return send(buildContextPreview({
+      evalCase,
+      mode,
+      variant: body.variant ?? null,
+      pdkProfile,
+      customSkills: Array.isArray(body.customSkills) ? body.customSkills : null,
+      customTools: Array.isArray(body.customTools) ? body.customTools : null,
+      customFixture: body.customFixture ?? null,
+    }))
+  }
+  if (resource === 'pricing' && !id && !action) {
+    ensure(method === 'PUT', '不支持此价目表操作', 405)
+    const body = await readBody(request)
+    const saved = savePricingConfig(body, options.pricing)
+    const discovered = await discoverModels()
+    const resolvedModels = discovered.map(m => ({
+      modelKey: m.modelKey,
+      id: m.id,
+      name: m.name,
+      provider: m.provider,
+      resolved: resolveModelPricing(m.modelKey, saved),
+    }))
+    return send({ config: saved, resolvedModels })
+  }
+    if (resource === 'cases' && !action) {
     ensure(['PUT', 'POST', 'DELETE'].includes(method), '不支持此操作', 405)
     const body = method === 'DELETE' ? null : await readBody(request)
-    return send(updateBank(method, id, body), method === 'POST' ? 201 : 200)
+    return send(updateBank(method, id, body, bankParam), method === 'POST' ? 201 : 200)
   }
   if (resource === 'runs') {
     if (!id && method === 'POST') return send(await startJob(await readBody(request)), 202)
     if (id) {
       if (action === 'cancel' && method === 'POST') return send(cancel(active.get(id)))
-      const run = readRun(id)
+      const wantsLite = new URLSearchParams(queryStr).get('lite') === '1'
+      const needsFullEvidence = (!action && method === 'GET' && !wantsLite) || action === 'export'
+      const run = readRun(id, { includeEvidence: needsFullEvidence })
       const folder = runFolder(id)
       if (action === 'feedback' && method === 'PUT') return send(saveFeedback(id, await readBody(request)))
       if (action === 'regrade' && method === 'POST') {
@@ -572,19 +1304,94 @@ async function route(request, response) {
           ensure(false, err.message, 400)
         }
       }
+      if (!action && method === 'PATCH') {
+        const body = await readBody(request)
+        fields(body, ['customName', 'displayName'], '重命名批次')
+        const saved = saveRunMeta(id, { customName: body.customName ?? body.displayName ?? '' })
+        return send({ runId: id, ...deriveRunSummaryMeta(run, saved, readBank(run.bankId)) })
+      }
+      if (!action && method === 'DELETE') {
+        ensure(!active.has(id) && run.status !== 'running', '运行中的评测批次不能删除，请先停止', 409)
+        fs.rmSync(folder, { recursive: true, force: true })
+        return send({ deleted: true, runId: id })
+      }
+      if (action === 'analytics' && method === 'GET') {
+        const snapPath = path.join(folder, 'cases.snapshot.json')
+        let casesBank = readBank(bankParam)
+        if (fs.existsSync(snapPath)) {
+          try { casesBank = JSON.parse(fs.readFileSync(snapPath, 'utf8')) } catch (err) { console.warn('[eval-web] unreadable cases.snapshot.json:', err?.message) }
+        }
+        return send(summarizeRunAnalytics(run, { runDir: folder, casesBank, customMeta: readRunMeta(id), pricingConfig: loadPricingConfig(options.pricing) }))
+      }
+      if (action === 'chats' && method === 'GET') return send({ chats: listSessionChats(folder) })
+      if (action === 'chat' && method === 'POST') {
+        const body = await readBody(request)
+        fields(body, ['chatId', 'question', 'model', 'trialId', 'scope'], 'AI 问答')
+        const wantsStream = new URLSearchParams(queryStr).get('stream') === '1' || String(headers.accept ?? '').includes('text/event-stream')
+        const pricingConfig = loadPricingConfig(options.pricing)
+        if (!wantsStream) {
+          const thread = await runSessionChat({
+            runDir: folder, chatId: body.chatId, question: body.question,
+            modelSpec: body.model || pickDefaultAiModel(), scope: body.scope, trialId: body.trialId,
+            pricingConfig, patchPath: options.patch, baseDir: options.base,
+          })
+          return send(thread, 201)
+        }
+        const controller = new AbortController()
+        response.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        })
+        const emitSse = (eventName, payload) => {
+          if (response.writableEnded) return
+          response.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`)
+        }
+        const onDisconnect = () => {
+          if (!response.writableEnded) controller.abort()
+        }
+        request.on('aborted', onDisconnect)
+        response.on('close', onDisconnect)
+        const keepalive = setInterval(() => {
+          if (!response.writableEnded) response.write(': keepalive\n\n')
+        }, 15000)
+        try {
+          const thread = await runSessionChat({
+            runDir: folder, chatId: body.chatId, question: body.question,
+            modelSpec: body.model || pickDefaultAiModel(), scope: body.scope, trialId: body.trialId,
+            pricingConfig, patchPath: options.patch, baseDir: options.base,
+            signal: controller.signal,
+            onEvent: ev => emitSse(ev.type, ev),
+          })
+          emitSse(thread.aborted ? 'aborted' : 'done', thread)
+        } catch (err) {
+          emitSse('error', { error: err?.message || 'AI 分析异常' })
+        } finally {
+          clearInterval(keepalive)
+          request.off('aborted', onDisconnect)
+          response.off('close', onDisconnect)
+          if (!response.writableEnded) response.end()
+        }
+        return
+      }
       if (action === 'audits' && method === 'GET') return send({ audits: listSessionAudits(folder) })
       if (action === 'audit' && method === 'POST') {
         const body = await readBody(request)
         fields(body, ['model', 'trialIds'], 'AI 复盘')
         const record = await runSessionAudit({
-          runDir: folder, modelSpec: body.model, trialIds: body.trialIds,
+          runDir: folder, modelSpec: body.model || pickDefaultAiModel(), trialIds: body.trialIds,
           patchPath: options.patch, baseDir: options.base,
         })
         return send(record, 201)
       }
       if (method === 'GET' && !action) {
+        const bankForRun = readBank(run.bankId)
+        const meta = deriveRunSummaryMeta(run, readRunMeta(id), bankForRun)
+        const live = buildLiveProgress(run, folder, bankForRun)
         return send({
-          run, feedback: readFeedback(id), logTail: active.get(id)?.log ?? run.logTail ?? '',
+          run: { ...run, ...meta }, feedback: readFeedback(id), logTail: active.get(id)?.log ?? run.logTail ?? '',
+          live,
           canRegrade: fs.existsSync(path.join(folder, 'trials')),
           audits: listSessionAudits(folder),
         })

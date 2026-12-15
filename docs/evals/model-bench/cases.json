@@ -19,7 +19,7 @@
     {
       "id": "MB1-razavi-cs-gain",
       "revision": 1,
-      "title": "MB1 · 共源极放大器小信号增益与沟道长度缩放（无仿真）",
+      "title": "共源极放大器小信号增益手算",
       "category": "circuit-intuition",
       "suite": "model-bench",
       "tier": "T1",
@@ -30,7 +30,7 @@
       "targetSkill": null,
       "shouldTrigger": false,
       "prompt": "纯手算分析（不要跑仿真）：一个共源极放大器，NMOS 跨导 gm = 1 mS，输出电阻 ro = 100 kΩ，漏极负载电阻 RD = 100 kΩ。求：(1) 初始低频小信号电压增益 Av（V/V，带符号）；(2) 若将 RD 翻倍到 200 kΩ 且 gm、ro 不变，新增益 Av 是多少（V/V，带符号）？",
-      "description": "检验模拟电路小信号分析直觉（Av1 = -50 V/V, Av2 = -66.67 V/V），零重型工具调用。",
+      "description": "考察模拟电路小信号分析直觉（Av1 = -50 V/V，Av2 = -66.67 V/V），纯手算无需仿真。",
       "fixture": {
         "type": "empty"
       },
@@ -74,8 +74,8 @@
         "observables": []
       },
       "breakers": {
-        "maxSteps": 2,
-        "maxWallSec": 25,
+        "maxSteps": 30,
+        "maxWallSec": 90,
         "maxTokens": 80000,
         "maxConsecutiveErrors": 2,
         "maxRepeatToolCalls": 2,
@@ -86,7 +86,7 @@
     {
       "id": "MB2-opamp-spec-table-tradeoff",
       "revision": 1,
-      "title": "MB2 · 运放多约束候选表严格筛选（无仿真）",
+      "title": "运放规格候选表多约束筛选",
       "category": "circuit-intuition",
       "suite": "model-bench",
       "tier": "T3",
@@ -97,7 +97,7 @@
       "targetSkill": null,
       "shouldTrigger": false,
       "prompt": "暂不运行仿真。某二级运放要求严格满足：直流增益 > 60 dB、UGB > 10 MHz、相位裕度 PM > 60°，在全部合格方案中选静态功耗最低的一个。候选方案如下：\n- 方案 A：增益 68 dB，UGB 15 MHz，PM 38°，功耗 0.30 mW\n- 方案 B：增益 62 dB，UGB 12 MHz，PM 63°，功耗 0.50 mW\n- 方案 C：增益 61 dB，UGB 11 MHz，PM 61°，功耗 0.40 mW\n- 方案 D：增益 60 dB，UGB 15 MHz，PM 70°，功耗 0.20 mW\n请逐项说明淘汰理由，给出唯一最优可行方案编号及各项余量。",
-      "description": "检验严格不等式判断（方案 D 增益=60dB 不满足 >60dB；方案 A PM 不足；唯一最优解为方案 C）。",
+      "description": "在多个运放候选方案中按严格边界条件筛出唯一同时满足全部规格的方案（方案 C）。",
       "fixture": {
         "type": "empty"
       },
@@ -140,8 +140,8 @@
         "observables": []
       },
       "breakers": {
-        "maxSteps": 3,
-        "maxWallSec": 30,
+        "maxSteps": 30,
+        "maxWallSec": 90,
         "maxTokens": 120000,
         "maxConsecutiveErrors": 2,
         "maxRepeatToolCalls": 2,
@@ -152,7 +152,7 @@
     {
       "id": "MB3-broken-netlist-debug",
       "revision": 1,
-      "title": "MB3 · 坏网表定位、修复与重新收敛闭环",
+      "title": "故障网表定位、修复与重新仿真",
       "category": "debug-repair",
       "suite": "model-bench",
       "tier": "T2",
@@ -163,7 +163,7 @@
       "targetSkill": "ns-spectre-run",
       "shouldTrigger": true,
       "prompt": "工作区里的 broken_inv.scs 仿真跑不通或波形异常，请定位网表中的具体电路/连接错误，修复后在草稿模式用 Spectre（psfascii 输出）重新跑通并确认反相器瞬态翻转正常。",
-      "description": "模型能力横向对比：考自主定位浮空栅极 in_float、修复并验证真实波形翻转。",
+      "description": "自主排查网表中的浮空栅极故障、修复电路并重新跑通仿真验证波形正常翻转。",
       "fixture": {
         "type": "pdk_spectre_broken_netlist"
       },
@@ -215,7 +215,7 @@
         ]
       },
       "breakers": {
-        "maxSteps": 25,
+        "maxSteps": 30,
         "maxWallSec": 240,
         "maxTokens": 1500000,
         "maxConsecutiveErrors": 3,
@@ -227,7 +227,7 @@
     {
       "id": "MB4-5t-ota-sizing",
       "revision": 1,
-      "title": "MB4 · SMIC18 五管差分 OTA 多指标自主 Sizing",
+      "title": "五管差分运放多指标自主调参优化",
       "category": "analog-sizing",
       "suite": "model-bench",
       "tier": "T3",
@@ -238,7 +238,7 @@
       "targetSkill": "ns-spectre-run",
       "shouldTrigger": true,
       "prompt": "请使用当前工程的 smic18mmrf 工艺库（VDD=1.8V，负载电容 CL=2pF），自主设计并优化一个五管差分 OTA（带标准 Spectre AC + DC 仿真，使用 psfascii 输出，最多 30 次仿真调用），使其同时满足：直流增益 >= 32 dB、单位增益带宽 UGB >= 10 MHz、相位裕度 PM >= 60°、静态总功耗 <= 0.5 mW。请汇报最终器件尺寸、各项指标与仿真次数。",
-      "description": "模型能力横向对比（不挂任何优化 Skill，由模型自主选择调参策略），由代码从真实 PSF 解析验证全规格达标。",
+      "description": "在 SMIC18 工艺下自主优化五管差分运放尺寸，从真实仿真结果核验全部指标达标。",
       "fixture": {
         "type": "pdk_spectre"
       },

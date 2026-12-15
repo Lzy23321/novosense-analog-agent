@@ -237,6 +237,8 @@ export async function prepareFixture(evalCase, { temp, cwd, stateDir, simDir, pd
       }
       meta.expectedDesignLibItems = [...new Set(meta.expectedDesignLibItems)]
       writeDesignLibraryBinding(stateDir, cwd, cdsLib)
+      const dshHomeDir = path.join(temp, 'dsh')
+      if (fs.existsSync(dshHomeDir)) writeDesignLibraryBinding(dshHomeDir, cwd, cdsLib)
       meta.designLibBound = true
       break
     }

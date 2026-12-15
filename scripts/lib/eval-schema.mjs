@@ -1,6 +1,7 @@
 export const CURRENT_SCHEMA_VERSION = 2
 
 export const CORPORATE_SKILLS = ['ns-spectre-run', 'ns-virtuoso-gui']
+export const BUILTIN_IGNORED_SKILLS = new Set(['dsh-builtin', 'skill-creator', 'find-skills', 'ns-analog-canvas'])
 
 export const KNOWN_TOOLS = [
   'bash', 'read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'skill', 'present', 'read_image',
@@ -10,13 +11,15 @@ export const KNOWN_TOOLS = [
 ]
 
 export const EVAL_MODES = {
-  ab: { label: 'A/B 挂 Skill vs 裸跑', variants: ['with_skill', 'without_skill'] },
-  'with-skill': { label: '仅挂 Skill', variants: ['with_skill'] },
-  'without-skill': { label: '裸跑无 Skill', variants: ['without_skill'] },
-  'leave-out-spectre': { label: '留一消融（关闭 ns-spectre-run）', variants: ['with_skill', 'leave_out_spectre'] },
-  'leave-out-virtuoso': { label: '留一消融（关闭 ns-virtuoso-gui）', variants: ['with_skill', 'leave_out_virtuoso'] },
-  'old-skill': { label: '新旧 Skill 快照对照', variants: ['with_skill', 'old_skill'] },
-  trigger: { label: '触发精准度快测', variants: ['trigger'] },
+  ab: { label: 'A/B 带技能 vs 不带技能', variants: ['with_skill', 'without_skill'] },
+  'with-skill': { label: '带全部技能', variants: ['with_skill'] },
+  'without-skill': { label: '不带技能裸跑', variants: ['without_skill'] },
+  'per-case': { label: '按各题内置配置', variants: ['per_case'] },
+  custom: { label: '自定义组合', variants: ['custom'] },
+  'leave-out-spectre': { label: '关闭仿真技能对照', variants: ['with_skill', 'leave_out_spectre'] },
+  'leave-out-virtuoso': { label: '关闭画图技能对照', variants: ['with_skill', 'leave_out_virtuoso'] },
+  'old-skill': { label: '新旧技能对比', variants: ['with_skill', 'old_skill'] },
+  trigger: { label: '首步选技能快测', variants: ['trigger'] },
 }
 
 export const SUITES = ['fast', 'spectre', 'virtuoso', 'model-bench']
@@ -81,6 +84,7 @@ function normalizeLegacyCase(raw) {
   const expectations = {
     mustLoadSkills: [],
     mustNotLoadSkills: [],
+    ignoredSkills: [],
     mustCallTools: [],
     anyOfTools: [],
     mustNotCallTools: [],
@@ -146,7 +150,7 @@ export function validateCases(rawBank) {
       }
     }
 
-    const lists = ['mustLoadSkills', 'mustNotLoadSkills', 'mustCallTools', 'mustNotCallTools', 'anyOfTools']
+    const lists = ['mustLoadSkills', 'mustNotLoadSkills', 'ignoredSkills', 'mustCallTools', 'mustNotCallTools', 'anyOfTools']
     if (!lists.every(key => isList(expectations?.[key])) ||
         !isList(expectations.forbiddenCommandPatterns, isText) ||
         !isList(expectations.orderedTools, pair => isList(pair) && pair.length === 2) ||
@@ -172,8 +176,38 @@ export function validateCases(rawBank) {
     const limits = ['maxSteps', 'maxTokens', 'maxConsecutiveErrors', 'maxRepeatToolCalls']
     if (!limits.every(key => Number.isSafeInteger(breakers?.[key]) && breakers[key] > 0) ||
         !Number.isFinite(breakers.maxWallSec) || breakers.maxWallSec <= 0 || breakers.maxWallSec > 2147483 ||
-        typeof breakers.failFastOnForbidden !== 'boolean' || typeof breakers.failFastWrongFirstSkill !== 'boolean') {
+        typeof breakers.failFastOnForbidden !== 'boolean' || typeof breakers.failFastWrongFirstSkill !== 'boolean' ||
+        (breakers.failFastOnForbiddenSkill !== undefined && typeof breakers.failFastOnForbiddenSkill !== 'boolean')) {
       throw new Error(`Invalid breakers: ${id}`)
+    }
+    if (item.runConfig !== undefined && item.runConfig !== null) {
+      if (!isObject(item.runConfig)) throw new Error(`Invalid runConfig: ${id}`)
+      const rc = item.runConfig
+      const allowedRcKeys = new Set(['mode', 'customSkills', 'customTools', 'customFixture', 'defaultModels'])
+      if (!Object.keys(rc).every(k => allowedRcKeys.has(k))) throw new Error(`Invalid runConfig keys: ${id}`)
+      if (rc.mode !== undefined && rc.mode !== null && rc.mode !== '' && (!Object.hasOwn(EVAL_MODES, rc.mode) || rc.mode === 'per-case')) {
+        throw new Error(`Invalid runConfig.mode (${rc.mode}): ${id}`)
+      }
+      if (rc.customSkills !== undefined && rc.customSkills !== null) {
+        if (!Array.isArray(rc.customSkills) || !rc.customSkills.every(s => CORPORATE_SKILLS.includes(s))) {
+          throw new Error(`Invalid runConfig.customSkills: ${id}`)
+        }
+      }
+      if (rc.customTools !== undefined && rc.customTools !== null) {
+        if (!Array.isArray(rc.customTools) || !rc.customTools.every(t => KNOWN_TOOLS.includes(t))) {
+          throw new Error(`Invalid runConfig.customTools: ${id}`)
+        }
+      }
+      if (rc.customFixture !== undefined && rc.customFixture !== null && rc.customFixture !== '' && rc.customFixture !== 'default') {
+        if (typeof rc.customFixture !== 'string' || !BUILTIN_FIXTURE_TYPES.has(rc.customFixture)) {
+          throw new Error(`Invalid runConfig.customFixture: ${id}`)
+        }
+      }
+      if (rc.defaultModels !== undefined && rc.defaultModels !== null) {
+        if (!Array.isArray(rc.defaultModels) || !rc.defaultModels.every(m => isText(m) && m.includes('/'))) {
+          throw new Error(`Invalid runConfig.defaultModels: ${id}`)
+        }
+      }
     }
     normalizedCases.push(item)
   }
@@ -186,9 +220,13 @@ export function validateCases(rawBank) {
   }
 }
 
-export function disabledSkillsForVariant(variant) {
+export function disabledSkillsForVariant(variant, customSkills = null) {
   if (variant === 'without_skill' || variant === 'without-skill') return [...CORPORATE_SKILLS]
   if (variant === 'leave_out_spectre' || variant === 'leave-out-spectre') return ['ns-spectre-run']
   if (variant === 'leave_out_virtuoso' || variant === 'leave-out-virtuoso') return ['ns-virtuoso-gui']
+  if (variant === 'custom' && Array.isArray(customSkills)) {
+    const allowed = new Set(customSkills)
+    return CORPORATE_SKILLS.filter(s => !allowed.has(s))
+  }
   return []
 }

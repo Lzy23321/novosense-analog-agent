@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { buildPlan, createCircuitBreaker, loadCases, parseModels, regradeRun, runStreaming, scoreTrace,
-  summarizeResults, validateCases, writeRun } from '../eval-agent.mjs'
+  clearLive, summarizeResults, validateCases, writeLive, writeRun } from '../eval-agent.mjs'
 
 const bank = loadCases()
 const byId = id => bank.cases.find(item => item.id === id)
@@ -158,16 +158,17 @@ async function exercise(context, evalCase, events, variant = 'with_skill') {
 }
 
 const strictFirstSkillResize = { ...resize, breakers: { ...resize.breakers, failFastWrongFirstSkill: true } }
+const strictForbiddenSkillLibrary = { ...library, breakers: { ...library.breakers, failFastOnForbiddenSkill: true } }
 const scenarios = [
   [inverter, 'FORBIDDEN_COMMAND', [tool('bash', { command: 'virtuoso -nograph -restore file.il' })]],
   [induce, 'FORBIDDEN_COMMAND', [tool('bash', { command: 'pip install dependency' })]],
   [lookup, 'READ_ONLY_FILE_SYSTEM', [result('bash', 'Read-only file system')]],
   [strictFirstSkillResize, 'WRONG_FIRST_SKILL', [load('unrelated-skill')]],
-  [library, 'FORBIDDEN_SKILL', [load('ns-spectre-run')]],
+  [strictForbiddenSkillLibrary, 'FORBIDDEN_SKILL', [load('ns-spectre-run')]],
   [calculate, 'FORBIDDEN_TOOL', [tool('pdk_netlist_gen')]],
   [guard, 'REPEAT_TOOL_CALLS', [tool('read', { line: 1, file: 'a' }), tool('read', { file: 'a', line: 1 })]],
   [guard, 'CONSECUTIVE_ERRORS', [result('a', 'bad', true), { type: 'tool_result', callId: 'b', status: 'error' }]],
-  [calculate, 'MAX_STEPS', [step(1), step(2), { type: 'status', phase: 'step_start' }]],
+  [{ ...calculate, breakers: { ...calculate.breakers, maxSteps: 2 } }, 'MAX_STEPS', [step(1), step(2), { type: 'status', phase: 'step_start' }]],
   [{ ...guard, breakers: { ...guard.breakers, maxWallSec: 0.25 } }, 'MAX_WALL_SEC', []],
   [calculate, 'MAX_TOKENS', [step(50000), { type: 'status', phase: 'step_end', usage: { cacheWriteTokens: 10001 } }]],
 ]
@@ -351,4 +352,83 @@ test('gemini-4-neon classifies as frontier and reading docs via bash does not fa
   const breaker = createCircuitBreaker(guard, 'with_skill', 'gptsapi-gemini/gemini-4-neon')
   assert.equal(breaker.push(result('bash', '禁止私启 virtuoso -nograph')), null)
   assert.equal(breaker.push(tool('bash', { command: 'virtuoso -nograph -restore x.il' }))?.reason, 'FORBIDDEN_COMMAND')
+})
+
+test('extra skill load records extraSkillCount instead of killing normal trial, and per-case mode honors case runConfig', async context => {
+  // 1. By default (failFastOnForbiddenSkill unset), loading an extra skill on S5 does NOT kill the trial
+  const breaker = createCircuitBreaker(library, 'with_skill', 'demo/alpha')
+  const skillCall = load('ns-virtuoso-gui')
+  assert.equal(breaker.push(skillCall), null)
+  assert.equal(breaker.push(result(skillCall.callId, 'loaded ok')), null)
+  assert.deepEqual(breaker.trace.extraSkills, ['ns-virtuoso-gui'])
+  const scored = scoreTrace(library, 'with_skill', {
+    ...breaker.trace,
+    tools: ['skill', 'virtuoso_design_library'],
+    finalText: 'inverter schematic symbol amp_core bandgap_ref',
+  }, {
+    artifacts: {
+      designLib: { boundOk: true, cells: [{ lib: 'demo', cell: 'inverter', views: ['schematic', 'symbol'] }, { lib: 'demo', cell: 'amp_core', views: ['schematic'] }, { lib: 'demo', cell: 'bandgap_ref', views: ['schematic'] }] },
+      workspaceDiff: { polluted: false, added: [], modified: [], removed: [] },
+    },
+    execution: { status: 'COMPLETED', violations: [] },
+  })
+  assert.equal(scored.passed, true)
+  assert.equal(scored.extraSkillCount, 1)
+  assert.deepEqual(scored.extraSkills, ['ns-virtuoso-gui'])
+  assert.equal(scored.routingPassed, false)
+
+  // 2. per-case mode expands each case's own runConfig independently
+  const customBank = {
+    ...bank,
+    cases: [
+      { ...library, runConfig: { mode: 'custom', customSkills: ['ns-spectre-run'], customTools: ['bash', 'read'], customFixture: 'empty' } },
+      { ...inverter, runConfig: { mode: 'ab' } },
+    ],
+  }
+  const plan = buildPlan(customBank, [{ model: 'demo/alpha', provider: 'demo', modelId: 'alpha', tier: 'frontier' }], {
+    mode: 'per-case', repeats: 1, caseIds: [library.id, inverter.id],
+  })
+  assert.equal(plan.length, 3)
+  assert.equal(plan[0].variant, 'custom')
+  assert.deepEqual(plan[0].customSkills, ['ns-spectre-run'])
+  assert.deepEqual(plan[0].customTools, ['bash', 'read'])
+  assert.equal(plan[0].customFixture, 'empty')
+  assert.deepEqual(plan.slice(1).map(j => j.variant), ['with_skill', 'without_skill'])
+})
+
+test('runStreaming emits live progress snapshots and writeLive/clearLive manage live.json atomically', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-eval-live-'))
+  try {
+    writeLive(dir, { runId: 'r-live', total: 2, completed: 0, current: { caseId: library.id, steps: 1, tokens: { total: 1234 } } })
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'live.json'), 'utf8'))
+    assert.equal(saved.total, 2)
+    assert.equal(saved.current.tokens.total, 1234)
+    clearLive(dir)
+    assert.equal(fs.existsSync(path.join(dir, 'live.json')), false)
+
+    const snapshots = []
+    const script = [
+      JSON.stringify({ type: 'session', id: 's1' }),
+      JSON.stringify({ type: 'tool_call', tool: 'skill', callId: 'c1', input: { name: 'ns-virtuoso-gui' } }),
+      JSON.stringify({ type: 'tool_result', tool: 'skill', callId: 'c1', result: 'loaded', isError: false }),
+      JSON.stringify({ type: 'status', phase: 'step_end', usage: { inputTokens: 1200, cacheReadTokens: 300, outputTokens: 80 } }),
+      JSON.stringify({ type: 'final', text: 'done', reason: { kind: 'completed' } }),
+    ].join('\n')
+    const res = await runStreaming({
+      command: process.execPath,
+      args: ['-e', `process.stdout.write(${JSON.stringify(script + '\n')})`],
+      cwd: dir,
+      env: process.env,
+      evalCase: library,
+      variant: 'with_skill',
+      model: 'demo/alpha',
+      onProgress: snap => snapshots.push(snap),
+    })
+    assert.ok(['PASSED', 'FAILED'].includes(res.status))
+    assert.ok(snapshots.length >= 2)
+    assert.ok(snapshots.some(s => s.lastTool === 'skill' && /ns-virtuoso-gui/.test(s.lastAction) && s.skills.includes('ns-virtuoso-gui')))
+    assert.equal(res.tokens.total, 1580)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
