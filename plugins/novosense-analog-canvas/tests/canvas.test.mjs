@@ -56,6 +56,7 @@ async function connect(opened) {
   const { editorInstanceId, url } = opened ?? await service.open({ sessionId })
   const response = await bootstrap(url)
   expect(response.status).toBe(302)
+  expect(response.headers.get('referrer-policy')).toBe('origin')
   expect(response.headers.get('cache-control')).toBe('no-store')
   expect((await bootstrap(url)).status).toBe(410)
   const location = new URL(response.headers.get('location'), url)
@@ -323,11 +324,14 @@ test('serves offline HTML and immutable assets, rejects traversal and wrong orig
   const page = await connect()
   const html = await fetch(page.origin + '/editor')
   expect(html.headers.get('cache-control')).toBe('no-store')
+  expect(html.headers.get('referrer-policy')).toBe('no-referrer')
   const policy = `connect-src 'self' ${page.origin.replace('http:', 'ws:')}; frame-ancestors http://127.0.0.1:*`
   expect(html.headers.get('content-security-policy')).toBe(policy)
   expect((await fetch(page.origin + '/index.html')).headers.get('content-security-policy')).toBe(policy)
   const script = (await html.text()).match(/src="\.\/assets\/([^"]+)"/)[1]
-  expect((await fetch(page.origin + '/assets/' + script)).headers.get('cache-control')).toContain('immutable')
+  const asset = await fetch(page.origin + '/assets/' + script)
+  expect(asset.headers.get('cache-control')).toContain('immutable')
+  expect(asset.headers.get('referrer-policy')).toBe('no-referrer')
   expect((await fetch(page.origin + '/%2e%2e%2fruntime%2findex.mjs')).status).toBe(403)
   expect((await page.post('/desktop/project/recent', {}, { origin: 'https://example.invalid' })).status).toBe(403)
   const forged = control(page.origin, 'wrong=1', page.target.editorInstanceId)
@@ -422,6 +426,8 @@ test('a closed browser tab reopens on the main surface without emitting a chat e
   expect(await message(page.socket)).toMatchObject({ type: 'handoff-commit', requestId, surface: 'standalone' })
   page.send('handoff-complete', { requestId })
   const tab = await next
+  await expect(service.close(tab.target, signal)).rejects.toMatchObject({ code: 'STANDALONE_ACTIVE' })
+  await expect(service.close({ ...tab.target, force: true }, signal)).rejects.toMatchObject({ code: 'STANDALONE_ACTIVE' })
   const surface = async () => (await service.status(STANDALONE_SESSION_ID)).editors[0].surface
   expect(await surface()).toBe('tab')
   tab.send('return-to-sidebar', {})
@@ -507,6 +513,192 @@ test('DSH rejects unauthenticated requests, broadcasts only safe metadata, and r
     unregisterRoutes()
     server.closeAllConnections()
     server.close()
+  }
+})
+
+async function hostApi(context) {
+  const server = createServer()
+  const dispose = registerRoutes({ register(route) {
+    server.on('request', route.handler)
+    return () => server.off('request', route.handler)
+  } }, service, () => true, report)
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  context.onTestFinished(async () => {
+    dispose()
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+  })
+  return async (name, fields = {}) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${apiPrefix}/${name}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId, ...fields }), signal,
+    })
+    return { status: response.status, ...await response.json() }
+  }
+}
+
+const state = { projectTitle: '放大器', filePath: null, dirty: false, unsafe: false, busy: false, pendingEdits: false, bound: false, sequence: 1 }
+
+test('owner language, monotonic live state, correlated inspect and native editor save through HTTP', async context => {
+  const post = await hostApi(context)
+  const defaultLibraryPath = join(root, '.analog-canvas')
+  const opened = await post('open', { locale: 'en' })
+  expect(opened.data.defaultLibraryPath).toBe(defaultLibraryPath)
+  const page = await connect(opened.data)
+  const { target, socket, send, owner } = page
+  expect(owner).toMatchObject({ locale: 'en', entrySurface: 'sidebar', defaultLibraryPath })
+  const theme = message(socket)
+  expect((await post('theme', { ...target, theme: 'dark', locale: 'zh' })).ok).toBe(true)
+  expect(await theme).toMatchObject({ type: 'theme', locale: 'zh', theme: 'dark' })
+  send('editor-state', { state: { ...state, dirty: true } })
+  send('editor-state', { state })
+  send('editor-state', { state: { ...state, sequence: 2, dirty: 'yes' } })
+  send('editor-state', { state: { ...state, sequence: 3 }, ownerGeneration: 0 })
+  const inspect = post('editor.inspect', target)
+  const request = await message(socket)
+  expect(request).toMatchObject({ type: 'editor-inspect', ownerGeneration: owner.ownerGeneration })
+  expect(page.instance.info().dirty).toBe(true)
+  send('editor-command-result', { requestId: randomUUID(), ok: false })
+  send('editor-command-result', { requestId: request.requestId, ownerGeneration: 0, ok: false })
+  const inspected = { ...state, sequence: 2, dirty: true }
+  send('editor-command-result', { requestId: request.requestId, ok: true, result: inspected })
+  expect((await inspect).data).toEqual({ ...target, ownerGeneration: owner.ownerGeneration, state: inspected })
+  for (const projectName of ['', 'a'.repeat(201), 42]) expect((await post('editor.save', { ...target, projectName })).status).toBe(400)
+  const saving = post('editor.save', { ...target, projectName: '稳压器' })
+  const save = await message(socket)
+  expect(save).toMatchObject({ type: 'editor-save', projectName: '稳压器' })
+  expect((await post('editor.close', { ...target, force: true })).error.code).toBe('EDITOR_BUSY')
+  const text = bytes(save.projectName).toString()
+  const saved = await (await page.post('/desktop/project/save', { text, creationKey: randomUUID() })).json()
+  expect(saved.status).toBe('saved')
+  const result = { status: 'saved', dirty: false, filePath: saved.file.path, projectTitle: save.projectName }
+  send('editor-state', { state: { ...state, sequence: 3, bound: true, filePath: saved.file.path, projectTitle: save.projectName } })
+  send('editor-command-result', { requestId: save.requestId, result, ok: true })
+  expect((await saving).data).toEqual({ ...target, result })
+  expect(await readFile(saved.file.path, 'utf8')).toBe(text)
+  const info = { ...target, ownerGeneration: owner.ownerGeneration, dirty: false, bound: true, filePath: saved.file.path, projectTitle: save.projectName }
+  expect((await post('status')).data).toMatchObject({ defaultLibraryPath, instances: [info], editors: [info] })
+  expect(JSON.stringify(await call('status'))).not.toContain(saved.file.path)
+})
+
+test('clean close immediately releases the external write grant and repeating close is safe', async context => {
+  const post = await hostApi(context)
+  const path = join(other, 'external.icproj.json')
+  await writeFile(path, bytes('External'))
+  const opened = await post('project.openExternal', { path, locale: 'en' })
+  expect(opened.data.defaultLibraryPath).toBe(join(root, '.analog-canvas'))
+  const { socket, send, target, owner } = await connect(opened.data)
+  expect(owner.locale).toBe('en')
+  expect((await post('project.openExternal', { path })).error.code).toBe('FILE_CONFLICT')
+  const args = { ...target, expectedGeneration: owner.ownerGeneration }
+  const closing = post('editor.close', args)
+  const inspect = await message(socket)
+  expect(inspect.type).toBe('editor-prepare-close')
+  send('editor-command-result', { requestId: inspect.requestId, result: state, ok: true })
+  const commit = await message(socket)
+  expect(commit.type).toBe('editor-commit-close')
+  const disconnected = once(socket, 'close')
+  send('editor-command-result', { requestId: commit.requestId, result: { closed: true }, ok: true })
+  expect((await closing).data).toEqual({ ...target, closed: true })
+  expect((await post('project.openExternal', { path })).ok).toBe(true)
+  expect((await post('editor.close', args)).data).toEqual({ ...target, closed: true })
+  await disconnected
+})
+
+test.each(['dirty', 'unsafe', 'pendingEdits', 'busy'])('close refuses %s until explicitly discarded', async flag => {
+  const { target, socket, send, instance } = await connect()
+  const closing = service.close(target, signal)
+  const request = await message(socket)
+  expect(request.type).toBe('editor-prepare-close')
+  const cancel = message(socket)
+  send('editor-command-result', { requestId: request.requestId, result: { ...state, [flag]: true }, ok: true })
+  const cancelled = await cancel
+  expect(cancelled.type).toBe('editor-cancel-close')
+  send('editor-command-result', { requestId: cancelled.requestId, result: { ...state, [flag]: true }, ok: true })
+  await expect(closing).rejects.toMatchObject({ code: 'UNSAVED_CHANGES' })
+  expect(instance.info().connected).toBe(true)
+  const forced = service.close({ ...target, force: true }, signal)
+  const commit = await message(socket)
+  expect(commit.type).toBe('editor-commit-close')
+  send('editor-command-result', { requestId: commit.requestId, ok: true, result: { closed: true } })
+  await expect(forced).resolves.toEqual({ ...target, closed: true })
+})
+
+test('control timeout, abort, takeover and disconnect settle pending commands without falling back to cached state', async () => {
+  const { target, socket, instance, send } = await connect()
+  send('editor-state', { state })
+  await expect(instance.requestCommand('editor-inspect', {}, signal, 20)).rejects.toMatchObject({ code: 'EDITOR_COMMAND_TIMEOUT' })
+  const controller = new AbortController()
+  const aborted = service.inspect(target, controller.signal)
+  await message(socket)
+  controller.abort()
+  await expect(aborted).rejects.toMatchObject({ code: 'EDITOR_COMMAND_CANCELLED' })
+  const inspecting = service.inspect(target, signal)
+  await message(socket)
+  const failure = expect(inspecting).rejects.toMatchObject({ code: 'HANDOFF_BUSY' })
+  const transfer = service.handoff(target, 'standalone', signal)
+  const prepare = await message(socket)
+  await failure
+  await expect(service.close({ ...target, force: true }, signal)).rejects.toMatchObject({ code: 'HANDOFF_BUSY' })
+  send('handoff-ready', { requestId: prepare.requestId })
+  await transfer
+  const cancel = message(socket)
+  instance.cancel('HANDOFF_CANCELLED')
+  await cancel
+  const waiting = service.inspect(target, signal)
+  await message(socket)
+  socket.terminate()
+  await expect(waiting).rejects.toMatchObject({ code: 'EDITOR_DISCONNECTED' })
+  await expect(service.inspect(target, signal)).rejects.toMatchObject({ code: 'EDITOR_DISCONNECTED' })
+  expect(instance.commands.size).toBe(0)
+  const refreshed = await connect(await service.open(target))
+  await expect(service.close({ ...target, expectedGeneration: refreshed.owner.ownerGeneration - 1, force: true }, signal)).rejects.toMatchObject({ code: 'INSTANCE_STALE' })
+  expect(refreshed.instance.info().connected).toBe(true)
+})
+
+test('roots list does not create the library; browse projects tolerates damaged entries and hides metadata', async context => {
+  const post = await hostApi(context)
+  const path = join(root, '.analog-canvas')
+  expect((await post('roots.list')).data.defaultLibrary).toEqual({ path, exists: false })
+  await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+  await mkdir(path)
+  for (const name of ['.history', '.recycle', '.creations', '.creation.json', '.project-meta.json', '.pending-create', 'valid', 'broken', 'linked']) await mkdir(join(path, name))
+  await writeFile(join(path, 'valid/project.icproj.json'), bytes('放大器'))
+  await writeFile(join(path, 'broken/project.icproj.json'), '{')
+  await symlink(join(path, 'valid/project.icproj.json'), join(path, 'linked/project.icproj.json'))
+  expect((await post('roots.list')).data.defaultLibrary).toEqual({ path, exists: true })
+  expect((await post('roots.browse', { path: root })).data).toMatchObject({ canFavorite: false, entries: [{ name: '.analog-canvas' }] })
+  const listing = (await post('roots.browse', { path })).data
+  expect(listing.canFavorite).toBe(false)
+  expect(listing.entries.map(item => item.name).sort()).toEqual(['broken', 'linked', 'valid'])
+  expect(listing.entries.filter(item => item.projectPath)).toMatchObject([{ name: 'valid', projectPath: join(path, 'valid/project.icproj.json'), projectName: '放大器' }])
+})
+
+test('favorites are workspace scoped, removable when missing, and never delete files or release locks', async context => {
+  const post = await hostApi(context)
+  const path = join(root, 'custom')
+  const project = join(path, 'project.icproj.json')
+  await mkdir(path)
+  await writeFile(project, bytes('Favorite'))
+  expect((await post('roots.browse', { path })).data).toMatchObject({ canFavorite: true, favorited: false })
+  expect((await post('roots.favorite', { path })).data.roots).toContainEqual({ path, kind: 'custom' })
+  expect((await post('roots.browse', { path })).data.favorited).toBe(true)
+  host.workingDirectory.get = () => other
+  expect((await post('roots.browse', { path })).data.favorited).toBe(false)
+  host.workingDirectory.get = () => root
+  expect((await post('project.openExternal', { path: project })).ok).toBe(true)
+  expect((await post('roots.unfavorite', { path })).data.roots).not.toContainEqual({ path, kind: 'custom' })
+  expect((await post('project.openExternal', { path: project })).error.code).toBe('FILE_CONFLICT')
+  expect(await readFile(project)).toEqual(bytes('Favorite'))
+  const retired = join(root, 'retired')
+  await mkdir(retired)
+  await post('roots.favorite', { path: retired })
+  await rm(retired, { recursive: true })
+  expect((await post('roots.unfavorite', { path: retired })).ok).toBe(true)
+  await mkdir(retired)
+  expect((await post('roots.browse', { path: retired })).data.favorited).toBe(false)
+  for (const method of ['favorite', 'unfavorite']) {
+    expect((await post(`standalone/roots.${method}`, { sessionId: STANDALONE_SESSION_ID, path })).status).toBe(403)
   }
 })
 
@@ -719,6 +911,14 @@ test('a slow live count does not stall status or invalidate the paired editor', 
   expect((await call('status')).data.editors[0].partCount).toBe(0)
 }, 3500)
 
+test('even force-close refuses an active Agent write transaction', async () => {
+  const page = await pair(runtime.model.createEmptyProject('p1', 'Editing'))
+  await page.instance.execute(signal, true, async () => {
+    await expect(service.close({ ...page.target, force: true }, signal)).rejects.toMatchObject({ code: 'EDITOR_BUSY' })
+  })
+  expect(page.instance.info().connected).toBe(true)
+})
+
 test('read-only bindings block all circuit write spellings before relay dispatch', async () => {
   const project = runtime.model.createEmptyProject('p1', 'Read only')
   const { instance, listener, session, origin } = await pair(project)
@@ -844,3 +1044,41 @@ test('contracts expose local reads, actions and edit kinds without disabled oper
     await expect(call('describe', { tool })).rejects.toThrow()
   }
 }, 10_000)
+
+test('project.export writes atomically into allowed directories, guards conflicts and rejects unsafe paths', async () => {
+  const payload = Buffer.from('<svg>demo</svg>', 'utf8').toString('base64')
+  const first = await service.exportFile({ sessionId, directory: root, fileName: 'bandgap.svg', bytesBase64: payload })
+  expect(first).toEqual({ path: join(root, 'bandgap.svg'), bytes: 15 })
+  expect(await readFile(join(root, 'bandgap.svg'), 'utf8')).toBe('<svg>demo</svg>')
+
+  await expect(service.exportFile({ sessionId, directory: root, fileName: 'bandgap.svg', bytesBase64: payload }))
+    .rejects.toMatchObject({ code: 'FILE_EXISTS', status: 409 })
+
+  const nextPayload = Buffer.from('<svg>updated</svg>', 'utf8').toString('base64')
+  const overwritten = await service.exportFile({ sessionId, directory: root, fileName: 'bandgap.svg', bytesBase64: nextPayload, overwrite: true })
+  expect(overwritten).toEqual({ path: join(root, 'bandgap.svg'), bytes: 18 })
+  expect(await readFile(join(root, 'bandgap.svg'), 'utf8')).toBe('<svg>updated</svg>')
+
+  await expect(service.exportFile({ sessionId, directory: root, fileName: '../escape.svg', bytesBase64: payload }))
+    .rejects.toMatchObject({ code: 'INVALID_FILE', status: 400 })
+
+  await symlink(join(other, 'secret.svg'), join(root, 'linked.svg'))
+  await expect(service.exportFile({ sessionId, directory: root, fileName: 'linked.svg', bytesBase64: payload, overwrite: true }))
+    .rejects.toMatchObject({ code: 'PATH_FORBIDDEN', status: 403 })
+})
+
+test('roots.browse extensions and project.readImport filter allowed files and reject escapes', async () => {
+  await writeFile(join(root, 'inv.scs'), 'M0 out in 0 0 nch\n')
+  await writeFile(join(root, 'notes.txt'), 'ignore me\n')
+  const listing = await service.browse({ sessionId, path: root, extensions: ['.scs', '.spi'] })
+  expect(listing.entries.some(e => e.name === 'inv.scs' && !e.directory)).toBe(true)
+  expect(listing.entries.some(e => e.name === 'notes.txt')).toBe(false)
+
+  const read = await service.readImport({ sessionId, paths: [join(root, 'inv.scs')] })
+  expect(read.files).toHaveLength(1)
+  expect(read.files[0].name).toBe('inv.scs')
+  expect(Buffer.from(read.files[0].bytesBase64, 'base64').toString('utf8')).toContain('M0 out in')
+
+  await expect(service.readImport({ sessionId, paths: [join(root, 'notes.txt')] }))
+    .rejects.toMatchObject({ code: 'INVALID_FILE', status: 400 })
+})

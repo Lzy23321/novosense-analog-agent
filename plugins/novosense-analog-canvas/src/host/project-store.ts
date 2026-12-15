@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, readdir, realpath, stat } from 'node:fs/promises'
+import { access, lstat, mkdir, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { host as messages } from '../../locale/zh.json' with { type: 'json' }
@@ -10,6 +10,13 @@ import { CanvasError, codeOf, isRecord, requireThat } from './errors.ts'
 
 export const projectLimit = 16 * 1024 * 1024
 const suffix = '.icproj.json'
+const importExtensions = new Set(['.spi', '.cir', '.sp', '.scs', '.inc', '.lib', '.rnl', '.icproj.json', '.json'])
+function normalizeExtensions(input?: readonly string[]) {
+  if (!input?.length) return undefined
+  const filtered = [...new Set(input.map(ext => ext.trim().toLowerCase()).filter(ext => importExtensions.has(ext)))]
+  return filtered.length ? filtered : undefined
+}
+const internalNames = new Set(['.history', '.recycle', '.creations', '.creation.json', '.project-meta.json', '.pending-create'])
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
 export const inside = (root: string, path: string) => {
   const child = relative(root, path)
@@ -31,7 +38,7 @@ const binding = ({ id, path, revision, bytes }: Grant) => ({ id, path, revision,
 function summary(path: string, project: Project) {
   const fileName = basename(path)
   const document = project.documents.find(item => item.id === project.topDocumentId)
-  return { fileName, projectId: project.id, projectTitle: project.name.trim() || fileName.slice(0, -suffix.length),
+  return { fileName, filePath: path, projectId: project.id, projectTitle: project.name.trim() || fileName.slice(0, -suffix.length),
     partCount: document?.instances.length ?? null }
 }
 
@@ -70,6 +77,7 @@ class WorkspaceLibrary {
 
   async checkLibrary(knownPath?: string) {
     const settings = join(this.stateDirectory, 'project-library.json')
+    await noLink(join(this.defaultRoot, '.creations'))
     const bytes = await this.runtime.readLimited(settings, 1024 * 1024).catch(missing)
     if (bytes) {
       const value: unknown = JSON.parse(bytes.toString())
@@ -83,9 +91,10 @@ class WorkspaceLibrary {
       await noLink(directory)
       const entries = await readdir(directory, { withFileTypes: true }).catch(missing)
       for (const entry of entries ?? []) {
+        if (entry.isSymbolicLink()) throw forbidden()
         if (!entry.isDirectory() || entry.name.startsWith('.')) continue
         const project = join(directory, entry.name)
-        for (const name of ['.history', 'project.icproj.json', '.creation.json', '.project-meta.json']) await noLink(join(project, name))
+        for (const name of ['.history', 'project.icproj.json', '.creation.json', '.project-meta.json', '.pending-create']) await noLink(join(project, name))
       }
     }
   }
@@ -166,6 +175,7 @@ export class ProjectStore {
 
   private async customRoots(library: WorkspaceLibrary) {
     const file = join(library.stateDirectory, 'roots.json')
+    await noLink(file)
     const bytes = await this.runtime.readLimited(file, 1024 * 1024).catch(missing)
     const paths: unknown = bytes ? JSON.parse(bytes.toString()) : []
     requireThat(Array.isArray(paths) && paths.every(path => typeof path === 'string'), 'ROOTS_INVALID', '自定义目录记录损坏')
@@ -185,40 +195,81 @@ export class ProjectStore {
     }
     await add(root, 'current')
     for (const path of registered) await add(path, 'registered')
-    if (standalone) return { roots: [...roots.values()] }
-    const library = await this.library(root)
-    const { paths } = await library.run(() => this.customRoots(library))
-    await add(join(this.home, 'AnalogCanvas'), 'home')
-    for (const path of paths) await add(path, 'custom')
-    return { roots: [...roots.values()] }
+    const path = join(root, '.analog-canvas')
+    await noLink(path)
+    const defaultLibrary = { path, exists: (await stat(path).catch(missing))?.isDirectory() ?? false }
+    if (!standalone) {
+      const library = await this.library(root)
+      const { paths } = await library.run(() => this.customRoots(library))
+      await add(join(this.home, 'AnalogCanvas'), 'home')
+      for (const custom of paths) await add(custom, 'custom')
+    }
+    return { roots: [...roots.values()], defaultLibrary }
   }
 
-  async browse(root: string, input: string, remember = false, allowed?: readonly Root[]): Promise<BrowseResult> {
+  async favorite(root: string, input: string, enabled: boolean, registered: readonly string[], remember = false) {
+    requireThat(isAbsolute(input) && !input.includes('\0'))
+    const path = enabled ? await this.workspace(input) : input
+    if (enabled) {
+      await access(path, constants.R_OK | constants.X_OK)
+      if (!remember) {
+        const { roots } = await this.roots(root, registered)
+        if (roots.some(item => item.path === path && item.kind !== 'custom')) return { roots }
+      }
+    }
+    const library = await this.library(root)
+    await library.run(async () => {
+      const { file, paths } = await this.customRoots(library)
+      const remaining = paths.filter(item => item !== path)
+      if (enabled) remaining.unshift(path)
+      if (enabled || remaining.length !== paths.length) await this.runtime.writeDurable(file, JSON.stringify(remaining.slice(0, 100)))
+    })
+    const { roots } = await this.roots(root, registered)
+    return { roots }
+  }
+
+  private async browseProject(directory: string) {
+    const projectPath = join(directory, 'project.icproj.json')
+    try {
+      const info = await lstat(projectPath)
+      if (!info.isFile() || info.size > projectLimit || await this.canonical(projectPath) !== projectPath) return
+      const project = this.runtime.parseProject((await this.runtime.readLimited(projectPath, projectLimit)).toString('utf8'))
+      return { projectPath, projectName: project.name }
+    } catch {
+      return undefined
+    }
+  }
+
+  async browse(root: string, input: string, remember = false, allowed?: readonly Root[], registered: readonly string[] = [], extensions?: readonly string[]): Promise<BrowseResult> {
     if (allowed && remember) throw forbidden()
     const path = input === join(this.home, 'AnalogCanvas') ? await this.standaloneWorkspace() : await this.workspace(input)
     checkRoots(path, allowed)
+    const exts = normalizeExtensions(extensions)
+    const matchesFile = (name: string) => {
+      const lower = name.toLowerCase()
+      return exts ? exts.some(ext => lower.endsWith(ext)) : lower.endsWith(suffix)
+    }
     const entries: BrowseResult['entries'] = []
     for (const item of await readdir(path, { withFileTypes: true })) {
-      if (!item.isDirectory() && !(item.isFile() && item.name.endsWith(suffix))) continue
+      if (internalNames.has(item.name)) continue
+      if (!item.isDirectory() && !(item.isFile() && matchesFile(item.name))) continue
       try {
         const child = await this.canonical(join(path, item.name))
         checkRoots(child, allowed)
         await access(child, constants.R_OK)
         if (item.isFile() && (await stat(child)).size > projectLimit) continue
-        entries.push({ name: item.name, path: child, directory: item.isDirectory() })
+        const project = !exts && item.isDirectory() && basename(path) === '.analog-canvas' ? await this.browseProject(child) : undefined
+        entries.push({ name: item.name, path: child, directory: item.isDirectory(), ...project })
         if (entries.length > 500) break
       } catch (error) {
         if (!['ENOENT', 'EACCES', 'PATH_FORBIDDEN'].includes(codeOf(error))) throw error
       }
     }
-    if (remember) {
-      const library = await this.library(root)
-      await library.run(async () => {
-        const { file, paths } = await this.customRoots(library)
-        await this.runtime.writeDurable(file, JSON.stringify([...new Set([path, ...paths])].slice(0, 100)))
-      })
-    }
-    return { path, entries: entries.slice(0, 500), truncated: entries.length > 500 }
+    const roots = allowed ?? (remember ? await this.favorite(root, path, true, registered, true) : await this.roots(root, registered)).roots
+    const kind = roots.find(item => item.path === path)?.kind
+    const isDefaultLibrary = path === join(root, '.analog-canvas')
+    return { path, entries: entries.slice(0, 500), truncated: entries.length > 500,
+      favorited: !allowed && kind === 'custom', canFavorite: !allowed && !isDefaultLibrary && (!kind || kind === 'custom') }
   }
 
   attach(instanceId: string, root: string) {
@@ -254,6 +305,67 @@ export class ProjectStore {
       throw new CanvasError('READ_ONLY', messages.readOnly, 403)
     }
     return path
+  }
+
+  async exportFile(directoryInput: string, fileNameInput: string, bytesBase64: string, overwrite = false, allowed?: readonly Root[]) {
+    const fileName = fileNameInput.trim()
+    requireThat(
+      fileName.length > 0 && fileName.length <= 180 && fileName !== '.' && fileName !== '..' && !/[/\\\0]/.test(fileName),
+      'INVALID_FILE',
+      '请输入有效的文件名',
+      400,
+    )
+    const cleanB64 = bytesBase64.replace(/\s+/g, '')
+    requireThat(/^[A-Za-z0-9+/]*={0,2}$/.test(cleanB64) && cleanB64.length % 4 === 0, 'INVALID_REQUEST', '导出数据格式无效', 400)
+    const bytes = Buffer.from(cleanB64, 'base64')
+    requireThat(bytes.length <= projectLimit, 'TOO_LARGE', '导出文件超过 16 MiB', 413)
+    const dir = await this.canonical(directoryInput)
+    checkRoots(dir, allowed)
+    const dirInfo = await stat(dir).catch(missing)
+    requireThat(dirInfo?.isDirectory(), 'PATH_FORBIDDEN', '请选择有效的目标目录', 400)
+    try {
+      await access(dir, constants.W_OK | constants.X_OK)
+    } catch (error) {
+      if (!['EACCES', 'EROFS', 'EPERM'].includes(codeOf(error))) throw error
+      throw new CanvasError('READ_ONLY', messages.readOnly, 403)
+    }
+    const destination = join(dir, fileName)
+    await noLink(destination)
+    const existing = await lstat(destination).catch(missing)
+    if (existing) {
+      requireThat(!existing.isDirectory(), 'INVALID_FILE', '目标路径是文件夹，请更换文件名', 400)
+      if (!overwrite) throw new CanvasError('FILE_EXISTS', '目标文件已存在，请确认是否覆盖或修改文件名', 409)
+    }
+    const temporary = join(dir, `.analog-export-${randomUUID()}.tmp`)
+    try {
+      await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 })
+      await noLink(destination)
+      await rename(temporary, destination)
+    } finally {
+      await rm(temporary, { force: true }).catch(error => console.warn('novosense-analog-canvas export tmp cleanup:', error))
+    }
+    return { path: destination, bytes: bytes.length }
+  }
+
+  async readImportFiles(inputs: readonly string[], allowed?: readonly Root[]) {
+    requireThat(inputs.length > 0 && inputs.length <= 20, 'INVALID_REQUEST', '请选择 1 到 20 个要导入的文件', 400)
+    const files: Array<{ name: string; path: string; bytesBase64: string }> = []
+    let totalBytes = 0
+    for (const input of inputs) {
+      const lower = input.toLowerCase()
+      requireThat([...importExtensions].some(ext => lower.endsWith(ext)), 'INVALID_FILE', '不支持导入此类型的文件', 400)
+      const resolved = await this.canonical(input)
+      checkRoots(resolved, allowed)
+      const info = await stat(resolved)
+      requireThat(info.isFile(), 'INVALID_FILE', '请选择有效的导入文件', 400)
+      requireThat(info.size <= projectLimit, 'TOO_LARGE', '导入文件超过 16 MiB', 413)
+      totalBytes += info.size
+      requireThat(totalBytes <= projectLimit, 'TOO_LARGE', '本次导入文件总大小超过 16 MiB', 413)
+      await access(resolved, constants.R_OK)
+      const bytes = await this.runtime.readLimited(resolved, projectLimit)
+      files.push({ name: basename(resolved), path: resolved, bytesBase64: bytes.toString('base64') })
+    }
+    return { files }
   }
 
   async queueExternal(id: string, input: string, allowed?: readonly Root[]) {
@@ -317,16 +429,19 @@ export class ProjectStore {
         if (existing && existing !== instance) throw conflict()
         this.writers.set(path, instance)
       }
-      const create = async (bytes: Buffer, project?: Project) => {
+      const create = async (project: Project, bytes: Buffer, bind: boolean) => {
         const key = body.creationKey
         requireThat(key === undefined || (typeof key === 'string' && key.length > 0 && key.length <= 200))
-        const path = await disk.allocate(key ? { key, bytes } : undefined)
+        const path = await disk.allocate({ key, bytes, name: project.name }).catch(error => {
+          if (key === undefined && error instanceof Error && error.message === 'Invalid creation identity') return disk.allocate()
+          throw error
+        })
         reserve(path)
         try {
           const previous = await runtime.readLimited(path).catch(missing)
           if (!previous) await runtime.commitProjectFile(path, null, bytes, disk)
           else if (!previous.equals(bytes)) throw conflict()
-          if (!project) return { status: 'done' }
+          if (!bind) return { status: 'done' }
           check()
           const file = [...instance.grants.values()].find(item => item.path === path) ?? { id: randomUUID(), path, bytes, revision: 1 }
           instance.grants.set(file.id, file)
@@ -342,7 +457,7 @@ export class ProjectStore {
         const project = runtime.parseProject(body.text)
         const bytes = Buffer.from(runtime.serializeProject(project))
         requireThat(bytes.length <= projectLimit)
-        if (!body.binding || body.saveAs === true) return create(bytes, project)
+        if (!body.binding || body.saveAs === true) return create(project, bytes, true)
         requireThat(isRecord(body.binding) && typeof body.binding.id === 'string')
         const file = bound
         if (!file || file.revision !== body.binding.revision || file.path !== body.binding.path ||
@@ -388,7 +503,8 @@ export class ProjectStore {
       }
       const copy = (source: typeof project) => {
         const copyId = typeof body.creationKey === 'string' ? `copy-${hash(body.creationKey).slice(0, 32)}` : randomUUID()
-        return create(Buffer.from(runtime.serializeProject(runtime.createIndependentProject(source, copyId, source.name))))
+        const independent = runtime.createIndependentProject(source, copyId, source.name)
+        return create(independent, Buffer.from(runtime.serializeProject(independent)), false)
       }
       if (route === 'copy-to-library' || (route === 'library-action' && body.action === 'duplicate')) return copy(project)
       requireThat(route === 'history' || (route === 'library-action' && ['restore-version', 'branch-version'].includes(String(body.action))), 'UNSUPPORTED', '请从工作台管理项目目录')

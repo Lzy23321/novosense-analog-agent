@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
-import { ApiError, post } from './api.ts'
+import { STANDALONE_SESSION_ID } from '../shared/types.ts'
+import { post } from './api.ts'
 import { CanvasClient } from './canvas-client.ts'
+import { CanvasOverlay } from './CanvasOverlay.tsx'
 import { CanvasPanel } from './CanvasPanel.tsx'
-import type { ClientContext, ViewerProps } from './client-context.ts'
+import { CanvasSessionManager } from './canvas-session-manager.ts'
+import type { ClientContext, LayoutService, Sidebar, ViewerProps } from './client-context.ts'
+import { CloseCoordinator } from './close-coordinator.ts'
 import { errorKey, messages, pluginId, registerLocale, useMessages, type Message } from './locales.ts'
 import { StandaloneCanvasPage } from './StandaloneCanvasPage.tsx'
 import { StandaloneWorkspace } from './standalone-workspace.ts'
@@ -60,29 +64,104 @@ function ProjectLink({ client, file }: { client: CanvasClient; file: ViewerProps
   }, [file.visible])
   return <div className="ns-canvas-center ns-canvas-base">
     {error && <span role="alert">{text[error]}</span>}
-    <button className="ns-canvas-button" disabled={busy} onClick={open}>{busy ? text.loading : error ? text.retry : text.openInCanvas}</button>
+    <button type="button" className="ns-canvas-button" disabled={busy} onClick={open}>{busy ? text.loading : error ? text.retry : text.openInCanvas}</button>
   </div>
 }
 
 export function apply(ctx: ClientContext): void {
   ctx.effect(mountStyles, `${pluginId}: styles`)
   ctx.effect(() => registerLocale(ctx.locale), `${pluginId}: locale`)
-  const workspace = new StandaloneWorkspace(ctx)
+
+  const sessions = new CanvasSessionManager()
+  ctx.effect(() => sessions.listenBeforeUnload(), `${pluginId}: beforeunload`)
+  ctx.effect(() => () => sessions.dispose(), `${pluginId}: sessions`)
+
+  let layoutService: LayoutService | undefined
+  let sidebarService: Sidebar | undefined
+  let sidebarClient: CanvasClient | undefined
+  let workspaceRef: StandaloneWorkspace | undefined
+
+  const coordinator = new CloseCoordinator(sessions, {
+    removeMainTab: tabId => workspaceRef?.removeTab(tabId),
+    focusMainTab: tabId => workspaceRef?.select(tabId),
+    returnToMainPanel: () => layoutService?.selectPanel(pluginId),
+    reopenSidebarTab: (sessionId, editorInstanceId, title) => {
+      sidebarService?.openTab({
+        type: pluginId,
+        id: `${pluginId}:${editorInstanceId}`,
+        title: title || messages(ctx.locale).title,
+        meta: { editorInstanceId },
+      }, { sessionId })
+    },
+  })
+  ctx.effect(() => () => coordinator.dispose(), `${pluginId}: coordinator`)
+
+  const workspace = new StandaloneWorkspace(ctx, sessions, coordinator)
+  workspaceRef = workspace
+  ctx.effect(() => () => workspace.dispose(), `${pluginId}: workspace`)
+
+  const getClient = (sessionId: string) => sessionId === STANDALONE_SESSION_ID ? workspace.client : sidebarClient
+
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist', id: pluginId, order: 22, label: () => messages(ctx.locale).title, locale: pluginId,
   }, SidebarNavIcon))
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main', key: pluginId, locale: pluginId,
   }, () => <StandaloneCanvasPage workspace={workspace} />))
+  ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+    name: 'shell.overlay', id: `${pluginId}-overlay`, locale: pluginId,
+  }, () => <CanvasOverlay sessions={sessions} coordinator={coordinator} getClient={getClient} locale={ctx.locale} />))
+
+  ctx.inject(['layout'], scope => {
+    if (!scope?.layout?.panelInfo) return
+    layoutService = scope.layout
+    let previous = scope.layout.panelInfo.getSnapshot().activePanelId
+    scope.effect(() => {
+      const unsub = scope.layout.panelInfo.subscribe(() => {
+        const next = scope.layout.panelInfo.getSnapshot().activePanelId
+        if (previous === pluginId && next !== pluginId) {
+          void coordinator.handleMainPanelLeave()
+        }
+        previous = next
+      })
+      return () => {
+        unsub()
+        if (layoutService === scope.layout) layoutService = undefined
+      }
+    }, `${pluginId}: layout-watch`)
+  })
+
+  ctx.inject(['sidebarRight'], scope => {
+    if (!scope?.sidebarRight?.registerCloseHandler) return
+    scope.effect(() => scope.sidebarRight.registerCloseHandler(pluginId, (sessionId, record) => {
+      void coordinator.requestCloseByTab(sessionId, record.id, 'sidebar')
+    }), `${pluginId}: sidebar-close-handler`)
+  })
+
   ctx.inject(['betterSidebar'], scope => {
+    if (!scope?.betterSidebar) return
     const sidebar = scope.betterSidebar
-    const client = new CanvasClient(ctx, sidebar)
+    const client = new CanvasClient(ctx, sidebar, sessions, coordinator)
+    sidebarService = sidebar
+    sidebarClient = client
     const title = () => messages(ctx.locale).title
     const label = () => messages(ctx.locale).openInCanvas
+
+    scope.effect(() => sessions.onStateChange(record => {
+      if (record.sessionId === STANDALONE_SESSION_ID) return
+      const baseTitle = record.state.projectTitle || title()
+      const display = !record.detached && (record.state.dirty || record.state.unsafe || record.state.pendingEdits)
+        ? `● ${baseTitle}` : baseTitle
+      sidebar.updateTab(record.tabId, { meta: { editorInstanceId: record.editorInstanceId }, title: display }, record.sessionId)
+    }), `${pluginId}: sidebar-title-sync`)
+
     scope.effect(() => sidebar.registerTab({
       id: pluginId, title, icon, order: 58, multiple: true,
       description: () => messages(ctx.locale).description,
       dedupeKey: tab => tab.meta?.editorInstanceId,
+      onClose: (tab, tabScope) => {
+        void coordinator.requestCloseByTab(tabScope.sessionId, tab.id, 'sidebar', tab.meta?.editorInstanceId)
+      },
       component: props => <CanvasPanel key={`${props.scope.sessionId}:${props.tab.id}`} client={client} {...props} />,
     }), `${pluginId}: tab`)
     if (sidebar.registerFileViewer) {
@@ -100,17 +179,18 @@ export function apply(ctx: ClientContext): void {
     if (sidebar.registerFileAction) {
       scope.effect(() => sidebar.registerFileAction!({
         id: `${pluginId}:open`, label, row: true, icon,
-        when: row => !row.isDir && !!row.sessionId && isProject(row.path),
-        async run({ sessionId, path, fail }) {
-          try {
-            if (!sessionId) throw new ApiError('SESSION_NOT_FOUND')
-            await client.openExternal(sessionId, path)
-          } catch (error) {
-            fail(messages(ctx.locale)[errorKey(error, 'openFailed')])
+        when: row => !row.isDir && !!row.sessionId && isProject(row.path) && sidebar.isTabEnabled?.(pluginId) !== false,
+        run: async row => {
+          try { await client.openExternal(row.sessionId!, row.path) } catch (issue) {
+            row.fail(messages(ctx.locale)[errorKey(issue, 'openFailed')])
           }
         },
-      }), `${pluginId}: file action`)
+      }), `${pluginId}: action`)
     }
     scope.effect(() => client.listen(), `${pluginId}: events`)
+    scope.effect(() => () => {
+      if (sidebarService === sidebar) sidebarService = undefined
+      if (sidebarClient === client) sidebarClient = undefined
+    }, `${pluginId}: sidebar-cleanup`)
   })
 }

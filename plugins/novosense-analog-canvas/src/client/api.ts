@@ -17,6 +17,23 @@ export function bootstrapUrl(result: OpenResult): string {
   return result.url
 }
 
+function validRoots(value: unknown): boolean {
+  return Array.isArray(value) && value.every(root => typeof root?.path === 'string' && ['current', 'registered', 'home', 'custom'].includes(root.kind))
+}
+
+function validLiveState(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false
+  const state = value as Record<string, unknown>
+  return typeof state.projectTitle === 'string' &&
+    (state.filePath === null || typeof state.filePath === 'string') &&
+    typeof state.dirty === 'boolean' &&
+    typeof state.unsafe === 'boolean' &&
+    typeof state.busy === 'boolean' &&
+    typeof state.pendingEdits === 'boolean' &&
+    typeof state.bound === 'boolean' &&
+    typeof state.sequence === 'number'
+}
+
 export async function post<Method extends keyof CanvasApi>(method: Method, body: CanvasRequest<Method>, signal?: AbortSignal): Promise<CanvasApi[Method][1]> {
   const timeout = AbortSignal.timeout(36_000)
   const scope = body.sessionId === STANDALONE_SESSION_ID ? standaloneRoute : ''
@@ -32,15 +49,31 @@ export async function post<Method extends keyof CanvasApi>(method: Method, body:
     throw new ApiError('INVALID_RESPONSE')
   }
   const data = envelope.data
-  const valid = method === 'roots.list' ? 'roots' in data && Array.isArray(data.roots) &&
-    data.roots.every(root => typeof root?.path === 'string' && ['current', 'registered', 'home', 'custom'].includes(root.kind))
-    : method === 'roots.browse' ? 'entries' in data && typeof data.path === 'string' && Array.isArray(data.entries) &&
-      data.entries.every(item => typeof item?.name === 'string' && typeof item.path === 'string' && typeof item.directory === 'boolean')
-    : method === 'status' ? 'instances' in data && typeof data.workspaceRoot === 'string' && Array.isArray(data.instances) &&
-      (!scope || (Array.isArray(data.editors) && data.editors.every(editor => editor?.sessionId === body.sessionId &&
+  const record = data as Record<string, unknown>
+  const defaultLib = record.defaultLibrary as Record<string, unknown> | undefined
+  const saveResult = record.result as Record<string, unknown> | undefined
+  const valid = method === 'roots.list' ? validRoots(record.roots) &&
+      (defaultLib === undefined || (typeof defaultLib?.path === 'string' && typeof defaultLib?.exists === 'boolean'))
+    : method === 'roots.favorite' || method === 'roots.unfavorite' ? validRoots(record.roots)
+    : method === 'roots.browse' ? typeof record.path === 'string' && Array.isArray(record.entries) &&
+      record.entries.every(item => typeof item?.name === 'string' && typeof item.path === 'string' && typeof item.directory === 'boolean')
+    : method === 'status' ? typeof record.workspaceRoot === 'string' && Array.isArray(record.instances) &&
+      (!scope || (Array.isArray(record.editors) && record.editors.every(editor => editor?.sessionId === body.sessionId &&
         typeof editor.editorInstanceId === 'string' && editor.editorInstanceId && ['main', 'tab'].includes(editor.surface))))
-    : 'sessionId' in data && data.sessionId === body.sessionId && typeof data.editorInstanceId === 'string' && data.editorInstanceId &&
-      (!('editorInstanceId' in body) || !body.editorInstanceId || data.editorInstanceId === body.editorInstanceId)
+    : method === 'editor.inspect' ? record.sessionId === body.sessionId &&
+      record.editorInstanceId === (body as Target).editorInstanceId &&
+      typeof record.ownerGeneration === 'number' && validLiveState(record.state)
+    : method === 'editor.save' ? record.sessionId === body.sessionId &&
+      record.editorInstanceId === (body as Target).editorInstanceId &&
+      typeof saveResult?.status === 'string' && typeof saveResult?.dirty === 'boolean'
+    : method === 'editor.close' ? record.sessionId === body.sessionId &&
+      record.editorInstanceId === (body as Target).editorInstanceId &&
+      typeof record.closed === 'boolean'
+    : method === 'project.export' ? typeof record.path === 'string' && typeof record.bytes === 'number'
+    : method === 'project.readImport' ? Array.isArray(record.files) &&
+      record.files.every(item => typeof item?.name === 'string' && typeof item.path === 'string' && typeof item.bytesBase64 === 'string')
+    : record.sessionId === body.sessionId && typeof record.editorInstanceId === 'string' && record.editorInstanceId &&
+      (!('editorInstanceId' in body) || !body.editorInstanceId || record.editorInstanceId === body.editorInstanceId)
   if (!valid) {
     throw new ApiError('INVALID_RESPONSE')
   }

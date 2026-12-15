@@ -37,9 +37,40 @@ export function applyEditorOverlay(patch) {
   });
   edit('app/use-project-tab-sessions.ts', replace => {
     replace(/^/gu, bridge('persistenceEnabled'));
+    replace('if (!restoredTabs.value || !restoredNewLink.current)', `if (${profile} || !restoredTabs.value || !restoredNewLink.current)`);
     replace('      workspaceError ||\n      restoredTabs.error ||', '      !persistenceEnabled() ||\n      workspaceError ||\n      restoredTabs.error ||');
   });
+  edit('document/use-project-tabs.ts', replace => {
+    replace('      const existing = ids.find(', `      if (${profile}) return Promise.resolve(false);
+      const existing = ids.find(`);
+    replace('    openBackground: (create: () => Session, cloudId?: string | null) => {',
+      source => `${source}\n      if (${profile}) return false;`);
+  });
   edit('hosts/native-project-request.ts', replace => replace(/^/gu, bridge('instanceFetch as fetch')));
+  edit('hosts/native-project-workspace.ts', replace => {
+    replace('options: { inTab: true; nativeBinding:', 'options: { inTab?: true; nativeBinding:');
+    replace('        applied = await tabs.open(new File([outcome.text], outcome.file.name), {',
+      source => `        if (${profile} && tabs.entries().some(({ session }) => session.dirty || session.unsafe || session.file.nativeBinding)) {
+          tabs.report("Open the requested file in a new canvas from the workbench.");
+          return;
+        }
+${source}`);
+    replace('          inTab: true,', `          ...(${profile} ? {} : { inTab: true as const }),`);
+  });
+  edit('app/use-native-project-tabs.ts', replace => {
+    replace('  const openingLaunchFiles = useRef(false);', `  const openingLaunchFiles = useRef(false);
+  const [launchPending, setLaunchPending] = useState<boolean>(!!${profile});`);
+    replace('      await refreshNativeFiles();', `      if (!${profile}) await refreshNativeFiles();`);
+    replace('        openingLaunchFiles.current ||', `        (${profile} && !launchPending) ||
+        openingLaunchFiles.current ||`);
+    replace('          await openNativeProject(id);', `          await openNativeProject(id);
+          if (${profile}) break;`);
+    replace('        openingLaunchFiles.current = false;', `        openingLaunchFiles.current = false;
+        setLaunchPending(false);`);
+    replace('    recentNativeFiles,\n    nativeBusy,', `    recentNativeFiles,
+    launchPending,
+    nativeBusy: nativeBusy || launchPending,`);
+  });
   edit('app/office-messages.ts', replace => {
     replace('export function isOfficeDialog(): boolean {', `export function isOfficeDialog(): boolean {\n  if (${profile}) return false;`);
   });
@@ -48,9 +79,20 @@ export function applyEditorOverlay(patch) {
     replace(/        \{externalLinksEnabled !== false \? \(\n          <OpenRnlViewerLink[\s\S]*?\n        \) : null\}\n/gu, '');
   });
   edit('features/editor-shell/reference-panel.tsx', replace => {
+    replace(/^/gu, 'import { useLayoutEffect } from "react";\nimport { setDetailsPending } from "../../dsh-bridge";\n');
+    replace('  const dirty = textDirty || imageDirty;', `  const dirty = textDirty || imageDirty;
+  useLayoutEffect(() => {
+    setDetailsPending(open && dirty);
+    return () => setDetailsPending(false);
+  }, [open, dirty]);`);
+    replace('title="Project Info"', 'title="Edit Circuit Info"');
     replace('  const source = gallerySourceOfEntryId(id);', `  if (${profile}) return null;\n  const source = gallerySourceOfEntryId(id);`);
     replace('    if (entry && textDirty) {', `    if (!${profile} && entry && textDirty) {`);
     replace('    if (entry && imageDirty && image) {', `    if (!${profile} && entry && imageDirty && image) {`);
+  });
+  edit('features/editor-shell/editor-statusbar.tsx', replace => {
+    replace('? "Close Project Info"', '? "Close Edit Circuit Info"');
+    replace('          Project Info\n        </button>', '          Edit Circuit Info\n        </button>');
   });
   edit('app/App.tsx', replace => {
     replace(/import \{ usePowerPointSave \}[^\n]*\nimport \{ useOfficeLink \}[^\n]*\n/gu, '');
@@ -68,11 +110,22 @@ export function applyEditorOverlay(patch) {
     replace(`if (!${desktop})\n    agentWorkspaceRef.current`, `if (${profile})\n    agentWorkspaceRef.current`);
     replace(`    !${desktop} &&\n    agentRuntime &&`, `    ${profile} &&\n    agentRuntime &&`);
     replace('    browserAgentSimulationHost &&\n    browserAgentProjectHost', '    browserAgentProjectHost');
+    replace('    recentNativeFiles,\n    nativeBusy,', '    recentNativeFiles,\n    launchPending,\n    nativeBusy,');
     replace('  if (import.meta.env.ICM_NOVOSENSE)\n    agentWorkspaceRef.current', `  useLayoutEffect(() => bindEditor({
     currentId: projectTabs.currentId,
     projectId: () => editorDocumentController.project.id,
     activeId: projectTabs.activeId,
-    ready: !restoringWorkspace && !!browserAgentHost && !!browserAgentProjectHost && !!browserAgentFileHost,
+    ready: !restoringWorkspace && !launchPending && !!browserAgentHost && !!browserAgentProjectHost && !!browserAgentFileHost,
+    launching: launchPending || restoringWorkspace,
+    workspace: {
+      project: () => editorDocumentController.project,
+      sessionId: projectSessionId, store: nativeProjectStore, nativeBinding, savedProjectBaseline,
+      hasUnsavedChanges, isDirtyWork, hasUnsafeWork, isSaveInFlight, saveProjectToNative, renameProject,
+      openProjectFile, captureFileSession, restoreFileSession,
+      busy: saveBusy || nativeBusy || restoringWorkspace || projectTabs.busy,
+      hasPendingEdits: () => codeDraftDirty || documentSettingsDraft || currentEditBlocker() !== null ||
+        !!replaceGuard || recoveryDialogOpen || simulationSourceBuffer.current?.dirty === true,
+    },
     flushNativeWorkspace,
     session: agentSession,
   }));
@@ -187,7 +240,167 @@ export function applyEditorOverlay(patch) {
     if (!pairingAllowed(options.project.id)) return;`);
     replace('              (target === null ||', '              (!mayDispatch(parsed.data.workspaceId, options.project.id) || target === null ||');
   });
+  edit('app/editor-menus.tsx', replace => {
+    replace('          {isOfficeDialog() ? null : (', `          {${profile} || isOfficeDialog() ? null : (`);
+    replace('                path: nativeBinding?.path ?? null,', `                path: nativeBinding?.path ?? null,
+                bindingId: nativeBinding?.id,`);
+  });
+  edit('features/editor-shell/file-command-menu.tsx', replace => {
+    replace(/^/gu, "import { isWorkbenchEmbedded, requestWorkbenchImport } from '../../dsh-bridge';\n");
+    replace('    newProject?(): void;', `    newProject?(): void;
+    bindingId?: string | undefined;
+    save?(): void;
+    editDetails?: (() => void) | undefined;
+    revert?: (() => void) | undefined;
+    recover?: (() => void) | undefined;
+    children?: ReactNode;`);
+    replace(/  const commands = \(\n    <>[\s\S]*?(?=      <div>\n        <CommandSubmenu\n          id="file-import-options")/gu,
+      head => `${head.replace('const commands = (', `const originalCommands = ${profile} ? null : (`)}    </>\n  );\n  const transfers = (\n    <>\n`);
+    replace('      {canRevert ? (', `    </>
+  );
+  const commands = ${profile} && nativeFiles && NativeFileCommands ? (
+    <NativeFileCommands {...nativeFiles} save={onSave} editDetails={onOpenInfo}
+      revert={canRevert ? onRevert : undefined} recover={hasRecoverySessions ? onOpenRecovery : undefined}>
+      {transfers}
+    </NativeFileCommands>
+  ) : (
+    <>
+      {originalCommands}
+      {transfers}
+      {canRevert ? (`);
+    replace(
+      `          <label
+            className="file-import"
+            tabIndex={0}
+            onKeyDown={activateFileLabel}
+          >
+            Project File…
+            <input
+              ref={projectInputRef}
+              data-testid="project-file"
+              type="file"
+              accept=".json,.icproj.json,application/json"
+              onChange={(event) =>
+                onImportProject(takeChosenFiles(event.currentTarget)[0] ?? null)
+              }
+            />
+          </label>`,
+      `          {${profile} ? null : (
+          <label
+            className="file-import"
+            tabIndex={0}
+            onKeyDown={activateFileLabel}
+          >
+            Project File…
+            <input
+              ref={projectInputRef}
+              data-testid="project-file"
+              type="file"
+              accept=".json,.icproj.json,application/json"
+              onChange={(event) =>
+                onImportProject(takeChosenFiles(event.currentTarget)[0] ?? null)
+              }
+            />
+          </label>
+          )}`
+    );
+    replace(
+      `          <label
+            className="file-import"
+            tabIndex={0}
+            onKeyDown={activateFileLabel}
+          >
+            SPICE / SCS…`,
+      `          <label
+            className="file-import"
+            tabIndex={0}
+            onClick={(event) => {
+              if (!${profile} || !isWorkbenchEmbedded()) return;
+              event.preventDefault();
+              setOpenSubmenu(null);
+              void requestWorkbenchImport({
+                accept: [".spi", ".cir", ".sp", ".scs", ".inc", ".lib"],
+                multiple: true,
+                label: "SPICE / SCS",
+              }).then((res) => {
+                if (res?.status === "selected" && res.files.length) onImportSpice(res.files);
+              }).catch(() => undefined);
+            }}
+            onKeyDown={activateFileLabel}
+          >
+            SPICE / SCS…`
+    );
+    replace(
+      `          <label
+            className="file-import"
+            tabIndex={0}
+            onKeyDown={activateFileLabel}
+          >
+            Cadence SPICE (\`!\` globals)…`,
+      `          <label
+            className="file-import"
+            tabIndex={0}
+            onClick={(event) => {
+              if (!${profile} || !isWorkbenchEmbedded()) return;
+              event.preventDefault();
+              setOpenSubmenu(null);
+              void requestWorkbenchImport({
+                accept: [".spi", ".cir", ".sp", ".scs", ".inc", ".lib"],
+                multiple: true,
+                label: "Cadence SPICE",
+              }).then((res) => {
+                if (res?.status === "selected" && res.files.length) onImportSpice(res.files, "cadence-bang");
+              }).catch(() => undefined);
+            }}
+            onKeyDown={activateFileLabel}
+          >
+            Cadence SPICE (\`!\` globals)…`
+    );
+    replace(
+      `              <label
+                className="file-import"
+                key={id}
+                tabIndex={0}
+                onKeyDown={activateFileLabel}
+              >
+                {label}`,
+      `              <label
+                className="file-import"
+                key={id}
+                tabIndex={0}
+                onClick={(event) => {
+                  if (!${profile} || !isWorkbenchEmbedded()) return;
+                  event.preventDefault();
+                  setOpenSubmenu(null);
+                  void requestWorkbenchImport({
+                    accept: [".spi", ".cir", ".sp", ".scs", ".inc", ".lib", ".rnl"],
+                    multiple: true,
+                    label,
+                  }).then((res) => {
+                    if (res?.status === "selected" && res.files.length) onImportRnl(res.files, appearance);
+                  }).catch(() => undefined);
+                }}
+                onKeyDown={activateFileLabel}
+              >
+                {label}`
+    );
+    replace(
+      `        <CommandSubmenu
+          id="file-export-options"
+          title="Export"`,
+      `        <CommandSubmenu
+          id="file-export-options"
+          title={${profile} ? "Save As" : "Export"}`
+    );
+    replace('if (event.currentTarget.open) nativeFiles?.refresh();', `if (!${profile} && event.currentTarget.open) nativeFiles?.refresh();`);
+  });
   edit('app/editor-app-chrome.tsx', replace => {
+    replace('            onOpen={() => fileCommands.nativeFiles?.refresh()}\n', '');
+    replace('"Analog Canvas desktop preview"', '"Analog Canvas"');
+    replace('"Desktop preview · Save projects to local files"', '"Analog Canvas"');
+    replace(/          \) : \(\n            <span title="Save updates a local Project\.[\s\S]*?          <div className="tokenzhang-credit">[\s\S]*?          <\/div>\n/gu,
+      '          ) : null}\n');
+    replace('      {projectTabs}', `      {${profile} ? null : projectTabs}`);
     replace(
       `          {agentAction ? (
             <button
@@ -243,7 +456,29 @@ export function applyEditorOverlay(patch) {
   edit('styles.css', replace => {
     replace(
       /$/gu,
-      `\n.ns-agent-badge {
+      `\n.project-menu .ns-file-location {
+  display: block;
+  margin-top: 4px;
+  padding: 8px;
+  border-top: 1px solid var(--icm-border);
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-transform: none;
+  letter-spacing: normal;
+  line-height: 1.5;
+}
+.ns-file-dialog {
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.ns-file-dialog header { margin-bottom: 1rem; }
+.ns-file-dialog form label {
+  width: 100%;
+  flex-wrap: wrap;
+}
+.ns-file-dialog form input { flex: 1; min-width: 8rem; max-width: 100%; }
+.ns-file-dialog form p { margin: 0; }
+.ns-agent-badge {
   cursor: default;
   user-select: none;
   gap: 6px;

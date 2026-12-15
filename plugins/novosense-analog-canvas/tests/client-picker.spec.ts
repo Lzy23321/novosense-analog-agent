@@ -7,13 +7,21 @@ import zh from '../locale/zh.json'
 
 const roots = ['current', 'registered', 'home', 'custom'].map(kind => ({ kind, path: `/lab/${kind}` }))
 const listing = { path: '/lab/current', entries: [{ name: 'designs', directory: true, path: '/lab/current/designs' }], truncated: false }
+const defaultLibListing = {
+  path: '/lab/current/.analog-canvas',
+  entries: [{ name: 'Bandgap', directory: true, path: '/lab/current/.analog-canvas/Bandgap', projectPath: '/lab/current/.analog-canvas/Bandgap/project.icproj.json', projectName: 'Bandgap' }],
+  truncated: false,
+}
 const file = { name: 'opamp.icproj.json', path: '/lab/shared/opamp.icproj.json', directory: false }
-const other = { path: '/lab/shared', entries: [file], truncated: false }
+const other = { path: '/lab/shared', entries: [file], truncated: false, canFavorite: true, favorited: false }
 const success = (data: unknown) => Response.json({ ok: true, data })
 const failure = (code: string) => Response.json({ ok: false, error: { code, message: 'internal detail' } }, { status: 403 })
 
-function setup() {
-  const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(success({ roots })).mockResolvedValueOnce(success(listing))
+function setup(defaultLibrary = { path: '/lab/current/.analog-canvas', exists: false }) {
+  const firstListing = defaultLibrary.exists ? defaultLibListing : listing
+  const fetchMock = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(success({ roots, defaultLibrary }))
+    .mockResolvedValueOnce(success(firstListing))
   vi.stubGlobal('fetch', fetchMock)
   const openTab = vi.fn()
   const close = vi.fn()
@@ -26,17 +34,41 @@ function setup() {
 
 afterEach(() => { vi.unstubAllGlobals() })
 
-test('lists all quick roots, browses the current workspace, then remembers the canonical custom directory', async () => {
+test('defaults into .analog-canvas when the default project library exists', async () => {
+  const { fetchMock, picker, state } = setup({ path: '/lab/current/.analog-canvas', exists: true })
+  await picker.load()
+  expect(state().listing).toEqual(defaultLibListing)
+  expect(fetchMock.mock.calls.map(([endpoint, init]) => [String(endpoint).split('/').at(-1), JSON.parse(String(init?.body))])).toEqual([
+    ['roots.list', { sessionId: 'one' }],
+    ['roots.browse', { sessionId: 'one', path: '/lab/current/.analog-canvas', remember: false }],
+  ])
+})
+
+test('lists all quick roots, browses the current workspace, and supports explicit favorite and unfavorite', async () => {
   const { fetchMock, picker, state } = setup()
   await picker.load()
   expect(state()).toMatchObject({ roots, listing })
   fetchMock.mockResolvedValueOnce(success(other))
-  await picker.browse('/lab/link', true)
+  await picker.browse('/lab/link', false)
   expect(state().listing).toEqual(other)
-  expect(state().roots.at(-1)).toEqual({ path: '/lab/shared', kind: 'custom' })
+
+  const withFav = [...roots, { path: '/lab/shared', kind: 'custom' as const }]
+  fetchMock.mockResolvedValueOnce(success({ roots: withFav }))
+  await picker.favorite('/lab/shared')
+  expect(state().roots).toEqual(withFav)
+  expect(state().listing?.favorited).toBe(true)
+
+  fetchMock.mockResolvedValueOnce(success({ roots }))
+  await picker.unfavorite('/lab/shared')
+  expect(state().roots).toEqual(roots)
+  expect(state().listing?.favorited).toBe(false)
+
   expect(fetchMock.mock.calls.map(([endpoint, init]) => [String(endpoint).split('/').at(-1), JSON.parse(String(init?.body))])).toEqual([
-    ['roots.list', { sessionId: 'one' }], ['roots.browse', { sessionId: 'one', path: '/lab/current', remember: false }],
-    ['roots.browse', { sessionId: 'one', path: '/lab/link', remember: true }],
+    ['roots.list', { sessionId: 'one' }],
+    ['roots.browse', { sessionId: 'one', path: '/lab/current', remember: false }],
+    ['roots.browse', { sessionId: 'one', path: '/lab/link', remember: false }],
+    ['roots.favorite', { sessionId: 'one', path: '/lab/shared' }],
+    ['roots.unfavorite', { sessionId: 'one', path: '/lab/shared' }],
   ])
 })
 
@@ -57,7 +89,7 @@ test('failed browse and read-only project preserve the modal; retry opens a fres
   await picker.retry()
   const [endpoint, init] = fetchMock.mock.calls.at(-1)!
   expect(String(endpoint)).toMatch(/\/project\.openExternal$/)
-  expect(JSON.parse(String(init?.body))).toEqual({ sessionId: 'one', path: file.path, theme: 'dark' })
+  expect(JSON.parse(String(init?.body))).toEqual({ sessionId: 'one', path: file.path, theme: 'dark', locale: 'zh' })
   expect(openTab).toHaveBeenCalledWith(expect.objectContaining({ meta: { editorInstanceId: 'editor' } }), { sessionId: 'one' })
   expect(JSON.stringify(openTab.mock.calls)).not.toContain(result.url)
   expect(close).toHaveBeenCalledTimes(1)

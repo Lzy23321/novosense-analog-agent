@@ -222,8 +222,11 @@ async function verifyBrowser() {
         const ready = await evaluate(`!!document.querySelector('#root main.app-shell')?.offsetHeight &&
           document.documentElement.classList.contains('light') === ${theme === 'light'} &&
           document.documentElement.scrollWidth <= innerWidth`, editor)
-        return ready && await evaluate(`innerWidth === ${width} && getComputedStyle(document.body).colorScheme === '${theme}' &&
-          !!document.querySelector('.ns-canvas-panel .ns-canvas-primary')?.offsetWidth &&
+        const editorClean = await evaluate(`!document.querySelector('dialog[open]') &&
+          !/Presented by|TokenZhang|Local projects|Desktop preview/i.test(document.body.innerText) &&
+          document.body.innerText.includes('File') && document.body.innerText.includes('Edit Circuit Info')`, editor)
+        return ready && editorClean && await evaluate(`innerWidth === ${width} && getComputedStyle(document.body).colorScheme === '${theme}' &&
+          !!document.querySelector('.ns-canvas-status-path')?.offsetWidth &&
           !!document.querySelector('.ns-canvas-frame')?.offsetHeight`)
       })
       assert.doesNotMatch(await evaluate('document.body.innerText'), /slot entry crashed/i)

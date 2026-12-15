@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -281,6 +282,111 @@ test('atomic save and .history keep the previous file; external modifications co
   await assert.rejects(api.commitProjectFile(file, after, before, library), api.FileConflict);
   assert.deepEqual(await readFile(file), external);
   assert.ok(!(await readdir(dirname(file))).some(path => path.endsWith('.tmp')));
+});
+
+async function projectFixture(context) {
+  await mkdir(scratch, { recursive: true });
+  const directory = await mkdtemp(join(scratch, 'allocation-'));
+  context.after(() => rm(directory, { recursive: true }));
+  const root = join(directory, 'projects');
+  const open = () => api.createProjectLibrary({ stateDirectory: join(directory, 'settings'), defaultRoot: root });
+  const library = open();
+  await library.list();
+  const bytes = name => Buffer.from(api.serializeProject(api.model.createEmptyProject('p1', name)));
+  return { root, library, open, bytes, file: name => join(root, name, 'project.icproj.json') };
+}
+
+test('library allocates normalized readable names atomically and reserves recycled names', { timeout: 5000 }, async context => {
+  const { library, file, bytes, root } = await projectFixture(context);
+  const name = '低噪声 放大器-01';
+  const paths = await Promise.all([library.allocate({ bytes: bytes(name) }), library.allocate({ name }), library.allocate({ name })]);
+  assert.deepEqual(paths.sort(), [file(name), file(`${name}_1`), file(`${name}_2`)].sort());
+  await mkdir(join(root, '.recycle', `${name}_3`), { recursive: true });
+  assert.equal(await library.allocate({ name }), file(`${name}_4`));
+  assert.equal(await library.allocate({ name: '  ...A/\\:*?"<>|\x01e\u0301_测  ' }), file('Aé_测'));
+  assert.equal(await library.allocate({ name: '测'.repeat(100) }), file('测'.repeat(60)));
+  assert.equal(await library.allocate({ name: 'A'.repeat(200) }), file('A'.repeat(80)));
+  assert.equal(await library.allocate(), file('Untitled'));
+  assert.equal(await library.allocate({ name: '.history' }), file('Untitled_1'));
+  assert.equal(await library.allocate({ name: '.recycle' }), file('Untitled_2'));
+  assert.equal(await library.allocate({ name: '../' }), file('Untitled_3'));
+});
+
+test('creation receipts survive reload, lost index and retry, never overwrite changed content', { timeout: 5000 }, async context => {
+  const { library, open, bytes, root, file } = await projectFixture(context);
+  const key = 'durable-key';
+  const creation = { key, bytes: bytes('中文工程') };
+  const paths = await Promise.all([library.allocate(creation), open().allocate(creation)]);
+  const path = paths[0];
+  assert.equal(paths[1], path);
+  assert.ok([file('中文工程'), file('中文工程_1')].includes(path));
+  await library.discardFailedAllocation(path);
+  assert.equal(await open().allocate(creation), path);
+  await api.commitProjectFile(path, null, creation.bytes, library);
+  assert.equal(await open().allocate({ ...creation, name: 'Ignored' }), path);
+  const index = join(root, '.creations', `${createHash('sha256').update(key).digest('hex')}.json`);
+  await rm(index);
+  assert.equal(await open().allocate(creation), path);
+  const name = JSON.parse(await readFile(index, 'utf8')).directoryName;
+  assert.equal(file(name), path);
+  await assert.rejects(open().allocate({ key, bytes: bytes('Other') }), /conflict/iu);
+  await writeFile(path, bytes('Changed'));
+  await assert.rejects(open().allocate(creation), /conflict/iu);
+  assert.deepEqual(await readFile(path), bytes('Changed'));
+  assert.deepEqual((await readdir(root)).filter(item => !item.startsWith('.')), [name]);
+});
+
+test('legacy UUID receipts and interrupted readable projects remain discoverable', { timeout: 5000 }, async context => {
+  const { library, file, bytes } = await projectFixture(context);
+  const key = 'legacy';
+  const hash = createHash('sha256').update(key).digest('hex');
+  const legacy = file([hash.slice(0, 8), hash.slice(8, 12), hash.slice(12, 16), hash.slice(16, 20), hash.slice(20, 32)].join('-'));
+  const before = bytes('Old');
+  await mkdir(dirname(legacy));
+  await writeFile(legacy, before);
+  await writeFile(join(dirname(legacy), '.creation.json'), JSON.stringify({ key, digest: createHash('sha256').update(before).digest('hex') }));
+  assert.equal(await library.allocate({ key, bytes: before }), legacy);
+  const interrupted = await library.allocate({ name: '恢复' });
+  const missing = await library.allocate({ name: 'Missing' });
+  const history = api.projectHistory(await library.historyDirectory(interrupted), interrupted);
+  await history.prepare(null, bytes('恢复'));
+  const { projects } = await library.list();
+  assert.equal(projects.find(item => item.path === legacy).name, 'Old');
+  assert.match(projects.find(item => item.path === interrupted).warning, /recovered/iu);
+  assert.match(projects.find(item => item.path === missing).error, /missing/iu);
+  assert.deepEqual(await readFile(interrupted), bytes('恢复'));
+});
+
+test('failed allocation cleanup requires an uncommitted, unlinked, empty managed directory', { timeout: 5000 }, async context => {
+  const { library, root, file, bytes } = await projectFixture(context);
+  const clean = await library.allocate({ name: 'clean' });
+  await mkdir(join(dirname(clean), '.history'));
+  await library.discardFailedAllocation(clean);
+  assert.equal(existsSync(dirname(clean)), false);
+  const retained = await library.allocate({ name: 'retained' });
+  const data = join(dirname(retained), 'user-file');
+  await writeFile(data, 'keep');
+  await library.discardFailedAllocation(retained);
+  assert.equal(await readFile(data, 'utf8'), 'keep');
+  const saved = await library.allocate({ name: 'saved' });
+  await writeFile(saved, bytes('Saved'));
+  await library.discardFailedAllocation(saved);
+  assert.deepEqual(await readFile(saved), bytes('Saved'));
+  const outside = join(dirname(root), 'outside');
+  await mkdir(outside);
+  const marker = join(outside, '.pending-create');
+  await writeFile(marker, '1');
+  await symlink(outside, join(root, 'alias'));
+  await library.discardFailedAllocation(file('alias'));
+  await library.discardFailedAllocation(join(outside, 'project.icproj.json'));
+  assert.equal(await readFile(marker, 'utf8'), '1');
+  await mkdir(join(root, 'linked-marker'));
+  await symlink(marker, join(root, 'linked-marker', '.pending-create'));
+  await library.discardFailedAllocation(file('linked-marker'));
+  assert.ok(existsSync(join(root, 'linked-marker')));
+  await symlink(outside, join(root, '.creations'));
+  await assert.rejects(library.allocate({ key: 'escape', bytes: bytes('Test') }), /directory/iu);
+  assert.deepEqual(await readdir(outside), ['.pending-create']);
 });
 
 test('withAuthorization never refreshes and replays a rejected write', { timeout: 10_000 }, async context => {

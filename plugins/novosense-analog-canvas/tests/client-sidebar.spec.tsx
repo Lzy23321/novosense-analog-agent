@@ -3,7 +3,10 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, expect, test, vi } from 'vitest'
 import { ApiError } from '../src/client/api.ts'
 import { CanvasClient } from '../src/client/canvas-client.ts'
-import type { ClientContext, Sidebar } from '../src/client/client-context.ts'
+import { CanvasSessionManager } from '../src/client/canvas-session-manager.ts'
+import type { ClientContext, LayoutService, Sidebar, SidebarRightService } from '../src/client/client-context.ts'
+import { CloseCoordinator } from '../src/client/close-coordinator.ts'
+import { BRIDGE_CHANNEL, BRIDGE_VERSION, parseBridgeMessage } from '../src/client/editor-bridge.ts'
 import { apply } from '../src/client/index.tsx'
 import { errorKey, messages, pluginId } from '../src/client/locales.ts'
 import { StandaloneCanvasPage } from '../src/client/StandaloneCanvasPage.tsx'
@@ -14,52 +17,88 @@ const target = { sessionId: 'session-a', editorInstanceId: 'editor-a' }
 const other = { sessionId: 'session-b', editorInstanceId: 'editor-b' }
 const file = '/lab/ramp.icproj.json'
 
-function setup() {
-  const streams: Stream[] = []
-  class Stream extends EventTarget {
-    constructor(readonly url: URL) { super(); streams.push(this) }
-    close = vi.fn()
-    emit(data: string) { this.dispatchEvent(new MessageEvent('message', { data })) }
+class FakeEventSource extends EventTarget {
+  readonly url: URL
+  readonly close = vi.fn()
+  constructor(url: string | URL) {
+    super()
+    this.url = new URL(String(url), 'http://localhost')
   }
-  vi.stubGlobal('EventSource', Stream)
-  const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
-    const body = JSON.parse(String(init?.body))
-    return Response.json({ ok: true, data: { ...target, ...body, title: 'ramp' } })
+  emit(data: string) {
+    this.dispatchEvent(new MessageEvent('message', { data }))
+  }
+}
+
+function setup() {
+  const streams: FakeEventSource[] = []
+  vi.stubGlobal('EventSource', class extends FakeEventSource {
+    constructor(url: string | URL) { super(url); streams.push(this) }
+  })
+  const fetchMock = vi.fn<typeof fetch>(async input => {
+    const endpoint = String(input).split('/').at(-1)
+    if (endpoint === 'project.openExternal') return Response.json({ ok: true, data: { ...target, sessionId: String(input).includes('/standalone/') ? STANDALONE_SESSION_ID : target.sessionId, title: 'ramp' } })
+    if (endpoint === 'open') return Response.json({ ok: true, data: { ...target, url: 'http://127.0.0.1:22000/auth/bootstrap?ticket=t1', defaultLibraryPath: '/lab/.analog-canvas' } })
+    return Response.json({ ok: true, data: { ...target, title: 'canvas', surface: 'sidebar', connected: true, pairing: 'unpaired' } })
   })
   vi.stubGlobal('fetch', fetchMock)
+  let active = 'en-US'
+  let scheme: Theme = 'light'
+  let activePanel: string | null = null
+  const localeListeners = new Set<() => void>()
+  const themeListeners = new Set<() => void>()
+  const layoutListeners = new Set<() => void>()
+  const cleanups: (() => void)[] = []
   const dispose = vi.fn()
-  const effects: Array<() => void> = []
-  let theme: Theme = 'light'
-  let locale = 'en'
-  const change = new Set<() => void>()
-  const openTab = vi.fn<Sidebar['openTab']>()
+  const openTab = vi.fn()
+  const updateTab = vi.fn()
+  const register = vi.fn(() => dispose)
+  const registerSlot = vi.fn<ClientContext['slots']['register']>(() => dispose)
   const registerTab = vi.fn<Sidebar['registerTab']>(() => dispose)
   const registerFileViewer = vi.fn<NonNullable<Sidebar['registerFileViewer']>>(() => dispose)
   const registerFileAction = vi.fn<NonNullable<Sidebar['registerFileAction']>>(() => dispose)
+  const registerCloseHandler = vi.fn<SidebarRightService['registerCloseHandler']>(() => dispose)
+  const selectPanel = vi.fn((id: string | null) => {
+    activePanel = id
+    for (const listener of layoutListeners) listener()
+  })
+  const codeViewer = vi.fn(() => 'code-view')
   const sidebar: Sidebar = {
-    openTab, registerTab, registerFileAction, registerFileViewer, updateTab: vi.fn(),
-    getFileViewers: () => [{ id: 'code', title: () => 'Code', priority: -100, exts: [], fetchStrategy: 'fsRead',
-      component: props => <span>{props.viewerId}:{props.path}</span> }],
+    registerTab, openTab, updateTab, registerFileViewer, registerFileAction,
+    getFileViewers: () => [{ id: 'code', title: () => 'Code', exts: ['json'], fetchStrategy: 'fsRead', priority: 1, component: codeViewer }],
   }
-  const register = vi.fn(() => dispose)
-  const registerSlot = vi.fn<ClientContext['slots']['register']>(() => vi.fn())
-  const ctx: ClientContext = {
-    slots: { inject: vi.fn((_name, setupSlot) => { effects.push(setupSlot()) }), register: registerSlot },
-    locale: { getSnapshot: () => ({ active: locale }), subscribe: () => dispose, register },
-    theme: { getTheme: () => ({ active: { colorScheme: theme } }) },
-    on(event, listener) {
-      expect(event).toBe('theme/change')
-      change.add(listener)
-      return () => { change.delete(listener) }
+  const layout: LayoutService = {
+    panelInfo: {
+      getSnapshot: () => ({ activePanelId: activePanel }),
+      subscribe: listener => { layoutListeners.add(listener); return () => layoutListeners.delete(listener) },
     },
-    effect: setupEffect => { effects.push(setupEffect()) },
-    inject: vi.fn<ClientContext['inject']>((_services, setupScope) => setupScope({ betterSidebar: sidebar, effect: ctx.effect })),
+    selectPanel,
+  }
+  const sidebarRight: SidebarRightService = { registerCloseHandler }
+  const ctx: ClientContext = {
+    effect: setupFn => { cleanups.push(setupFn()) },
+    slots: { inject: vi.fn((_name, setupFn) => { cleanups.push(setupFn()) }), register: registerSlot },
+    locale: {
+      getSnapshot: () => ({ active }),
+      subscribe: listener => { localeListeners.add(listener); return () => localeListeners.delete(listener) },
+      register,
+    },
+    theme: { getTheme: () => ({ active: { colorScheme: scheme } }) },
+    on: (_event, listener) => { themeListeners.add(listener); return () => themeListeners.delete(listener) },
+    inject: vi.fn((services: string[], callback: (scope: Record<string, unknown>) => void) => {
+      const scope: Record<string, unknown> = { effect: (setupFn: () => () => void) => { cleanups.push(setupFn()) } }
+      if (services.includes('betterSidebar')) scope.betterSidebar = sidebar
+      if (services.includes('layout')) scope.layout = layout
+      if (services.includes('sidebarRight')) scope.sidebarRight = sidebarRight
+      callback(scope)
+    }) as unknown as ClientContext['inject'],
   }
   return {
-    ctx, sidebar, openTab, streams, register, registerSlot, registerTab, registerFileViewer, registerFileAction, fetchMock, dispose,
-    setLocale(value: string) { locale = value },
-    setTheme(value: Theme) { theme = value; for (const listener of change) listener() },
-    cleanup() { for (const fn of effects.reverse()) fn() },
+    ctx, sidebar, layout, sidebarRight, streams, fetchMock, openTab, updateTab, register, registerSlot,
+    registerTab, registerFileViewer, registerFileAction, registerCloseHandler, selectPanel, codeViewer, dispose,
+    setLocale: (next: string) => { active = next; for (const listener of localeListeners) listener() },
+    setTheme: (next: Theme) => { scheme = next; for (const listener of themeListeners) listener() },
+    setActivePanel: (next: string | null) => { activePanel = next; for (const listener of layoutListeners) listener() },
+    cleanup: () => { for (const stop of cleanups.splice(0)) stop() },
   }
 }
 
@@ -70,17 +109,20 @@ test('soft registration waits for betterSidebar and unwinds without any sidebar 
   ctx.inject = vi.fn()
   apply(ctx)
   expect(ctx.inject).toHaveBeenCalledWith(['betterSidebar'], expect.any(Function))
+  expect(ctx.inject).toHaveBeenCalledWith(['layout'], expect.any(Function))
+  expect(ctx.inject).toHaveBeenCalledWith(['sidebarRight'], expect.any(Function))
   expect(register).toHaveBeenCalledTimes(2)
   expect(streams).toHaveLength(0)
   cleanup()
 })
 
-test('sidebar navigation and the main slot work without betterSidebar or a chat session', async () => {
+test('sidebar navigation and the main slot work without betterSidebar, with close button, path hint and empty state', async () => {
   const { ctx, registerSlot, fetchMock, setLocale, streams, cleanup } = setup()
   ctx.inject = vi.fn()
   apply(ctx)
   expect(ctx.slots.inject).toHaveBeenCalledWith('sidebar.panellist', expect.any(Function))
   expect(ctx.slots.inject).toHaveBeenCalledWith('main', expect.any(Function))
+  expect(ctx.slots.inject).toHaveBeenCalledWith('shell.overlay', expect.any(Function))
   const [[nav, Icon], [panel, Page]] = registerSlot.mock.calls
   expect(nav).toMatchObject({ name: 'sidebar.panellist', id: pluginId, order: 22, locale: pluginId })
   expect(panel).toEqual({ name: 'main', key: pluginId, locale: pluginId })
@@ -95,7 +137,10 @@ test('sidebar navigation and the main slot work without betterSidebar or a chat 
   const { workspace } = element.props
   expect(renderToStaticMarkup(element)).toContain('正在打开画布')
   expect(fetchMock).not.toHaveBeenCalled()
-  fetchMock.mockResolvedValueOnce(Response.json({ ok: true, data: { workspaceRoot: '/home/test/AnalogCanvas', editors: [], instances: [] } }))
+  fetchMock.mockResolvedValueOnce(Response.json({
+    ok: true,
+    data: { workspaceRoot: '/home/test/AnalogCanvas', defaultLibraryPath: '/home/test/AnalogCanvas/.analog-canvas', editors: [], instances: [] },
+  }))
   const stop = workspace.mount()
   await vi.waitFor(() => expect(workspace.snapshot().tabs).toHaveLength(1))
   const initial = workspace.snapshot().tabs[0]
@@ -104,22 +149,25 @@ test('sidebar navigation and the main slot work without betterSidebar or a chat 
   const second = workspace.snapshot().tabs[1]
   expect(workspace.snapshot().active).toBe(second.id)
   const markup = renderToStaticMarkup(element)
-  expect(markup).toContain('＋ 新建画布')
-  expect(markup).toContain('打开工程')
-  expect(markup).toContain('独立标签页打开')
+  expect(markup).toContain('aria-label="新建画布"')
+  expect(markup).toContain('aria-label="关闭画布: 未命名画布 2"')
+  expect(markup).toContain('默认保存路径')
   expect(markup.match(/ns-canvas-base ns-canvas-panel/g)).toHaveLength(2)
   expect(markup.match(/ns-canvas-sheet" hidden/g)).toHaveLength(1)
-  expect(markup).toContain('aria-pressed="true" title="未命名画布 2"')
+  expect(markup).toContain('aria-selected="true"')
   workspace.select(initial.id)
-  expect(renderToStaticMarkup(element)).toContain('aria-pressed="true" title="未命名画布 1"')
-  expect(workspace.snapshot().tabs[0].meta?.editorInstanceId).toBe('initial')
-  await workspace.client.openExternal(STANDALONE_SESSION_ID, file)
-  expect(renderToStaticMarkup(element)).toContain('aria-pressed="true" title="ramp"')
-  expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
-    '/novosense-analog-canvas/api/standalone/status', '/novosense-analog-canvas/api/standalone/project.openExternal',
-  ])
-  expect(streams).toHaveLength(0)
+  expect(workspace.snapshot().active).toBe(initial.id)
+  // Unmounting StandaloneCanvasPage preserves tabs so returning never loses open canvases.
   stop()
+  expect(workspace.snapshot().tabs).toHaveLength(2)
+  // Closing all tabs transitions cleanly into the empty workbench state.
+  workspace.removeTab(second.id)
+  workspace.removeTab(initial.id)
+  expect(workspace.snapshot().empty).toBe(true)
+  const emptyMarkup = renderToStaticMarkup(element)
+  expect(emptyMarkup).toContain('暂无打开的画布')
+  expect(emptyMarkup).toContain('打开工程')
+  expect(streams).toHaveLength(0)
   cleanup()
 })
 
@@ -130,7 +178,10 @@ test('main page restores existing canvases without creating duplicates or consum
     { ...target, surface: 'main', projectTitle: 'Bandgap' },
     { ...other, surface: 'tab', fileName: 'ramp.icproj.json' },
   ]
-  const response = (items: unknown[]) => Response.json({ ok: true, data: { workspaceRoot: '/home/test/AnalogCanvas', editors: items, instances: [] } })
+  const response = (items: unknown[]) => Response.json({
+    ok: true,
+    data: { workspaceRoot: '/home/test/AnalogCanvas', defaultLibraryPath: '/home/test/AnalogCanvas/.analog-canvas', editors: items, instances: [] },
+  })
   fetchMock.mockResolvedValueOnce(response(editors))
   await workspace.load()
   expect(workspace.snapshot()).toMatchObject({ error: 'loadFailed', tabs: [] })
@@ -158,19 +209,16 @@ test('multi-instance tab, locale changes, compound extension dispatch and non-pr
   expect(viewer.detect?.(file)).toBe(true)
   expect(viewer.detect?.(file + '.bak')).toBe(false)
   const props = { scope: target, path: '/lab/config.json', viewerId: viewer.id }
-  expect(renderToStaticMarkup(viewer.component(props))).toContain('code:/lab/config.json')
-  expect(renderToStaticMarkup(viewer.component({ ...props, path: file }))).toContain('用模拟电路画布打开')
-  runtime.setLocale('en')
-  expect(renderToStaticMarkup(viewer.component({ ...props, path: file }))).toContain('Open in Analog Canvas')
+  expect(renderToStaticMarkup(viewer.component(props))).toBe('code-view')
   const action = runtime.registerFileAction.mock.calls[0][0]
-  expect(action.when({ ...target, isDir: false, path: file })).toBe(true)
-  expect(action.when({ ...target, isDir: true, path: file })).toBe(false)
-  expect(action.when({ ...target, isDir: false, path: props.path })).toBe(false)
-  await action.run({ ...target, path: file, fail: vi.fn() })
+  expect(action.when({ isDir: false, sessionId: target.sessionId, path: file })).toBe(true)
+  expect(action.when({ isDir: true, sessionId: target.sessionId, path: file })).toBe(false)
+  await action.run({ sessionId: target.sessionId, path: file, fail: vi.fn() })
   expect(String(runtime.fetchMock.mock.calls[0][0])).toMatch(/\/project\.openExternal$/)
   expect(runtime.openTab).toHaveBeenCalledWith(expect.objectContaining({ meta: { editorInstanceId: target.editorInstanceId } }), { sessionId: target.sessionId })
+  expect(runtime.registerCloseHandler).toHaveBeenCalledWith(pluginId, expect.any(Function))
   runtime.cleanup()
-  expect(runtime.dispose).toHaveBeenCalledTimes(5)
+  expect(runtime.dispose).toHaveBeenCalledTimes(9)
 })
 
 test('one SSE stream routes only open and focus to their session, with no extra metadata, and stops on cleanup', () => {
@@ -194,7 +242,7 @@ test('one SSE stream routes only open and focus to their session, with no extra 
   expect(openTab).toHaveBeenCalledTimes(2)
 })
 
-test('mounted editors receive theme changes; focus never reclaims and only a matched open requests return', async () => {
+test('mounted editors receive theme and locale changes; focus never reclaims and only a matched open requests return', async () => {
   const { ctx, sidebar, setTheme, streams, fetchMock } = setup()
   const client = new CanvasClient(ctx, sidebar)
   const stop = client.listen()
@@ -205,14 +253,16 @@ test('mounted editors receive theme changes; focus never reclaims and only a mat
   unwatch()
   setTheme('light')
   expect(fetchMock.mock.calls.map(([endpoint, init]) => [String(endpoint).split('/').at(-1), JSON.parse(String(init?.body))])).toEqual([
-    ['theme', { ...target, theme: 'dark' }], ['theme', { ...other, theme: 'dark' }], ['theme', { ...other, theme: 'light' }],
+    ['theme', { ...target, theme: 'dark', locale: 'en' }],
+    ['theme', { ...other, theme: 'dark', locale: 'en' }],
+    ['theme', { ...other, theme: 'light', locale: 'en' }],
   ])
   client.watch(target, recover)
   streams[0].emit(JSON.stringify({ type: 'focus', ...target, title: 'one' }))
   streams[0].emit(JSON.stringify({ type: 'open', ...target, sessionId: 'wrong', title: 'two' }))
   expect(recover).not.toHaveBeenCalled()
   fetchMock.mockResolvedValueOnce(Response.json({ ok: true, data: {
-    workspaceRoot: '/lab', instances: [{ ...target, connected: true, surface: 'standalone' }],
+    workspaceRoot: '/lab', defaultLibraryPath: '/lab/.analog-canvas', instances: [{ ...target, connected: true, surface: 'standalone' }],
   } }))
   streams[0].emit(JSON.stringify({ type: 'open', ...target, title: 'one' }))
   await vi.waitFor(() => expect(recover).toHaveBeenCalledTimes(1))
@@ -229,7 +279,7 @@ test('open events only focus an active sidebar and never trigger a busy return',
   client.watch(target, recover)
   for (const state of [{ surface: 'sidebar' }, { surface: 'standalone', handoff: 'committing' }]) {
     fetchMock.mockResolvedValueOnce(Response.json({ ok: true, data: {
-      workspaceRoot: '/lab', instances: [{ ...target, connected: true, ...state }],
+      workspaceRoot: '/lab', defaultLibraryPath: '/lab/.analog-canvas', instances: [{ ...target, connected: true, ...state }],
     } }))
     streams[0].emit(JSON.stringify({ type: 'open', ...target, title: 'one' }))
     await new Promise(resolve => setTimeout(resolve, 0))
@@ -262,6 +312,164 @@ test('new tabs request independent instances; restoring a known id never allocat
   await client.open(target.sessionId, undefined, signal)
   await client.open(target.sessionId, target.editorInstanceId, signal)
   expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
-    { sessionId: target.sessionId, theme: 'light', newInstance: true }, { ...target, theme: 'light' },
+    { sessionId: target.sessionId, theme: 'light', locale: 'en', newInstance: true },
+    { ...target, theme: 'light', locale: 'en' },
   ])
+})
+
+test('editor bridge validates channel, version, instance id and state shape strictly', () => {
+  expect(parseBridgeMessage({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, editorInstanceId: 'e1', type: 'open-project' }, 'e1'))
+    .toEqual({ type: 'open-project', editorInstanceId: 'e1' })
+  expect(parseBridgeMessage({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, editorInstanceId: 'e2', type: 'open-project' }, 'e1'))
+    .toBeNull()
+  expect(parseBridgeMessage({ channel: 'wrong', version: BRIDGE_VERSION, editorInstanceId: 'e1', type: 'new-canvas' }, 'e1'))
+    .toBeNull()
+  const state = { projectTitle: 'Bandgap', filePath: null, dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: false, sequence: 3 }
+  expect(parseBridgeMessage({ channel: BRIDGE_CHANNEL, version: BRIDGE_VERSION, editorInstanceId: 'e1', type: 'state', state }, 'e1'))
+    .toEqual({ type: 'state', editorInstanceId: 'e1', state })
+})
+
+test('CloseCoordinator handles sidebar close with save-and-close, conflict recovery, continue editing, and discard', async () => {
+  const fetchMock = vi.fn<typeof fetch>()
+  vi.stubGlobal('fetch', fetchMock)
+  const sessions = new CanvasSessionManager()
+  const hooks = {
+    removeMainTab: vi.fn(),
+    focusMainTab: vi.fn(),
+    returnToMainPanel: vi.fn(),
+    reopenSidebarTab: vi.fn(),
+  }
+  const coordinator = new CloseCoordinator(sessions, hooks)
+  const dirtyState = { projectTitle: 'New Circuit', filePath: null, dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: false, sequence: 2 }
+  sessions.register({
+    editorInstanceId: 'ed-1', sessionId: 'sess-1', tabId: 'tab-1',
+    defaultLibraryPath: '/lab/.analog-canvas', ownerGeneration: 1,
+  })
+  sessions.updateState('ed-1', dirtyState)
+
+  // Inspect returns dirty -> opens 3-button prompt with prefilled project name.
+  fetchMock.mockResolvedValueOnce(Response.json({
+    ok: true, data: { sessionId: 'sess-1', editorInstanceId: 'ed-1', ownerGeneration: 1, state: dirtyState },
+  }))
+  await coordinator.requestCloseByTab('sess-1', 'tab-1', 'sidebar')
+  expect(coordinator.snapshot().prompt).toMatchObject({ kind: 'close-tab', origin: 'sidebar', projectName: 'New Circuit' })
+
+  // User edits project name for first save, hits a conflict -> stays open, never calls editor.close.
+  coordinator.setPromptProjectName('ed-1', 'Bandgap_v1')
+  fetchMock.mockResolvedValueOnce(Response.json({
+    ok: true, data: { sessionId: 'sess-1', editorInstanceId: 'ed-1', result: { status: 'conflict', dirty: true } },
+  }))
+  await coordinator.saveAndClosePrompt()
+  expect(coordinator.snapshot().prompt?.kind).toBe('close-tab')
+  expect(sessions.get('ed-1')).toBeDefined()
+
+  // User chooses continue editing -> sidebar reopens the SAME live instance.
+  coordinator.continueEditingPrompt()
+  expect(coordinator.snapshot().prompt).toBeNull()
+  expect(hooks.reopenSidebarTab).toHaveBeenCalledWith('sess-1', 'ed-1', 'New Circuit')
+
+  // Next close attempt: save succeeds cleanly -> closes and destroys session.
+  fetchMock.mockResolvedValueOnce(Response.json({
+    ok: true, data: { sessionId: 'sess-1', editorInstanceId: 'ed-1', ownerGeneration: 1, state: dirtyState },
+  }))
+  await coordinator.requestCloseByTab('sess-1', 'tab-1', 'sidebar')
+  coordinator.setPromptProjectName('ed-1', 'Bandgap_v1')
+  fetchMock.mockResolvedValueOnce(Response.json({
+    ok: true, data: { sessionId: 'sess-1', editorInstanceId: 'ed-1', result: { status: 'saved', dirty: false, filePath: '/lab/.analog-canvas/Bandgap_v1/project.icproj.json', projectTitle: 'Bandgap_v1' } },
+  }))
+  fetchMock.mockResolvedValueOnce(Response.json({
+    ok: true, data: { sessionId: 'sess-1', editorInstanceId: 'ed-1', closed: true },
+  }))
+  await coordinator.saveAndClosePrompt()
+  expect(coordinator.snapshot().prompt).toBeNull()
+  expect(sessions.get('ed-1')).toBeUndefined()
+  expect(coordinator.snapshot().toasts.at(-1)?.message).toBe('savedToast')
+  expect(JSON.parse(String(fetchMock.mock.calls.at(-2)?.[1]?.body))).toEqual({
+    sessionId: 'sess-1', editorInstanceId: 'ed-1', projectName: 'Bandgap_v1',
+  })
+  expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body))).toEqual({
+    sessionId: 'sess-1', editorInstanceId: 'ed-1', expectedGeneration: 1,
+  })
+  coordinator.dispose()
+  sessions.dispose()
+})
+
+test('CloseCoordinator leave-main prompts on dirty canvases, saves without closing, and preserves parked sessions', async () => {
+  const fetchMock = vi.fn<typeof fetch>()
+  vi.stubGlobal('fetch', fetchMock)
+  const sessions = new CanvasSessionManager()
+  const hooks = {
+    removeMainTab: vi.fn(),
+    focusMainTab: vi.fn(),
+    returnToMainPanel: vi.fn(),
+    reopenSidebarTab: vi.fn(),
+  }
+  const coordinator = new CloseCoordinator(sessions, hooks)
+  const dirtyState = { projectTitle: 'OpAmp', filePath: null, dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: false, sequence: 1 }
+  sessions.register({
+    editorInstanceId: 'main-1', sessionId: STANDALONE_SESSION_ID, tabId: 'tab-main-1',
+    defaultLibraryPath: '/home/u/AnalogCanvas/.analog-canvas', ownerGeneration: 2,
+  })
+  sessions.updateState('main-1', dirtyState)
+
+  fetchMock.mockResolvedValueOnce(Response.json({
+    ok: true, data: { sessionId: STANDALONE_SESSION_ID, editorInstanceId: 'main-1', ownerGeneration: 2, state: dirtyState },
+  }))
+  await coordinator.handleMainPanelLeave()
+  expect(coordinator.snapshot().prompt?.kind).toBe('leave-main')
+
+  fetchMock.mockResolvedValueOnce(Response.json({
+    ok: true, data: { sessionId: STANDALONE_SESSION_ID, editorInstanceId: 'main-1', result: { status: 'saved', dirty: false, filePath: '/home/u/AnalogCanvas/.analog-canvas/OpAmp/project.icproj.json', projectTitle: 'OpAmp' } },
+  }))
+  await coordinator.saveFromLeavePrompt()
+  expect(coordinator.snapshot().prompt).toBeNull()
+  // Canvas remains alive (parked) and clean, never closed on leave-main.
+  expect(sessions.get('main-1')?.state.dirty).toBe(false)
+  expect(hooks.removeMainTab).not.toHaveBeenCalled()
+  coordinator.dispose()
+  sessions.dispose()
+})
+
+test('CloseCoordinator serializes concurrent close prompts and preserves prompt when close rejects with UNSAVED_CHANGES', async () => {
+  const fetchMock = vi.fn<typeof fetch>()
+  vi.stubGlobal('fetch', fetchMock)
+  const sessions = new CanvasSessionManager()
+  const hooks = {
+    removeMainTab: vi.fn(),
+    focusMainTab: vi.fn(),
+    returnToMainPanel: vi.fn(),
+    reopenSidebarTab: vi.fn(),
+  }
+  const coordinator = new CloseCoordinator(sessions, hooks)
+  const d1 = { projectTitle: 'First', filePath: null, dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: false, sequence: 1 }
+  const d2 = { projectTitle: 'Second', filePath: null, dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: false, sequence: 1 }
+  sessions.register({ editorInstanceId: 'c1', sessionId: STANDALONE_SESSION_ID, tabId: 't1', ownerGeneration: 1 })
+  sessions.register({ editorInstanceId: 'c2', sessionId: STANDALONE_SESSION_ID, tabId: 't2', ownerGeneration: 1 })
+  sessions.updateState('c1', d1)
+  sessions.updateState('c2', d2)
+
+  fetchMock.mockResolvedValueOnce(Response.json({ ok: true, data: { sessionId: STANDALONE_SESSION_ID, editorInstanceId: 'c1', ownerGeneration: 1, state: d1 } }))
+  await coordinator.requestClose('c1', 'main')
+  // Second close arrives while first prompt is still open -> queued, must not clobber first prompt.
+  await coordinator.requestClose('c2', 'main')
+  expect(coordinator.snapshot().prompt).toMatchObject({ kind: 'close-tab', item: { editorInstanceId: 'c1' } })
+
+  // First save succeeds, but editor.close rejects with UNSAVED_CHANGES -> prompt must stay open and NO saved toast fires.
+  fetchMock
+    .mockResolvedValueOnce(Response.json({ ok: true, data: { sessionId: STANDALONE_SESSION_ID, editorInstanceId: 'c1', result: { status: 'saved', dirty: false, filePath: '/a/First/project.icproj.json', projectTitle: 'First' } } }))
+    .mockResolvedValueOnce(Response.json({ ok: false, error: { code: 'UNSAVED_CHANGES', message: 'dirty again' } }, { status: 409 }))
+  await coordinator.saveAndClosePrompt()
+  expect(coordinator.snapshot().prompt).toMatchObject({ kind: 'close-tab', item: { editorInstanceId: 'c1' } })
+  expect(coordinator.snapshot().toasts).toHaveLength(0)
+
+  // User discards c1 -> c2 automatically dequeues and prompts.
+  fetchMock
+    .mockResolvedValueOnce(Response.json({ ok: true, data: { sessionId: STANDALONE_SESSION_ID, editorInstanceId: 'c1', closed: true } }))
+    .mockResolvedValueOnce(Response.json({ ok: true, data: { sessionId: STANDALONE_SESSION_ID, editorInstanceId: 'c2', ownerGeneration: 1, state: d2 } }))
+  await coordinator.discardAndClosePrompt()
+  await vi.waitFor(() => expect(coordinator.snapshot().prompt).toMatchObject({ kind: 'close-tab', item: { editorInstanceId: 'c2' } }))
+  coordinator.continueEditingPrompt()
+  expect(coordinator.snapshot().prompt).toBeNull()
+  coordinator.dispose()
+  sessions.dispose()
 })

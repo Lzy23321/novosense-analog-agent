@@ -100,7 +100,7 @@ async function exportFile(runtime: CanvasRuntime, client: AgentClient, root: str
 }
 
 async function invoke(service: CanvasService, name: string, args: Args, sessionId: string, signal: AbortSignal) {
-  if (name === 'canvas_status') return service.status(sessionId, signal)
+  if (name === 'canvas_status') return service.status(sessionId, signal, false)
   const runtime = await service.runtime()
   signal.throwIfAborted()
   if (name === 'canvas_describe') return describe(runtime, args)
@@ -111,7 +111,7 @@ async function invoke(service: CanvasService, name: string, args: Args, sessionI
     if (instance.pairing === 'pending' && instance.connected) {
       const deadline = Date.now() + 600
       while (Date.now() < deadline && !signal.aborted) {
-        const current = (await service.status(sessionId)).instances.find(item => item.editorInstanceId === instance.editorInstanceId)
+        const current = (await service.status(sessionId, undefined, false)).instances.find(item => item.editorInstanceId === instance.editorInstanceId)
         if (!current || current.pairing !== 'pending') {
           if (current) instance = current
           break
@@ -123,7 +123,7 @@ async function invoke(service: CanvasService, name: string, args: Args, sessionI
     return { ...instance, ...(instance.pairing === 'paired' ? {} : { code: 'PAIRING_REQUIRED' }) }
   }
   if (!editorInstanceId) {
-    const { instances } = await service.status(sessionId)
+    const { instances } = await service.status(sessionId, undefined, false)
     requireThat(instances.length <= 1, 'INSTANCE_REQUIRED', '请指定编辑器实例')
     editorInstanceId = instances[0]?.editorInstanceId
   }
@@ -170,7 +170,7 @@ export function registerTools(tools: ToolRegistry, service: CanvasService) {
         const sessionId = exec.agent?.session.id
         requireThat(sessionId && sessionId !== STANDALONE_SESSION_ID, 'SESSION_REQUIRED')
         const result = await abortable(invoke(service, declaration.name, args, sessionId, signal), signal)
-        const text = JSON.stringify(result, (key, value) => ['timing', 'taskRef'].includes(key) ? undefined : value)
+        const text = JSON.stringify(result, (key, value) => ['timing', 'taskRef', 'filePath', 'defaultLibraryPath'].includes(key) ? undefined : value)
         if (text.length > 12_000) return { ok: true, data: { preview: text.slice(0, 6000), length: text.length }, truncated: true }
         if (isRecord(result) && result.code === 'PAIRING_REQUIRED') return { ok: false, code: result.code, data: JSON.parse(text) }
         return { ok: true, data: JSON.parse(text) }

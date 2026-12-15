@@ -27,10 +27,11 @@ export interface Sidebar {
     description(): string
     icon(size: number): ReactNode
     dedupeKey(tab: Tab): string | undefined
+    onClose?(tab: Tab, scope: Scope): void
     component(props: { scope: Scope; tab: Tab; visible: boolean }): ReactNode
   }): () => void
   openTab(seed: { type: string; id?: string; title?: string; meta?: Tab['meta'] }, scope: Scope): void
-  updateTab(tabId: string, patch: { meta: Tab['meta']; title?: string }, sessionId: string): void
+  updateTab(tabId: string, patch: { meta?: Tab['meta']; title?: string }, sessionId: string): void
   isTabEnabled?(id: string): boolean
   registerFileViewer?(descriptor: Viewer): () => void
   getFileViewers?(): readonly Viewer[]
@@ -42,6 +43,18 @@ export interface Sidebar {
   }): () => void
 }
 
+export interface LayoutService {
+  readonly panelInfo: {
+    getSnapshot(): { readonly activePanelId: string | null }
+    subscribe(listener: () => void): () => void
+  }
+  selectPanel(panelId: string | null): void
+}
+
+export interface SidebarRightService {
+  registerCloseHandler(kind: string, handler: (sessionId: string, tab: { id: string; address?: string }) => void): () => void
+}
+
 interface Effects {
   effect(setup: () => () => void, label: string): void
 }
@@ -49,6 +62,7 @@ interface Effects {
 type CanvasSlot =
   | { name: 'sidebar.panellist'; id: string; order: number; label(): string; locale: string }
   | { name: 'main'; key: string; locale: string }
+  | { name: 'shell.overlay'; id: string; locale?: string }
 
 export interface ClientContext extends Effects {
   slots: {
@@ -59,4 +73,6 @@ export interface ClientContext extends Effects {
   theme: { getTheme(): { active: { colorScheme: Theme } } }
   on(event: 'theme/change', listener: () => void): () => void
   inject(services: ['betterSidebar'], setup: (scope: Effects & { betterSidebar: Sidebar }) => void): void
+  inject(services: ['layout'], setup: (scope: Effects & { layout: LayoutService }) => void): void
+  inject(services: ['sidebarRight'], setup: (scope: Effects & { sidebarRight: SidebarRightService }) => void): void
 }

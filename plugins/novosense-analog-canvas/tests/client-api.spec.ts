@@ -111,3 +111,22 @@ test('severs opener before starting, navigates only when ready, and reclaims via
   await expect(returnToSidebar(target)).resolves.toBe(url)
   expect(fetchMock.mock.calls.map(([endpoint]) => String(endpoint).split('/').at(-1))).toEqual(['handoff.start', 'handoff.return'])
 })
+
+test('validates editor.inspect, editor.save, editor.close, and roots.favorite/unfavorite envelopes', async () => {
+  vi.stubGlobal('fetch', fetchMock)
+  const liveState = { projectTitle: 'Bandgap', filePath: null, dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: false, sequence: 1 }
+  fetchMock
+    .mockResolvedValueOnce(success({ ...target, ownerGeneration: 3, state: liveState }))
+    .mockResolvedValueOnce(success({ ...target, result: { status: 'saved', dirty: false, filePath: '/lab/.analog-canvas/Bandgap/project.icproj.json', projectTitle: 'Bandgap' } }))
+    .mockResolvedValueOnce(success({ ...target, closed: true }))
+    .mockResolvedValueOnce(success({ roots: [{ kind: 'custom', path: '/lab/fav' }] }))
+    .mockResolvedValueOnce(success({ roots: [] }))
+    .mockResolvedValueOnce(success({ ...target, closed: 'not-bool' }))
+
+  await expect(post('editor.inspect', target)).resolves.toMatchObject({ ownerGeneration: 3, state: liveState })
+  await expect(post('editor.save', { ...target, projectName: 'Bandgap' })).resolves.toMatchObject({ result: { status: 'saved', dirty: false } })
+  await expect(post('editor.close', { ...target, expectedGeneration: 3 })).resolves.toMatchObject({ closed: true })
+  await expect(post('roots.favorite', { sessionId: target.sessionId, path: '/lab/fav' })).resolves.toEqual({ roots: [{ kind: 'custom', path: '/lab/fav' }] })
+  await expect(post('roots.unfavorite', { sessionId: target.sessionId, path: '/lab/fav' })).resolves.toEqual({ roots: [] })
+  await expect(post('editor.close', target)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+})

@@ -1,12 +1,29 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { join } from 'node:path'
 import type { Duplex } from 'node:stream'
 import type { WebSocket } from 'ws'
-import type { BridgeSurface, InstanceInfo, Pairing, Theme } from '../shared/types.ts'
+import { z } from 'zod'
+import { STANDALONE_SESSION_ID, type BridgeSurface, type EditorLiveState, type EditorSaveResult, type InstanceInfo, type LocaleCode, type Pairing, type Theme } from '../shared/types.ts'
 import type { AgentClient, CanvasRuntime, Relay } from './artifact-locator.ts'
 import { abortable, CanvasError, codeOf, isRecord, requireThat } from './errors.ts'
 
 export const secret = () => randomBytes(32).toString('base64url')
 export const agentPath = '/api/agent/sessions'
+const liveStateSchema = z.strictObject({
+  projectTitle: z.string(), filePath: z.string().nullable(), sequence: z.int().nonnegative(),
+  dirty: z.boolean(), unsafe: z.boolean(), pendingEdits: z.boolean(), busy: z.boolean(), bound: z.boolean(),
+}) satisfies z.ZodType<EditorLiveState>
+const saveResultSchema = z.strictObject({
+  status: z.enum(['saved', 'conflict', 'failed', 'pending-edits', 'busy', 'cancelled']), dirty: z.boolean(),
+  message: z.string().optional(), warning: z.string().optional(), filePath: z.string().nullish(), projectTitle: z.string().nullish(),
+}) satisfies z.ZodType<EditorSaveResult>
+type Command = 'editor-inspect' | 'editor-save' | 'editor-prepare-close' | 'editor-cancel-close' | 'editor-commit-close'
+interface PendingCommand {
+  type: Command
+  resolve(value: unknown): void
+  reject(error: CanvasError): void
+  timer: NodeJS.Timeout
+}
 export interface EditorSession {
   id: string
   generation: number
@@ -48,6 +65,11 @@ export class EditorInstance {
   token?: string
   surface: BridgeSurface = 'sidebar'
   theme: Theme = 'light'
+  locale: LocaleCode = 'zh'
+  readonly defaultLibraryPath: string
+  liveState?: EditorLiveState
+  closing = false
+  private commands = new Map<string, PendingCommand>()
   handoff?: Transfer
   pairing: Pairing = 'unpaired'
   binding?: Binding
@@ -55,19 +77,24 @@ export class EditorInstance {
   private parked?: WebSocket
   private pairingTimer?: NodeJS.Timeout
   private claiming = false
-  private editing = false
+  editing = false
   private signal?: AbortSignal
   private transactions = 0
   private lifetime = new AbortController()
 
   constructor(readonly sessionId: string, readonly root: string, readonly title: string,
-    private runtime: CanvasRuntime, private relay: Relay, private origin: string, private lifecycle: Lifecycle) {}
+    private runtime: CanvasRuntime, private relay: Relay, private origin: string, private lifecycle: Lifecycle) {
+    this.defaultLibraryPath = join(root, '.analog-canvas')
+  }
 
   info(): InstanceInfo {
     return {
       editorInstanceId: this.id, sessionId: this.sessionId, title: this.title, surface: this.surface,
-      connected: !!this.control, pairing: this.pairing, projectId: this.binding?.projectId,
+      connected: this.control?.readyState === 1, pairing: this.pairing, projectId: this.binding?.projectId,
       workspaceId: this.binding?.workspaceId, handoff: this.handoff?.phase,
+      ownerGeneration: this.generation, filePath: this.liveState?.filePath, projectTitle: this.liveState?.projectTitle,
+      dirty: this.liveState?.dirty, unsafe: this.liveState?.unsafe, pendingEdits: this.liveState?.pendingEdits,
+      busy: this.liveState?.busy, bound: this.liveState?.bound,
     }
   }
 
@@ -75,14 +102,61 @@ export class EditorInstance {
     if (this.control?.readyState === 1) this.control.send(JSON.stringify({ type, ownerGeneration: this.generation, ...fields }))
   }
 
-  setTheme(theme: Theme) {
+  setTheme(theme: Theme, locale = this.locale) {
     this.theme = theme
-    this.send('theme', { theme })
+    this.locale = locale
+    this.send('theme', { theme, locale })
+  }
+
+  get saving() {
+    return [...this.commands.values()].some(command => command.type === 'editor-save')
+  }
+
+  private rejectCommands(code: string) {
+    for (const command of this.commands.values()) command.reject(new CanvasError(code, '编辑器连接已变更，请重试'))
+  }
+
+  async requestCommand(type: Command, payload: { projectName?: string }, signal: AbortSignal, timeoutMs: number) {
+    requireThat(!this.handoff, 'HANDOFF_BUSY', '窗口正在交接', 409)
+    requireThat(this.control?.readyState === 1, 'EDITOR_DISCONNECTED', '编辑器已断开', 409)
+    if (type === 'editor-save') requireThat(!this.closing && !this.saving && !this.editing, 'EDITOR_BUSY', '编辑器忙，请稍后重试', 409)
+    const requestId = randomUUID()
+    return new Promise<unknown>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer)
+        this.commands.delete(requestId)
+        signal.removeEventListener('abort', abort)
+      }
+      const fail = (error: CanvasError) => { cleanup(); reject(error) }
+      const abort = () => fail(new CanvasError('EDITOR_COMMAND_CANCELLED', '编辑器请求已取消', 408))
+      const timer = setTimeout(() => fail(new CanvasError('EDITOR_COMMAND_TIMEOUT', '编辑器响应超时', 504)), timeoutMs)
+      if (signal.aborted) return abort()
+      signal.addEventListener('abort', abort, { once: true })
+      this.commands.set(requestId, { type, timer, resolve: value => { cleanup(); resolve(value) }, reject: fail })
+      try {
+        this.send(type, { requestId, ...payload })
+      } catch {
+        fail(new CanvasError('EDITOR_DISCONNECTED', '编辑器已断开'))
+      }
+    })
+  }
+
+  async inspect(signal: AbortSignal) {
+    const state = liveStateSchema.safeParse(await this.requestCommand('editor-inspect', {}, signal, 3000))
+    requireThat(state.success, 'INVALID_EDITOR_RESPONSE', '编辑器状态无效', 502)
+    if (!this.liveState || state.data.sequence > this.liveState.sequence) this.liveState = state.data
+    return this.liveState
+  }
+
+  async save(projectName: string | undefined, signal: AbortSignal) {
+    const result = saveResultSchema.safeParse(await this.requestCommand('editor-save', { projectName }, signal, 30_000))
+    requireThat(result.success, 'INVALID_EDITOR_RESPONSE', '编辑器保存结果无效', 502)
+    return result.data
   }
 
   accept(socket: WebSocket, proof: string | null) {
     const transfer = this.handoff
-    if (this.control || (transfer && (transfer.phase !== 'released' || transfer.proof !== proof)) || (!transfer && proof)) {
+    if (this.closing || this.control || (transfer && (transfer.phase !== 'released' || transfer.proof !== proof)) || (!transfer && proof)) {
       socket.send(JSON.stringify({ status: 409, code: 'ALREADY_OPEN_ELSEWHERE' }))
       socket.close(4409, 'ALREADY_OPEN_ELSEWHERE')
       return
@@ -98,7 +172,9 @@ export class EditorInstance {
     this.control = socket
     this.token = secret()
     this.generation++
-    this.send('owner-granted', { instanceToken: this.token, theme: this.theme })
+    this.liveState = undefined
+    this.send('owner-granted', { instanceToken: this.token, theme: this.theme, locale: this.locale,
+      defaultLibraryPath: this.defaultLibraryPath, entrySurface: this.sessionId === STANDALONE_SESSION_ID ? 'main' : 'sidebar' })
     if (this.requestId) this.requestPairing()
     socket.on('message', data => {
       try {
@@ -121,6 +197,7 @@ export class EditorInstance {
   }
 
   private dropOwner() {
+    this.rejectCommands('EDITOR_DISCONNECTED')
     this.control = undefined
     this.token = undefined
     this.lifetime.abort()
@@ -130,6 +207,21 @@ export class EditorInstance {
   }
 
   private handle(message: Record<string, unknown>) {
+    if (message.type === 'editor-state') {
+      const state = liveStateSchema.safeParse(message.state)
+      if (state.success && (!this.liveState || state.data.sequence > this.liveState.sequence)) this.liveState = state.data
+      return
+    }
+    if (message.type === 'editor-command-result') {
+      const command = typeof message.requestId === 'string' && this.commands.get(message.requestId)
+      if (!command) return
+      if (message.ok === false || message.error) {
+        const error = isRecord(message.error) ? message.error : message
+        command.reject(new CanvasError(typeof error.code === 'string' ? error.code : 'EDITOR_COMMAND_FAILED',
+          typeof error.message === 'string' ? error.message : '编辑器命令失败'))
+      } else command.resolve(message.result ?? message.state)
+      return
+    }
     if (this.requestId && message.requestId === this.requestId) {
       if (message.type === 'pairing-claim' && !this.claiming) {
         this.claiming = true
@@ -161,7 +253,8 @@ export class EditorInstance {
   }
 
   async prepare(target: BridgeSurface, signal: AbortSignal) {
-    requireThat(this.control && !this.handoff && !this.signal && !this.claiming && this.surface !== target, 'HANDOFF_BUSY', '编辑器忙，请稍后重试', 409)
+    requireThat(this.control && !this.handoff && !this.closing && !this.saving && !this.signal && !this.claiming && this.surface !== target, 'HANDOFF_BUSY', '编辑器忙，请稍后重试', 409)
+    this.rejectCommands('HANDOFF_BUSY')
     const id = randomUUID()
     const ready = new Promise<void>((done, fail) => {
       this.handoff = { id, target, phase: 'preparing', done, fail, timer: setTimeout(() => this.cancel('HANDOFF_TIMEOUT'), 29_000) }
@@ -266,7 +359,7 @@ export class EditorInstance {
   async execute<Result>(signal: AbortSignal, editing: boolean, operation: (binding: Binding, signal: AbortSignal, documents: string[]) => Promise<Result>) {
     const binding = this.binding
     requireThat(binding, 'PAIRING_REQUIRED', '请先在编辑器中允许助手连接', 409)
-    requireThat(this.control && binding.session.online && !this.signal && !this.handoff, 'TAB_NOT_ACTIVE', '请先激活已配对的项目标签页', 409)
+    requireThat(this.control && binding.session.online && !this.signal && !this.handoff && !this.closing && !(editing && this.saving), 'TAB_NOT_ACTIVE', '请先激活已配对的项目标签页', 409)
     const current = AbortSignal.any([signal, this.lifetime.signal, AbortSignal.timeout(30_000)])
     this.signal = current
     this.transactions = 0

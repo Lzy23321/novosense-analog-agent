@@ -1,8 +1,10 @@
 import { apiPrefix, STANDALONE_SESSION_ID, type CanvasEvent, type OpenResult } from '../shared/types.ts'
 import { ApiError, post, type Target } from './api.ts'
+import type { CanvasSessionManager } from './canvas-session-manager.ts'
 import type { ClientContext, Sidebar } from './client-context.ts'
+import type { CloseCoordinator, ExportDialogRequest, ImportDialogRequest } from './close-coordinator.ts'
 import { hostRouteUrl } from './host-route-url.ts'
-import { pluginId } from './locales.ts'
+import { localeCode, pluginId } from './locales.ts'
 
 function parseEvent(data: string): CanvasEvent | undefined {
   try {
@@ -20,9 +22,15 @@ function parseEvent(data: string): CanvasEvent | undefined {
 export class CanvasClient {
   private mounted = new Map<string, { target: Target; recover: () => void }>()
   private requested = new Set<string>()
-  constructor(readonly ctx: ClientContext, readonly sidebar: Pick<Sidebar, 'openTab' | 'updateTab' | 'isTabEnabled'>) {}
+  constructor(
+    readonly ctx: ClientContext,
+    readonly sidebar: Pick<Sidebar, 'openTab' | 'updateTab' | 'isTabEnabled'>,
+    readonly sessions?: CanvasSessionManager,
+    readonly coordinator?: CloseCoordinator,
+  ) {}
 
   get theme() { return this.ctx.theme.getTheme().active.colorScheme }
+  get locale() { return localeCode(this.ctx.locale) }
 
   listen() {
     const controller = new AbortController()
@@ -56,16 +64,19 @@ export class CanvasClient {
   listenTheme() {
     const controller = new AbortController()
     const { signal } = controller
-    const unsubscribe = this.ctx.on('theme/change', () => {
+    const syncAll = () => {
       for (const { target } of this.mounted.values()) {
-        void post('theme', { ...target, theme: this.theme }, signal).catch(error => {
+        void post('theme', { ...target, theme: this.theme, locale: this.locale }, signal).catch(error => {
           if (!signal.aborted) console.warn(pluginId, 'theme', error instanceof ApiError ? error.code : 'NETWORK')
         })
       }
-    })
+    }
+    const unsubscribeTheme = this.ctx.on('theme/change', syncAll)
+    const unsubscribeLocale = this.ctx.locale.subscribe(syncAll)
     return () => {
       controller.abort()
-      unsubscribe()
+      unsubscribeTheme()
+      unsubscribeLocale()
       this.mounted.clear()
     }
   }
@@ -80,7 +91,7 @@ export class CanvasClient {
 
   async open(sessionId: string, editorInstanceId: string | undefined, signal: AbortSignal): Promise<OpenResult> {
     const result = await post('open', {
-      sessionId, theme: this.theme, ...(editorInstanceId ? { editorInstanceId } : { newInstance: true }),
+      sessionId, theme: this.theme, locale: this.locale, ...(editorInstanceId ? { editorInstanceId } : { newInstance: true }),
     }, signal)
     signal.throwIfAborted()
     const requested = this.requested.delete(result.editorInstanceId)
@@ -94,13 +105,35 @@ export class CanvasClient {
     this.sidebar.openTab({ type: pluginId, id: crypto.randomUUID() }, { sessionId })
   }
 
+  openProjectPicker(sessionId: string) {
+    this.coordinator?.openPicker(sessionId)
+  }
+
+  openExportPicker(request: ExportDialogRequest) {
+    if (this.coordinator) this.coordinator.openExport(request)
+    else request.reply({ status: 'cancelled' })
+  }
+
+  async exportFile(sessionId: string, directory: string, fileName: string, bytesBase64: string, overwrite = false) {
+    return post('project.export', { sessionId, directory, fileName, bytesBase64, overwrite })
+  }
+
+  openImportPicker(request: ImportDialogRequest) {
+    if (this.coordinator) this.coordinator.openImport(request)
+    else request.reply({ status: 'cancelled' })
+  }
+
+  async readImport(sessionId: string, paths: string[]) {
+    return post('project.readImport', { sessionId, paths })
+  }
+
   private reveal({ editorInstanceId, sessionId, title }: Target & { title: string }) {
     this.sidebar.openTab({ type: pluginId, id: `${pluginId}:${editorInstanceId}`, title, meta: { editorInstanceId } }, { sessionId })
   }
 
   async openExternal(sessionId: string, path: string) {
     if (this.sidebar.isTabEnabled?.(pluginId) === false) throw new ApiError('CANVAS_DISABLED')
-    const result = await post('project.openExternal', { sessionId, path, theme: this.theme })
+    const result = await post('project.openExternal', { sessionId, path, theme: this.theme, locale: this.locale })
     this.reveal(result)
   }
 }

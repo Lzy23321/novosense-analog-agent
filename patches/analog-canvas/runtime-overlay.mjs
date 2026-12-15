@@ -67,6 +67,28 @@ export function applyRuntimeOverlay(patch) {
       block => block.split('    return new Response')[0].replaceAll('pair[1].send', 'editor.send').trimEnd());
   });
 
+  patch('apps/desktop/src/project-library.ts', replace => {
+    replace('import { createHash, randomUUID }', `import { allocateProject, discardAllocation, checkManagementDirectories } from "./novosense-allocation.js";
+import { randomUUID }`);
+    replace('          directories = await readdir(scanRoot,', `          await checkManagementDirectories(scanRoot);
+          directories = await readdir(scanRoot,`);
+    replace('          const entry: LibraryProject = {', `          let pendingCreation = false;
+          const entry: LibraryProject = {`);
+    replace('              let wasMissing = false;', `              pendingCreation = true;
+              let wasMissing = false;`);
+    replace('if (!/^[a-f0-9-]{36}$/u.test(directory.name)) continue;',
+      'if (!pendingCreation && !/^[a-f0-9-]{36}$/u.test(directory.name)) continue;');
+    replace(/    async allocate\(creation\?: [\s\S]*?(?=    async selectRoot\()/gu,
+      `    async allocate(creation?: { key?: string; bytes?: Buffer; name?: string }) {
+      const value = await load();
+      return allocateProject(activeRoot(value).path, value.roots, creation);
+    },
+    async discardFailedAllocation(path: string) {
+      return discardAllocation((await load()).roots, path);
+    },
+`);
+  });
+
   patch('apps/desktop/src/project-files.ts', replace => {
     replace('class FileConflict extends Error {}', 'export class FileConflict extends Error {}');
     replace('async function commitProjectFile(', 'export async function commitProjectFile(');

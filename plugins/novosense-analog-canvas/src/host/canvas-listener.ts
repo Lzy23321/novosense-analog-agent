@@ -172,7 +172,7 @@ export class CanvasListener {
     }, ttl)
     this.tickets.set(key, { instance, timer, expiresAt, requestId })
     this.changed()
-    return { ...instance.info(), url: `${this.origin}/auth/bootstrap?ticket=${key}`, expiresAt }
+    return { ...instance.info(), defaultLibraryPath: instance.defaultLibraryPath, url: `${this.origin}/auth/bootstrap?ticket=${key}`, expiresAt }
   }
 
   private clearTickets(instance: EditorInstance) {
@@ -191,6 +191,7 @@ export class CanvasListener {
     const { instance, requestId } = ticket
     const hash = requestId ? '#handoff=' + await instance.commit(requestId) : ''
     res.writeHead(302, {
+      'Referrer-Policy': 'origin',
       'Set-Cookie': this.cookie + '; HttpOnly; SameSite=Strict; Path=/',
       Location: '/editor?instance=' + instance.id + hash,
     }).end()
@@ -259,6 +260,7 @@ export class CanvasListener {
     const body = method === 'POST' ? await readBody(req, project ? 2 * projectLimit + 65536 : 65536) : null
     requireThat(live(), 'INSTANCE_STALE', '请刷新编辑器', 403)
     if (project) {
+      requireThat(!instance.closing || ['release', 'forget'].includes(project[1]), 'EDITOR_BUSY', '编辑器正在关闭', 409)
       try {
         const recent = req.headers['x-recent-project']
         const result = await this.store.request(instance.id, project[1], body ?? {}, typeof recent === 'string' ? recent : undefined, live)

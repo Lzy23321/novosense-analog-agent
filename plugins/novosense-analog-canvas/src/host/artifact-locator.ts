@@ -21,7 +21,7 @@ export interface AgentClient {
   fileResource(request: Record<string, unknown>): Promise<unknown>
 }
 export interface Library {
-  allocate(creation?: { key: string; bytes: Buffer }): Promise<string>
+  allocate(creation?: { key?: string; bytes?: Buffer; name?: string }): Promise<string>
   historyDirectory(path: string): Promise<string>
   list(): Promise<{ root: string; projects: { id: string; path: string; name: string; recycled: boolean }[] }>
   resolve(id: string): Promise<string>
