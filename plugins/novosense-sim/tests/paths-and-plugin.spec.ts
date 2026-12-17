@@ -1,10 +1,13 @@
-import { mkdtempSync, rmSync, symlinkSync, statSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { accessSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, statSync } from 'node:fs'
+import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildScrubbedEdaEnv, resolvePdkHostDir } from '../src/paths.ts'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { apply, type NovosenseSimService, allocateRunDir, buildEdaCommand, generateRunId, projectKey, resolveUserSimDir } from '../src/index.ts'
+
+vi.mock('node:fs', { spy: true })
+vi.mock('node:os', { spy: true })
 
 const temps: string[] = []
 function makeTemp(): string {
@@ -14,16 +17,47 @@ function makeTemp(): string {
 }
 
 afterEach(() => {
+  vi.resetAllMocks()
   for (const d of temps.splice(0)) rmSync(d, { recursive: true, force: true })
 })
 
 describe('paths and plugin lifecycle', () => {
+  it('uses the system account for local defaults even when USER is forged', () => {
+    // Simulate private directories without depending on /simulation or touching live runtime data.
+    const privateDir = statSync(makeTemp())
+    vi.mocked(lstatSync).mockReturnValue(privateDir)
+    vi.mocked(accessSync).mockImplementation(() => {})
+    vi.mocked(realpathSync).mockImplementation(path => String(path))
+    const user = userInfo().username.replace(/[^a-zA-Z0-9_.-]/g, '_')
+    expect(resolveUserSimDir({ USER: 'forged-user' })).toBe(`/simulation/${user}/ai_sim`)
+
+    vi.mocked(lstatSync).mockImplementationOnce(() => { throw new Error('No /simulation') })
+    const sim = resolveUserSimDir({ USER: 'forged-user' })
+    expect(sim).toBe(`/var/tmp/novalab-${user}/sim`)
+    expect(resolvePdkHostDir(sim)).toBe(`/tmp/novalab-${user}/pdk-host-internal`)
+
+    vi.mocked(userInfo).mockImplementationOnce(() => { throw new Error('No passwd entry') })
+    expect(() => resolveUserSimDir({ USER: 'forged' })).toThrow(/No passwd entry/)
+  })
+
   it('resolves NOVOSENSE_SIM_SCRATCH, enforces 0700 and rejects symlinks', () => {
     const base = makeTemp()
     const target = join(base, 'scratch-root')
     const resolved = resolveUserSimDir({ NOVOSENSE_SIM_SCRATCH: target, USER: 'tester' })
     expect(resolved).toBe(target)
     expect(statSync(resolved).mode & 0o777).toBe(0o700)
+
+    const looseDir = join(base, 'loose-dir')
+    mkdirSync(looseDir, { mode: 0o755 })
+    chmodSync(looseDir, 0o755)
+    expect(resolveUserSimDir({ NOVOSENSE_SIM_SCRATCH: looseDir, USER: 'tester' })).toBe(looseDir)
+    expect(statSync(looseDir).mode & 0o777).toBe(0o700)
+
+    const readonlyDir = join(base, 'readonly-dir')
+    mkdirSync(readonlyDir, { mode: 0o500 })
+    chmodSync(readonlyDir, 0o500)
+    expect(resolveUserSimDir({ NOVOSENSE_SIM_SCRATCH: readonlyDir, USER: 'tester' })).toBe(readonlyDir)
+    expect(statSync(readonlyDir).mode & 0o777).toBe(0o700)
 
     const link = join(base, 'bad-link')
     symlinkSync(target, link)

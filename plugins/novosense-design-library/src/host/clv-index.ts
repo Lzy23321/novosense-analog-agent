@@ -176,7 +176,7 @@ export async function fingerprintPaths(paths: readonly string[], signal: AbortSi
 
 function cacheDirectory(): string {
   const { username, uid } = userInfo()
-  return join('/tmp', 'novosense-analog-agent-' + (isClvName(username) ? username : uid), 'clv-index')
+  return join('/tmp', 'novalab-' + (isClvName(username) ? username : uid), 'clv-index')
 }
 
 async function ensurePrivateCache(dir: string): Promise<void> {

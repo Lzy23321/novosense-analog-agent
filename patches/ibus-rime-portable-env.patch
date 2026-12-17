@@ -86,7 +86,21 @@
  typedef struct _IBusRimeEngine IBusRimeEngine;
  typedef struct _IBusRimeEngineClass IBusRimeEngineClass;
  
-@@ -119,10 +124,11 @@
+@@ -90,11 +95,8 @@
+ ibus_rime_create_session (IBusRimeEngine *rime_engine)
+ {
+   rime_engine->session_id = rime_api->create_session();
+-  Bool inline_caret =
+-      g_ibus_rime_settings.embed_preedit_text &&
+-      g_ibus_rime_settings.preedit_style == PREEDIT_STYLE_COMPOSITION &&
+-      g_ibus_rime_settings.cursor_type == CURSOR_TYPE_INSERT;
+-  rime_api->set_option(rime_engine->session_id, "soft_cursor", !inline_caret);
++  // Rocky 8.9 lacks symbol fonts for U+2038 (‸); disable soft_cursor to prevent tofu boxes in candidate preedit.
++  rime_api->set_option(rime_engine->session_id, "soft_cursor", FALSE);
+   // Define arrow key actions in the selector component.
+   Bool horizontal = g_ibus_rime_settings.lookup_table_orientation == IBUS_ORIENTATION_HORIZONTAL;
+   rime_api->set_option(rime_engine->session_id, "_horizontal", horizontal);
+@@ -119,10 +121,11 @@
    IBusText* tips;
    label = ibus_text_new_from_static_string("中文");
    tips = ibus_text_new_from_static_string("中 ↔ A");

@@ -34,6 +34,12 @@ function ensurePrivateDir(dirPath: string, expectedUid: number): string {
     if (stat.uid !== expectedUid) {
       throw new Error(`Simulation directory is not owned by current user (uid ${expectedUid}): ${dirPath}`)
     }
+    if ((stat.mode & 0o777) !== 0o700) {
+      chmodSync(dirPath, 0o700)
+    }
+    if ((lstatSync(dirPath).mode & 0o777) !== 0o700) {
+      throw new Error(`Simulation directory must be private (0700): ${dirPath}`)
+    }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
     mkdirSync(dirPath, { mode: 0o700 })
@@ -67,12 +73,12 @@ function trySimulationMount(userKey: string, uid: number): string | undefined {
 /**
  * Three-tier external hot-disk routing:
  *   1. $NOVOSENSE_SIM_SCRATCH
- *   2. /simulation/<USER>/ai_sim (when /simulation is available and writable)
- *   3. /var/tmp/novosense-analog-agent-<USER>/sim (0700, avoids bwrap --tmpfs /tmp wipe)
+ *   2. /simulation/<user>/ai_sim (when /simulation is available and writable)
+ *   3. /var/tmp/novalab-<user>/sim (0700, avoids bwrap --tmpfs /tmp wipe)
  */
 export function resolveUserSimDir(env: NodeJS.ProcessEnv = process.env): string {
   const uid = process.getuid ? process.getuid() : 0
-  const userKey = sanitizeUserKey(env.USER || userInfo().username)
+  const userKey = sanitizeUserKey(userInfo().username)
 
   const explicit = env.NOVOSENSE_SIM_SCRATCH?.trim()
   if (explicit) {
@@ -82,14 +88,14 @@ export function resolveUserSimDir(env: NodeJS.ProcessEnv = process.env): string 
   const mounted = trySimulationMount(userKey, uid)
   if (mounted) return mounted
 
-  const fallbackParent = join('/var/tmp', `novosense-analog-agent-${userKey}`)
+  const fallbackParent = join('/var/tmp', `novalab-${userKey}`)
   const verifiedParent = ensurePrivateDir(fallbackParent, uid)
   return ensurePrivateDir(join(verifiedParent, 'sim'), uid)
 }
 
 export function resolvePdkHostDir(userSimDir: string, override?: string): string {
-  const uid = userInfo().uid
-  const target = override ? resolve(override) : join('/tmp', `novosense-analog-agent-${sanitizeUserKey(userInfo().username)}`, 'pdk-host-internal')
+  const { uid, username } = userInfo()
+  const target = override ? resolve(override) : join('/tmp', `novalab-${sanitizeUserKey(username)}`, 'pdk-host-internal')
   const parent = ensurePrivateDir(dirname(target), uid)
   if (!override && (lstatSync(parent).mode & 0o077)) chmodSync(parent, 0o700)
   if (lstatSync(parent).mode & 0o022) throw new Error(`PDK host parent must not be writable by other users: ${parent}`)
@@ -106,7 +112,15 @@ export function resolvePdkHostDir(userSimDir: string, override?: string): string
 
 export function buildScrubbedEdaEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const sensitive = /^(?:DSH_.*|NOVOSENSE_GATEWAY_KEY|.*(?:API_KEY|ACCESS_KEY|SECRET|TOKEN|PASSWORD|PASSWD))/i
-  return Object.fromEntries(Object.entries(env).filter(([key]) => !sensitive.test(key)))
+  const cleaned = Object.fromEntries(Object.entries(env).filter(([key]) => !sensitive.test(key)))
+  const base = cleaned.NOVOSENSE_BASE_DIR?.trim()
+  if (base && cleaned.LD_LIBRARY_PATH) {
+    const nodeLib = resolve(base, 'runtime/node/lib')
+    const kept = cleaned.LD_LIBRARY_PATH.split(':').filter(entry => entry && resolve(entry) !== nodeLib)
+    if (kept.length > 0) cleaned.LD_LIBRARY_PATH = kept.join(':')
+    else delete cleaned.LD_LIBRARY_PATH
+  }
+  return cleaned
 }
 
 export function projectKey(workspaceDir: string): string {

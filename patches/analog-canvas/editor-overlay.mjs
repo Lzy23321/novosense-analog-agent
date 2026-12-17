@@ -86,9 +86,59 @@ ${source}`);
     return () => setDetailsPending(false);
   }, [open, dirty]);`);
     replace('title="Project Info"', 'title="Edit Circuit Info"');
+    replace('Close (Project Info in the status bar', 'Close (Edit Circuit Info in the status bar');
+    const field = (indent, caption, control) => `${indent}<label className="ns-circuit-field">
+${indent}  ${caption}
+${control.replace(/^/gmu, '  ')}
+${indent}</label>`;
+    replace(/^([ \t]*)<input\n[ \t]*className="reference-name"[\s\S]*?\n\1\/>/gmu,
+      (control, indent) => field(indent, 'Circuit Name', control));
+    replace(/^([ \t]*)<textarea\n[ \t]*className="reference-description"\n[ \t]*data-testid="reference-description"[\s\S]*?\n\1\/>/gmu,
+      (control, indent) => field(indent, 'Description', control));
+    replace(/^[ \t]*aria-label="Circuit name"\n/gmu, '');
+    replace(/^[ \t]*aria-label="Description"\n/gmu, '');
     replace('  const source = gallerySourceOfEntryId(id);', `  if (${profile}) return null;\n  const source = gallerySourceOfEntryId(id);`);
     replace('    if (entry && textDirty) {', `    if (!${profile} && entry && textDirty) {`);
     replace('    if (entry && imageDirty && image) {', `    if (!${profile} && entry && imageDirty && image) {`);
+  });
+  edit('features/editor-shell/reference-panel.css', replace => {
+    replace(/$/gu, `
+.reference-panel-about:has(> .ns-circuit-field) {
+  max-height: 52%;
+  padding: 10px;
+  gap: 8px;
+}
+.ns-circuit-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: none;
+  gap: 4px;
+  font-weight: 600;
+}
+.ns-circuit-field > :is(.reference-name, .reference-description) {
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--icm-border-strong), var(--icm-text) 48%);
+  border-radius: var(--icm-radius-sm);
+  background: color-mix(in srgb, var(--icm-surface-muted), var(--icm-surface) 45%);
+  color: var(--icm-text);
+  font-weight: 400;
+}
+.ns-circuit-field > :is(.reference-name, .reference-description):focus {
+  border-color: var(--icm-accent);
+  outline: 2px solid var(--icm-accent-selection);
+  background: var(--icm-surface);
+}
+:root:not(.light) .ns-circuit-field > :is(.reference-name, .reference-description) {
+  border-color: color-mix(in srgb, var(--icm-border-strong), var(--icm-text) 36%);
+  background: color-mix(in srgb, var(--icm-surface-muted), var(--icm-surface) 30%);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) .ns-circuit-field > :is(.reference-name, .reference-description) {
+    border-color: color-mix(in srgb, var(--icm-border-strong), #ffffff 28%);
+  }
+}
+`);
   });
   edit('features/editor-shell/editor-statusbar.tsx', replace => {
     replace('? "Close Project Info"', '? "Close Edit Circuit Info"');

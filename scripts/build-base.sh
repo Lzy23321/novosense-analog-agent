@@ -238,7 +238,13 @@ if [[ $build_firefox == true ]]; then
     "DisableFirefoxStudies": true,
     "DontCheckDefaultBrowser": true,
     "OverrideFirstRunPage": "",
-    "OverridePostUpdatePage": ""
+    "OverridePostUpdatePage": "",
+    "Preferences": {
+      "network.manage-offline-status": {
+        "Value": false,
+        "Status": "default"
+      }
+    }
   }
 }
 POLICIES
@@ -264,6 +270,51 @@ if [[ -f $archive.sha256 ]]; then
   (cd -- "$cache" && sha256sum --check --strict "$archive_name.sha256")
 fi
 tar -xJf "$archive" --strip-components=1 --no-same-owner -C "$dist/runtime/node"
+
+# Bundle Rocky 8 libatomic.so.1 so Node 26 runs on hosts without the libatomic RPM.
+host_libatomic=$(realpath -e /usr/lib64/libatomic.so.1 2>/dev/null || true)
+[[ -f $host_libatomic ]] || die 'missing host /usr/lib64/libatomic.so.1 required to make Node self-contained'
+install -d -m 755 -- "$dist/runtime/node/lib"
+install -m 755 -- "$host_libatomic" "$dist/runtime/node/lib/libatomic.so.1"
+mv -- "$dist/runtime/node/bin/node" "$dist/runtime/node/bin/node.real"
+cat > "$dist/runtime/node/bin/node" <<'NODE_WRAPPER'
+#!/bin/bash
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+lib_dir="$here/../lib"
+unset LD_PRELOAD
+if [[ -f "$lib_dir/libatomic.so.1" ]]; then
+  export LD_LIBRARY_PATH="$lib_dir"
+else
+  unset LD_LIBRARY_PATH
+fi
+exec "$here/node.real" "$@"
+NODE_WRAPPER
+chmod 755 -- "$dist/runtime/node/bin/node"
+
+# Bundle librsvg2 + libcroco so SVG screenshots run natively without host librsvg2 RPM.
+host_librsvg=$(realpath -e /usr/lib64/librsvg-2.so.2 2>/dev/null || true)
+host_libcroco=$(realpath -e /usr/lib64/libcroco-0.6.so.3 2>/dev/null || true)
+if [[ -f $host_librsvg && -f $host_libcroco ]]; then
+  install -d -m 755 -- "$dist/runtime/rsvg/lib64"
+  install -m 755 -- "$host_librsvg" "$dist/runtime/rsvg/lib64/librsvg-2.so.2"
+  install -m 755 -- "$host_libcroco" "$dist/runtime/rsvg/lib64/libcroco-0.6.so.3"
+else
+  log 'warning: host librsvg2/libcroco not found; skipping bundled SVG native renderer'
+fi
+
+# Bundle Noto Sans CJK SC Regular & Bold fonts so Web UI and screenshots render crisp Chinese on minimal hosts.
+if [[ -f /usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc ]]; then
+  install -d -m 755 -- "$dist/runtime/fonts"
+  install -m 644 -- /usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc "$dist/runtime/fonts/NotoSansCJK-Regular.ttc"
+  if [[ -f /usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc ]]; then
+    install -m 644 -- /usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc "$dist/runtime/fonts/NotoSansCJK-Bold.ttc"
+  fi
+  printf 'novosense-fonts=NotoSansCJK
+' > "$dist/runtime/fonts/FONTS_MARKER"
+  chmod 644 -- "$dist/runtime/fonts/FONTS_MARKER"
+else
+  log 'warning: host NotoSansCJK font not found; skipping bundled CJK fonts'
+fi
 
 export PATH="$dist/runtime/node/bin:$dist/runtime/pnpm/bin:/usr/bin:/bin"
 touch "$work/empty-user.npmrc" "$work/empty-global.npmrc"
@@ -631,12 +682,10 @@ for (const { name, version } of read(catalog).plugins) {
 }
 NODE
 
-if [[ -f $repo/scripts/novosense-dsh ]]; then
-  install -m 755 -- "$repo/scripts/novosense-dsh" "$dist/bin/novosense-dsh"
-fi
-if [[ -f $repo/scripts/novosense-firefox ]]; then
-  install -m 755 -- "$repo/scripts/novosense-firefox" "$dist/bin/novosense-firefox"
-fi
+install -m 755 -- "$repo/scripts/novosense-dsh" "$dist/bin/novalab"
+install -m 755 -- "$repo/scripts/novosense-firefox" "$dist/bin/novalab-firefox"
+ln -s -- novalab "$dist/bin/novosense-dsh"
+ln -s -- novalab-firefox "$dist/bin/novosense-firefox"
 if [[ -f $repo/scripts/check-env.sh ]]; then
   install -m 755 -- "$repo/scripts/check-env.sh" "$dist/scripts/check-env.sh"
   install -m 644 -- "$repo/scripts/version-lock.sh" "$dist/scripts/version-lock.sh"
@@ -683,6 +732,15 @@ built_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
   printf 'python=%s\n' "$python_status"
   if [[ $build_python == true ]]; then
     printf 'python_marker=%s/PYTHON_MARKER\n' "$python_path"
+  fi
+  if [[ -f $dist/runtime/node/lib/libatomic.so.1 ]]; then
+    printf 'libatomic=runtime/node/lib/libatomic.so.1\n'
+  fi
+  if [[ -f $dist/runtime/rsvg/lib64/librsvg-2.so.2 ]]; then
+    printf 'rsvg_lib=runtime/rsvg/lib64/librsvg-2.so.2\n'
+  fi
+  if [[ -f $dist/runtime/fonts/FONTS_MARKER ]]; then
+    printf 'fonts_marker=runtime/fonts/FONTS_MARKER\n'
   fi
 } > "$dist/manifest/BASE_MARKER"
 cat > "$dist/manifest/versions.lock.yaml" <<EOF

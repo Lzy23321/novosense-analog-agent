@@ -106,7 +106,7 @@ export function renderAuditPrompt(digest, promptPath = DEFAULT_AUDIT_PROMPT_PATH
 }
 
 function copyCredentials(home) {
-  const credentials = path.join(os.homedir(), '.novosense-analog-agent/dsh/.credentials.yaml')
+  const credentials = path.join(os.homedir(), '.novalab/dsh/.credentials.yaml')
   if (!fs.existsSync(credentials)) return false
   const stat = fs.lstatSync(credentials)
   if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077)) return false
@@ -119,7 +119,7 @@ async function invokeHeadlessDsh({ prompt, modelSpec, patchPath, baseDir, signal
   const base = path.resolve(baseDir ?? (fs.existsSync(installed) ? installed : path.join(repoRoot, '.runtime/base-dist')))
   const dshBin = path.join(base, 'dsh/node_modules/.bin/dsh')
   if (!fs.existsSync(dshBin)) throw new Error(`找不到离线底座 DSH 可执行文件：${dshBin}`)
-  const userPatch = path.join(os.homedir(), '.novosense-analog-agent/gptsapi-models.patch.yml')
+  const userPatch = path.join(os.homedir(), '.novalab/gptsapi-models.patch.yml')
   const resolvedPatch = patchPath ?? (fs.existsSync(userPatch) ? userPatch : path.join(repoRoot, 'config/site-models.patch.yml.example'))
   const patchText = fs.readFileSync(resolvedPatch, 'utf8')
   const tapPath = path.join(import.meta.dirname, 'dsh-stream-tap.mjs')

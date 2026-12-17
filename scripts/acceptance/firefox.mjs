@@ -197,7 +197,8 @@ async function verifyBrowser() {
       return dims[1] <= dims[0] && dims[2] > 0 && dims[3] <= dims[2] + 1
     }, 3000)
   }
-  const login = execFileSync(join(base, 'bin/novosense-dsh'), ['url'], { encoding: 'utf8' }).trim()
+  const cli = existsSync(join(base, 'bin/novalab')) ? join(base, 'bin/novalab') : join(base, 'bin/novosense-dsh')
+  const login = execFileSync(cli, ['url'], { encoding: 'utf8' }).trim()
   const skillHub = '技能中心\n管理公司、项目与个人 Skill，支持单条启停、提报审核与一键引用'
   async function canvasSmoke(theme) {
     await viewport(1440, 900)

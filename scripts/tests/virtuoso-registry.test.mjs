@@ -46,6 +46,19 @@ async function listen(context, port, handler) {
   context.after(() => new Promise(resolve => server.close(resolve)));
 }
 
+test('default registry directory uses the NovaLab runtime without overrides', context => {
+  const { env, evaluate } = fixture(context);
+  delete env.NOVOSENSE_VIRTUOSO_REGISTRY_DIR;
+  // Keep default path resolution intact, without creating or chmodding the real registry.
+  const [username, directory] = evaluate(`
+import pwd
+from unittest.mock import patch
+username = pwd.getpwuid(os.getuid()).pw_name
+with patch.object(registry, "_private_dir", lambda path: path):
+    print(json.dumps([username, str(registry.registry_dir())]))`);
+  assert.equal(directory, `/tmp/novalab-${username}/virtuoso-instances`);
+});
+
 test('CONTRACT-01: GUI primary port follows every shared vector and UID fallback', context => {
   const { evaluate, prepare, env, python, root } = fixture(context);
   const ports = evaluate(`

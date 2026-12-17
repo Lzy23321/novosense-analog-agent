@@ -249,7 +249,7 @@ test('CLI dry-run validates the patch, suite filter, and matrix without starting
 test('CLI drives isolated A/B with private credential copies, evidence persistence, offline re-grade, and no secret echoes', context => {
   const home = dirFor(context)
   const outDir = path.join(home, 'results')
-  const credentials = path.join(home, '.novosense-analog-agent/dsh/.credentials.yaml')
+  const credentials = path.join(home, '.novalab/dsh/.credentials.yaml')
   const secret = 'never-echo-this-fixture-key'
   fs.mkdirSync(path.dirname(credentials), { recursive: true })
   fs.writeFileSync(credentials, `version: 1\nrefs:\n  TEST_KEY: ${secret}\n`, { mode: 0o600 })

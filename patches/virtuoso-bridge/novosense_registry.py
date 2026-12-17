@@ -37,7 +37,7 @@ def _private_dir(path: Path) -> Path:
 
 def _root() -> Path:
     override = os.getenv("NOVOSENSE_VIRTUOSO_REGISTRY_DIR")
-    path = Path(override) if override else Path(f"/tmp/novosense-analog-agent-{pwd.getpwuid(os.getuid()).pw_name}")
+    path = Path(override) if override else Path(f"/tmp/novalab-{pwd.getpwuid(os.getuid()).pw_name}")
     if not path.is_absolute() or path.resolve() != path or not path.is_relative_to("/tmp"):
         raise ValueError(f"Expected an absolute local /tmp path without symlinks: {path}")
     return _private_dir(path.parent if override and path.name == "virtuoso-instances" else path)

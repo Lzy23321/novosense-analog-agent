@@ -244,7 +244,7 @@ def dismiss_window(*args, pid, display, **kwargs):
         elapsed_ms: 1, setup_path: SETUP_PATH, setup_exists: true, detail: 'refused',
       }) })
       const value = await tool.execute({}, makeExec().exec)
-      const command = 'novosense-dsh virtuoso-hook install'
+      const command = 'novalab virtuoso-hook install'
       expect(value).toMatchObject({ message: expect.stringContaining(command) })
       const meta = tool.output.presentationMeta?.({}, JSON.parse(JSON.stringify(value)))
       if (!isVirtuosoCheckMeta(meta)) throw new Error('Missing status card')
@@ -555,7 +555,7 @@ describe('probeVirtuosoConnection (live socket checks)', () => {
     }
   })
 
-  it('resolveBridgePortFromEnv matches novosense-dsh 26000-31999 port allocation', () => {
+  it('resolveBridgePortFromEnv matches novalab 26000-31999 port allocation', () => {
     expect(resolveBridgePortFromEnv({ USER: 'ns503' })).toBe(26503)
     expect(resolveBridgePortFromEnv({ USER: 'ns12503' })).toBe(26000 + (12503 % 6000))
     expect(resolveBridgePortFromEnv({ USER: 'ns503', NOVOSENSE_BRIDGE_PORT_BASE: '27000', NOVOSENSE_BRIDGE_PORT_SPAN: '2000' })).toBe(27503)

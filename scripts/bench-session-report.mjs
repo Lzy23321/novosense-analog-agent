@@ -37,7 +37,7 @@ function findLatestSessionFile(sessionsRoot) {
 
 function resolveTarget(arg) {
   if (!arg) {
-    const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.novosense-analog-agent', 'dsh')
+    const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.novalab', 'dsh')
     const found = findLatestSessionFile(path.join(dshHome, 'sessions'))
     if (!found) throw new Error(`No session.v4.jsonl.zstd found under ${path.join(dshHome, 'sessions')}`)
     return found

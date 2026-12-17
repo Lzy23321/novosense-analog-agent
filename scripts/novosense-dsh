@@ -2,13 +2,13 @@
 # The shared base is read-only; mutable state is private to the invoking user.
 set -Eeuo pipefail
 umask 077
-unset LD_LIBRARY_PATH LD_PRELOAD NODE_OPTIONS NODE_PATH
+unset LD_LIBRARY_PATH LD_PRELOAD NODE_OPTIONS NODE_PATH VIRTUOSO_BRIDGE_TYPE VIRTUOSO_BRIDGE_SKL
 export DSH_TELEMETRY_MODE=DISABLED DSH_TELEMETRY_DISABLED=1
 export CHOKIDAR_USEPOLLING=true CHOKIDAR_INTERVAL=1000
 die() { local code=$1; shift; printf '错误：%s\n' "$*" >&2; exit "$code"; }
 usage() {
   cat <<'HELP'
-用法：novosense-dsh [--base DIR] <命令> [选项]
+用法：novalab [--base DIR] <命令> [选项]
   open [--port PORT] [--workspace DIR]     一键启动 DSH 并用内置绿色中文 Firefox 打开（推荐）
   init [--reinit-plugins]                 初始化个人配置和离线插件
   sync-plugins                           同步九个标配离线插件
@@ -21,7 +21,7 @@ usage() {
   url                                    查看最新登录地址（含令牌，请勿分享）
   logs [-f|--follow] [-n LINES]            查看私密日志
 底座：--base > NOVOSENSE_BASE_DIR > bin 所在安装目录 > 默认路径。
-个人配置：$HOME/.novosense-analog-agent/user.env（KEY=value）。
+个人配置：$HOME/.novalab/user.env（KEY=value）。
 HELP
 }
 SELF=$(readlink -f -- "${BASH_SOURCE[0]}") || die 3 '无法解析入口路径'
@@ -46,7 +46,7 @@ while (($#)); do
       [[ -z $COMMAND ]] || die 2 '只能指定一个子命令'
       case ${2:-} in
         install|status|uninstall) COMMAND=$1; HOOK_ACTION=$2; shift 2 ;;
-        *) die 2 '用法：novosense-dsh virtuoso-hook <install|status|uninstall>' ;;
+        *) die 2 '用法：novalab virtuoso-hook <install|status|uninstall>' ;;
       esac ;;
     open|init|sync-plugins|start|stop|restart|status|url|logs)
       [[ -z $COMMAND ]] || die 2 '只能指定一个子命令'
@@ -81,10 +81,10 @@ fi
 USER_KEY=$(id -un) || die 3 '无法识别当前用户'
 [[ $USER_KEY =~ ^[a-zA-Z0-9_.-]+$ ]] || die 3 '用户名无法安全用于临时目录'
 USER_UID=$(id -u)
-PERSONAL_DIR="$HOME/.novosense-analog-agent"
+PERSONAL_DIR="$HOME/.novalab"
 export DSH_HOME="${DSH_HOME:-$PERSONAL_DIR/dsh}"
 [[ $DSH_HOME == /* ]] || die 2 'DSH_HOME 必须是绝对路径'
-RUNTIME_DIR="/tmp/novosense-analog-agent-$USER_KEY"
+RUNTIME_DIR="/tmp/novalab-$USER_KEY"
 export TMPDIR="$RUNTIME_DIR/tmp"
 export DSH_MARKET_POLICY="$RUNTIME_DIR/dsh-market-policy.json"
 export PNPM_CONFIG_OFFLINE=true
@@ -142,13 +142,14 @@ read_pid() {
   [[ $PID =~ ^[1-9][0-9]*$ ]]
 }
 is_our_process() {
-  local pid=$1 ticks arg marker=0 home=0 dsh=0 web=0 expected= expected_home=
+  local pid=$1 ticks arg marker=0 home=0 dsh=0 web=0 expected= expected_home= expected_base=
   owned_pid "$pid" || return 1
   ticks=$(proc_ticks "$pid") || return 1
   [[ ! -L $META_FILE && -r $META_FILE ]] || return 1
   while IFS= read -r arg; do
     [[ $arg != proc_start=* ]] || expected=${arg#proc_start=}
     [[ $arg != dsh_home=* ]] || expected_home=${arg#dsh_home=}
+    [[ $arg != base_dir=* ]] || expected_base=${arg#base_dir=}
   done < "$META_FILE"
   [[ -n $expected_home ]] || expected_home=$DSH_HOME
   [[ -n $expected && $ticks == "$expected" ]] || return 1
@@ -157,7 +158,11 @@ is_our_process() {
     [[ $arg != "DSH_HOME=$expected_home" ]] || home=1
   done < "/proc/$pid/environ" 2>/dev/null || return 1
   while IFS= read -r -d '' arg; do
-    [[ $arg != "$BASE_DIR/dsh/"* ]] || dsh=1
+    if [[ -n $expected_base ]]; then
+      [[ $arg != "$expected_base/dsh/"* ]] || dsh=1
+    else
+      [[ $arg != "$BASE_DIR/dsh/"* && $arg != */dsh/node_modules/@deepseek-ai/dsh/* ]] || dsh=1
+    fi
     [[ $arg != web ]] || web=1
   done < "/proc/$pid/cmdline" 2>/dev/null || return 1
   ((marker && home && dsh && web))
@@ -545,8 +550,8 @@ export_bridge_env() {
          [[ -O $mount_user && -w $mount_user && -x $mount_user ]]; then
       sim_root="$mount_user/ai_sim"
     else
-      secure_dir "/var/tmp/novosense-analog-agent-$USER_KEY"
-      sim_root="/var/tmp/novosense-analog-agent-$USER_KEY/sim"
+      secure_dir "/var/tmp/novalab-$USER_KEY"
+      sim_root="/var/tmp/novalab-$USER_KEY/sim"
     fi
     secure_dir "$sim_root"
     secure_dir "$sim_root/vb-cache"
@@ -617,7 +622,7 @@ record_process() {
     "$pid" "$USER_UID" "$ticks" "$(date -u +%FT%TZ)" "$WORKSPACE" > "$META_FILE"
   printf '%q ' "${WEB_ARGS[@]}" >> "$META_FILE"
   printf '\n' >> "$META_FILE"
-  printf 'dsh_home=%s\nbridge_port=%s\nplugins=%s\n' "$DSH_HOME" "${BRIDGE_PORT:-}" "$(sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS")" >> "$META_FILE"
+  printf 'dsh_home=%s\nbase_dir=%s\nbridge_port=%s\nplugins=%s\n' "$DSH_HOME" "$BASE_DIR" "${BRIDGE_PORT:-}" "$(sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS")" >> "$META_FILE"
   printf '%s\n' "$PORT" > "$PORT_FILE"
   # Publish PID last: status never sees incomplete identity metadata.
   printf '%s\n' "$pid" > "$PID_FILE"
@@ -625,9 +630,9 @@ record_process() {
 show_address() {
   printf 'DSH 已就绪（端口 %s，仅监听本机 127.0.0.1）。\n' "$PORT"
   printf '推荐打开方式（内置绿色中文 Firefox + 便携雾凇拼音）：\n'
-  printf '  %s/bin/novosense-dsh open\n' "$BASE_DIR"
+  printf '  %s/bin/novalab open\n' "$BASE_DIR"
   printf '提示：请勿直接右键终端链接打开，否则系统会调起无便携输入法的旧浏览器。\n'
-  printf '如需远程转发或手动复制令牌链接：ssh -L %s:127.0.0.1:%s %s@%s  |  novosense-dsh url\n' "$PORT" "$PORT" "$USER_KEY" "$(hostname)"
+  printf '如需远程转发或手动复制令牌链接：ssh -L %s:127.0.0.1:%s %s@%s  |  novalab url\n' "$PORT" "$PORT" "$USER_KEY" "$(hostname)"
   printf '日志：%s（仅本用户可读）\n' "$LOG_FILE"
 }
 stop_user() {
@@ -661,7 +666,7 @@ start_user() {
   secure_dir "$DSH_HOME"
   secure_file "$DSH_HOME/.credentials.yaml"
   if read_pid && is_our_process "$PID"; then
-    if [[ $COMMAND == open ]] && { ! plugins_installed || ! grep -Fxq "plugins=$(sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS")" "$META_FILE"; }; then
+    if [[ $COMMAND == open ]] && { ! plugins_installed || ! grep -Fxq "base_dir=$BASE_DIR" "$META_FILE" || ! grep -Fxq "plugins=$(sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS")" "$META_FILE"; }; then
       grep -Fxq "dsh_home=$DSH_HOME" "$META_FILE" || die 4 '请先停止另一个个人目录中的 DSH'
       stop_user
     else
@@ -702,7 +707,7 @@ start_user() {
     choose_port "$requested" "$base" "$span"
     [[ $PORT == "$requested" ]] || printf '端口 %s 已占用，自动选择 %s。\n' "$requested" "$PORT"
     WEB_ARGS=("${web[@]}" --host 127.0.0.1 --port "$PORT" --no-open)
-    printf '\n--- novosense-dsh start %s ---\n' "$(date -u +%FT%TZ)" >> "$LOG_FILE"
+    printf '\n--- novalab start %s ---\n' "$(date -u +%FT%TZ)" >> "$LOG_FILE"
     offset=$(wc -c < "$LOG_FILE")
     (
       exec 9>&-
@@ -738,7 +743,7 @@ start_user() {
       return 0
     fi
     if proc_ticks "$pid" >/dev/null; then
-      die 5 "DSH 未在 30 秒内就绪，请运行 novosense-dsh logs 排查（$LOG_FILE）"
+      die 5 "DSH 未在 30 秒内就绪，请运行 novalab logs 排查（$LOG_FILE）"
     fi
     wait "$pid" || rc=$?
     [[ -z $tail_pid ]] || wait "$tail_pid" || true
@@ -922,7 +927,7 @@ status_user() {
     fi
     printf 'Canvas 隔离端口（候选）：%s（来源 %s）\n' "$CANVAS_PORT" "$CANVAS_PORT_SOURCE"
     printf 'Bridge 隔离端口（候选）：%s（来源 %s，零预启）\n' "$BRIDGE_PORT" "$BRIDGE_PORT_SOURCE"
-    virtuoso_instances || printf '已发现 Virtuoso 实例：0 个（可运行 novosense-dsh virtuoso-hook install 开启自动连接）\n'
+    virtuoso_instances || printf '已发现 Virtuoso 实例：0 个（可运行 novalab virtuoso-hook install 开启自动连接）\n'
     printf '个人目录：%s\n临时目录：%s\n日志：%s\n' "$DSH_HOME" "$RUNTIME_DIR" "$LOG_FILE"
   fi
   return "$rc"
@@ -931,8 +936,9 @@ open_user() {
   lock_acquire
   start_user
   lock_release
-  local ff_cli="$BASE_DIR/bin/novosense-firefox"
-  [[ -x $ff_cli ]] || ff_cli="$SELF_DIR/novosense-firefox"
+  local ff_cli="$BASE_DIR/bin/novalab-firefox"
+  [[ -x $ff_cli ]] || ff_cli="$BASE_DIR/bin/novosense-firefox"
+  [[ -x $ff_cli ]] || ff_cli="$SELF_DIR/novalab-firefox"
   [[ -x $ff_cli ]] || die 3 "未找到内置浏览器启动器：$ff_cli"
   exec "$ff_cli" --base "$BASE_DIR" --dsh --detach
 }

@@ -3,46 +3,112 @@ set -Eeuo pipefail
 unset LD_LIBRARY_PATH LD_PRELOAD NODE_OPTIONS NODE_PATH
 umask 022
 
-repo=$(cd -- "$(dirname -- "$(realpath -e -- "$0")")/.." && pwd -P)
-source_dir="$repo/.runtime/base-dist"
+script_dir=$(cd -- "$(dirname -- "$(realpath -e -- "$0")")" && pwd -P)
+repo=$(cd -- "$script_dir/.." 2>/dev/null && pwd -P || printf '%s' "$script_dir")
+source_dir=""
+archive_file=""
 prefix=/var/tmp/novosense-analog-agent-base
+prefix_set=false
+releases_dir=""
+shared_dir=""
+use_shared=true
+sync_mode=prompt
+original_args=("$@")
+new_site=""
+release_id=""
+keep_count=5
+rollback_mode=false
+rollback_target=""
 readonly_base=true
 check=false
+
+# Initialize cleanup state before any trap is registered.
+stage=""
+copy=""
+previous=""
+previous_mode=""
+moved_new_in_place=false
+committed=false
+extract_stage=""
 
 die() { printf 'deploy-base: %s\n' "$*" >&2; exit 1; }
 log() { printf 'deploy-base: %s\n' "$*" >&2; }
 
 while (( $# )); do
   case "$1" in
-    --source|--prefix)
-      [[ -n ${2:-} && $2 != --* ]] || die "$1 requires a directory"
-      if [[ $1 == --source ]]; then source_dir=$2; else prefix=$2; fi
+    --source|--archive|--prefix|--releases-dir|--release-id|--keep|--shared-dir|--sync-builtin-skills)
+      [[ -n ${2:-} && $2 != --* ]] || die "$1 requires a value"
+      case "$1" in
+        --source) source_dir=$2 ;;
+        --archive) archive_file=$2 ;;
+        --prefix) prefix=$2; prefix_set=true ;;
+        --releases-dir) releases_dir=$2 ;;
+        --release-id) release_id=$2 ;;
+        --keep) keep_count=$2 ;;
+        --shared-dir) shared_dir=$2 ;;
+        --sync-builtin-skills) sync_mode=$2 ;;
+      esac
       shift 2
+      ;;
+    --no-shared-dir) use_shared=false; shift ;;
+    --rollback)
+      rollback_mode=true
+      if (( $# >= 2 )) && [[ -n ${2:-} && $2 != --* ]]; then
+        rollback_target=$2
+        shift 2
+      else
+        shift
+      fi
       ;;
     --readonly) readonly_base=true; shift ;;
     --writable) readonly_base=false; shift ;;
     --check) check=true; shift ;;
     -h|--help)
-      printf '%s\n' 'Usage: deploy-base.sh [--source DIR] [--prefix DIR] [--readonly|--writable] [--check]' \
-        'Deploys a read-only shared base by default.'
+      cat <<'HELP'
+Usage:
+  Single-directory mode (classic):
+    deploy-base.sh [--source DIR | --archive FILE.tar.gz] [--prefix DIR] [--readonly|--writable] [--check]
+
+  Versioned releases mode (keeps N read-only versions + atomic current symlink):
+    deploy-base.sh [--source DIR | --archive FILE.tar.gz] --releases-dir DIR [--release-id ID] [--keep 5] [--readonly|--writable] [--check]
+                   [--shared-dir DIR | --no-shared-dir] [--sync-builtin-skills prompt|auto|skip]
+    Shared data defaults to ../dsh-shared beside DIR. First deployment initializes skills
+    unless skipped. Upgrades prompt on a TTY, otherwise report changes without applying.
+    deploy-base.sh --releases-dir DIR --rollback [RELEASE_ID] [--check]
+HELP
       exit 0
       ;;
     *) die "unknown argument: $1" ;;
   esac
 done
 
-resolved_source=$(realpath -e -- "$source_dir") || die "source directory does not exist: $source_dir"
-source_dir=$resolved_source
-[[ ! -L $(realpath -ms -- "$prefix") ]] || die "prefix is a symbolic link: $prefix"
-prefix=$(realpath -m -- "$prefix")
-[[ $prefix != / && $prefix != "$repo" && $repo != "$prefix/"* &&
-   $prefix != "$repo/upstream" && $prefix != "$repo/upstream/"* ]] || die "unsafe prefix: $prefix"
-[[ $prefix != "$source_dir" && $prefix != "$source_dir/"* && $source_dir != "$prefix/"* ]] ||
-  die 'source and prefix must be separate directories'
+[[ $sync_mode == prompt || $sync_mode == auto || $sync_mode == skip ]] ||
+  die '--sync-builtin-skills must be prompt, auto or skip'
+[[ -z $shared_dir || $use_shared == true ]] || die 'cannot combine --shared-dir with --no-shared-dir'
+[[ -z $shared_dir || -n $releases_dir ]] || die '--shared-dir requires --releases-dir'
+
+valid_release_id() {
+  LC_ALL=C bash -c '[[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]' _ "$1"
+}
+
+acquire_local_lock() {
+  local target_dir=$1 lock_hash lock_file
+  lock_hash=$(printf '%s' "$target_dir" | sha256sum | cut -c1-16)
+  lock_file="/tmp/novosense-deploy-lock-$(id -u)-${lock_hash}.lock"
+  [[ ! -L $lock_file ]] || die "refusing symlink lock file: $lock_file"
+  if [[ -e $lock_file ]]; then
+    [[ -f $lock_file && $(stat -c %u -- "$lock_file") == "$(id -u)" ]] ||
+      die "unsafe lock file: $lock_file"
+  fi
+  ( umask 077; : >> "$lock_file" )
+  chmod 0600 -- "$lock_file"
+  exec {deploy_lock}<>"$lock_file"
+  flock -x -w 30 "$deploy_lock" || die "timed out waiting for deploy lock on $target_dir"
+}
 
 has_marker() {
   local base=$1 marker="$1/manifest/BASE_MARKER"
-  [[ -d $base && ! -L $base/manifest && -f $marker && ! -L $marker ]] &&
+  [[ -d $base && ! -L $base && ! -L $base/manifest && -f $marker && ! -L $marker ]] &&
     grep -Fxq 'novosense-analog-agent-base' "$marker"
 }
 
@@ -61,6 +127,227 @@ verify_links() {
   done < <(find "$root" -type l -print0)
 }
 
+verify_permissions() {
+  local base=$1 inaccessible writable path
+  local executables=("$base/runtime/node/bin/node")
+  if [[ -e $base/bin/novalab || -e $base/bin/novalab-firefox ]]; then
+    executables+=("$base/bin/novalab" "$base/bin/novalab-firefox")
+    [[ ! -L $base/bin/novalab && ! -L $base/bin/novalab-firefox ]] ||
+      die 'NovaLab launchers must be regular files'
+    [[ $(readlink -- "$base/bin/novosense-dsh") == novalab &&
+       $(readlink -- "$base/bin/novosense-firefox") == novalab-firefox ]] ||
+      die 'missing or invalid NovaLab compatibility links'
+  else
+    executables+=("$base/bin/novosense-dsh")
+  fi
+  for path in "${executables[@]}"; do
+    [[ -f $path && -x $path && -n $(find -L "$path" -perm -111 -print -quit) ]] ||
+      die "missing shared executable: $path"
+  done
+  inaccessible=$(find "$base" \( -type d ! -perm -555 -o -type f ! -perm -444 \) -print -quit)
+  [[ -z $inaccessible ]] || die "base is not readable by all users: $inaccessible"
+  if [[ $readonly_base == true ]]; then
+    writable=$(find "$base" ! -type l -perm /222 -print -quit)
+    [[ -z $writable ]] || die "read-only deployment contains a writable path: $writable"
+  fi
+}
+
+verify_archive_sidecar() {
+  local archive=$1 sidecar="$1.sha256" expected_name actual_digest
+  if [[ -L $sidecar || ( -e $sidecar && ! -f $sidecar ) ]]; then
+    die "refusing symlink or non-regular sha256 sidecar: $sidecar"
+  fi
+  [[ -f $sidecar ]] || return 0
+  expected_name=$(basename -- "$archive")
+  local line count=0 sidecar_hash="" sidecar_name=""
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    ((count += 1))
+    if [[ $line =~ ^([0-9a-fA-F]{64})[[:space:]]+\*?(.+)$ ]]; then
+      sidecar_hash=${BASH_REMATCH[1],,}
+      sidecar_name=${BASH_REMATCH[2]}
+    else
+      die "malformed sha256 sidecar line in $sidecar"
+    fi
+  done < "$sidecar"
+  (( count == 1 )) || die "sha256 sidecar must contain exactly one entry: $sidecar"
+  [[ $sidecar_name == "$expected_name" || $sidecar_name == "./$expected_name" ]] ||
+    die "sha256 sidecar entry '$sidecar_name' does not match archive '$expected_name'"
+  actual_digest=$(sha256sum -- "$archive" | awk '{print tolower($1)}')
+  [[ $actual_digest == "$sidecar_hash" ]] || die "archive sha256 mismatch for $expected_name"
+  log "verified archive checksum: $expected_name"
+}
+
+# Handle --rollback mode directly with lock and pre-switch validation
+if [[ $rollback_mode == true ]]; then
+  [[ -n $releases_dir ]] || die '--rollback requires --releases-dir DIR'
+  [[ -z $source_dir && -z $archive_file ]] || die '--rollback cannot be combined with --source or --archive'
+  [[ ! -L $(realpath -ms -- "$releases_dir") ]] || die "releases-dir must not be a symlink: $releases_dir"
+  releases_dir=$(realpath -e -- "$releases_dir") || die "releases-dir does not exist: $releases_dir"
+  releases_root="$releases_dir/releases"
+  current_link="$releases_dir/current"
+  [[ -d $releases_root && ! -L $releases_root ]] || die "invalid releases directory: $releases_root"
+
+  acquire_local_lock "$releases_dir"
+
+  current_id=""
+  if [[ -L $current_link ]]; then
+    current_id=$(basename -- "$(readlink -- "$current_link")")
+  fi
+  if [[ -n $rollback_target ]]; then
+    valid_release_id "$rollback_target" || die "invalid release id: $rollback_target"
+    target_id=$rollback_target
+  else
+    target_id=""
+    while IFS=$'\t' read -r -d '' _mtime cand_name; do
+      [[ -n $cand_name && $cand_name != "$current_id" ]] || continue
+      valid_release_id "$cand_name" || continue
+      if has_marker "$releases_root/$cand_name"; then
+        target_id=$cand_name
+        break
+      fi
+    done < <(find "$releases_root" -mindepth 1 -maxdepth 1 -type d ! -type l -printf '%T@\t%f\0' | sort -z -rn)
+    [[ -n $target_id ]] || die "no previous release found to roll back to in $releases_root (current=${current_id:-none})"
+  fi
+
+  target_dir="$releases_root/$target_id"
+  [[ -d $target_dir && ! -L $target_dir ]] || die "rollback target is not a real directory: $target_dir"
+  has_marker "$target_dir" || die "target release is missing a valid BASE_MARKER: $target_dir"
+  verify_links "$target_dir"
+  verify_plugin_sums "$target_dir"
+  verify_permissions "$target_dir"
+  [[ -f $target_dir/manifest/SHA256SUMS && ! -L $target_dir/manifest/SHA256SUMS ]] ||
+    die "target release is missing manifest/SHA256SUMS: $target_dir"
+  (cd -- "$target_dir" && sha256sum --check --strict --quiet manifest/SHA256SUMS)
+  timeout --kill-after=5s 30s "$target_dir/runtime/node/bin/node" --version
+  if [[ $check == true ]]; then
+    [[ -x $target_dir/scripts/check-env.sh ]] || die '--check requires the bundled scripts/check-env.sh'
+    timeout --kill-after=5s 90s "$target_dir/scripts/check-env.sh" --base "$target_dir"
+  fi
+
+  tmp_link="$releases_dir/.current.tmp.$$"
+  ln -s "releases/$target_id" "$tmp_link"
+  mv -Tf -- "$tmp_link" "$current_link"
+  log "rolled back current -> releases/$target_id (previous=${current_id:-none})"
+  exit 0
+fi
+
+[[ -z $source_dir || -z $archive_file ]] || die 'specify either --source or --archive, not both'
+if [[ -n $releases_dir ]]; then
+  [[ $prefix_set == false ]] || die 'cannot combine --prefix with --releases-dir'
+  [[ $keep_count =~ ^[1-9][0-9]*$ ]] || die "--keep must be a positive integer: $keep_count"
+  [[ ! -L $(realpath -ms -- "$releases_dir") ]] || die "releases-dir must not be a symlink: $releases_dir"
+fi
+
+cleanup_all() {
+  local status=$?
+  local restore_failed=false
+  if [[ -n $new_site ]]; then rm -f -- "$new_site" || status=1; fi
+  if [[ -n $stage ]]; then
+    if [[ ( -d $previous || $moved_new_in_place == true ) && $committed == false ]]; then
+      log "restoring previous base at $prefix"
+      if [[ ( $moved_new_in_place == true || -d $previous ) && -d $prefix ]]; then
+        chmod -R u+w -- "$prefix" || status=1
+        rm -rf -- "$prefix" || { status=1; restore_failed=true; }
+      fi
+      if [[ -d $previous && $restore_failed == false ]]; then
+        if ! mv -T -- "$previous" "$prefix"; then
+          log "CRITICAL: failed to restore previous base from $previous; keeping staging directory $stage"
+          status=1
+          restore_failed=true
+        fi
+      fi
+      if [[ $restore_failed == false && -n $previous_mode && -d $prefix ]]; then
+        chmod "$previous_mode" -- "$prefix" || status=1
+      fi
+    fi
+    if [[ $restore_failed == false ]]; then
+      if [[ -d $previous ]]; then chmod -R u+w -- "$previous" || status=1; fi
+      if [[ -d $copy ]]; then chmod -R u+w -- "$copy" || status=1; fi
+      if ! rm -rf -- "$stage"; then
+        log "could not remove staging directory: $stage"
+        status=1
+      fi
+    fi
+  fi
+  if [[ -n $extract_stage && -d $extract_stage ]]; then
+    chmod -R u+w -- "$extract_stage" 2>/dev/null || true
+    rm -rf -- "$extract_stage" || status=1
+  fi
+  return "$status"
+}
+trap cleanup_all EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'log "failed at line $LINENO (exit $?)"' ERR
+
+if [[ -n $archive_file ]]; then
+  archive_file=$(realpath -e -- "$archive_file") || die "archive does not exist: $archive_file"
+  verify_archive_sidecar "$archive_file"
+  extract_parent="/tmp"
+  if [[ -n $releases_dir ]]; then
+    mkdir -p -- "$releases_dir"
+    extract_parent=$(realpath -e -- "$releases_dir")
+  fi
+  extract_stage=$(mktemp -d -- "$extract_parent/.deploy-unpack.XXXXXX")
+  log "extracting archive $(basename -- "$archive_file")"
+  tar -xzf "$archive_file" --no-same-owner -C "$extract_stage"
+  if has_marker "$extract_stage"; then
+    source_dir=$extract_stage
+  else
+    mapfile -t top_entries < <(find "$extract_stage" -mindepth 1 -maxdepth 1 -type d ! -type l)
+    if (( ${#top_entries[@]} == 1 )) && has_marker "${top_entries[0]}"; then
+      source_dir=${top_entries[0]}
+    else
+      die "archive does not contain a valid NovaLab base tree: $archive_file"
+    fi
+  fi
+else
+  [[ -n $source_dir ]] || source_dir="$repo/.runtime/base-dist"
+  source_dir=$(realpath -e -- "$source_dir") || die "source directory does not exist: $source_dir"
+fi
+
+if [[ -n $releases_dir ]]; then
+  mkdir -p -- "$releases_dir"
+  releases_dir=$(realpath -e -- "$releases_dir")
+  releases_root="$releases_dir/releases"
+  [[ ! -L $releases_root ]] || die "releases directory must not be a symlink: $releases_root"
+  mkdir -p -- "$releases_root"
+  if [[ -z $release_id ]]; then
+    if [[ -n $archive_file ]]; then
+      base_name=$(basename -- "$archive_file")
+      case $base_name in
+        *.tar.gz) base_name=${base_name%.tar.gz} ;;
+        *.tgz) base_name=${base_name%.tgz} ;;
+      esac
+      case $base_name in
+        novalab-base-*) release_id=${base_name#novalab-base-} ;;
+        novosense-analog-agent-base-*) release_id=${base_name#novosense-analog-agent-base-} ;;
+        *) release_id=$base_name ;;
+      esac
+    else
+      built_at=$(awk -F= '$1 == "built_at" { print $2; exit }' "$source_dir/manifest/BASE_MARKER" | tr -cd 'A-Za-z0-9._-')
+      release_id="v${built_at:-$(date -u +%Y%m%d-%H%M%S)}"
+    fi
+  fi
+  valid_release_id "$release_id" || die "invalid release-id: $release_id"
+  prefix="$releases_root/$release_id"
+fi
+
+[[ ! -L $(realpath -ms -- "$prefix") ]] || die "prefix is a symbolic link: $prefix"
+prefix=$(realpath -m -- "$prefix")
+if [[ -n $releases_dir ]]; then
+  [[ $prefix == "$releases_root/$release_id" ]] || die "release target escaped releases dir: $prefix"
+fi
+if [[ -f "$repo/AGENTS.md" && -d "$repo/scripts" ]]; then
+  [[ $prefix != / && $prefix != "$repo" && $repo != "$prefix/"* &&
+     $prefix != "$repo/upstream" && $prefix != "$repo/upstream/"* ]] || die "unsafe prefix: $prefix"
+else
+  [[ $prefix != / ]] || die "unsafe prefix: $prefix"
+fi
+[[ $prefix != "$source_dir" && $prefix != "$source_dir/"* && $source_dir != "$prefix/"* ]] ||
+  die 'source and prefix must be separate directories'
+
 validate_prefix() {
   local entry
   [[ ! -L $prefix ]] || die "prefix is a symbolic link: $prefix"
@@ -74,82 +361,578 @@ validate_prefix() {
   fi
 }
 
-verify_permissions() {
-  local base=$1 inaccessible writable path
-  local executables=("$base/runtime/node/bin/node")
-  if [[ -e $base/bin/novosense-dsh ]]; then executables+=("$base/bin/novosense-dsh"); fi
-  for path in "${executables[@]}"; do
-    [[ -f $path && -x $path && -n $(find -L "$path" -perm -111 -print -quit) ]] ||
-      die "missing shared executable: $path"
-  done
-  inaccessible=$(find "$base" \( -type d ! -perm -555 -o -type f ! -perm -444 \) -print -quit)
-  [[ -z $inaccessible ]] || die "base is not readable by all users: $inaccessible"
-  if [[ $readonly_base == true ]]; then
-    writable=$(find "$base" ! -type l -perm /222 -print -quit)
-    [[ -z $writable ]] || die "read-only deployment contains a writable path: $writable"
-  fi
-}
-
 has_marker "$source_dir" || die "source is missing a valid manifest/BASE_MARKER: $source_dir"
 verify_links "$source_dir"
 verify_plugin_sums "$source_dir"
 validate_prefix
+
 parent=$(dirname -- "$prefix")
 mkdir -p -- "$parent"
-# Lock the parent inode to serialize cooperating deployments without leaving a lock file.
-exec {deploy_lock}<"$parent"
-flock -x -w 30 "$deploy_lock" || die "timed out waiting to deploy $prefix"
+parent=$(realpath -e -- "$parent")
+prefix="$parent/$(basename -- "$prefix")"
+
+lock_dir="$parent"
+if [[ -n $releases_dir ]]; then lock_dir="$releases_dir"; fi
+acquire_local_lock "$lock_dir"
 validate_prefix
+
+# Never source site.env. It is data consumed by the launcher, including during migration.
+owned_directory() {
+  local path=$1 mode=$2
+  [[ ! -L $path ]] || die "refusing symlink: $path"
+  if [[ ! -e $path ]]; then mkdir -m 0700 -- "$path"; fi
+  [[ -d $path && -O $path ]] || die "not a publisher-owned directory: $path"
+  chmod "0$mode" -- "$path"
+}
+
+safe_file() {
+  [[ ! -L $1 && ( ! -e $1 || ( -f $1 && -O $1 && $(stat -c %h -- "$1") == 1 ) ) ]] ||
+    die "refusing symlink, hard link or unsafe file: $1"
+}
+
+prepare_shared() {
+  local current_user path parent_dir mode template old_id old_base site migrate=no
+  current_user=$(id -un)
+  shared_dir=${shared_dir:-$(dirname -- "$releases_dir")/dsh-shared}
+  [[ $shared_dir != *[$'\r\n']* ]] || die 'invalid shared-dir'
+  shared_dir=$(realpath -ms -- "$shared_dir")
+  [[ $shared_dir != / && $shared_dir != "${HOME:-}" && $shared_dir != "$repo" &&
+     $shared_dir != "$releases_dir" && $shared_dir != "$releases_dir/"* && $releases_dir != "$shared_dir/"* &&
+     $shared_dir != "$source_dir" && $shared_dir != "$source_dir/"* && $source_dir != "$shared_dir/"* &&
+     $shared_dir != *[$'\r\n"$\\']* && $(realpath -m -- "$shared_dir") == "$shared_dir" ]] ||
+    die "unsafe shared-dir (symlink or overlapping paths): $shared_dir"
+
+  # Serialize publishers sharing a site across different --releases-dir roots, too.
+  acquire_local_lock "$shared_dir"
+  parent_dir=$(dirname -- "$shared_dir")
+  while [[ ! -e $parent_dir ]]; do parent_dir=$(dirname -- "$parent_dir"); done
+  mode=$(stat -c %a -- "$parent_dir")
+  [[ -d $parent_dir && ( -O $parent_dir || $(stat -c %u -- "$parent_dir") == 0 ) &&
+     ( $((8#$mode & 022)) == 0 || -k $parent_dir ) ]] || die "unsafe shared-dir parent: $parent_dir"
+  mkdir -p -- "$(dirname -- "$shared_dir")"
+  owned_directory "$shared_dir" 0755
+  owned_directory "$shared_dir/shared-skills" 0755
+  for path in "$shared_dir/skills-submissions" "$shared_dir/telemetry"; do
+    [[ ! -L $path ]] || die "refusing symlink: $path"
+    if [[ -e $path ]]; then
+      [[ -d $path && -O $path ]] || die "path must be a directory owned by current user: $path"
+    fi
+  done
+
+  site="$shared_dir/site.env"
+  safe_file "$site"
+  owned_directory "$copy/config" 0755
+  safe_file "$copy/config/site.env"
+  if [[ ! -e $site ]]; then
+    template="$copy/config/site.env.example"
+    safe_file "$template"
+    # Only follow the managed current -> releases/<id> link. Never trust a foreign tree.
+    if [[ -L $releases_dir/current ]]; then
+      old_id=$(readlink -- "$releases_dir/current")
+      old_base="$releases_root/${old_id#releases/}"
+      [[ $old_id == releases/* ]] && valid_release_id "${old_id#releases/}" && has_marker "$old_base" ||
+        die 'invalid current release for site.env migration'
+      [[ ! -L $old_base/config ]] || die 'refusing symlink in old config'
+      safe_file "$old_base/config/site.env"
+      if [[ -f $old_base/config/site.env ]]; then
+        template="$old_base/config/site.env"
+        migrate=yes
+        log "migrating site.env from $old_base"
+      fi
+    fi
+    # Legacy minimal bases may have no example. Still supply all four site defaults.
+    [[ -f $template ]] || template=/dev/null
+    new_site=$(mktemp -- "$shared_dir/.site.env.XXXXXX")
+    awk -v root="$shared_dir" -v publisher="$current_user" -v migrate="$migrate" '
+      BEGIN {
+        defaults["NOVOSENSE_ADMIN_USERS"] = publisher
+        defaults["NOVOSENSE_SHARED_SKILLS_DIR"] = root "/shared-skills"
+        defaults["NOVOSENSE_SKILL_SUBMISSIONS_DIR"] = root "/skills-submissions"
+        defaults["NOVOSENSE_TELEMETRY_DIR"] = root "/telemetry"
+        n = split("NOVOSENSE_CANVAS_PORT_BASE NOVOSENSE_CANVAS_PORT_SPAN NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN NOVOSENSE_MANAGED_VIRTUOSO_MAX NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB NOVOSENSE_DEFAULT_LOCALE NOVOSENSE_ALLOW_NATIVE_PICKER NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SHARED_SKILLS_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN NOVOSENSE_BRIDGE_PORT_BASE NOVOSENSE_BRIDGE_PORT_SPAN NOVOSENSE_SIM_SCRATCH NOVOSENSE_EDA_ENV_SCRIPT NOVOSENSE_OCEAN_IDLE_TTL_SEC NOVOSENSE_SPECTRE_MAX_CONCURRENCY NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC NOVOSENSE_PORT NOVOSENSE_CANVAS_PORT NOVOSENSE_BRIDGE_PORT NOVOSENSE_DSH_PORT NOVOSENSE_DEFAULT_WORKSPACE NOVOSENSE_SITE_MODELS_PATCH", allowed_list, " ")
+        for (i = 1; i <= n; i++) allowed[allowed_list[i]] = 1
+      }
+      {
+        sub(/\r$/, "")
+        if ($0 ~ /^[[:space:]]*$/) {
+          if (migrate != "yes") print
+          next
+        }
+        if ($0 ~ /^[[:space:]]*#/) {
+          if (migrate != "yes") print
+          next
+        }
+        line = $0
+        sub(/^[[:space:]]*(export[[:space:]]+)?/, "", line)
+        if (line ~ /^[A-Z_][A-Z0-9_]*[[:space:]]*=/) {
+          key = line
+          sub(/[[:space:]]*=.*/, "", key)
+          if (migrate == "yes" && !(key in allowed)) {
+            print "deploy-base: skipping non-whitelisted site.env key during migration: " key > "/dev/stderr"
+            next
+          }
+          if (migrate == "yes") {
+            eq = index(line, "=")
+            val = substr(line, eq + 1)
+            sub(/^[[:space:]]+/, "", val)
+            sub(/[[:space:]]+$/, "", val)
+            if (substr(val, 1, 1) == "\"" || substr(val, 1, 1) == "\047") {
+              quote = substr(val, 1, 1)
+              rest = substr(val, 2)
+              q = index(rest, quote)
+              if (q == 0) {
+                print "deploy-base: refusing malformed unclosed quote in site.env migration for key: " key > "/dev/stderr"
+                exit 2
+              }
+              inner = substr(rest, 1, q - 1)
+              tail = substr(rest, q + 1)
+              if (tail !~ /^([[:space:]]+#.*)?$/ || inner ~ /[[:space:]]#/) {
+                print "deploy-base: refusing ambiguous or malformed quoted value in site.env migration for key: " key > "/dev/stderr"
+                exit 2
+              }
+              val = quote inner quote
+            } else {
+              sub(/(^|[[:space:]]+)#.*$/, "", val)
+              sub(/[[:space:]]+$/, "", val)
+            }
+            if (key in defaults) {
+              if (val == "" || val == "\"\"" || val == "\047\047") next
+              present[key] = 1
+            }
+            print key "=" val
+          } else {
+            if (key in defaults) next
+            print
+          }
+        }
+      }
+      END { for (key in defaults) if (!present[key]) print key "=\"" defaults[key] "\"" }
+    ' "$template" > "$new_site"
+    chmod 0644 -- "$new_site"
+    mv -T -- "$new_site" "$site"
+    new_site=""
+    log "请核对 $site 中的 NOVOSENSE_FASTHUB_URL（公司内网速石地址）。修改后重新执行部署命令生效。"
+  fi
+  chmod 0644 -- "$site"
+
+  # Parse effective site.env values (same semantics as novosense-dsh) and verify alignment with --shared-dir.
+  local -A site_vals=()
+  local sline skey sval
+  while IFS= read -r sline || [[ -n $sline ]]; do
+    sline=${sline%$'\r'}
+    sline="${sline#"${sline%%[![:space:]]*}"}"
+    [[ $sline != export\ * ]] || sline=${sline#export }
+    [[ $sline =~ ^([A-Z_][A-Z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
+    skey=${BASH_REMATCH[1]}; sval=${BASH_REMATCH[2]}
+    sval="${sval#"${sval%%[![:space:]]*}"}"
+    sval="${sval%"${sval##*[![:space:]]}"}"
+    if [[ $sval == \"*\" || $sval == \'*\' ]]; then sval=${sval:1:${#sval}-2}; else sval=${sval%%[[:space:]]#*}; fi
+    site_vals[$skey]=$sval
+  done < "$site"
+
+  local expected_key expected_sub actual_val actual_norm expected_norm
+  for expected_key in NOVOSENSE_SHARED_SKILLS_DIR:shared-skills NOVOSENSE_SKILL_SUBMISSIONS_DIR:skills-submissions NOVOSENSE_TELEMETRY_DIR:telemetry; do
+    skey=${expected_key%%:*}
+    expected_sub=${expected_key#*:}
+    actual_val=${site_vals[$skey]:-}
+    expected_norm="$shared_dir/$expected_sub"
+    [[ -n $actual_val ]] ||
+      die "site.env is missing $skey (expected $expected_norm); align $site, pass --shared-dir, or use --no-shared-dir"
+    [[ $actual_val == /* && $actual_val != *//* && $actual_val != *[\$\~\`]* && $actual_val != */../* && $actual_val != */.. && $actual_val != */./* && $actual_val != */. ]] ||
+      die "site.env $skey must be a canonical static absolute path without dynamic variables, duplicate slashes or relative segments: '$actual_val'"
+    [[ $actual_val == "$expected_norm" ]] ||
+      die "site.env path mismatch: $skey='$actual_val' != '$expected_norm'; align $site, pass --shared-dir, or use --no-shared-dir"
+  done
+
+  # Collect current publisher plus all resolvable local/NIS admins from NOVOSENSE_ADMIN_USERS for ACLs.
+  local -a acl_users=("$current_user")
+  local -A acl_seen=(["$current_user"]=1)
+  local raw_admins="${site_vals[NOVOSENSE_ADMIN_USERS]:-}" admin_entry
+  raw_admins=${raw_admins//,/ }
+  for admin_entry in $raw_admins; do
+    [[ $admin_entry =~ ^[A-Za-z_][A-Za-z0-9._-]*$ ]] || continue
+    [[ -z ${acl_seen[$admin_entry]:-} ]] || continue
+    if id -u -- "$admin_entry" >/dev/null 2>&1; then
+      acl_users+=("$admin_entry")
+      acl_seen[$admin_entry]=1
+    else
+      log "WARNING: NOVOSENSE_ADMIN_USERS entry '$admin_entry' not found on this host; skipping ACL entry."
+    fi
+  done
+
+  local access_acl="" default_acl="" u
+  for u in "${acl_users[@]}"; do
+    access_acl+="${access_acl:+,}u:${u}:rwx"
+    default_acl+="${default_acl:+,}u:${u}:r-x"
+  done
+  local full_access_acl="u::rwx,g::rwx,o::rwx,${access_acl},m::rwx"
+  local full_default_acl="u::rwx,${default_acl},g::---,o::---,m::r-x"
+
+  command -v setfacl >/dev/null && command -v getfacl >/dev/null ||
+    die "setfacl and getfacl are required to configure and verify default administrator read ACL on 1777 shared directories"
+  for path in "$shared_dir/skills-submissions" "$shared_dir/telemetry"; do
+    owned_directory "$path" 1777
+    # Atomically replace access and default ACLs so revoked admins never retain stale read rights.
+    # A shared primary group must not expose 0750/0640 submissions to peers.
+    setfacl --set="$full_access_acl" -- "$path" ||
+      die "failed to configure administrator access ACL on $path"
+    setfacl -d --set="$full_default_acl" -- "$path" ||
+      die "failed to configure default administrator read ACL on $path"
+    chmod 1777 -- "$path"
+    local facl_out expected_csv
+    facl_out=$(getfacl -p -- "$path" 2>/dev/null) || die "failed to verify ACL on $path"
+    expected_csv=$(IFS=,; printf '%s' "${acl_users[*]}")
+    for u in "${acl_users[@]}"; do
+      awk -F: -v user="$u" '$1 == "default" && $2 == "user" && $3 == user && $4 ~ /^r-x([[:space:]]|$)/ { found = 1 } END { exit !found }' <<<"$facl_out" ||
+        die "ACL verification failed on $path (missing exact default:user:${u}:r-x)"
+    done
+    # Ensure no stale/revoked named user entries remain in access or default ACLs.
+    awk -F: -v csv="$expected_csv" '
+      BEGIN { n = split(csv, a, ","); for (i = 1; i <= n; i++) ok[a[i]] = 1 }
+      $1 == "user" && $2 != "" && !($2 in ok) { bad = 1 }
+      $1 == "default" && $2 == "user" && $3 != "" && !($3 in ok) { bad = 1 }
+      END { exit bad }
+    ' <<<"$facl_out" || die "ACL verification failed on $path (unexpected stale user ACL entry remains)"
+    grep -Eq '^default:group::---' <<<"$facl_out" ||
+      die "ACL verification failed on $path (missing default:group::---)"
+    grep -Eq '^default:other::---' <<<"$facl_out" ||
+      die "ACL verification failed on $path (missing default:other::---)"
+  done
+
+  install -m 0644 -- "$site" "$copy/config/site.env"
+  # The upstream manifest was verified before customization. Pin this release's snapshot for rollback.
+  safe_file "$copy/manifest/SHA256SUMS"
+  chmod u+w -- "$copy/manifest/SHA256SUMS"
+  (cd -- "$copy" && {
+    sed -E '/^[[:xdigit:]]{64} [ *](\.\/)?config\/site\.env$/d' manifest/SHA256SUMS
+    sha256sum -- ./config/site.env
+  } > "$stage/site-sums")
+  cat "$stage/site-sums" > "$copy/manifest/SHA256SUMS"
+}
+
+sync_builtin_skills() {
+  local defaults="$prefix/skills-default" root="$shared_dir/shared-skills" retry
+  [[ ! -L $defaults && ! -L $defaults/current && ! -L $root/current && ! -L $root/backup && ! -L $root/registry.json ]] ||
+    die 'refusing symlink in shared or default skills'
+  if [[ $sync_mode == skip || ! -d $defaults/current ]]; then
+    log '跳过内置 Skill 同步（skip 或底座未提供 skills-default/current）'
+    return
+  fi
+  printf -v retry '%q ' bash "$0" "${original_args[@]}" --sync-builtin-skills auto
+  # fd 3 is the original stdin. The standalone offline installer supplies its program on fd 0.
+  "$prefix/runtime/node/bin/node" --input-type=commonjs - "$prefix" "$root" "$sync_mode" "$retry" 3<&0 <<'NODE'
+const fs = require('node:fs');
+const { join } = require('node:path');
+const { createHash } = require('node:crypto');
+const { spawnSync } = require('node:child_process');
+const [base, root, mode, retry] = process.argv.slice(2);
+const defaults = join(base, 'skills-default');
+const source = join(defaults, 'current'), current = join(root, 'current'), backup = join(root, 'backup');
+const registry = join(root, 'registry.json');
+const builtinManifest = join(root, '.builtin-manifest.json');
+const index = 'ns-index';
+const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
+const log = message => console.error('deploy-base: ' + message);
+function check(file, directory, optional = false) {
+  const s = stat(file);
+  if (!s && optional) return false;
+  if (!s || !(directory ? s.isDirectory() : s.isFile()) || s.uid !== process.getuid())
+    throw Error('refusing symlink, foreign owner or invalid type: ' + file);
+  return true;
+}
+function walk(dir, rel = '', files = []) {
+  check(join(dir, rel), true);
+  for (const name of fs.readdirSync(join(dir, rel))) {
+    const file = join(rel, name);
+    if (stat(join(dir, file)).isDirectory()) walk(dir, file, files);
+    else {
+      check(join(dir, file), false);
+      files.push(file);
+    }
+  }
+  return files;
+}
+function digest(dir) {
+  const hash = createHash('sha256');
+  for (const rel of walk(dir).sort()) {
+    const content = createHash('sha256').update(fs.readFileSync(join(dir, rel))).digest('hex');
+    hash.update(rel).update('\0').update(content);
+  }
+  return hash.digest('hex');
+}
+function readRegistry(path) {
+  const rows = check(path, false, true) ? JSON.parse(fs.readFileSync(path, 'utf8')) : [];
+  if (!Array.isArray(rows) || rows.some(row => !row || typeof row.name !== 'string'))
+    throw Error('invalid skill registry: ' + path);
+  return new Map(rows.map(row => [row.name, row]));
+}
+function readBuiltinManifest(path) {
+  if (!check(path, false, true)) return null;
+  const parsed = JSON.parse(fs.readFileSync(path, 'utf8'));
+  if (!parsed || typeof parsed !== 'object' || !parsed.skills || typeof parsed.skills !== 'object' || Array.isArray(parsed.skills))
+    throw Error('invalid built-in skill manifest: ' + path);
+  return parsed.skills;
+}
+function confirm() {
+  if (mode === 'auto') return true;
+  if (!require('node:tty').isatty(3)) {
+    log('非交互终端，未修改线上技能。同步命令：' + retry);
+    return false;
+  }
+  process.stderr.write('同步以上新增和变更的内置 Skill？[y/N] ');
+  const answer = Buffer.alloc(128);
+  return /^y(es)?$/i.test(answer.toString('utf8', 0, fs.readSync(3, answer)).trim());
+}
+function copySkill(from, to) {
+  fs.cpSync(from, to, { recursive: true });
+  // Preserve executable scripts, even when copying from the read-only base.
+  const result = spawnSync('chmod', ['-R', 'u+w,go-w,a+rX', '--', to]);
+  if (result.status !== 0) throw Error('cannot set permissions: ' + to);
+}
+function writeIndex(dir, rows, names, stagedDir) {
+  const description = '按模拟 IC 分类查找公司共享技能，使用 read() 读取条目中的绝对路径。';
+  const header = '---\nname: ns-index\ndescription: ' + description +
+    '\nmetadata:\n  title: 公司技能总目录\n  category: script-util\n  tier: core\n  author: Novosense\n---\n';
+  const categories = { 'circuit-design': '电路设计', 'sim-verify': '仿真验证', 'layout-phys': '版图',
+    'eda-tool': 'EDA工具', 'script-util': '脚本效率', 'report-flow': '报告规范', 'other': '其他' };
+  const skillCategory = name => {
+    const raw = rows.get(name)?.category;
+    if (Object.hasOwn(categories, raw)) return raw;
+    const candidates = stagedDir ? [join(stagedDir, name, 'SKILL.md'), join(current, name, 'SKILL.md')] : [join(current, name, 'SKILL.md')];
+    for (const skillFile of candidates) {
+      try {
+        if (!fs.existsSync(skillFile)) continue;
+        const text = fs.readFileSync(skillFile, 'utf8');
+        const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] || '';
+        const inlineMeta = /(?:^|\n)metadata:[ \t]*\{([^\n}]*)\}/.exec(fm)?.[1];
+        const blockMeta = /(?:^|\n)metadata:[ \t]*\r?\n((?:[ \t]+[^\n]*\n?)*)/.exec(fm)?.[1];
+        const val = inlineMeta
+          ? /(?:^|,)[ \t]*category[ \t]*:[ \t]*['"]?([a-z0-9-]+)['"]?/.exec(inlineMeta)?.[1]
+          : blockMeta
+            ? /(?:^|\n)[ \t]+category[ \t]*:[ \t]*['"]?([a-z0-9-]+)['"]?/.exec(blockMeta)?.[1]
+            : undefined;
+        if (val && Object.hasOwn(categories, val)) return val;
+        break;
+      } catch {}
+    }
+    return 'other';
+  };
+  const intro = '# 公司技能总目录\n\n' + description + '\n';
+  let body = intro;
+  for (const [key, title] of Object.entries(categories)) {
+    body += '\n## ' + title + '\n';
+    const group = names.filter(name => {
+      const row = rows.get(name);
+      return name !== 'ns-skill-creator-lite' && row?.tier !== 'core' && skillCategory(name) === key;
+    });
+    for (const name of group) {
+      const title = rows.get(name)?.title;
+      body += '- /' + name + (title ? ' · ' + String(title).replace(/\s+/g, ' ') : '') +
+        '\n  ' + join(current, name, 'SKILL.md') + '\n';
+    }
+    if (!group.length) body += '暂无\n';
+  }
+  fs.mkdirSync(dir);
+  if (Array.from(body).length > 6000) {
+    fs.mkdirSync(join(dir, 'references'));
+    fs.writeFileSync(join(dir, 'references/catalog.md'), body);
+    body = intro + '完整分类目录见 references/catalog.md。\n';
+  }
+  fs.writeFileSync(join(dir, 'SKILL.md'), header + body);
+}
+
+// GNU mv on Rocky 8 cannot exchange nonempty directories. Use the bundled Python
+// binding to glibc when available. NFSv3 lacks RENAME_EXCHANGE, so retain a
+// reversible pair of same-filesystem renames under the publication lock there.
+function exchange(a, b) {
+  const python = join(base, 'runtime/python/bin/python3.11');
+  if (!fs.existsSync(python)) return false;
+  const result = spawnSync(python, ['-I', '-B', '-c', `
+import ctypes, errno, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+if not hasattr(libc, 'renameat2'): sys.exit(2)
+if libc.renameat2(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 2):
+    code = ctypes.get_errno()
+    if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP): sys.exit(2)
+    raise OSError(code, os.strerror(code))
+`, a, b], { encoding: 'utf8' });
+  if (result.status === 2) return false;
+  if (result.status !== 0) throw Error('cannot exchange ' + b + ': ' + result.stderr);
+  return true;
+}
+function publish(added, modified, names, initial, managedHashes) {
+  const bundled = readRegistry(join(defaults, 'registry.json')), rows = readRegistry(registry);
+  const prevRows = new Map(rows);
+  const changed = [...added, ...modified];
+  const updatedAt = new Date().toISOString();
+  for (const name of changed) {
+    rows.set(name, { ...(bundled.get(name) ?? { name, version: '1', author: 'Novosense' }), updatedAt });
+  }
+  const stage = fs.mkdtempSync(join(root, '.deploy-'));
+  const undo = [];
+  function move(from, to) {
+    fs.renameSync(from, to);
+    undo.push(() => fs.renameSync(to, from));
+  }
+  function replace(from, to) {
+    if (stat(to)?.isFile()) {
+      // File rename replaces atomically even on NFSv3.
+      const saved = join(stage, 'old-' + undo.length);
+      fs.copyFileSync(to, saved);
+      fs.renameSync(from, to);
+      undo.push(() => fs.renameSync(saved, to));
+      return;
+    }
+    if (stat(to)) {
+      if (exchange(from, to)) {
+        undo.push(() => { if (!exchange(from, to)) throw Error('cannot restore ' + to); });
+        return;
+      }
+      move(to, join(stage, 'old-' + undo.length));
+    }
+    move(from, to);
+  }
+  let clean = true;
+  try {
+    const next = join(stage, 'current');
+    if (initial) {
+      copySkill(source, next);
+      // Also seed any auxiliary files shipped alongside current and registry.json.
+      for (const name of fs.readdirSync(defaults)) {
+        if (name === 'current' || name === 'registry.json' || stat(join(root, name))) continue;
+        const aux = join(stage, 'aux');
+        copySkill(join(defaults, name), aux);
+        move(aux, join(root, name));
+      }
+    } else {
+      fs.mkdirSync(next);
+      for (const name of changed) copySkill(join(source, name), join(next, name));
+    }
+    if (!check(join(next, index), true, true)) writeIndex(join(next, index), rows, names, next);
+    const manifest = join(stage, 'registry.json');
+    fs.writeFileSync(manifest, JSON.stringify([...rows.values()].sort((a,b) => a.name.localeCompare(b.name)), null, 2) + '\n');
+    const provenanceFile = join(stage, '.builtin-manifest.json');
+    const sortedSkills = {};
+    for (const key of Object.keys(managedHashes).sort()) sortedSkills[key] = { sha256: managedHashes[key] };
+    fs.writeFileSync(provenanceFile, JSON.stringify({ version: 1, updatedAt, skills: sortedSkills }, null, 2) + '\n');
+    if (modified.length && !stat(backup)) fs.mkdirSync(backup);
+    for (const name of modified) {
+      const prev = name + '.prev', dest = join(backup, prev), prevMeta = dest + '.json';
+      if (check(dest, true, true)) walk(dest);
+      const hasPrevMeta = check(prevMeta, false, true);
+      copySkill(join(current, name), join(stage, prev));
+      replace(join(stage, prev), dest);
+      const prevRow = prevRows.get(name);
+      if (prevRow) {
+        const stagedMeta = join(stage, prev + '.json');
+        fs.writeFileSync(stagedMeta, JSON.stringify(prevRow, null, 2) + '\n');
+        replace(stagedMeta, prevMeta);
+      } else if (hasPrevMeta) {
+        move(prevMeta, join(stage, 'stale-meta-' + undo.length));
+      }
+    }
+    if (initial) move(next, current);
+    else for (const name of [...changed, index]) replace(join(next, name), join(current, name));
+    replace(manifest, registry);
+    replace(provenanceFile, builtinManifest);
+  } catch (error) {
+    clean = false;
+    for (const restore of undo.reverse()) restore();
+    clean = true;
+    throw error;
+  } finally {
+    if (clean) fs.rmSync(stage, { recursive: true, force: true });
+    else log('恢复未完成，已保留现场：' + stage);
+  }
+}
+function sync() {
+  if (stat(join(root, '.skill-hub-publication'))) throw Error('技能中心有未完成的发布，请先完成或恢复');
+  const initial = !check(current, true, true);
+  check(backup, true, true);
+  check(registry, false, true);
+  const prevManaged = readBuiltinManifest(builtinManifest);
+  walk(defaults);
+  const names = new Set(initial ? [] : fs.readdirSync(current));
+  for (const name of names) {
+    if (!stat(join(current, name)).isDirectory()) throw Error('refusing symlink or non-directory skill: ' + name);
+  }
+  if (names.delete(index)) walk(join(current, index));
+  const added = [], modified = [], conflicts = [];
+  const managedHashes = {};
+  let unchanged = 0;
+  for (const name of fs.readdirSync(source).sort()) {
+    if (name === index) continue;
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) throw Error('invalid built-in skill: ' + name);
+    check(join(source, name), true);
+    const srcHash = digest(join(source, name));
+    if (!names.has(name)) {
+      added.push(name);
+      managedHashes[name] = srcHash;
+      continue;
+    }
+    const curHash = digest(join(current, name));
+    if (srcHash === curHash) {
+      unchanged++;
+      managedHashes[name] = srcHash;
+      continue;
+    }
+    const prevEntry = prevManaged !== null && Object.hasOwn(prevManaged, name) ? prevManaged[name] : null;
+    const isUnmodifiedBuiltin = Boolean(prevEntry && typeof prevEntry.sha256 === 'string' && prevEntry.sha256 === curHash);
+    if (isUnmodifiedBuiltin) {
+      modified.push(name);
+      managedHashes[name] = srcHash;
+    } else {
+      conflicts.push(name);
+    }
+  }
+  const custom = names.size - modified.length - unchanged - conflicts.length;
+  log('内置 Skill SHA-256：新增 (added) ' + (added.join(', ') || '无') + '；变更 (modified) ' +
+    (modified.join(', ') || '无') + '；冲突跳过 (conflict) ' + (conflicts.join(', ') || '无') +
+    '；跳过相同 (unchanged) ' + unchanged + '；保留自定义 (custom) ' + custom);
+  if (conflicts.length) {
+    log('以下内置 Skill 与线上已有自定义或来源不明的公司技能同名，已保留线上版本未覆盖：' + conflicts.join(', '));
+  }
+  if (!initial && !added.length && !modified.length) {
+    // Seed provenance manifest on legacy sites only for built-ins already proven byte-identical.
+    if (prevManaged === null && Object.keys(managedHashes).length > 0) {
+      const sortedSkills = {};
+      for (const key of Object.keys(managedHashes).sort()) sortedSkills[key] = { sha256: managedHashes[key] };
+      const tmpManifest = join(root, '.builtin-manifest.tmp.' + process.pid);
+      fs.writeFileSync(tmpManifest, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), skills: sortedSkills }, null, 2) + '\n');
+      fs.renameSync(tmpManifest, builtinManifest);
+    }
+    return;
+  }
+  if (!initial && !confirm()) return;
+  publish(added, modified, [...names, ...added].sort(), initial, managedHashes);
+  log(initial ? '已初始化默认公司技能' : '已同步内置 Skill、registry.json 和 ns-index');
+}
+// Same Linux abstract socket as Skill Hub, shared by the administrator UI and deployer.
+const server = require('node:net').createServer(socket => socket.destroy());
+const key = createHash('sha256').update(fs.realpathSync(root)).digest('hex');
+server.listen('\0novosense-skill-write-' + key, () => {
+  try { sync(); } finally { server.close(); }
+});
+NODE
+}
 
 stage=$(mktemp -d -- "$parent/.novosense-base-deploy.XXXXXX")
 copy="$stage/new"
 previous="$stage/previous"
-previous_mode=
-switch_started=false
-committed=false
-
-cleanup() {
-  local status=$?
-  if [[ $committed == false ]]; then
-    if [[ $switch_started == true && ! -e $copy && -d $prefix ]]; then
-      if ! chmod u+w -- "$prefix" || ! mv -T -- "$prefix" "$copy"; then
-        log "could not roll back $prefix; staging directory retained at $stage"
-        return 1
-      fi
-    fi
-    if [[ -d $previous ]]; then
-      if ! mv -T -- "$previous" "$prefix"; then
-        log "could not restore previous base at $previous"
-        return 1
-      fi
-    fi
-    if [[ -n $previous_mode && -d $prefix ]]; then
-      chmod "$previous_mode" -- "$prefix" || status=1
-    fi
-  fi
-  # Only the retired tree needs recursive owner write access before deletion.
-  if [[ -d $previous ]]; then chmod -R u+w -- "$previous" || status=1; fi
-  if [[ -d $copy ]]; then chmod -R u+w -- "$copy" || status=1; fi
-  if ! rm -rf -- "$stage"; then
-    log "could not remove staging directory: $stage"
-    status=1
-  fi
-  return "$status"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'log "failed at line $LINENO (exit $?)"' ERR
 
 log "staging base for $prefix"
 cp -a --no-preserve=ownership -- "$source_dir" "$copy"
 has_marker "$copy" || die 'staged base is missing its marker'
 verify_links "$copy"
 verify_plugin_sums "$copy"
-if [[ -f $copy/manifest/SHA256SUMS ]]; then
-  (cd -- "$copy" && sha256sum --check --strict --quiet manifest/SHA256SUMS)
-fi
+[[ -f $copy/manifest/SHA256SUMS && ! -L $copy/manifest/SHA256SUMS ]] ||
+  die 'staged base is missing manifest/SHA256SUMS'
+(cd -- "$copy" && sha256sum --check --strict --quiet manifest/SHA256SUMS)
 
+if [[ -n $releases_dir && $use_shared == true ]]; then
+  chmod u+w -- "$copy"
+  prepare_shared
+fi
 chmod -R a+rX -- "$copy"
 if [[ $readonly_base == true ]]; then
   chmod -R a-w -- "$copy"
@@ -162,23 +945,46 @@ if [[ $check == true && ! -x $copy/scripts/check-env.sh ]]; then
 fi
 
 validate_prefix
-# Moving a directory to another parent requires write access on the directory
-# itself to update its '..' entry. Restore the old root mode if rollback is needed.
 chmod u+w -- "$copy"
 if [[ -d $prefix ]]; then
   previous_mode=$(stat -c %a -- "$prefix")
   chmod u+w -- "$prefix"
   mv -T -- "$prefix" "$previous"
 fi
-switch_started=true
 mv -T -- "$copy" "$prefix"
+moved_new_in_place=true
 if [[ $readonly_base == true ]]; then chmod a-w -- "$prefix"; fi
 verify_permissions "$prefix"
 timeout --kill-after=5s 30s "$prefix/runtime/node/bin/node" --version
 if [[ $check == true ]]; then
   timeout --kill-after=5s 90s "$prefix/scripts/check-env.sh" --base "$prefix"
 fi
+if [[ -n $releases_dir && $use_shared == true ]]; then sync_builtin_skills; fi
 committed=true
+
+if [[ -n $releases_dir ]]; then
+  current_link="$releases_dir/current"
+  tmp_link="$releases_dir/.current.tmp.$$"
+  ln -s "releases/$release_id" "$tmp_link"
+  mv -Tf -- "$tmp_link" "$current_link"
+  log "updated symlink: $current_link -> releases/$release_id"
+
+  kept=0
+  while IFS=$'\t' read -r -d '' _mtime rel_name; do
+    [[ -n $rel_name ]] || continue
+    valid_release_id "$rel_name" || continue
+    rel="$releases_root/$rel_name"
+    has_marker "$rel" || continue
+    if [[ $rel_name == "$release_id" ]] || (( kept < keep_count )); then
+      ((kept += 1))
+      continue
+    fi
+    log "pruning old release beyond keep=$keep_count: $rel_name"
+    chmod -R u+w -- "$rel"
+    rm -rf -- "$rel"
+  done < <(find "$releases_root" -mindepth 1 -maxdepth 1 -type d ! -type l -printf '%T@\t%f\0' | sort -z -rn)
+fi
+
 if [[ $readonly_base == true ]]; then
   log "read-only base ready at $prefix"
 else

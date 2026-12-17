@@ -35,7 +35,7 @@ function run(bin, args, env, expectedStatus = 0) {
 
 function launcherFixture(t, numericUser = false) {
   const home = temporary(t, path.join(tmpdir(), 'ns-launcher-'));
-  const prefix = '/tmp/novosense-analog-agent-';
+  const prefix = '/tmp/novalab-';
   let runtime;
   if (numericUser) {
     // A unique ns account at the very top of the default DSH and Bridge ranges.
@@ -43,7 +43,7 @@ function launcherFixture(t, numericUser = false) {
     fs.mkdirSync(runtime, { mode: 0o700 });
     t.after(() => fs.rmSync(runtime, { recursive: true, force: true }));
   } else {
-    runtime = temporary(t, prefix + 'nsut-');
+    runtime = temporary(t, prefix + 'ns.ut-');
   }
   const base = path.join(home, 'base');
   const bin = path.join(home, 'bin');
@@ -55,13 +55,33 @@ if [ "$1" = -un ]; then echo "${runtime.slice(prefix.length)}"; else exec /usr/b
   return { base, bin, env, home, runtime };
 }
 
+test('NovaLab aliases preserve help, status and Firefox paths for dotted usernames', t => {
+  const { base, env, runtime } = launcherFixture(t);
+  for (const [name, oldName] of [['novalab', 'novosense-dsh'], ['novalab-firefox', 'novosense-firefox']]) {
+    assert.equal(fs.readlinkSync(script(name)), oldName);
+    assert.ok(fs.lstatSync(script(oldName)).isFile());
+    const help = run(script(name), ['--help'], env).stdout;
+    assert.ok(help.startsWith('用法：' + name + ' '));
+    assert.equal(help, run(script(oldName), ['--help'], env).stdout);
+  }
+  const status = name => run(script(name), ['--base', base, 'status', '--json'], env, 1).stdout;
+  const report = status('novalab');
+  assert.equal(report, status('novosense-dsh'));
+  assert.equal(JSON.parse(report).runtime_dir, runtime);
+  const dry = name => run(script(name), ['--base', base, '--firefox', '/bin/true', '--dry-run'], env).stdout;
+  const preview = dry('novalab-firefox');
+  assert.equal(preview, dry('novosense-firefox'));
+  assert.ok(preview.includes('FIREFOX_PROFILE_DIR=' + runtime + '/firefox-profile'));
+});
+
 test('Firefox dry-run and launches use private user.js startup prefs and scrub tokens on exit', t => {
   const { home, base, bin, env, runtime } = launcherFixture(t);
   const firefox = path.join(bin, 'firefox');
   const url = 'http://127.0.0.1:8123/?page=one&token=fixture-secret&pipe=a|b';
   const query = path.join(home, 'url');
   write(query, url + '\n');
-  write(path.join(base, 'bin/novosense-dsh'), `#!/bin/sh
+  write(path.join(base, 'bin/novosense-dsh'), '#!/bin/sh\nexit 1\n', 0o700);
+  write(path.join(base, 'bin/novalab'), `#!/bin/sh
 touch "$HOME/looked-up"
 cat "$HOME/url"
 `, 0o700);
@@ -91,7 +111,7 @@ if (userJs) {
 console.log(JSON.stringify({ args, userJs }));
 process.exitCode = Number(process.env.FF_STATUS || 0);
 `, 0o700);
-  const cli = script('novosense-firefox');
+  const cli = script('novalab-firefox');
   const flags = ['--base', base, '--firefox', firefox];
   const profile = path.join(runtime, 'firefox-profile');
   fs.chmodSync(runtime, 0o750);
@@ -116,6 +136,8 @@ process.exitCode = Number(process.env.FF_STATUS || 0);
       keepCustom: true,
     },
   ]) {
+    // Exercise a rollback base with just the legacy command on the second launch.
+    if (options.keepCustom) fs.renameSync(path.join(base, 'bin/novalab'), path.join(base, 'bin/novosense-dsh'));
     const result = run(cli, [...flags, ...options.args], { ...env, DISPLAY: ':0', FF_STATUS: '7' }, 7);
     const { args, userJs } = JSON.parse(result.stdout);
     assert.deepEqual(args, ['--no-remote', '--profile', options.profile]);
@@ -181,9 +203,9 @@ test('Real bundled Firefox preserves SameSite=Strict cookie on first DSH login w
   t.after(() => server.close());
   const port = server.address().port;
   const loginUrl = `http://127.0.0.1:${port}/?token=real-ff-samesite-secret`;
-  write(path.join(base, 'bin/novosense-dsh'), `#!/bin/sh\necho '${loginUrl}'\n`, 0o700);
+  write(path.join(base, 'bin/novalab'), `#!/bin/sh\necho '${loginUrl}'\n`, 0o700);
 
-  const child = spawn(script('novosense-firefox'), [
+  const child = spawn(script('novalab-firefox'), [
     '--base', base, '--firefox', bundled, '--system-ime', '--dsh', '--headless',
   ], { env: { ...env, DISPLAY: ':0' }, stdio: 'pipe' });
   let stderr = '';
@@ -245,7 +267,7 @@ test('virtuoso-hook backs up once, updates only its guarded block and preserves 
   const suffix = 'printf("still here")\n';
   const relative = 'runtime/virtuoso/novosense_bridge_autoload.il';
   const autoload = path.join(base, relative);
-  const hook = (...args) => run(script('novosense-dsh'), ['--base', base, 'virtuoso-hook', ...args], env).stdout;
+  const hook = (...args) => run(script('novalab'), ['--base', base, 'virtuoso-hook', ...args], env).stdout;
   write(autoload, '');
   assert.match(hook('uninstall'), /未安装/);
   assert.equal(fs.existsSync(target), false);
@@ -273,7 +295,7 @@ test('virtuoso-hook backs up once, updates only its guarded block and preserves 
   fs.appendFileSync(target, suffix);
   const moved = path.join(home, 'new base', relative);
   write(moved, '');
-  run(script('novosense-dsh'), ['--base', path.join(home, 'new base'), 'virtuoso-hook', 'install'], env);
+  run(script('novalab'), ['--base', path.join(home, 'new base'), 'virtuoso-hook', 'install'], env);
   assert.equal(fs.readFileSync(target, 'utf8'), expected.replaceAll(autoload, moved) + suffix);
   fs.unlinkSync(moved);
   const status = JSON.parse(hook('status', '--json'));
@@ -289,7 +311,7 @@ test('virtuoso-hook backs up once, updates only its guarded block and preserves 
 
 test('virtuoso-hook preserves non-UTF8 bytes and a missing final newline, rejecting unsafe edits', t => {
   const { home, base, env } = launcherFixture(t);
-  const cli = script('novosense-dsh');
+  const cli = script('novalab');
   const flags = ['--base', base, 'virtuoso-hook'];
   const target = path.join(home, '.cdsinit');
   const engineer = path.join(home, 'engineer.il');
@@ -318,7 +340,7 @@ test('virtuoso-hook preserves non-UTF8 bytes and a missing final newline, reject
 test('status lists only owned live Virtuoso identities without changing DSH state or exposing tokens', t => {
   const { home, base, env, runtime } = launcherFixture(t, true);
   const flags = ['--base', base, 'status'];
-  const status = (...args) => run(script('novosense-dsh'), [...flags, ...args], env, 1).stdout;
+  const status = (...args) => run(script('novalab'), [...flags, ...args], env, 1).stdout;
   const report = () => JSON.parse(status('--json'));
   const registry = path.join(runtime, 'virtuoso-instances');
   const pid = process.pid;
@@ -336,11 +358,11 @@ test('status lists only owned live Virtuoso identities without changing DSH stat
   write(entry, JSON.stringify({ ...live, token: 'do-not-print' }));
   write(path.join(registry, '99999999.json'), JSON.stringify({ ...live, pid: 99999999 }));
   write(path.join(registry, '1.json'), '{broken');
-  const user = runtime.slice('/tmp/novosense-analog-agent-'.length);
+  const user = runtime.slice('/tmp/novalab-'.length);
   const canvasPort = 22000 + Number(user.slice(2)) % 4000;
   assert.deepEqual(report(), {
     running: false, healthy: false, pid: null, port: null, user,
-    dsh_home: path.join(home, '.novosense-analog-agent/dsh'), runtime_dir: runtime,
+    dsh_home: path.join(home, '.novalab/dsh'), runtime_dir: runtime,
     canvas_port: canvasPort, canvas_port_source: 'derived',
     bridge_port: 31999, bridge_port_source: 'derived', log: path.join(runtime, 'dsh.log'), virtuoso_instances: [live],
   });
@@ -373,7 +395,7 @@ test('launcher exports dynamic Bridge and managed Virtuoso settings with user an
   const { home, base, env } = launcherFixture(t);
   prepareDsh(base);
   const launch = () => {
-    run(script('novosense-dsh'), ['--base', base, 'start', '--foreground', '--workspace', home], {
+    run(script('novalab'), ['--base', base, 'start', '--foreground', '--workspace', home], {
       ...env, NOVOSENSE_SIM_SCRATCH: path.join(home, 'scratch'),
     });
     return fs.readFileSync(path.join(home, 'child.env'), 'utf8').split('\n');
@@ -387,7 +409,7 @@ test('launcher exports dynamic Bridge and managed Virtuoso settings with user an
     'NOVOSENSE_MANAGED_VIRTUOSO_MAX=4', 'NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC=60',
     'NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB=4096', '',
   ].join('\n'));
-  write(path.join(home, '.novosense-analog-agent/user.env'), 'NOVOSENSE_MANAGED_VIRTUOSO_MAX=3\nNOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN=200\n');
+  write(path.join(home, '.novalab/user.env'), 'NOVOSENSE_MANAGED_VIRTUOSO_MAX=3\nNOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN=200\n');
   env.NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC = '90';
   const configured = launch();
   assert.ok(configured.includes('NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE=29000'));
@@ -401,7 +423,7 @@ test('E_PORT_CONTRACT: launcher matches the shared Bridge vectors and configurat
   const { home, base, env } = launcherFixture(t, true);
   prepareDsh(base);
   const cases = JSON.parse(fs.readFileSync(new URL('./bridge-ports.json', import.meta.url), 'utf8'));
-  const status = (input, code) => run(script('novosense-dsh'), ['--base', base, 'status', '--json'], { ...env, ...input }, code);
+  const status = (input, code) => run(script('novalab'), ['--base', base, 'status', '--json'], { ...env, ...input }, code);
   for (const entry of cases) {
     const result = status(entry.env, entry.port === null ? 2 : 1);
     if (entry.port === null) assert.match(result.stderr, /端口/);
@@ -409,7 +431,7 @@ test('E_PORT_CONTRACT: launcher matches the shared Bridge vectors and configurat
   }
   write(path.join(base, 'config/site.env'), 'NOVOSENSE_BRIDGE_PORT=27010\n');
   assert.equal(JSON.parse(status({}, 1).stdout).bridge_port, 27010);
-  write(path.join(home, '.novosense-analog-agent/user.env'), 'NOVOSENSE_BRIDGE_PORT=27011\n');
+  write(path.join(home, '.novalab/user.env'), 'NOVOSENSE_BRIDGE_PORT=27011\n');
   assert.equal(JSON.parse(status({}, 1).stdout).bridge_port, 27011);
   assert.equal(JSON.parse(status({ RB_PORT: '27012' }, 1).stdout).bridge_port, 27012);
 });
@@ -425,7 +447,7 @@ case "$1" in
 esac
 `, 0o700);
   for (const entry of cases) {
-    const result = run(script('novosense-dsh'), ['--base', base, 'status', '--json'], {
+    const result = run(script('novalab'), ['--base', base, 'status', '--json'], {
       ...env, ...entry.env, TEST_USERNAME: entry.username, TEST_UID: String(entry.uid),
       NOVOSENSE_VIRTUOSO_REGISTRY_DIR: path.join(runtime, 'virtuoso-instances'),
     }, entry.port === null ? 2 : 1);
@@ -446,7 +468,7 @@ test('DSH inherits the Canvas candidate and band with process, user and site pre
   const canvas = path.join(base, 'runtime/analog-canvas');
   fs.mkdirSync(canvas, { recursive: true });
   env.NOVOSENSE_ANALOG_CANVAS_DIST = path.join(home, 'old-base/runtime/analog-canvas');
-  const cli = script('novosense-dsh');
+  const cli = script('novalab');
   const args = ['--base', base, 'start', '--foreground', '--workspace', home];
   const child = path.join(home, 'child.env');
   env.NOVOSENSE_SIM_SCRATCH = path.join(home, 'scratch');
@@ -465,7 +487,7 @@ test('DSH inherits the Canvas candidate and band with process, user and site pre
   launch(22000 + process.getuid() % 4000, 22000, 4000);
   write(path.join(base, 'config/site.env'), 'NOVOSENSE_CANVAS_PORT=23011\nNOVOSENSE_CANVAS_PORT_BASE=23000\nNOVOSENSE_CANVAS_PORT_SPAN=1000\n');
   launch(23011, 23000, 1000);
-  write(path.join(home, '.novosense-analog-agent/user.env'), 'NOVOSENSE_CANVAS_PORT=24012\nNOVOSENSE_CANVAS_PORT_BASE=24000\nNOVOSENSE_CANVAS_PORT_SPAN=500\n');
+  write(path.join(home, '.novalab/user.env'), 'NOVOSENSE_CANVAS_PORT=24012\nNOVOSENSE_CANVAS_PORT_BASE=24000\nNOVOSENSE_CANVAS_PORT_SPAN=500\n');
   launch(24012, 24000, 500);
   env.NOVOSENSE_CANVAS_PORT = '1024';
   env.NOVOSENSE_CANVAS_PORT_BASE = '25000';
@@ -480,7 +502,7 @@ test('launcher normalizes the local child connection but preserves an SSH tunnel
   const { home, base, env } = launcherFixture(t);
   prepareDsh(base);
   const launch = host => {
-    run(script('novosense-dsh'), ['--base', base, 'start', '--foreground', '--workspace', home], {
+    run(script('novalab'), ['--base', base, 'start', '--foreground', '--workspace', home], {
       ...env, NOVOSENSE_SIM_SCRATCH: path.join(home, 'scratch'), RB_PORT_OVERRIDE: '27001',
       RB_PORT: '27002', NOVOSENSE_BRIDGE_PORT: '28001', VB_REMOTE_HOST: host,
       VB_LOCAL_PORT: '28002', VB_REMOTE_PORT: '65476',
@@ -506,14 +528,14 @@ test('DSH foreground child inherits site limits and scratch, and resolves bundle
   const site = keys.map((key, i) => key + '="' + values[i] + '"').join('\n');
   const sitePath = path.join(base, 'config/site.env');
   write(sitePath, site + '\n');
-  write(path.join(home, '.novosense-analog-agent/user.env'), [...keys, 'NOVOSENSE_SHARED_SKILLS_DIR'].map(key => key + '=""').join('\n'));
+  write(path.join(home, '.novalab/user.env'), [...keys, 'NOVOSENSE_SHARED_SKILLS_DIR'].map(key => key + '=""').join('\n'));
   prepareDsh(base);
   const defaults = path.join(base, 'skills-default');
   fs.mkdirSync(path.join(defaults, 'current'), { recursive: true });
   for (const shared of [defaults, path.join(home, 'admin-skills')]) {
     if (shared !== defaults) write(sitePath, site + '\nNOVOSENSE_SHARED_SKILLS_DIR="' + shared + '"\n');
     const launchEnv = shared === defaults ? env : { ...env, NOVOSENSE_SHARED_SKILLS_DIR: '' };
-    run(script('novosense-dsh'), ['--base', base, 'start', '--foreground', '--workspace', home], launchEnv);
+    run(script('novalab'), ['--base', base, 'start', '--foreground', '--workspace', home], launchEnv);
     const lines = fs.readFileSync(path.join(home, 'child.env'), 'utf8').split('\n');
     for (const [i, key] of keys.entries()) assert.ok(lines.includes(key + '=' + values[i]), key);
     assert.ok(lines.includes('NOVOSENSE_SHARED_SKILLS_DIR=' + shared));
@@ -565,7 +587,7 @@ test('launcher flock releases on SIGKILL, rejects a concurrent stop and refuses 
   prepareDsh(base);
   const site = path.join(base, 'config/site.env');
   run('mkfifo', [site], env);
-  const cli = script('novosense-dsh');
+  const cli = script('novalab');
   const lock = path.join(runtime, 'launcher.lock');
   const first = spawn(cli, ['--base', base, 'init'], { env, stdio: 'ignore' });
   const exit = once(first, 'exit');
@@ -595,10 +617,10 @@ test('launcher flock releases on SIGKILL, rejects a concurrent stop and refuses 
 
 test('site and personal locale/picker settings reach DSH; only the default gateway patch is rendered', t => {
   const { base, home, env, runtime } = launcherFixture(t);
-  const cli = script('novosense-dsh');
+  const cli = script('novalab');
   const flags = ['--base', base, 'start', '--foreground', '--workspace', home];
-  const user = path.join(home, '.novosense-analog-agent/user.env');
-  const locale = path.join(home, '.novosense-analog-agent/dsh/profiles/web/cordis.patch.yml');
+  const user = path.join(home, '.novalab/user.env');
+  const locale = path.join(home, '.novalab/dsh/profiles/web/cordis.patch.yml');
   const gateway = 'http://localhost:8088/dev&a';
   prepareDsh(base, 'printf "%s\\n" "$@" > "$HOME/web.args"\nenv > "$HOME/child.env"\nsleep 0.1');
   write(locale, '[]\n');
@@ -658,7 +680,7 @@ async function unusedDshPair() {
 
 test('DSH retries bind collisions inside its own range; pinned ports and invalid ranges fail', async t => {
   const { base, home, env, runtime } = launcherFixture(t, true);
-  const cli = script('novosense-dsh');
+  const cli = script('novalab');
   prepareDsh(base, 'exec node "$HOME/service.cjs" "$0" "$@"');
   env.NOVOSENSE_SIM_SCRATCH = path.join(home, 'scratch');
   const flags = ['--base', base];
@@ -691,9 +713,13 @@ if (fs.existsSync(home + '/collide')) {
     assert.equal(status.port, low);
     assert.equal(status.bridge_port, 31999);
     const inode = fs.statSync(path.join(runtime, 'launcher.lock')).ino;
-    write(path.join(base, 'bin/novosense-firefox'), '#!/bin/sh\necho opened > "$HOME/opened"\n', 0o700);
+    write(path.join(base, 'bin/novosense-firefox'), '#!/bin/sh\necho legacy > "$HOME/opened"\n', 0o700);
+    write(path.join(base, 'bin/novalab-firefox'), '#!/bin/sh\necho opened > "$HOME/opened"\n', 0o700);
     run(cli, [...flags, 'open'], env);
-    assert.ok(fs.existsSync(path.join(home, 'opened')));
+    assert.equal(fs.readFileSync(path.join(home, 'opened'), 'utf8'), 'opened\n');
+    fs.unlinkSync(path.join(base, 'bin/novalab-firefox'));
+    run(cli, [...flags, 'open'], env);
+    assert.equal(fs.readFileSync(path.join(home, 'opened'), 'utf8'), 'legacy\n');
     run(cli, [...flags, 'restart'], env);
     assert.equal(fs.statSync(path.join(runtime, 'launcher.lock')).ino, inode);
   } finally {
@@ -718,14 +744,14 @@ if (fs.existsSync(home + '/collide')) {
 
 
 // --detach and orphaned IME self-healing regression tests
-test('novosense-firefox --detach returns promptly while detached Firefox stays alive', async t => {
+test('novalab-firefox --detach returns promptly while detached Firefox stays alive', async t => {
   const { home, base, bin, runtime, env } = launcherFixture(t);
   write(path.join(bin, 'python3.11'), '#!/bin/sh\nexit 0\n', 0o700);
   const pidFile = path.join(home, 'ff.pid');
   const stubFf = path.join(home, 'fake-firefox');
   write(stubFf, `#!/bin/sh\necho $$ > "${pidFile}"\nsleep 30\n`, 0o700);
 
-  const res = run(script('novosense-firefox'), [
+  const res = run(script('novalab-firefox'), [
     '--base', base, '--firefox', stubFf, '--system-ime', '--detach', 'http://127.0.0.1:17000/',
   ], { ...env, DISPLAY: ':99' });
   assert.match(res.stderr, /已在后台启动/);
@@ -737,7 +763,7 @@ test('novosense-firefox --detach returns promptly while detached Firefox stays a
   assert.ok(fs.existsSync(path.join(runtime, 'firefox.log')));
 });
 
-test('novosense-firefox self-heals orphaned portable IME daemons but refuses live Firefox', async t => {
+test('novalab-firefox self-heals orphaned portable IME daemons but refuses live Firefox', async t => {
   const { home, base, bin, runtime, env } = launcherFixture(t);
   write(path.join(bin, 'python3.11'), '#!/bin/sh\nexit 0\n', 0o700);
   const imeDir = path.join(base, 'runtime/ime');
@@ -760,7 +786,7 @@ test('novosense-firefox self-heals orphaned portable IME daemons but refuses liv
 
   const stubFf = path.join(home, 'fake-firefox');
   write(stubFf, '#!/bin/sh\nexit 0\n', 0o700);
-  const res = run(script('novosense-firefox'), [
+  const res = run(script('novalab-firefox'), [
     '--base', base, '--ime-dir', imeDir, '--firefox', stubFf, 'http://127.0.0.1:17000/',
   ], { ...env, DISPLAY: display }, 3);
   assert.match(res.stderr, /自动清理/);
@@ -777,9 +803,47 @@ test('novosense-firefox self-heals orphaned portable IME daemons but refuses liv
   });
   t.after(() => { try { liveFf.kill('SIGKILL'); } catch {} });
   write(path.join(imeRunDir, 'lock/firefox.pid'), `${liveFf.pid}\n`, 0o600);
-  const blocked = run(script('novosense-firefox'), [
+  const blocked = run(script('novalab-firefox'), [
     '--base', base, '--ime-dir', imeDir, '--firefox', stubFf, 'http://127.0.0.1:17000/',
   ], { ...env, DISPLAY: display }, 3);
   assert.match(blocked.stderr, /仍在运行的旧内置 Firefox/);
   process.kill(liveFf.pid, 0);
+});
+
+test('novalab-firefox whitelists bundled fonts in user.js for Linux content sandbox and preserves it after login scrub', t => {
+  const tmp = fs.mkdtempSync(path.join(tmpdir(), 'novosense-ff-fonts-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const base = path.join(tmp, 'base');
+  const home = path.join(tmp, 'home');
+  const profileDir = path.join(tmp, 'profile');
+  fs.mkdirSync(path.join(base, 'runtime/fonts'), { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  write(path.join(base, 'runtime/fonts/FONTS_MARKER'), 'ok\n');
+  const stubFf = path.join(home, 'fake-firefox');
+  const seenUserJs = path.join(home, 'seen-user.js');
+  write(stubFf, `#!/bin/sh\ncp "${profileDir}/user.js" "${seenUserJs}"\nexit 0\n`, 0o700);
+  const env = { ...process.env, HOME: home, DISPLAY: ':99' };
+  delete env.FONTCONFIG_FILE;
+
+  const dry = run(script('novalab-firefox'), [
+    '--dry-run', '--base', base, '--system-ime', '--profile', profileDir, '--firefox', stubFf, 'http://127.0.0.1:17001/?token=secret123',
+  ], env);
+  assert.match(dry.stdout, new RegExp(`FIREFOX_FONT_SANDBOX_WHITELIST=${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/runtime/fonts/,`));
+  assert.match(dry.stdout, /fontconfig\/[0-9a-f]{12}\/$/m);
+
+  run(script('novalab-firefox'), [
+    '--base', base, '--system-ime', '--headless', '--profile', profileDir, '--firefox', stubFf, 'http://127.0.0.1:17001/?token=secret123',
+  ], env);
+
+  const during = fs.readFileSync(seenUserJs, 'utf8');
+  assert.match(during, /BEGIN novosense-firefox-fonts/);
+  assert.match(during, /user_pref\("security\.sandbox\.content\.read_path_whitelist"/);
+  assert.match(during, /runtime\/fonts\//);
+  assert.match(during, /BEGIN novosense-firefox-login/);
+  assert.match(during, /secret123/);
+
+  const after = fs.readFileSync(path.join(profileDir, 'user.js'), 'utf8');
+  assert.match(after, /BEGIN novosense-firefox-fonts/, 'font sandbox whitelist must survive login scrub on exit');
+  assert.match(after, /security\.sandbox\.content\.read_path_whitelist/);
+  assert.doesNotMatch(after, /secret123/, 'login token must still be scrubbed on exit');
 });

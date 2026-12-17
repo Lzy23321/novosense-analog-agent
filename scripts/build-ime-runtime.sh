@@ -319,6 +319,23 @@ if shifts_l != 1 or shifts_r != 1 or binders != 1:
 path.write_text(settings, encoding="utf-8")
 RIME_CONFIG
 
+python3.11 - "$rime_data/rime_ice.schema.yaml" <<'RIME_EMOJI'
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+schema = path.read_text(encoding="utf-8")
+schema, count = re.subn(
+    r"(?m)(^  - name: emoji\n(?:    [^\n]*\n)*?    reset: )1\b",
+    r"\g<1>0",
+    schema,
+)
+if count != 1:
+    sys.exit(f"could not disable default emoji switch in {path} (count={count})")
+path.write_text(schema, encoding="utf-8")
+RIME_EMOJI
+
 if ! env -i PATH=/usr/bin:/bin HOME="$work/home" LC_ALL=C GLOG_logtostderr=1 \
   LD_LIBRARY_PATH="$ime/lib64" timeout --kill-after=10s 5m \
   "$local_prefix/bin/rime_deployer" --build "$work/rime-user" "$rime_data" "$rime_data/build" \

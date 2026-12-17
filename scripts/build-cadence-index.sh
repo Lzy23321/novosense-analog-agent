@@ -31,7 +31,7 @@ done
 [[ -x $python_bin ]] || die "python binary not executable: $python_bin"
 
 if [[ -z $cds_dir ]]; then
-  for cand in /eda/cadence/IC261 /eda/cadence/IC231 /eda/cadence/IC618; do
+  for cand in /apps/Cadence/IC261 /apps/Cadence/IC251 /apps/Cadence/IC231 /apps/Cadence/IC618.320 /apps/Cadence/IC618               /eda/cadence/IC261 /eda/cadence/IC231 /eda/cadence/IC618; do
     if [[ -d "$cand/doc/finder/SKILL" ]]; then
       cds_dir=$cand
       break
@@ -44,8 +44,8 @@ if [[ -z $cds_dir || ! -d "$cds_dir/doc/finder/SKILL" ]]; then
   exit 0
 fi
 
-if [[ ! -d /opt/virtuoso-bridge-lite/src/src ]]; then
-  log "/opt/virtuoso-bridge-lite/src/src not found; skipping prebuilt index"
+if ! "$python_bin" -I -B -c "import virtuoso_bridge.unified_search" >/dev/null 2>&1; then
+  log "virtuoso_bridge.unified_search not available in $python_bin; skipping prebuilt index"
   exit 0
 fi
 

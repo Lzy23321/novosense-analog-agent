@@ -386,7 +386,7 @@ function bridgeChildEnv(env: NodeJS.ProcessEnv, port: number): NodeJS.ProcessEnv
   return child
 }
 
-const HOOK_COMMAND = 'novosense-dsh virtuoso-hook install'
+const HOOK_COMMAND = 'novalab virtuoso-hook install'
 
 function instanceSummary({ instance_id, kind, pid, port, cds_lib_path, cwd, display }: VirtuosoInstanceRecord) {
   return { instance_id, kind, pid, port, cds_lib_path, cwd, display }

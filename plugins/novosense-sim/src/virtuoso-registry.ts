@@ -26,7 +26,7 @@ export interface VirtuosoInstanceRecord {
 
 export function resolveVirtuosoRegistryDir(env: NodeJS.ProcessEnv = process.env): string {
   const username = userInfo().username
-  return resolve(env.NOVOSENSE_VIRTUOSO_REGISTRY_DIR || `/tmp/novosense-analog-agent-${username}/virtuoso-instances`)
+  return resolve(env.NOVOSENSE_VIRTUOSO_REGISTRY_DIR || `/tmp/novalab-${username}/virtuoso-instances`)
 }
 
 export function readCurrentBootId(): string {

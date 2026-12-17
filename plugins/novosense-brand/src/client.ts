@@ -1,4 +1,5 @@
 import { createElement, useSyncExternalStore, type ReactNode } from 'react'
+import { syncMenuPositions } from './menu-position.ts'
 import copy from '../locale/en.json'
 import mark from '../assets/mark.svg?raw'
 import markDark from '../assets/mark-dark.svg?raw'
@@ -87,5 +88,8 @@ export function apply(ctx: ClientContext): void {
       console.warn('NovaLab theme override unavailable', error)
     }
   })
-  if (typeof document !== 'undefined') ctx.effect(() => syncDocumentTitle(document))
+  if (typeof document !== 'undefined') {
+    ctx.effect(() => syncDocumentTitle(document))
+    ctx.effect(() => syncMenuPositions(document))
+  }
 }

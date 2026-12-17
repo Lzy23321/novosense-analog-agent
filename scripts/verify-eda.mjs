@@ -197,9 +197,11 @@ async function verifyVirtuoso(sim, pdk, workspace, signal) {
   const cdsLibPath = stageVirtuosoProject(pdk, workspace)
   const base = await bridgeBase(workspace, signal)
   const env = { ...process.env, NOVOSENSE_BASE_DIR: base, VB_CACHE_DIR: join(workspace, 'cache'), VB_REMOTE_SCRATCH_ROOT: workspace }
+  const username = userInfo().username
+  if (!/^[a-zA-Z0-9_.-]+$/.test(username)) throw new Error('Unsafe username for the runtime directory')
+  const registry = env.NOVOSENSE_VIRTUOSO_REGISTRY_DIR || `/tmp/novalab-${username}/virtuoso-instances`
   const VirtuosoPool = await loadPool(sim)
   const pool = new VirtuosoPool({ env, autoloadIlPath: join(repo, 'runtime/virtuoso/novosense_bridge_autoload.il') })
-  const registry = env.NOVOSENSE_VIRTUOSO_REGISTRY_DIR || `/tmp/novosense-analog-agent-${userInfo().username}/virtuoso-instances`
   const started = performance.now()
   let result, instance, displayPid
   try {

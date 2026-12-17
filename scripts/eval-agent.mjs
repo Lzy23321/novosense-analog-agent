@@ -20,7 +20,7 @@ import { summarizeResultsV2 } from './lib/eval-stats.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 const defaultCases = path.join(root, 'docs/evals/cases.json')
-const userRoot = () => path.join(os.homedir(), '.novosense-analog-agent')
+const userRoot = () => path.join(os.homedir(), '.novalab')
 
 export { validateCases }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -54,7 +54,15 @@ if (process.env.NOVOSENSE_TEST_MODE === 'release') {
 
   test('release base ships the current launchers, checks and six rebuilt plugins', () => {
     const stale = file => `E_STALE_BASE: ${file} 与本次构建不同，请重新构建或检查 NOVOSENSE_BASE_DIR`;
-    for (const file of ['bin/novosense-dsh', 'bin/novosense-firefox', 'scripts/check-env.sh', 'scripts/version-lock.sh']) {
+    for (const [name, legacy] of [['novalab', 'novosense-dsh'], ['novalab-firefox', 'novosense-firefox']]) {
+      const launcher = join(baseDir, 'bin', name);
+      const stat = lstatSync(launcher);
+      assert.ok(stat.isFile(), stale(name));
+      assert.equal(stat.mode & 0o111, 0o111, stale(name));
+      assert.equal(readlinkSync(join(baseDir, 'bin', legacy)), name, stale(legacy));
+      assert.ok(readFileSync(launcher).equals(readFileSync(join(repo, 'scripts', legacy))), stale(name));
+    }
+    for (const file of ['scripts/check-env.sh', 'scripts/version-lock.sh']) {
       assert.ok(readFileSync(join(baseDir, file)).equals(readFileSync(join(repo, 'scripts', file.split('/')[1]))), stale(file));
     }
     const offline = join(baseDir, 'plugins-offline');

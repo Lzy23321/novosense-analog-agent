@@ -35,8 +35,13 @@ os=$(uname -s 2>/dev/null || echo unknown); arch=$(uname -m 2>/dev/null || echo 
 [[ $arch == x86_64 ]] && add architecture ok "$arch" || add architecture fail "Expected x86_64, found $arch"
 glibc=$(ldd --version 2>&1 | head -n1 || true)
 [[ -n $glibc ]] && add glibc ok "$glibc" || add glibc fail "ldd unavailable"
-uid=$(id -u 2>/dev/null || echo unknown); user=$(id -un 2>/dev/null || echo unknown)
-add identity ok "uid=$uid user=$user"
+uid=$(id -u 2>/dev/null || echo unknown)
+if USER_KEY=$(id -un) && [[ $USER_KEY =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+ add identity ok "uid=$uid user=$USER_KEY"
+else
+ USER_KEY=
+ add identity fail "Cannot determine a safe username"
+fi
 if [[ -n $base ]]; then
  base=$(cd -- "$base" 2>/dev/null && pwd -P) || { add base fail "Base path inaccessible"; base=; }
  if [[ -n $base ]]; then
@@ -61,8 +66,14 @@ else
  has git && add git ok "$(git --version 2>&1)" || add git fail "git unavailable"
  [[ -d $script_dir/../upstream ]] && add upstream ok "upstream directory exists" || add upstream fail "upstream directory missing"
 fi
-tmp=/tmp/novosense-analog-agent-$user
-if mkdir -p -m 0700 -- "$tmp" 2>/dev/null && [[ -w $tmp ]]; then add temp_directory ok "$tmp is writable"; else add temp_directory fail "$tmp is not writable"; fi
+if [[ -n $USER_KEY ]]; then
+ tmp=/tmp/novalab-$USER_KEY
+ if mkdir -p -m 0700 -- "$tmp" 2>/dev/null && [[ ! -L $tmp && -O $tmp && -w $tmp ]]; then
+  add temp_directory ok "$tmp is writable"
+ else
+  add temp_directory fail "$tmp is not a writable directory owned by the current user"
+ fi
+fi
 if [[ $json == true ]]; then
  printf '{"ok":%s,"checks":[' "$([[ $failed == 0 ]] && echo true || echo false)"
  for i in "${!names[@]}"; do ((i==0)) || printf ','; printf '{"name":"%s","status":"%s","detail":"%s"}' "${names[$i]}" "${statuses[$i]}" "${details[$i]}"; done

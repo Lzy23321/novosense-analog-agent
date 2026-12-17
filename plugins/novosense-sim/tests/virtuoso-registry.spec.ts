@@ -33,7 +33,9 @@ describe('Virtuoso instance registry', () => {
   }
 
   it('resolves a per-user default, the direct override and live proc identity', () => {
-    expect(resolveVirtuosoRegistryDir({ USER: 'ns503' })).toBe(`/tmp/novosense-analog-agent-${userInfo().username}/virtuoso-instances`)
+    const defaultDir = `/tmp/novalab-${userInfo().username}/virtuoso-instances`
+    expect(resolveVirtuosoRegistryDir({})).toBe(defaultDir)
+    expect(resolveVirtuosoRegistryDir({ USER: 'forged-user' })).toBe(defaultDir)
     expect(resolveVirtuosoRegistryDir(env)).toBe(root)
     expect(readCurrentBootId()).toMatch(/^[a-f0-9-]{36}$/)
     expect(readProcStartTicks(process.pid)).toBeGreaterThan(0)

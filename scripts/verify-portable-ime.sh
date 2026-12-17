@@ -18,7 +18,7 @@ done
 if ((!INSIDE)); then
   for tool in bwrap Xvfb; do command -v "$tool" >/dev/null || fail "缺少验收工具 $tool（生产使用无需此工具）"; done
   BASE_DIR=$(readlink -f -- "$BASE_DIR")
-  [[ -f $BASE_DIR/runtime/ime/IME_MARKER && -x $BASE_DIR/runtime/firefox/firefox && -x $BASE_DIR/bin/novosense-firefox ]] || fail "请先构建含 runtime/firefox 和 runtime/ime 的底座：$BASE_DIR"
+  [[ -f $BASE_DIR/runtime/ime/IME_MARKER && -x $BASE_DIR/runtime/firefox/firefox && -x $BASE_DIR/bin/novalab-firefox ]] || fail "请先构建含 runtime/firefox 和 runtime/ime 的底座：$BASE_DIR"
   WORK=$(mktemp -d /var/tmp/novosense-ime-verify.XXXXXXXX)
   trap 'rm -rf -- "$WORK"' EXIT
   mkdir "$WORK/empty"
@@ -91,11 +91,11 @@ export XDG_RUNTIME_DIR=$TEST_DIR/xdg-runtime
 mkdir "$XDG_RUNTIME_DIR"
 chmod 0700 "$XDG_RUNTIME_DIR"
 IME_DIR=$BASE_DIR/runtime/ime
-USER_KEY=$(id -un)
-USER_KEY=$(printf '%s' "$USER_KEY" | LC_ALL=C tr -c 'a-zA-Z0-9_-' '_')
+USER_KEY=$(id -un) || fail '无法识别当前用户'
+[[ $USER_KEY =~ ^[a-zA-Z0-9_.-]+$ ]] || fail '用户名无法安全用于临时目录'
 DISPLAY_KEY=disp-$(printf '%s' "$DISPLAY" | LC_ALL=C tr -c 'a-zA-Z0-9_-' '_')
-IME_RUN_DIR=/tmp/novosense-analog-agent-$USER_KEY/ime/$DISPLAY_KEY
-RIME_USER_DIR=/tmp/novosense-analog-agent-$USER_KEY/rime-user/$DISPLAY_KEY
+IME_RUN_DIR=/tmp/novalab-$USER_KEY/ime/$DISPLAY_KEY
+RIME_USER_DIR=/tmp/novalab-$USER_KEY/rime-user/$DISPLAY_KEY
 PROFILE_DIR=$TEST_DIR/profile
 mkdir "$PROFILE_DIR"
 cat > "$PROFILE_DIR/user.js" <<'PREFS'
@@ -114,7 +114,7 @@ cat > "$TEST_DIR/input.html" <<'HTML'
 <input id="test" autofocus style="position:absolute;left:20px;top:60px;width:800px;height:64px;font-size:30px">
 <script>const i=document.getElementById('test');i.addEventListener('input',()=>document.title='NOVOSENSE_IME_RESULT:'+i.value);window.onload=()=>i.focus();</script>
 HTML
-"$BASE_DIR/bin/novosense-firefox" --base "$BASE_DIR" --profile "$PROFILE_DIR" "file://$TEST_DIR/input.html" > "$TEST_DIR/launcher.log" 2>&1 &
+"$BASE_DIR/bin/novalab-firefox" --base "$BASE_DIR" --profile "$PROFILE_DIR" "file://$TEST_DIR/input.html" > "$TEST_DIR/launcher.log" 2>&1 &
 LAUNCH_PID=$!
 for attempt in $(seq 1 300); do
   [[ ! -s $IME_RUN_DIR/lock/firefox.pid ]] || break

@@ -4,7 +4,7 @@ Virtuoso Bridge 可沿用 CIW 的配置和 GUI 主机连接，操作一个明确
 
 ## 配置
 
-> **本机部署必配**：Python 客户端与 CIW 在同一台主机上运行时，必须设置 `VB_SOS_LOCAL_FILESYSTEM=1`。`novosense-dsh` 本机模式会自动配置；手动启动客户端时，请先执行 `export VB_SOS_LOCAL_FILESYSTEM=1`。
+> **本机部署必配**：Python 客户端与 CIW 在同一台主机上运行时，必须设置 `VB_SOS_LOCAL_FILESYSTEM=1`。`novalab` 本机模式会自动配置；手动启动客户端时，请先执行 `export VB_SOS_LOCAL_FILESYSTEM=1`。
 
 在 GUI 主机上，按以下顺序查找 SOS 可执行程序：
 

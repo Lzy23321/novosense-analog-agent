@@ -49,12 +49,13 @@ fi
 [[ $PHASE == all || $PHASE == firefox || $PHASE == bind || $PHASE == overview || $PHASE == skill-submit || $PHASE == skill-verify || $PHASE == init || $PHASE == start || $PHASE == inspect || $PHASE == restart || $PHASE == stop || $PHASE == cleanup ]] || fail '无效验收阶段'
 BASE_DIR=$(readlink -f -- "$BASE_DIR") || fail '底座路径不存在'
 NODE="$BASE_DIR/runtime/node/bin/node"
-CLI="$BASE_DIR/bin/novosense-dsh"
-[[ -x $NODE && -x $CLI ]] || fail '底座缺少 Node 或 bin/novosense-dsh'
+CLI="$BASE_DIR/bin/novalab"
+[[ -x $NODE && -x $CLI ]] || fail '底座缺少 Node 或 bin/novalab'
 export PATH="$BASE_DIR/runtime/node/bin:$BASE_DIR/runtime/pnpm/bin:$PATH"
 [[ -n $RUN_ID ]] || RUN_ID="run-$(date +%Y%m%dT%H%M%S)-$$"
 [[ $RUN_ID =~ ^run-[a-zA-Z0-9-]+$ ]] || fail '无效验收标识'
-CURRENT_USER=$(id -un)
+USER_KEY=$(id -un) || fail '无法识别当前用户'
+[[ $USER_KEY =~ ^[a-zA-Z0-9_.-]+$ ]] || fail '用户名无法安全用于临时目录'
 declare -a TEST_USERS=()
 read -r -a TEST_USERS <<< "$USERS_TEXT"
 (("${#TEST_USERS[@]}" > 0)) || fail '账号列表为空'
@@ -63,14 +64,14 @@ for user in "${TEST_USERS[@]}"; do
 done
 
 worker_setup() {
-  TEST_ROOT="$HOME/.novosense-analog-agent/acceptance/$RUN_ID"
+  TEST_ROOT="$HOME/.novalab/acceptance/$RUN_ID"
   export DSH_HOME="$TEST_ROOT/dsh"
-  RUNTIME="/tmp/novosense-analog-agent-$CURRENT_USER"
+  RUNTIME="/tmp/novalab-$USER_KEY"
   # Override inherited per-user runtime settings, never the user's env files.
   unset NOVOSENSE_DSH_PORT NOVOSENSE_DEFAULT_WORKSPACE
   export NOVOSENSE_BASE_DIR="$BASE_DIR"
   EXPECT_PORT=$((16000 + $(id -u) % 6000))
-  if [[ $CURRENT_USER =~ ^ns([0-9]+)$ ]]; then
+  if [[ $USER_KEY =~ ^ns([0-9]+)$ ]]; then
     EXPECT_PORT=$((16000 + 10#${BASH_REMATCH[1]} % 6000))
   fi
   export HOME="$TEST_ROOT/home"
@@ -144,33 +145,33 @@ worker_init() {
   # With a different DSH_HOME, CLI status deliberately rejects an older instance.
   # Also refuse an existing PID file so that we cannot orphan a real user service.
   if [[ -e $RUNTIME/dsh.pid ]] || ! launcher_idle; then
-    fail "$CURRENT_USER 已有服务记录或锁，请先用原 DSH_HOME 执行 stop"
+    fail "$USER_KEY 已有服务记录或锁，请先用原 DSH_HOME 执行 stop"
   fi
   [[ ! -e $TEST_ROOT ]] || fail "验收目录已存在：$TEST_ROOT"
   mkdir -p -- "$HOME" || fail "无法创建验收目录"
   chmod 0700 -- "$TEST_ROOT"
   printf "%s\n" "$RUN_ID" > "$TEST_ROOT/.owned"
-  printf '正在验收 %s，独立 DSH_HOME=%s\n' "$CURRENT_USER" "$DSH_HOME"
+  printf '正在验收 %s，独立 DSH_HOME=%s\n' "$USER_KEY" "$DSH_HOME"
   env http_proxy=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 \
       HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 \
       ALL_PROXY=http://127.0.0.1:1 all_proxy=http://127.0.0.1:1 \
       NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
-      "$CLI" --base "$BASE_DIR" init </dev/null || fail "$CURRENT_USER 干净离线初始化失败"
+      "$CLI" --base "$BASE_DIR" init </dev/null || fail "$USER_KEY 干净离线初始化失败"
   # init checks the installed bundles and the resolved web configuration.
   [[ -f $DSH_HOME/profiles/web/package.json ]] || fail '离线 init 没有生成 web profile'
-  pass "$CURRENT_USER 干净离线 init 和八个标配离线插件的最终配置校验通过"
+  pass "$USER_KEY 干净离线 init 和八个标配离线插件的最终配置校验通过"
   worker_cli init || fail '重复 init 失败'
-  pass "$CURRENT_USER 重复 init 可用"
+  pass "$USER_KEY 重复 init 可用"
 }
 worker_start() {
-  worker_cli start --workspace "$HOME" || fail "$CURRENT_USER 启动失败"
-  assert_running || fail "$CURRENT_USER 运行校验失败"
+  worker_cli start --workspace "$HOME" || fail "$USER_KEY 启动失败"
+  assert_running || fail "$USER_KEY 运行校验失败"
   local first second
   first=$(cat -- "$RUNTIME/dsh.pid")
   worker_cli start --workspace "$HOME" || fail '重复 start 失败'
   second=$(cat -- "$RUNTIME/dsh.pid")
   [[ $first == "$second" ]] || fail '重复 start 生成了第二个进程'
-  pass "$CURRENT_USER 重复 start 保持同一 PID"
+  pass "$USER_KEY 重复 start 保持同一 PID"
 }
 worker_stop() {
   [[ -f $TEST_ROOT/.owned ]] || return 0
@@ -182,16 +183,16 @@ worker_stop() {
       read -r -a stat_fields <<< "$raw"; old_ticks=${stat_fields[19]:-}
     fi
   fi
-  worker_cli stop || fail "$CURRENT_USER 停止失败"
+  worker_cli stop || fail "$USER_KEY 停止失败"
   [[ ! -e $RUNTIME/dsh.pid && ! -e $RUNTIME/dsh.port ]] && launcher_idle ||
-    fail "$CURRENT_USER 停止后仍有 PID、端口记录或锁"
+    fail "$USER_KEY 停止后仍有 PID、端口记录或锁"
   local stopped rc=0
   stopped=$(worker_cli status --json) || rc=$?
   [[ $rc == 1 && $stopped == *'"running":false'* ]] || fail '停止后 status 没有返回未运行（退出码 1）'
   if [[ -n $old_pid && -r /proc/$old_pid/stat ]]; then
     raw=$(cat "/proc/$old_pid/stat"); raw=${raw##*) }
     read -r -a stat_fields <<< "$raw"
-    [[ ${stat_fields[19]:-} != "$old_ticks" ]] || fail "$CURRENT_USER 原进程仍残留（含僵尸进程）"
+    [[ ${stat_fields[19]:-} != "$old_ticks" ]] || fail "$USER_KEY 原进程仍残留（含僵尸进程）"
   fi
   "$NODE" - "$EXPECT_PORT" <<'JS'
 const net = require('node:net');
@@ -199,22 +200,22 @@ const s = net.createServer();
 s.once('error', () => { console.error('FAIL：停止后端口仍占用'); process.exitCode = 1; });
 s.listen({ host: '127.0.0.1', port: Number(process.argv[2]), exclusive: true }, () => s.close());
 JS
-  pass "$CURRENT_USER stop 后没有残留进程、锁或端口占用"
+  pass "$USER_KEY stop 后没有残留进程、锁或端口占用"
 }
 worker_restart() {
   worker_stop
-  worker_cli start --workspace "$HOME" || fail "$CURRENT_USER 停止后无法恢复"
+  worker_cli start --workspace "$HOME" || fail "$USER_KEY 停止后无法恢复"
   local before_pid
   before_pid=$(cat -- "$RUNTIME/dsh.pid")
-  worker_cli restart --workspace "$HOME" || fail "$CURRENT_USER restart 失败"
+  worker_cli restart --workspace "$HOME" || fail "$USER_KEY restart 失败"
   [[ $(cat -- "$RUNTIME/dsh.pid") != "$before_pid" ]] || fail 'restart 没有更换服务进程'
-  assert_running || fail "$CURRENT_USER 重启后不可用"
-  pass "$CURRENT_USER restart 恢复正常"
+  assert_running || fail "$USER_KEY 重启后不可用"
+  pass "$USER_KEY restart 恢复正常"
 }
 worker_cleanup() {
   [[ -f $TEST_ROOT/.owned ]] || return 0
   # This path is constructed locally; do not recursively touch default user data.
-  [[ $(<"$TEST_ROOT/.owned") == "$RUN_ID" && $TEST_ROOT == */.novosense-analog-agent/acceptance/"$RUN_ID" ]] || fail '验收清理路径不安全'
+  [[ $(<"$TEST_ROOT/.owned") == "$RUN_ID" && $TEST_ROOT == */.novalab/acceptance/"$RUN_ID" ]] || fail '验收清理路径不安全'
   "$NODE" - "$TEST_ROOT" <<'JS'
 const fs = require('node:fs');
 fs.rmSync(process.argv[2], { recursive: true, force: true });
@@ -223,7 +224,7 @@ JS
 if [[ $PHASE != all ]]; then
   worker_setup
   case $PHASE in
-    firefox) "$NODE" "${ACCEPT_HELPER%/*}/firefox.mjs" "$BASE_DIR" "${ACCEPT_HELPER%/*}/firefox-$CURRENT_USER" "${TEST_USERS[@]}" ;;
+    firefox) "$NODE" "${ACCEPT_HELPER%/*}/firefox.mjs" "$BASE_DIR" "${ACCEPT_HELPER%/*}/firefox-$USER_KEY" "${TEST_USERS[@]}" ;;
     bind|overview) "$NODE" "$ACCEPT_HELPER" "$PHASE" "$CLI" "${TEST_USERS[@]}" ;;
     skill-submit|skill-verify) "$NODE" "${ACCEPT_HELPER%/*}/skill-hub.mjs" "$PHASE" "$CLI" "${TEST_USERS[@]}" ;;
     init) worker_init ;; start) worker_start ;; inspect) assert_running ;;
@@ -268,7 +269,7 @@ declare -A RUNNER=()
 choose_runner() {
   local user=$1
   id "$user" >/dev/null 2>&1 || fail "账号不存在：$user"
-  if [[ $user == "$CURRENT_USER" ]]; then RUNNER[$user]=self
+  if [[ $user == "$USER_KEY" ]]; then RUNNER[$user]=self
   elif [[ $(id -u) == 0 ]] && command -v su >/dev/null; then RUNNER[$user]=su
   elif command -v sudo >/dev/null && sudo -n -H -u "$user" true 2>/dev/null; then RUNNER[$user]=sudo
   else
@@ -295,7 +296,7 @@ run_as() {
 }
 if [[ $MODE == single-user ]]; then
   [[ $(id -u) != 0 ]] || fail 'single-user 模式请用普通被测账号运行'
-  TEST_USERS=("$CURRENT_USER"); USERS_TEXT=$CURRENT_USER
+  TEST_USERS=("$USER_KEY"); USERS_TEXT=$USER_KEY
 else
   (("${#TEST_USERS[@]}" == 2)) || fail '双人模式需要恰好两个账号'
   [[ ${TEST_USERS[0]} != "${TEST_USERS[1]}" ]] || fail '双人账号不能相同'
@@ -356,7 +357,7 @@ finish() {
       pass '单账号流程全部通过；此结果不代表双人并发隔离已通过'
     else pass '双同事离线初始化、并发隔离和重启清理全部通过'; fi
     if ((KEEP)); then
-      printf '按 --keep-running 保留服务；操作时请设置 DSH_HOME=$HOME/.novosense-analog-agent/acceptance/%s/dsh\n' "$RUN_ID"
+      printf '按 --keep-running 保留服务；操作时请设置 DSH_HOME=$HOME/.novalab/acceptance/%s/dsh\n' "$RUN_ID"
     fi
   else printf 'FAIL：验收未全部通过，已尝试停止本次服务并清理。\n' >&2; fi
   exit "$rc"
@@ -371,8 +372,8 @@ if ((FIREFOX)); then
   install -m 0644 "${SELF%/*}/acceptance/firefox.mjs" "$REPORT_DIR/firefox.mjs"
   for user in "${TEST_USERS[@]}"; do
     mkdir -m 0700 "$REPORT_DIR/firefox-$user"
-    if [[ $user != "$CURRENT_USER" ]]; then
-      setfacl -m "u:$user:rwx,d:u:$CURRENT_USER:r--" "$REPORT_DIR/firefox-$user"
+    if [[ $user != "$USER_KEY" ]]; then
+      setfacl -m "u:$user:rwx,d:u:$USER_KEY:r--" "$REPORT_DIR/firefox-$user"
     fi
   done
 fi

@@ -21,7 +21,7 @@ metadata:
 
 **首次操作实例前调用 `virtuoso_check_connection`** 检查端口和 CIW。仅在切换实例/端口、断连、超时或排障后重查；写操作超时先核对结果再决定是否重试。
 - **多实例**：工具按当前工作区和 `cds.lib` 自动匹配。遇到 `ambiguous`，用 `virtuoso_list_instances` 查看路径和端口，请用户确认 `instance_id`；后续检查和关窗沿用该 ID，不猜端口。
-- **受管会话仍未连通**：可让用户在终端执行一次 `novosense-dsh virtuoso-hook install`，下次启动自动连接；也可按卡片手动启动并 `load(...)`。**绝不要**去 `bash` 里私启 `virtuoso -nograph` 绕路。
+- **受管会话仍未连通**：可让用户在终端执行一次 `novalab virtuoso-hook install`，下次启动自动连接；也可按卡片手动启动并 `load(...)`。**绝不要**去 `bash` 里私启 `virtuoso -nograph` 绕路。
 - 离线查手册、SKILL 函数或只读查库无需启动或检查会话。
 
 **所有模式下修改已有 CellView 前**调用 `virtuoso_preflight_cellview`，失败即停，只修改和验证 `target`。有锁、GUI 已打开或状态不明时，自动从磁盘版本创建 `<cell>__ai_draft_*`（不含未保存内容）。勿删锁或写回原图；完成后向工程师报告草稿路径、验证结果和 `engineer_notice`，请其确认是否合并，合并前核对原图未变。

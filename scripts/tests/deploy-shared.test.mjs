@@ -1,0 +1,334 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const script = fileURLToPath(new URL('../deploy-base.sh', import.meta.url));
+const read = file => readFileSync(file, 'utf8');
+const mode = path => statSync(path).mode & 0o7777;
+const write = (file, data, mode = 0o644) => {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, data, { mode });
+};
+
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'novalab-deploy-'));
+  t.after(() => {
+    execFileSync('chmod', ['-R', 'u+w', '--', root]);
+    rmSync(root, { recursive: true });
+  });
+  const base = join(root, 'base'), releases = join(root, 'novalab'), shared = join(root, 'dsh-shared');
+  const defaults = join(base, 'skills-default'), skills = join(shared, 'shared-skills');
+  const live = join(skills, 'current'), site = join(shared, 'site.env');
+  const current = join(releases, 'current'), snapshot = join(current, 'config/site.env');
+  const reference = 'ns-existing/references/data.txt';
+  write(join(base, 'manifest/BASE_MARKER'), 'novosense-analog-agent-base\n');
+  write(join(base, 'plugins-offline/package.tgz'), 'fixture');
+  write(join(base, 'config/site.env.example'), 'NOVOSENSE_FASTHUB_URL="http://example"\n# NOVOSENSE_TELEMETRY_DIR=""\nNOVOSENSE_ADMIN_USERS=""\n');
+  write(join(base, 'bin/novosense-dsh'), '#!/bin/sh\n', 0o755);
+  write(join(base, 'runtime/node/bin/node'), '#!/bin/sh\nexec "' + process.execPath + '" "$@"\n', 0o755);
+  write(join(base, 'scripts/check-env.sh'), '#!/bin/sh\ntest -s "$2/config/site.env"\n', 0o755);
+  write(join(defaults, 'current/ns-existing/SKILL.md'), 'existing');
+  write(join(defaults, 'current', reference), 'v1');
+  write(join(defaults, 'registry.json'), JSON.stringify([{ name: 'ns-existing', tier: 'catalog', title: 'Existing' }]));
+  function run(...args) {
+    execFileSync('bash', ['-ec', '(cd plugins-offline && sha256sum package.tgz > SHA256SUMS); ' +
+      'find . -type f ! -path ./manifest/SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > manifest/SHA256SUMS'], { cwd: base });
+    return spawnSync('bash', [script, ...args], { encoding: 'utf8', timeout: 10000, input: 'y\n' });
+  }
+  const release = (id, ...args) => run('--source', base, '--releases-dir', releases, '--release-id', id, ...args);
+  function deploy(id, ...args) {
+    const result = release(id, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stderr;
+  }
+  return { root, base, releases, shared, defaults, skills, live, site, current, snapshot, reference, run, deploy, release };
+}
+
+test('versioned deploy provisions sticky shared directories, site snapshot before --check and initial skills', t => {
+  const { shared, skills, site, snapshot, live, deploy } = fixture(t);
+  const log = deploy('v1', '--check');
+  assert.match(log, /NOVOSENSE_FASTHUB_URL/);
+  assert.match(log, /已初始化默认公司技能/);
+  assert.equal(mode(skills), 0o755);
+  assert.equal(mode(site), 0o644);
+  assert.equal(mode(snapshot), 0o444);
+  assert.equal(read(snapshot), read(site));
+  assert.ok(read(site).includes('NOVOSENSE_ADMIN_USERS="' + userInfo().username + '"'));
+  for (const [key, dir] of [['SHARED_SKILLS', 'shared-skills'], ['SKILL_SUBMISSIONS', 'skills-submissions'], ['TELEMETRY', 'telemetry']]) {
+    assert.ok(read(site).split('\n').includes('NOVOSENSE_' + key + '_DIR="' + join(shared, dir) + '"'));
+    if (dir === 'shared-skills') continue;
+    const path = join(shared, dir);
+    assert.equal(mode(path), 0o1777);
+    if (spawnSync('setfacl', ['--version']).status === 0 && !log.includes('default ACL unavailable')) {
+      const acl = execFileSync('getfacl', ['-cp', '--', path], { encoding: 'utf8' });
+      assert.ok(acl.includes('default:user:' + userInfo().username + ':r-x'));
+      assert.match(acl, /^default:group::---$/m);
+      assert.match(acl, /^default:other::---$/m);
+    }
+  }
+  assert.equal(mode(join(live, 'ns-existing')), 0o755);
+  assert.equal(mode(join(live, 'ns-existing/SKILL.md')), 0o644);
+  assert.match(read(join(live, 'ns-index/SKILL.md')), /ns-existing/);
+});
+
+test('unchanged built-ins preserve the live inodes, registry, index and backup state', t => {
+  const { live, skills, deploy } = fixture(t);
+  deploy('v1');
+  const files = [join(live, 'ns-existing/SKILL.md'), join(live, 'ns-index/SKILL.md'), join(skills, 'registry.json')];
+  const identity = file => [statSync(file).ino, statSync(file).mtimeMs];
+  const before = files.map(identity);
+  assert.match(deploy('v2', '--sync-builtin-skills', 'auto'), /unchanged\) 1/);
+  assert.deepEqual(files.map(identity), before);
+  assert.equal(existsSync(join(skills, 'backup/ns-existing.prev')), false);
+});
+
+test('non-TTY prompt ignores piped yes, auto merges nested content and registry, rollback preserves shared state', t => {
+  const { defaults, skills, live, site, current, snapshot, reference, run, releases, deploy } = fixture(t);
+  deploy('v1');
+  const custom = join(live, 'ns-custom/SKILL.md'), registry = join(skills, 'registry.json');
+  const row = { name: 'ns-custom', tier: 'catalog', title: 'Custom', reviewedBy: 'alice' };
+  write(custom, 'custom');
+  const inode = statSync(custom).ino;
+  write(registry, JSON.stringify([...JSON.parse(read(registry)), row]));
+  const before = read(registry);
+  write(site, read(site).replace('http://example', 'http://private-gateway'));
+  write(join(defaults, 'current', reference), 'v2');
+  write(join(defaults, 'current/ns-added/SKILL.md'), 'added');
+  write(join(defaults, 'registry.json'), JSON.stringify([{ name: 'ns-existing', title: 'New' }, { name: 'ns-added' }]));
+  const report = deploy('v2');
+  assert.match(report, /added\) ns-added.*modified\) ns-existing.*custom\) 1/);
+  assert.match(report, /--sync-builtin-skills auto/);
+  assert.equal(read(registry), before);
+  assert.equal(read(join(live, reference)), 'v1');
+  assert.equal(existsSync(join(live, 'ns-added')), false);
+  assert.equal(existsSync(join(skills, 'backup')), false);
+  deploy('v2', '--sync-builtin-skills', 'auto', '--check');
+  const prev = join(skills, 'backup/ns-existing.prev/references/data.txt');
+  assert.equal(read(prev), 'v1');
+  assert.equal(read(join(live, reference)), 'v2');
+  assert.equal(read(join(live, 'ns-added/SKILL.md')), 'added');
+  assert.equal(read(custom), 'custom');
+  assert.equal(statSync(custom).ino, inode);
+  const rows = JSON.parse(read(registry));
+  assert.deepEqual(rows.find(r => r.name === row.name), row);
+  assert.equal(rows.find(r => r.name === 'ns-existing').title, 'New');
+  assert.ok(Date.parse(rows.find(r => r.name === 'ns-added').updatedAt));
+  assert.match(read(join(live, 'ns-index/SKILL.md')), /ns-custom/);
+  assert.equal(read(snapshot), read(site));
+  assert.match(read(snapshot), /http:\/\/private-gateway/);
+  write(join(defaults, 'current', reference), 'v3');
+  deploy('v3', '--sync-builtin-skills', 'auto');
+  assert.equal(read(prev), 'v2');
+  const result = run('--releases-dir', releases, '--rollback', 'v1', '--check');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readlinkSync(current), 'releases/v1');
+  assert.match(read(snapshot), /http:\/\/example/);
+  assert.match(read(site), /http:\/\/private-gateway/);
+  assert.equal(read(join(live, reference)), 'v3');
+});
+
+test('classic prefix and opted-out deployment stay independent, migration fills gaps and preserves administrator values', t => {
+  const { root, base, shared, snapshot, run, deploy } = fixture(t);
+  const legacy = 'NOVOSENSE_FASTHUB_URL="http://legacy"\nNOVOSENSE_ADMIN_USERS="admin,admin2"\nNOVOSENSE_TELEMETRY_DIR=""\n';
+  write(join(base, 'config/site.env'), legacy);
+  const classic = run('--source', base, '--prefix', join(root, 'classic'));
+  assert.equal(classic.status, 0, classic.stderr);
+  deploy('v1', '--no-shared-dir');
+  assert.equal(existsSync(shared), false);
+  assert.equal(read(snapshot), legacy);
+  const other = join(root, 'other site');
+  deploy('v2', '--shared-dir', other, '--sync-builtin-skills', 'skip');
+  assert.match(read(snapshot), /http:\/\/legacy/);
+  assert.match(read(snapshot), /"admin,admin2"/);
+  assert.ok(read(snapshot).includes('NOVOSENSE_TELEMETRY_DIR="' + join(other, 'telemetry') + '"'));
+  assert.equal(existsSync(join(other, 'shared-skills/current')), false);
+  assert.equal(read(snapshot), read(join(other, 'site.env')));
+});
+
+test('shared and nested skill symlinks are rejected without moving current or overwriting targets', t => {
+  const { root, shared, live, current, release, deploy } = fixture(t);
+  const victim = join(root, 'victim');
+  mkdirSync(victim, { mode: 0o700 });
+  for (const name of ['', 'shared-skills', 'skills-submissions', 'telemetry', 'site.env']) {
+    const link = join(shared, name);
+    symlinkSync(victim, link);
+    const result = release('bad');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /symlink/);
+    assert.equal(mode(victim), 0o700);
+    rmSync(link);
+    mkdirSync(shared, { recursive: true });
+  }
+  deploy('v1');
+  symlinkSync(victim, join(live, 'ns-existing/escape'));
+  assert.notEqual(release('v2', '--sync-builtin-skills', 'auto').status, 0);
+  assert.equal(readlinkSync(current), 'releases/v1');
+  assert.equal(mode(victim), 0o700);
+});
+
+test('failed environment check keeps the previous release, and successful auto can exchange live directories using bundled Python', t => {
+  const { base, defaults, live, current, reference, deploy, release } = fixture(t);
+  write(join(base, 'runtime/python/bin/python3.11'), '#!/bin/sh\nexec python3.11 "$@"\n', 0o755);
+  deploy('v1');
+  write(join(defaults, 'current', reference), 'upgraded');
+  write(join(base, 'scripts/check-env.sh'), '#!/bin/sh\nexit 1\n');
+  assert.notEqual(release('v2', '--check', '--sync-builtin-skills', 'auto').status, 0);
+  assert.equal(readlinkSync(current), 'releases/v1');
+  assert.equal(read(join(live, reference)), 'v1');
+  deploy('v2', '--sync-builtin-skills', 'auto');
+  assert.equal(read(join(live, reference)), 'upgraded');
+});
+
+test('R1 hardening: backup .prev.json stays in sync, provenance blocks custom-skill overwrite, site.env filters secrets and enforces alignment, multi-admin ACL verified', t => {
+  const { root, base, releases, shared, defaults, skills, live, site, snapshot, reference, deploy, release } = fixture(t);
+
+  // 1) Migration strips non-whitelisted/sensitive keys from legacy site.env
+  const legacyWithSecret = [
+    'NOVOSENSE_FASTHUB_URL="http://legacy-gw"',
+    'OPENAI_API_KEY="sk-must-not-leak"',
+    'FASTHUB_TOKEN="secret-token"',
+    'NOVOSENSE_ADMIN_USERS="' + userInfo().username + ',colleague1"',
+  ].join('\n') + '\n';
+  write(join(base, 'config/site.env'), legacyWithSecret);
+  deploy('v0', '--no-shared-dir');
+  deploy('v1', '--check');
+  assert.doesNotMatch(read(site), /OPENAI_API_KEY|sk-must-not-leak|FASTHUB_TOKEN|secret-token/);
+  assert.match(read(site), /http:\/\/legacy-gw/);
+  assert.ok(existsSync(join(skills, '.builtin-manifest.json')));
+
+  // Verify ACL includes both current user and colleague1 (if colleague1 exists on host)
+  const facl = execFileSync('getfacl', ['-p', '--', join(shared, 'skills-submissions')], { encoding: 'utf8' });
+  assert.match(facl, new RegExp('^default:user:' + userInfo().username + ':r[-w]x', 'm'));
+  const hasColleague1 = spawnSync('id', ['-u', 'colleague1']).status === 0;
+  if (hasColleague1) {
+    assert.match(facl, /^default:user:colleague1:r[-w]x/m);
+  }
+
+  // 2) Pre-existing custom corporate skill colliding with a newly shipped built-in must NOT be overwritten
+  const collisionSkill = join(live, 'ns-colliding/SKILL.md');
+  write(collisionSkill, 'custom corporate version');
+  const collisionInode = statSync(collisionSkill).ino;
+  const regPath = join(skills, 'registry.json');
+  const regRows = JSON.parse(read(regPath));
+  regRows.push({ name: 'ns-colliding', tier: 'catalog', title: 'Custom Corp', author: 'alice', reviewedBy: 'mortal' });
+  write(regPath, JSON.stringify(regRows, null, 2));
+
+  // Add a colliding built-in AND update existing built-in ns-existing
+  write(join(defaults, 'current/ns-colliding/SKILL.md'), 'new builtin version');
+  write(join(defaults, 'current', reference), 'v2');
+  write(join(defaults, 'registry.json'), JSON.stringify([
+    { name: 'ns-existing', tier: 'catalog', title: 'Existing v2' },
+    { name: 'ns-colliding', tier: 'catalog', title: 'Builtin Colliding' },
+  ]));
+  const log = deploy('v2', '--sync-builtin-skills', 'auto', '--check');
+  assert.match(log, /conflict\) ns-colliding/);
+  assert.equal(read(collisionSkill), 'custom corporate version');
+  assert.equal(statSync(collisionSkill).ino, collisionInode);
+
+  // 3) backup/<name>.prev.json must record the previous registry entry alongside .prev
+  const prevMeta = JSON.parse(read(join(skills, 'backup/ns-existing.prev.json')));
+  assert.equal(prevMeta.name, 'ns-existing');
+  assert.equal(prevMeta.title, 'Existing');
+
+  // 4) Divergent path in site.env must fail closed
+  write(site, read(site).replace(join(shared, 'shared-skills'), join(root, 'elsewhere-skills')));
+  const mismatched = release('v3', '--sync-builtin-skills', 'auto');
+  assert.notEqual(mismatched.status, 0);
+  assert.match(mismatched.stderr, /site\.env path mismatch/);
+});
+
+test('R2 hardening: ACL revocation & missing getfacl fail-closed, commented secrets stripped, relative/dynamic paths rejected, strict provenance blocks admin-edited & pre-manifest overwrites', t => {
+  const { root, base, shared, defaults, skills, live, site, reference, deploy, release } = fixture(t);
+  const me = userInfo().username;
+  const hasColleague1 = spawnSync('id', ['-u', 'colleague1']).status === 0;
+
+  // 0) Malformed/ambiguous quoted value in legacy site.env must fail closed without creating shared site.env
+  write(join(base, 'config/site.env'), 'NOVOSENSE_FASTHUB_URL="http://legacy-r2 # OPENAI_API_KEY=demo-disabled note="old"\n');
+  deploy('v-malformed-src', '--no-shared-dir');
+  const malformed = release('v-malformed-mig');
+  assert.notEqual(malformed.status, 0);
+  assert.match(malformed.stderr, /malformed quoted value/);
+  assert.equal(existsSync(site), false);
+
+  // 1) Legacy migration must strip commented-out secrets and inline comments (including quoted key=value in trailing comments)
+  const legacySecret = [
+    '# OPENAI_API_KEY="demo-disabled"',
+    'NOVOSENSE_FASTHUB_URL="http://legacy-r2" # OPENAI_API_KEY="demo-disabled"',
+    'NOVOSENSE_DEFAULT_LOCALE=zh # OPENAI_API_KEY="demo-disabled"',
+    'NOVOSENSE_SKILL_SUBMISSIONS_DIR= # OPENAI_API_KEY="demo-disabled"',
+    'NOVOSENSE_ADMIN_USERS="' + (hasColleague1 ? me + ',colleague1' : me) + '"',
+  ].join('\n') + '\n';
+  write(join(base, 'config/site.env'), legacySecret);
+  deploy('v0', '--no-shared-dir');
+  deploy('v1', '--check');
+  assert.doesNotMatch(read(site), /OPENAI_API_KEY|demo-disabled/);
+  assert.match(read(site), /^NOVOSENSE_FASTHUB_URL="http:\/\/legacy-r2"$/m);
+  assert.match(read(site), /^NOVOSENSE_DEFAULT_LOCALE=zh$/m);
+  assert.ok(read(site).includes('NOVOSENSE_SKILL_SUBMISSIONS_DIR="' + join(shared, 'skills-submissions') + '"'));
+
+  // 2) Exact default ACL r-x and revocation of removed admin
+  const subDir = join(shared, 'skills-submissions');
+  const faclBefore = execFileSync('getfacl', ['-p', '--', subDir], { encoding: 'utf8' });
+  assert.match(faclBefore, new RegExp('^default:user:' + me + ':r-x(?:\\s|$)', 'm'));
+  if (hasColleague1) {
+    assert.match(faclBefore, /^default:user:colleague1:r-x(?:\s|$)/m);
+    write(site, read(site).replace(me + ',colleague1', me));
+    deploy('v1b', '--check');
+    const faclAfter = execFileSync('getfacl', ['-p', '--', subDir], { encoding: 'utf8' });
+    assert.doesNotMatch(faclAfter, /^user:colleague1:/m);
+    assert.doesNotMatch(faclAfter, /^default:user:colleague1:/m);
+  }
+
+  // 3) Admin-customized built-in (differs from .builtin-manifest.json sha256) must be classified as conflict and preserved
+  write(join(live, reference), 'admin-customized-live');
+  const customInode = statSync(join(live, reference)).ino;
+  write(join(defaults, 'current', reference), 'v2-upstream-builtin');
+  const conflictLog = deploy('v2', '--sync-builtin-skills', 'auto', '--check');
+  assert.match(conflictLog, /conflict\) ns-existing/);
+  assert.equal(read(join(live, reference)), 'admin-customized-live');
+  assert.equal(statSync(join(live, reference)).ino, customInode);
+
+  // 4) Legacy site without .builtin-manifest.json and missing registry entry must also classify differing skill as conflict
+  rmSync(join(skills, '.builtin-manifest.json'));
+  write(join(skills, 'registry.json'), '[]\n');
+  write(join(defaults, 'current', reference), 'v3-upstream-builtin');
+  const legacyConflictLog = deploy('v3', '--sync-builtin-skills', 'auto', '--check');
+  assert.match(legacyConflictLog, /conflict\) ns-existing/);
+  assert.equal(read(join(live, reference)), 'admin-customized-live');
+
+  // 5) Relative path and dynamic variable paths in site.env must fail closed
+  const origSite = read(site);
+  for (const badVal of ['dsh-shared/shared-skills', '$HOME/dsh-shared/shared-skills', '$NOVOSENSE_BASE_DIR/skills-default', join(shared, 'shared-skills').replace('/', '//')]) {
+    write(site, origSite.replace(join(shared, 'shared-skills'), badVal));
+    const bad = release('v-bad-path');
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /static absolute path/);
+  }
+  write(site, origSite);
+
+  // 6) Missing getfacl/setfacl must fail closed
+  const binNoFacl = join(root, 'bin-no-facl');
+  mkdirSync(binNoFacl, { recursive: true });
+  for (const cmd of ['bash', 'sh', 'awk', 'sed', 'grep', 'stat', 'realpath', 'dirname', 'basename', 'mkdir', 'chmod', 'cp', 'mv', 'rm', 'ln', 'mktemp', 'install', 'sha256sum', 'find', 'sort', 'xargs', 'id', 'flock', 'readlink', 'cat', 'timeout', 'date', 'tr', 'cut', 'head', 'tail', 'wc', 'setfacl']) {
+    const found = spawnSync('which', [cmd], { encoding: 'utf8' }).stdout.trim();
+    if (found) symlinkSync(found, join(binNoFacl, cmd));
+  }
+  const noFacl = spawnSync('bash', [script, '--source', base, '--releases-dir', join(root, 'novalab'), '--release-id', 'v-no-facl'], {
+    encoding: 'utf8',
+    timeout: 10000,
+    env: { PATH: binNoFacl, HOME: process.env.HOME },
+  });
+  assert.notEqual(noFacl.status, 0);
+  assert.match(noFacl.stderr, /setfacl and getfacl are required/);
+
+  // 7) Minor 2: writeIndex falls back to staged SKILL.md inline YAML metadata.category when registry.json omits category
+  write(join(defaults, 'current', 'ns-inline-cat', 'SKILL.md'), '---\nname: ns-inline-cat\ndescription: inline\nmetadata: {category: eda-tool, title: 内联分类测试}\n---\nbody\n');
+  deploy('v4', '--sync-builtin-skills', 'auto', '--check');
+  const idxText = read(join(live, 'ns-index', 'SKILL.md'));
+  const edaSection = idxText.slice(idxText.indexOf('## EDA工具'), idxText.indexOf('## 脚本效率'));
+  assert.match(edaSection, /\/ns-inline-cat/);
+});

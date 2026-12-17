@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { constants } from 'node:fs'
+import { constants, existsSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -193,6 +193,9 @@ def prepare_firefox(data):
 def render():
     data = Path('input.svg').read_bytes()
     try:
+        croco = Path(options['library']).parent / 'libcroco-0.6.so.3'
+        if croco.is_file():
+            ct.CDLL(str(croco), mode=ct.RTLD_GLOBAL)
         rsvg = ct.CDLL(options['library'])
         cairo = ct.CDLL('/lib64/libcairo.so.2')
     except OSError:
@@ -375,7 +378,21 @@ function resolveVirtuoso(args: CaptureArgs, workspaceDir: string, env: NodeJS.Pr
   return { source: args.source, target, port, pid: instance?.pid }
 }
 
-function renderOptions(args: CaptureArgs, workspace: string, env: NodeJS.ProcessEnv, library = '/lib64/librsvg-2.so.2') {
+function resolveSvgLibrary(env: NodeJS.ProcessEnv, explicit?: string): string {
+  if (explicit) return explicit
+  const base = env.NOVOSENSE_BASE_DIR?.trim()
+  if (base) {
+    const bundled = join(base, 'runtime/rsvg/lib64/librsvg-2.so.2')
+    if (existsSync(bundled)) return bundled
+  }
+  return '/lib64/librsvg-2.so.2'
+}
+
+function xmlEscape(value: string): string {
+  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;')
+}
+
+function renderOptions(args: CaptureArgs, workspace: string, env: NodeJS.ProcessEnv, library = resolveSvgLibrary(env)) {
   const groups = {
     svg: [args.svg_path, args.width, args.height, args.scale, args.background],
     virtuoso: [args.target, args.instance_id], window: [args.window_title, args.window_id], screen: [],
@@ -446,7 +463,27 @@ async function renderScreenshot(args: CaptureArgs, workspace: string, sim: strin
   }
   try {
     const svg = args.source === 'svg'
-    if (svg) await stageSvg(args, workspace, sim, temp, signal)
+    if (svg) {
+      await stageSvg(args, workspace, sim, temp, signal)
+      if (!env.FONTCONFIG_FILE && base) {
+        const bundledFonts = join(base, 'runtime/fonts')
+        if (existsSync(bundledFonts)) {
+          const fcCache = join(temp, 'fc-cache')
+          await mkdir(fcCache, { mode: 0o700 })
+          const fcFile = join(temp, 'fonts.conf')
+          await writeFile(fcFile, [
+            '<?xml version="1.0"?>',
+            '<!DOCTYPE fontconfig SYSTEM "fonts.dtd">',
+            '<fontconfig>',
+            `  <dir>${xmlEscape(bundledFonts)}</dir>`,
+            `  <cachedir>${xmlEscape(fcCache)}</cachedir>`,
+            '  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>',
+            '</fontconfig>',
+          ].join('\n'))
+          env.FONTCONFIG_FILE = fcFile
+        }
+      }
+    }
     const report = await run(python, ['-I', '-B', '-c', pythonPrelude + (svg ? svgRenderer : desktopRenderer), JSON.stringify(config)])
     if (svg && report && typeof report === 'object' && 'firefox' in report && 'width' in report && 'height' in report) {
       if (!base) throw new CaptureError('MISSING_RUNTIME', '缺少 SVG 渲染库，且未设置 NOVOSENSE_BASE_DIR。')

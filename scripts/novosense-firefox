@@ -16,28 +16,28 @@ BASE_DIR=${NOVOSENSE_BASE_DIR:-/var/tmp/novosense-analog-agent-base}
 IME_DIR=${NOVOSENSE_IME_DIR:-}
 FIREFOX_BIN=${NOVOSENSE_FIREFOX_BIN:-}
 USER_UID=$(id -u)
-USER_KEY=$(id -un)
-USER_KEY=$(printf '%s' "$USER_KEY" | LC_ALL=C tr -c 'a-zA-Z0-9_-' '_')
-RUN_ROOT=/tmp/novosense-analog-agent-$USER_KEY
+USER_KEY=$(id -un) || fail '无法识别当前用户'
+[[ $USER_KEY =~ ^[a-zA-Z0-9_.-]+$ ]] || fail '用户名无法安全用于临时目录'
+RUN_ROOT=/tmp/novalab-$USER_KEY
 PROFILE_DIR=${NOVOSENSE_FIREFOX_PROFILE:-$RUN_ROOT/firefox-profile}
 SYSTEM_IME=0 SYSTEM_FIREFOX=0 OPEN_DSH=0 DRY_RUN=0 DETACH=0
 ORIG_ARGS=("$@")
 PASS_ARGS=()
 usage() {
   cat <<'HELP'
-用法：novosense-firefox [选项] [--] [Firefox 参数或 URL...]
+用法：novalab-firefox [选项] [--] [Firefox 参数或 URL...]
   --dsh           打开当前用户的 DSH 登录地址
   --base DIR      指定只读共享底座
   --ime-dir DIR   指定便携 runtime/ime 或旧式 im-ibus.so 目录
   --system-ime    显式使用系统 IBus，不启动私有服务
   --firefox BIN   显式指定 Firefox，优先于配置和自动发现
   --system-firefox 跳过底座浏览器，回退系统 firefox / firefox-esr
-  --profile DIR   独立 profile（默认 /tmp/novosense-analog-agent-<USER>/firefox-profile，可设 NOVOSENSE_FIREFOX_PROFILE）
+  --profile DIR   独立 profile（默认 /tmp/novalab-<USER>/firefox-profile，可设 NOVOSENSE_FIREFOX_PROFILE）
   --detach        后台脱离当前终端启动（关闭终端不会中断浏览器，关浏览器后自动释放输入法）
   --dry-run       打印模式、路径、环境和命令，不创建文件或启动服务
   -h, --help      显示帮助
 默认使用 <BASE>/runtime/firefox/firefox 和 runtime/ime/IME_MARKER 标记的便携输入法。
-例：novosense-firefox --dsh
+例：novalab-firefox --dsh
 HELP
 }
 while (($#)); do
@@ -73,7 +73,8 @@ read_env_key() {
   if [[ $val == \"*\" || $val == \'*\' ]]; then val=${val:1:${#val}-2}; fi
   printf '%s' "$val"
 }
-for config in "$HOME/.novosense-analog-agent/user.env" "$BASE_DIR/config/site.env"; do
+[[ ! -L "$HOME/.novalab" ]] || fail "拒绝软链个人根目录：$HOME/.novalab"
+for config in "$HOME/.novalab/user.env" "$BASE_DIR/config/site.env"; do
   [[ -n $IME_DIR ]] || IME_DIR=$(read_env_key "$config" NOVOSENSE_IME_DIR || true)
   [[ -n $FIREFOX_BIN ]] || FIREFOX_BIN=$(read_env_key "$config" NOVOSENSE_FIREFOX_BIN || true)
 done
@@ -108,7 +109,23 @@ IME_RUN_DIR=$RUN_ROOT/ime/$DISPLAY_KEY
 RIME_USER_DIR=$RUN_ROOT/rime-user/$DISPLAY_KEY
 BUS_ADDRESS=unix:path=$IME_RUN_DIR/dbus.sock
 IM_CACHE_FILE=
+FONTCONFIG_DIR=
+FONTCONFIG_CONF=
+FONT_SANDBOX_WHITELIST=
 FF_ENV=("GTK_IM_MODULE=ibus" "IBUS_ENABLE_SYNC_MODE=1" "MOZ_ENABLE_WAYLAND=0" "LANG=${LANG:-zh_CN.UTF-8}")
+if [[ -z ${FONTCONFIG_FILE:-} && -d $BASE_DIR/runtime/fonts && ( -f $BASE_DIR/runtime/fonts/FONTS_MARKER || -f $BASE_DIR/runtime/fonts/NotoSansCJK-Regular.ttc ) ]]; then
+  BASE_FONT_KEY=$(printf '%s' "$BASE_DIR" | sha256sum | cut -c1-12)
+  FONTCONFIG_DIR=$RUN_ROOT/fontconfig/$BASE_FONT_KEY
+  FONTCONFIG_CONF=$FONTCONFIG_DIR/fonts.conf
+  FF_ENV+=("FONTCONFIG_FILE=$FONTCONFIG_CONF")
+  # Firefox Linux 内容进程沙箱（level 4）默认拦截 /usr/share/fonts 以外的字体读取，须带尾部斜杠放行底座字体与 fontconfig 目录。
+  real_fonts_dir=$(realpath -e -- "$BASE_DIR/runtime/fonts" 2>/dev/null || printf '%s' "$BASE_DIR/runtime/fonts")
+  FONT_SANDBOX_WHITELIST="${real_fonts_dir}/"
+  if [[ "$BASE_DIR/runtime/fonts" != "$real_fonts_dir" ]]; then
+    FONT_SANDBOX_WHITELIST+=",${BASE_DIR}/runtime/fonts/"
+  fi
+  FONT_SANDBOX_WHITELIST+=",${FONTCONFIG_DIR}/"
+fi
 # 只在脚本子进程内清除旧的 Qt/XIM 注入，避免带入桌面配置。
 unset QT_IM_MODULE XMODIFIERS MOZ_DISABLE_WAYLAND
 if [[ $MODE == portable ]]; then
@@ -125,7 +142,9 @@ if [[ $MODE == portable ]]; then
     "IBUS_ADDRESS_FILE=$IME_RUN_DIR/bus" "IBUS_COMPONENT_PATH=$IME_RUN_DIR/components"
     "IBUS_KEYMAP_PATH=$IME_DIR/share/ibus/keymaps" "GSETTINGS_SCHEMA_DIR=$IME_DIR/share/glib-2.0/schemas"
     'GSETTINGS_BACKEND=memory' "XDG_CONFIG_HOME=$IME_RUN_DIR/xdg-config" "XDG_CACHE_HOME=$IME_RUN_DIR/xdg-cache"
-    "XDG_DATA_DIRS=$IME_DIR/share:/usr/local/share:/usr/share" "LD_LIBRARY_PATH=$IME_DIR/lib64")
+    "XDG_DATA_DIRS=$IME_DIR/share:/usr/local/share:/usr/share" "LD_LIBRARY_PATH=$IME_DIR/lib64"
+    "LANG=${LANG:-zh_CN.UTF-8}")
+  [[ -z $FONTCONFIG_CONF ]] || DAEMON_ENV+=("FONTCONFIG_FILE=$FONTCONFIG_CONF")
   RIME_ENV=("NOVOSENSE_RIME_SHARED_DATA_DIR=$IME_DIR/share/rime-data" "NOVOSENSE_RIME_USER_DATA_DIR=$RIME_USER_DIR"
     "NOVOSENSE_RIME_ICON_DIR=$IME_DIR/share/ibus-rime/icons" "NOVOSENSE_RIME_LOG_DIR=$IME_RUN_DIR/log")
   DBUS_CMD=("$IME_DIR/bin/dbus-daemon" "--config-file=$IME_RUN_DIR/session.conf" --nofork --print-address=1)
@@ -155,8 +174,9 @@ for arg in "${PASS_ARGS[@]}"; do
   fi
 done
 if ((OPEN_DSH)) || ((${#PASS_ARGS[@]} == 0)); then
-  DSH_CLI=$BASE_DIR/bin/novosense-dsh
-  [[ -x $DSH_CLI ]] || DSH_CLI=$SELF_DIR/novosense-dsh
+  DSH_CLI=$BASE_DIR/bin/novalab
+  [[ -x $DSH_CLI ]] || DSH_CLI=$BASE_DIR/bin/novosense-dsh
+  [[ -x $DSH_CLI ]] || DSH_CLI=$SELF_DIR/novalab
   if [[ -x $DSH_CLI ]]; then
     if ((DRY_RUN)); then
       HAS_TOKEN_URL=1
@@ -167,10 +187,10 @@ if ((OPEN_DSH)) || ((${#PASS_ARGS[@]} == 0)); then
         HAS_TOKEN_URL=1
         STARTUP_URLS+=("$DSH_URL")
       elif ((OPEN_DSH)); then
-        fail "当前用户尚未启动 DSH，请先运行 $DSH_CLI start"
+        fail "当前用户尚未启动 DSH，请先运行 novalab start"
       fi
     fi
-  elif ((OPEN_DSH)); then fail "未找到 novosense-dsh：$BASE_DIR/bin/novosense-dsh"; fi
+  elif ((OPEN_DSH)); then fail "未找到 novalab：$BASE_DIR/bin/novalab"; fi
 fi
 # 含登录令牌时改经 0600 私有 profile/user.js 的 browser.startup.homepage 启动，
 # 既不在进程命令行暴露令牌，又保持浏览器原生顶级导航，避免 file:// 中转触发 Firefox 丢弃 SameSite=Strict Cookie。
@@ -183,6 +203,7 @@ print_command() { printf ' %q' "$@"; printf '\n'; }
 if ((DRY_RUN)); then
   printf 'MODE=%s\nBASE_DIR=%s\nIME_DIR=%s\nFIREFOX_BIN=%s\nFIREFOX_SOURCE=%s\nFIREFOX_PROFILE_DIR=%s\nIME_RUN_DIR=%s\nRIME_USER_DIR=%s\n' "$MODE" "$BASE_DIR" "${IME_DIR:-<system>}" "$FIREFOX_BIN" "$FIREFOX_SOURCE" "$PROFILE_DIR" "$IME_RUN_DIR" "$RIME_USER_DIR"
   ((HAS_TOKEN_URL)) && printf 'FIREFOX_LOGIN_PREFS=%s/user.js\n' "$PROFILE_DIR"
+  [[ -z $FONT_SANDBOX_WHITELIST ]] || printf 'FIREFOX_FONT_SANDBOX_WHITELIST=%s\n' "$FONT_SANDBOX_WHITELIST"
   printf 'UNSET LD_LIBRARY_PATH LD_PRELOAD QT_IM_MODULE XMODIFIERS\n'
   if [[ $MODE == portable ]]; then
     printf 'UNSET IBUS_ADDRESS IBUS_USE_PORTAL\nDBUS:'; print_command env "${DAEMON_ENV[@]}" "${DBUS_CMD[@]}"
@@ -216,25 +237,55 @@ else
   mkdir -p -- "${PROFILE_DIR%/*}"
 fi
 secure_dir "$PROFILE_DIR"
+xml_escape() {
+  local s=$1
+  s=${s//&/\&amp;}; s=${s//</\&lt;}; s=${s//>/\&gt;}; s=${s//\"/\&quot;}; s=${s//\'/\&apos;}
+  printf '%s' "$s"
+}
+if [[ -n $FONTCONFIG_CONF ]]; then
+  secure_dir "$RUN_ROOT"
+  secure_dir "$RUN_ROOT/fontconfig"
+  secure_dir "$FONTCONFIG_DIR"
+  secure_dir "$FONTCONFIG_DIR/cache"
+  [[ ! -L $FONTCONFIG_CONF ]] || fail "拒绝软链字体配置：$FONTCONFIG_CONF"
+  fc_tmp=$(mktemp "$FONTCONFIG_DIR/.fonts.conf.XXXXXX")
+  chmod 0600 -- "$fc_tmp"
+  {
+    printf '%s\n' '<?xml version="1.0"?>' '<!DOCTYPE fontconfig SYSTEM "fonts.dtd">' '<fontconfig>'
+    printf '  <dir>%s</dir>\n' "$(xml_escape "$BASE_DIR/runtime/fonts")"
+    printf '  <cachedir>%s</cachedir>\n' "$(xml_escape "$FONTCONFIG_DIR/cache")"
+    printf '%s\n' '  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>' '</fontconfig>'
+  } > "$fc_tmp"
+  mv -fT -- "$fc_tmp" "$FONTCONFIG_CONF"
+fi
 # GTK 缓存字符串使用 GLib 风格引号和反斜线转义。
 glib_string() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; printf '"%s"' "$s"; }
 write_im_cache() {
   { glib_string "$1"; printf '\n"ibus" "IBus (Intelligent Input Bus)" "ibus" "" "ja:ko:zh:*"\n'; } > "$IM_CACHE_FILE"
 }
+is_headless_launch() {
+  [[ -n ${MOZ_HEADLESS:-} ]] && return 0
+  local arg
+  for arg in "${PASS_ARGS[@]}" "${EXTRA_FLAGS[@]}"; do
+    [[ $arg == --headless || $arg == -headless ]] && return 0
+  done
+  return 1
+}
 check_x11_display() {
+  is_headless_launch && return 0
   local display_val=${DISPLAY:-} py
   if [[ -z $display_val ]]; then
-    fail "未检测到图形桌面（DISPLAY 为空）。请在远程桌面/VNC 终端运行，或先执行 novosense-dsh url 复制登录链接在已有浏览器打开。"
+    fail "未检测到图形桌面（DISPLAY 为空）。请在远程桌面/VNC 终端运行，或先执行 novalab url 复制登录链接在已有浏览器打开。"
   fi
   py=$(command -v python3.11 || command -v python3 || true)
   [[ -n $py ]] || return 0
   if ! "$py" -c 'import ctypes, sys; x = ctypes.CDLL("libX11.so.6"); x.XOpenDisplay.restype = ctypes.c_void_p; d = x.XOpenDisplay(None); sys.exit(0 if d else 1)' 2>/dev/null; then
     printf '错误：当前账号（%s）无权访问图形桌面 DISPLAY=%s（常见于在其他账号的远程桌面里 su 切换测试）。\n' "$USER_KEY" "$display_val" >&2
     printf '解决方式（任选其一）：\n' >&2
-    printf '  1. 推荐（免改桌面权限）：运行 %s url 获取链接后，\n' "${BASE_DIR}/bin/novosense-dsh" >&2
-    printf '     粘贴到【已打开的内置绿色 Firefox（novosense-firefox）】或【本机 Windows 浏览器】的新标签页；\n' >&2
+    printf '  1. 推荐（免改桌面权限）：运行 %s url 获取链接后，\n' "${BASE_DIR}/bin/novalab" >&2
+    printf '     粘贴到【已打开的内置绿色 Firefox（novalab-firefox）】或【本机 Windows 浏览器】的新标签页；\n' >&2
     printf '     注意：请勿粘贴进 Linux 系统自带旧 Firefox（无便携中文输入法）。若尚未打开内置绿色 Firefox，可在原桌面账号终端执行：\n' >&2
-    printf "     %s/bin/novosense-firefox '<粘贴上面的登录链接>'\n" "$BASE_DIR" >&2
+    printf "     %s/bin/novalab-firefox '<粘贴上面的登录链接>'\n" "$BASE_DIR" >&2
     printf '  2. 如需本账号直接弹窗口：请回到原桌面主人终端临时执行 xhost +SI:localuser:%s 后再重试。\n' "$USER_KEY" >&2
     exit 3
   fi
@@ -296,6 +347,68 @@ try {
 } catch {}
 JS
 }
+sync_font_sandbox_prefs() {
+  local node_bin whitelist=$FONT_SANDBOX_WHITELIST real_fc_dir
+  if [[ -n $whitelist && -d $FONTCONFIG_DIR ]]; then
+    real_fc_dir=$(realpath -e -- "$FONTCONFIG_DIR" 2>/dev/null || printf '%s' "$FONTCONFIG_DIR")
+    if [[ $real_fc_dir != "$FONTCONFIG_DIR" ]]; then
+      whitelist+=",${real_fc_dir}/"
+    fi
+  fi
+  [[ ! -L $PROFILE_DIR/user.js ]] || fail "拒绝软链配置文件：$PROFILE_DIR/user.js"
+  node_bin=$(resolve_node_bin 2>/dev/null) || {
+    [[ -z $whitelist ]] && return 0
+    fail '内置字体沙箱放行配置需要底座 Node'
+  }
+  "$node_bin" - "$PROFILE_DIR" "$whitelist" <<'JS' || fail '无法写入 Firefox 字体沙箱配置'
+const fs = require("node:fs");
+const path = require("node:path");
+const [profileDir, rawWhitelist] = process.argv.slice(2);
+const startMark = "// BEGIN novosense-firefox-fonts";
+const endMark = "// END novosense-firefox-fonts";
+const userJs = path.join(profileDir, "user.js");
+let existing = "";
+try {
+  const st = fs.lstatSync(userJs);
+  if (!st.isFile() || st.isSymbolicLink()) throw new Error("user.js is not a regular file");
+  existing = fs.readFileSync(userJs, "utf8");
+} catch (err) {
+  if (err && err.code !== "ENOENT") throw err;
+}
+const lines = existing ? existing.split(/\r?\n/) : [];
+const kept = [];
+let skipping = false;
+for (const line of lines) {
+  if (line === startMark) { skipping = true; continue; }
+  if (skipping) { if (line === endMark) skipping = false; continue; }
+  kept.push(line);
+}
+const prefix = kept.join("\n").replace(/^\n+|\n+$/g, "");
+const entries = [...new Set(rawWhitelist.split(",").map((s) => s.trim()).filter(Boolean))];
+if (entries.length === 0) {
+  if (existing) {
+    if (!prefix) {
+      fs.unlinkSync(userJs);
+    } else {
+      const tmp = path.join(profileDir, `.user.js.tmp.${process.pid}`);
+      fs.writeFileSync(tmp, prefix + "\n", { mode: 0o600 });
+      fs.renameSync(tmp, userJs);
+    }
+  }
+  process.exit(0);
+}
+const block = [
+  startMark,
+  `user_pref("security.sandbox.content.read_path_whitelist", ${JSON.stringify(entries.join(","))});`,
+  `user_pref("network.manage-offline-status", false);`,
+  endMark,
+].join("\n");
+const content = (prefix ? prefix + "\n" : "") + block + "\n";
+const tmp = path.join(profileDir, `.user.js.tmp.${process.pid}`);
+fs.writeFileSync(tmp, content, { mode: 0o600 });
+fs.renameSync(tmp, userJs);
+JS
+}
 write_login_prefs() {
   local node_bin
   [[ ! -L $PROFILE_DIR/user.js ]] || fail "拒绝软链配置文件：$PROFILE_DIR/user.js"
@@ -355,6 +468,7 @@ cleanup_firefox() {
 }
 launch_firefox() {
   local status=0
+  sync_font_sandbox_prefs
   if ((HAS_TOKEN_URL)); then
     write_login_prefs
   else
@@ -531,17 +645,14 @@ secure_dir "$RUN_ROOT/rime-user"; secure_dir "$RIME_USER_DIR"
 for dir in components log xdg-config xdg-cache; do secure_dir "$IME_RUN_DIR/$dir"; done
 # 首次只复制用户定制，活动数据库永远位于本机 /tmp；不回写 NFS。
 if [[ ! -f $RIME_USER_DIR/.custom-imported ]]; then
-  for custom in "$HOME/.novosense-analog-agent/rime/"*.custom.yaml; do
-    [[ -f $custom && -r $custom ]] || continue
-    [[ -e $RIME_USER_DIR/${custom##*/} ]] || cp -- "$custom" "$RIME_USER_DIR/"
-  done
+  if [[ -d "$HOME/.novalab/rime" && ! -L "$HOME/.novalab" && ! -L "$HOME/.novalab/rime" ]]; then
+    for custom in "$HOME/.novalab/rime/"*.custom.yaml; do
+      [[ -f $custom && ! -L $custom && -r $custom ]] || continue
+      [[ -e $RIME_USER_DIR/${custom##*/} ]] || cp -- "$custom" "$RIME_USER_DIR/"
+    done
+  fi
   : > "$RIME_USER_DIR/.custom-imported"
 fi
-xml_escape() {
-  local s=$1
-  s=${s//&/\&amp;}; s=${s//</\&lt;}; s=${s//>/\&gt;}; s=${s//\"/\&quot;}; s=${s//\'/\&apos;}
-  printf '%s' "$s"
-}
 render_template() {
   local template=$1 output=$2 token=$3 value=$4 content
   content=$(cat -- "$template")

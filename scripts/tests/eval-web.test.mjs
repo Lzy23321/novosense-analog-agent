@@ -111,7 +111,7 @@ async function startService(context, empty = false) {
   const cases = path.join(home, 'cases.json')
   const runner = path.join(home, 'mock runner.mjs')
   const runs = path.join(home, 'runs')
-  const patch = path.join(home, '.novosense-analog-agent/gptsapi-models.patch.yml')
+  const patch = path.join(home, '.novalab/gptsapi-models.patch.yml')
   fs.mkdirSync(path.dirname(patch))
   fs.writeFileSync(patch, patchText)
   fs.writeFileSync(runner, `import { spawn } from 'node:child_process'\nimport fs from 'node:fs'\nimport path from 'node:path'\n(${fakeRunner.toString()})()`)

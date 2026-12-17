@@ -9,7 +9,7 @@
 ### `Connection refused to 127.0.0.1:<port>`
 - **常见根因**：目标 Virtuoso 尚未启动；新开的 Virtuoso 还没加载 `virtuoso_setup.il`；或当前终端的端口环境变量与 Virtuoso daemon 实际监听端口不一致。
 - **排查与处理**：
-  1. 核对当前多用户隔离端口变量：`echo "NOVOSENSE_BRIDGE_PORT=$NOVOSENSE_BRIDGE_PORT RB_PORT=$RB_PORT RB_PORT_OVERRIDE=$RB_PORT_OVERRIDE"`（由 `novosense-dsh` 按账号 UID 派生，严禁写死 `65476`）。
+  1. 核对当前多用户隔离端口变量：`echo "NOVOSENSE_BRIDGE_PORT=$NOVOSENSE_BRIDGE_PORT RB_PORT=$RB_PORT RB_PORT_OVERRIDE=$RB_PORT_OVERRIDE"`（由 `novalab` 按账号派生，严禁写死 `65476`）。
   2. 运行 `virtuoso-bridge status` 与 `virtuoso-bridge doctor` 核对端口和进程身份。
   3. 若 daemon 未加载，请工程师在目标 CIW 中粘贴执行工具给出的精确 `load("...virtuoso_setup.il")` 语句。
 

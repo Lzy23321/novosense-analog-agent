@@ -17,7 +17,7 @@ import { computeExperimentDiff, summarizeResultsV2 } from './lib/eval-stats.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 const example = path.join(root, 'config/site-models.patch.yml.example')
-const personal = path.join(os.homedir(), '.novosense-analog-agent/gptsapi-models.patch.yml')
+const personal = path.join(os.homedir(), '.novalab/gptsapi-models.patch.yml')
 const options = {
   host: '127.0.0.1', port: '18880', cases: path.join(root, 'docs/evals/cases.json'),
   'runs-dir': path.join(root, '.runtime/evals/runs'), runner: path.join(root, 'scripts/eval-agent.mjs'),

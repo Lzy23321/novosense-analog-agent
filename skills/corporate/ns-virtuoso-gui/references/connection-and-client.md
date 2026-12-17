@@ -7,7 +7,7 @@
 在公司服务器与本机 Rocky Linux 环境下，Virtuoso 与 DSH 运行在同一台主机上：
 
 - **本机直连**：默认 `VB_REMOTE_HOST=localhost`，所有请求走本机回环地址 `127.0.0.1:<port>`，不经由 SSH 隧道，也无需跨主机传输文件。
-- **多用户端口隔离**：`novosense-dsh` 会按登录账号的 UID 自动派生独立的 Bridge 端口（默认基准 `26000`，跨度 `4000`），并自动导出 `NOVOSENSE_BRIDGE_PORT`、`RB_PORT` 与 `RB_PORT_OVERRIDE`。
+- **多用户端口隔离**：`novalab` 按 `ns<数字>` 的数字部分或其他账号的 UID 派生 Bridge 端口（默认基准 `26000`，跨度 `6000`），并自动导出 `NOVOSENSE_BRIDGE_PORT`、`RB_PORT` 与 `RB_PORT_OVERRIDE`。
   - 如果你已在当前终端显式设置了 `RB_PORT` 或 `RB_PORT_OVERRIDE`，启动器会尊重你的绑定，不会强行覆盖正在使用的 Virtuoso 端口。
   - **严禁写死默认端口（如 `65476`）**，避免多位同事同机并发时互相抢占端口。
 - **配置优先级**：CLI 的 `--env FILE` 优先级最高；未指定时向上逐级查找 `.env`，最后回退到 `~/.virtuoso-bridge/.env`。已有正常工作的配置直接复用即可。
