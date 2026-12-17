@@ -16,7 +16,7 @@
 
 # 也可显式指定某次会话目录
 /var/tmp/novosense-analog-agent-base/runtime/node/bin/node scripts/bench-session-report.mjs \
-  ~/.novosense-analog-agent/dsh/sessions/<workspace-slug>/<session-id>
+  ~/.novalab/dsh/sessions/<workspace-slug>/<session-id>
 ```
 
 **统一统计口径**：

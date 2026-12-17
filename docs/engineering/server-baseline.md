@@ -20,9 +20,9 @@
 | DSH 生态 | DSH / Cordis / Schemastery | **0.2.3-alpha.3** / 4.2.0-alpha.2 / 3.20.0-alpha.2 | `upstream/` 0.2.3-alpha.3 | `engines.dsh` 写 `^0.2.3-alpha.3` |
 | 插件 | `dshmarket` / `DSH-better-sidebar` | `dshmarket 1.85.2` / `DSH-better-sidebar 0.34.0-alpha.2` | `upstream/` `1.86.0` / `0.34.0-alpha.3` | 遵循离线打包与 `dshmarket` 规范，侧栏作为统一扩展载体 |
 | 画布 | `analog-canvas` | M5 锁定 **0.9.2**（提交 `660e36cb`） | `upstream/analog-canvas` 只作源快照，补丁在 `patches/analog-canvas/` | 每用户独立鉴权，助手按会话与编辑器实例配对 |
-| 文件系统 | 家目录 / `/apps` / 临时目录 | `/home`（`/nashome/<user>` 指向 `/home/<user>`）为 **NFS v3**（`192.168.5.241:/nfs01/home`，130 TB）；`/apps` 为 **NFS v3**（`192.168.5.241:/nfs03/apps`）；`/tmp`、`/var/tmp` 为**本地 xfs**（86 GB，`1777`） | ext4 本地盘 | NFS 上 `inotify` 不可靠须轮询兜底；锁、PID、Socket 与高频缓存必须放本地 `/tmp/novosense-analog-agent-$USER/` |
+| 文件系统 | 家目录 / `/apps` / 临时目录 | `/home`（`/nashome/<user>` 指向 `/home/<user>`）为 **NFS v3**（`192.168.5.241:/nfs01/home`，130 TB）；`/apps` 为 **NFS v3**（`192.168.5.241:/nfs03/apps`）；`/tmp`、`/var/tmp` 为**本地 xfs**（86 GB，`1777`） | ext4 本地盘 | NFS 上 `inotify` 不可靠须轮询兜底；锁、PID、Socket 与高频缓存必须放本地 `/tmp/novalab-$USER/` |
 | 端口与监听 | 监听地址 / 端口段 / 防火墙 | 仅绑 `127.0.0.1`；系统临时端口为 **`32768–60999`**；`firewalld` 未运行（存在 `/etc/sysconfig/nftables.conf`，本机回环现有服务未见拦截） | ext4 本地盘 | **避开 `32768–60999` 系统临时端口段！** 三段按用户号派生，DSH `16000–21999`、Analog Canvas `22000–25999`、Virtuoso Bridge `26000–31999` |
-| 团队只读底座 | 公共只读目录候选 | `/apps/ai_studio/`（属主 `root`，全员只读，已有 `agents/skills/mcp/tools/knowledgeBase/memory`）；现行临时做法放 `/nashome/ns503/...` 设全员可读 | `/var/tmp/novosense-analog-agent-base` | 建议向管理员申请组可写目录 `/apps/ai_studio/dsh/`（组 `analog`，权限 `2775`） |
+| 团队只读底座 | 公共只读目录候选 | `/apps/ai_studio/`（属主 `root`，全员只读，已有 `agents/skills/mcp/tools/knowledgeBase/memory`）；现行临时做法放 `/nashome/ns503/novalab/current` 设全员可读 | `/var/tmp/novosense-analog-agent-base` | 建议向管理员申请组可写目录 `/apps/ai_studio/dsh/`（组 `analog`，权限 `2775`） |
 | 账号命名 | Linux 用户名格式 | **`ns` + 数字**（如 `ns503`、`ns502`、`ns342`），账号描述字段为姓名拼音 | `mortal` / `colleague1` / `colleague2` | 严禁读取或公开 `/home/.cshrc/nsname.list` 等含员工个人信息的文件 |
 | 模型接入 | 内网中转网关与额度平台 | **速石 fastHub**：`http://192.168.6.44:8080`（纯 HTTP，无 HTTPS） | — | 见第 2 节详表；地址与密钥一律外置配置，零硬编码 |
 | EDA | Virtuoso / Spectre / PDK | `/apps/Cadence/`（Virtuoso `ic51..ic261`，Spectre `191..261` 默认 `201`）；PDK 根 `/home/libman/pdk/` | IC261 / Spectre 26.1 / `virtuoso-bridge-lite` v1.0.0+ | 见第 3 节详表；环境由 Environment Modules + `madd` 管理 |
@@ -30,6 +30,8 @@
 ---
 
 ## 2. 公司内网大模型网关：速石（fastHub）实测契约
+
+> 2026-12-17 补充的完整只读端点表、免认证人民币定价接口（`/api/v1/public/models`、`/api/v1/public/pricing`）、用量/管理员 API 鉴权实测与公司项目盘目录权限调研，见 [速石与项目盘调研](fasthub-and-project-dirs.md)。
 
 - **产品与入口**：速石 `fastHub`（前端 `nginx`，响应头带追踪标识 `Fh-Ray`，Chat 接口另带 `X-Request-Id`）。
 - **服务地址**：`http://192.168.6.44:8080`（**纯 HTTP**，HTTPS 不通，无自签名证书问题）。
@@ -114,7 +116,7 @@
 
 1. **只读共享底座 + 个人独立目录**：公共软件/Canvas 底座安装后设为只读，每个同事的配置、工程、会话、日志、Token 只写各自家目录。
 2. **端口按用户隔离且避开系统临时端口段**：自动端口位于 `10000–32767`，系统临时端口从 `32768` 开始。`ns` 加纯数字的账号取数字部分，其他账号取 UID。设该值为 `n`，DSH 默认 `16000 + n % 6000`，Analog Canvas 默认候选为 `22000 + n % 4000`，Virtuoso Bridge 默认 `26000 + n % 6000`。
-3. **NFS v3 家目录适配**：`/home` 与 `/apps` 均为 NFS v3，文件监控必须支持轮询兜底；锁文件、PID、Socket 与高频缓存必须放到本机 xfs 临时目录（`/tmp/novosense-analog-agent-$USER/`，`0700`），严禁在 NFS 家目录使用 SQLite WAL。
+3. **NFS v3 家目录适配**：`/home` 与 `/apps` 均为 NFS v3，文件监控必须支持轮询兜底；锁文件、PID、Socket 与高频缓存必须放到本机 xfs 临时目录（`/tmp/novalab-$USER/`，`0700`），严禁在 NFS 家目录使用 SQLite WAL。
 4. **鉴权边界清晰**：本机服务默认仅监听 `127.0.0.1`；个人模型密钥统一存各自 `$DSH_HOME/.credentials.yaml`（`0600`），零明文进命令行参数、日志或 Git；Canvas 本地工程接口校验每用户独立令牌。
 5. **离线自包含**：插件以含运行依赖的 `.tgz` 交付并支持 `--offline --ignore-scripts` 验证；绝不依赖外网 CDN、在线图标、外网价格表或系统自带的旧版 Python 3.6。
 6. **开发机 Cadence 环境变量隔离**：在 Rocky 8.10 WSL 中运行非 EDA 的网络/Node/curl 命令时，隔离 Cadence 注入的 `LD_LIBRARY_PATH`（避免命中旧版 `libcurl`）。
@@ -156,8 +158,38 @@
 
 双账号验收使用 `scripts/accept-colleagues.sh --firefox`。测试为两名员工建立独立 HOME，启动回环 mock fastHub，并给测试管理员授予共享遥测快照的读取权限。验收环境可在独立网络命名空间中仅启用回环网卡。浏览器使用共享底座中的 Firefox 和临时 profile，执行绑定、刷新、换绑、设计库及总览操作。
 
+使用 `/nashome/ns503/novalab/current/bin/novalab open` 启动个人工作台。默认配置在 `~/.novalab/user.env`，会话与凭证在 `~/.novalab/dsh/`。旧命令通过相对软链调用同一启动器。升级前先用旧底座停止个人服务，按需备份并迁移个人数据，新启动器不会自动迁移。运行目录取 `id -un` 返回的账号名，保留其中的点号。
+
 启动器先读取进程环境，再按个人 `user.env`、底座 `config/site.env` 的顺序取值。端口可用 `--port` 覆盖 `NOVOSENSE_PORT`，老配置 `NOVOSENSE_DSH_PORT` 仍可使用。`colleague1`、`colleague2`、`ns503` 的默认 DSH 端口分别为 `17001`、`17002`、`16503`。站点可在各服务保留段内调整 base 和 span。自动选择遇占用时在 DSH 段内回绕，如果探测后绑定仍遇占用，最多启动五次。`--port` 固定端口，遇占用即报错。显式 DSH / Bridge 端口接受 `1024–32767`。本地 `launcher.lock` 由内核 `flock` 管理，空闲时文件可以保留，进程退出后锁自动释放。
 
 站点配置可设置 `NOVOSENSE_FASTHUB_URL`、`NOVOSENSE_ADMIN_USERS`、`NOVOSENSE_TELEMETRY_DIR`、`NOVOSENSE_SHARED_SKILLS_DIR`、`NOVOSENSE_SKILL_SUBMISSIONS_DIR`、`NOVOSENSE_PROJECT_SKILLS_DIR`、`NOVOSENSE_NFS_POLLING` 与 `NOVOSENSE_CHOKIDAR_INTERVAL`。生产站点应按管理员身份配置共享目录的操作系统读取权限，普通员工仅需向目录发布自己的快照。修改 `NOVOSENSE_FASTHUB_URL` 后启动器将默认模型模板渲染为本用户运行目录中的 `site-models.patch.yml`（`0600`），使绑定、余额与三类模型使用同一地址。`NOVOSENSE_SITE_MODELS_PATCH` 可指向自定义补丁，启动器直接传入该文件。`NOVOSENSE_DEFAULT_LOCALE` 控制新配置的默认语言，`NOVOSENSE_ALLOW_NATIVE_PICKER=true` 允许 DSH 使用图形环境中的原生选择器。新会话默认走 fastHub Chat 的 `deepseek/deepseek-v4-pro`。模板关闭 DeepSeek 官方 API Key 和账号两个公网入口。
 
 离线包按 `plugins-offline/installed-manifest.json` 预装 9 个插件；市场「发现」展示 `plugins-offline/plugins.json` 中的 6 个工程工具（增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎、Analog Canvas、上下文洞察）。启动器将 `NOVOSENSE_ANALOG_CANVAS_DIST` 默认指向底座 `runtime/analog-canvas`，显式覆盖只应指向可信产物，Host 会在进程内加载其中的代码。底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–31999` 段 Virtuoso Bridge 隔离端口。
+---
+
+## 7. NovaLab 对外命令与目录命名规范
+
+面向模拟电路工程师的外部入口、个人目录、运行态临时目录与交付归档统一采用 **NovaLab（`novalab`）** 命名体系；同时保持内部协议、环境变量和门禁边界稳定，不盲目全局改名。
+
+### 7.1 对外统一命名（用户与运维直接可见）
+
+| 类别 | 规范命名 | 兼容 / 备注 |
+|---|---|---|
+| 主启动命令 | `$BASE/bin/novalab` | 同目录保留相对软链 `novosense-dsh -> novalab`；源码仓库保留实体 `scripts/novosense-dsh` 与相对软链 `scripts/novalab -> novosense-dsh`，确保架构门禁 `ENV-02` 持续覆盖实体实现 |
+| 便携浏览器命令 | `$BASE/bin/novalab-firefox` | 同目录保留相对软链 `novosense-firefox -> novalab-firefox`；源码仓库保留实体 `scripts/novosense-firefox` 与相对软链 `scripts/novalab-firefox -> novosense-firefox` |
+| 离线交付归档 | `novalab-base-<release-id>.tar.gz` + `.sha256` | `scripts/deploy-base.sh` 同时兼容旧版 `novosense-analog-agent-base-*` 归档前缀解包与回滚 |
+| 生产推荐发布布局 | `/nashome/<发布者>/novalab/{current,releases/<id>}` | `current` 为相对软链，通过 `--keep 5 --readonly --check` 保留最近 5 个只读版本；跨版本共享 Skill/提报/遥测实体目录建在版本目录外固定路径 |
+| 个人数据目录 | `~/.novalab/`（含 `user.env`、`dsh/`、`rime/`） | 拒绝个人根目录软链；由老目录 `~/.novosense-analog-agent` 升级前须先停止旧服务并按需手工备份迁移 |
+| 本机运行态临时目录 | `/tmp/novalab-<真实系统用户名>/` | 统一承载 `dsh.pid`/`dsh.port`/`dsh.meta`/`dsh.log`/`launcher.lock`、`virtuoso-instances/`、`bridge/<PID>/`、`pdk-host-internal/`、`clv-index/`、`firefox-profile/`、`ime/`、`rime-user/`、`fontconfig/`；TypeScript、Python 与 Shell 必须全部基于真实系统用户名（`id -un` / `userInfo().username` / `pwd.getpwuid`）派生，严禁分叉 |
+| 仿真热盘三级兜底目录 | `/var/tmp/novalab-<真实系统用户名>/sim` | 仅当 `$NOVOSENSE_SIM_SCRATCH` 未设置且 `/simulation/<USER>` 不可用时启用；生产机默认优先写入 `/simulation/<USER>/ai_sim` |
+
+### 7.2 内部稳定不变边界（禁止随意改名）
+
+- **公司环境变量前缀**：统一保持 `NOVOSENSE_*`（如 `NOVOSENSE_BASE_DIR`、`NOVOSENSE_FASTHUB_URL`、`NOVOSENSE_ADMIN_USERS`、`NOVOSENSE_SHARED_SKILLS_DIR` 等），不引入混用前缀。
+- **上游与 EDA 协议前缀**：`DSH_*`、`RB_*`、`VB_*`、`CDS_*`、`IBUS_*`、`GTK_*`、`MOZ_*`、`PNPM_*`、`CHOKIDAR_*` 严格遵循上游约定。
+- **内部插件包名与受管标记**：`novosense-*` 插件包名、`manifest/BASE_MARKER` 首行 `novosense-analog-agent-base`、本机开发默认验收前缀 `/var/tmp/novosense-analog-agent-base`、`.cdsinit` 托管注释锚点及研发工具 `scripts/novosense-mock-fasthub` / `scripts/novosense-eval-web` 保持稳定。
+
+### 7.3 新增功能或脚本时的准入要求
+
+1. 任何新引入的用户可见命令须以 `novalab` 命名（或按上表在底座 `bin/` 暴露 `novalab-*` 入口），并在构建/发布断言中核验可执行权限与相对软链目标。
+2. 任何需要写入长期运行态目录的 Shell、Node/TypeScript 或 Python 模块，必须统一落到 `/tmp/novalab-<真实系统用户名>/` 下的独立子目录并执行属主、非软链与 `0700` 校验，且须补齐无环境变量覆盖时的跨语言默认路径回归测试（单次瞬时操作目录如 `/tmp/novosense-capture-*` 与部署互斥锁 `/tmp/novosense-deploy-lock-*` 除外，须独立做好 `0700`/`0600` 属主与反软链防护）。

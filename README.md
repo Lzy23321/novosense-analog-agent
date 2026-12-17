@@ -13,6 +13,7 @@ Novosense 是基于 **DeepSeek Harness（DSH）** 的公司内网模拟电路工
 | `docs/engineering/frontend.md` | 完整前端、视觉、响应式与 UI/UX 评审规范 | 是 |
 | `docs/engineering/backend-and-plugins.md` | 完整后端、Cordis 插件、创造模式、工具与市场规范 | 是 |
 | `docs/engineering/server-baseline.md` | 公司内网服务器版本基线与多同事验收规范 | 是 |
+| `docs/engineering/fasthub-and-project-dirs.md` | 速石（fastHub）计费定价接口与公司项目盘目录结构调研规范 | 是 |
 | `docs/engineering/firefox-ime.md` | 便携 Firefox、中文输入法与裸机沙箱验收 | 是 |
 | `docs/engineering/sim-run-records.md` | 仿真目录、热盘分配与 `run.json` 运行记录 | 是 |
 | `docs/engineering/release-benchmark.md` | 发版实机验收与 Token、耗时基准 | 是 |
@@ -67,21 +68,21 @@ DSH、底座运行时和离线插件的发布版本统一取自 [config/versions
 ### 2. 用户日常使用（零 `sudo`，开箱即用）
 
 ```bash
-BASE=/var/tmp/novosense-analog-agent-base
+BASE=/var/tmp/novosense-analog-agent-base   # 生产发布目录示例：/nashome/ns503/novalab/current
 
-# 一键启动（任意目录均可执行：自动同步标配离线插件、拉起个人 DSH，并用内置绿色中文 Firefox + 雾凇拼音打开）
-"$BASE/bin/novosense-dsh" open
+# 一键启动（任意目录均可执行：自动同步九个标配离线插件、拉起个人 DSH，并用内置绿色中文 Firefox + 雾凇拼音打开）
+"$BASE/bin/novalab" open
 
-# 手动同步八个标配离线插件
-"$BASE/bin/novosense-dsh" sync-plugins
+# 手动同步九个标配离线插件（兼容旧软链 "$BASE/bin/novosense-dsh"）
+"$BASE/bin/novalab" sync-plugins
 
 # 其他常用运维命令（后台启动 / 重启 / 停止 / 状态 / 登录地址 / 日志）
-"$BASE/bin/novosense-dsh" start
-"$BASE/bin/novosense-dsh" restart
-"$BASE/bin/novosense-dsh" stop
-"$BASE/bin/novosense-dsh" status
-"$BASE/bin/novosense-dsh" url
-"$BASE/bin/novosense-dsh" logs
+"$BASE/bin/novalab" start
+"$BASE/bin/novalab" restart
+"$BASE/bin/novalab" stop
+"$BASE/bin/novalab" status
+"$BASE/bin/novalab" url
+"$BASE/bin/novalab" logs
 ```
 
 共享底座自带官方绿色简体中文版 **Firefox ESR**（版本见 `config/versions.lock.yaml`，位于 `runtime/firefox/`，企业离线策略禁自动更新与遥测），以及自包含的 **IBus + Rime 雾凇拼音**（`runtime/ime/`）。用户无需安装系统 Firefox 或中文输入法；系统仍需 X11 桌面及 GTK 等基础库。默认优先使用底座浏览器，`--firefox BIN` / `NOVOSENSE_FIREFOX_BIN` 可显式指定，`--system-firefox` 可跳过底座浏览器；`--dry-run` 会打印 `FIREFOX_SOURCE`。详见 [Firefox 与中文输入法说明](docs/engineering/firefox-ime.md)。

@@ -6,24 +6,24 @@
 
 ```bash
 BASE=/var/tmp/novosense-analog-agent-base
-"$BASE/bin/novosense-firefox" --dsh
+"$BASE/bin/novalab-firefox" --dsh
 
 # 直接打开网址；底座可放在含空格的其他路径
-"$BASE/bin/novosense-firefox" http://127.0.0.1:31000/
+"$BASE/bin/novalab-firefox" http://127.0.0.1:31000/
 
 # 打印输入法模式、浏览器来源、路径、环境及命令，不创建文件或启动服务
-"$BASE/bin/novosense-firefox" --dry-run --dsh
+"$BASE/bin/novalab-firefox" --dry-run --dsh
 
 # 自定义 Firefox 或独立 profile
-"$BASE/bin/novosense-firefox" --firefox /path/to/firefox --profile "$HOME/my-firefox-profile" --dsh
+"$BASE/bin/novalab-firefox" --firefox /path/to/firefox --profile "$HOME/my-firefox-profile" --dsh
 
 # 跳过底座浏览器，使用系统 Firefox（输入法仍默认使用便携版）
-"$BASE/bin/novosense-firefox" --system-firefox --dsh
+"$BASE/bin/novalab-firefox" --system-firefox --dsh
 ```
 
-`--dsh` 读取当前用户的 `novosense-dsh url`。应先用 `novosense-dsh start` 启动个人工作台。启动器把登录地址写入本机 `0600` 私有跳转页，Firefox 命令行只显示文件路径，浏览器退出后启动器删除该页。
+`--dsh` 读取当前用户的 `novalab url`。应先用 `novalab start` 启动个人工作台。启动器把登录地址写入本机 profile 的 `user.js`（权限 `0600`），令牌不会出现在命令行。Firefox 退出后，启动器会清理临时登录设置。
 
-默认 profile 位于本机 `/tmp/novosense-analog-agent-<USER>/firefox-profile`，权限 `0700`。书签、浏览记录和登录状态保存在这台机器的临时盘，系统清理 `/tmp` 后需重新登录。此路径让 SQLite WAL 和 `.parentlock` 使用本地文件锁，避开 NFS 家目录的锁冲突。需要持久保存时，可用 `NOVOSENSE_FIREFOX_PROFILE` 指向个人的持久本地目录，或用优先级更高的 `--profile DIR` 指定。升级后默认创建新 profile；原家目录中的 profile 可用这两个选项显式选回。Firefox 使用 `--no-remote --profile`，不会把网址转交给桌面中已打开的其他 Firefox。启动器前台等待浏览器退出；关闭此专用 Firefox 后，自动停止对应的私有输入法服务。想放后台运行，可在命令末尾加 `&`。
+默认 profile 位于本机 `/tmp/novalab-<USER>/firefox-profile`，权限 `0700`。书签、浏览记录和登录状态保存在这台机器的临时盘，系统清理 `/tmp` 后需重新登录。此路径让 SQLite WAL 和 `.parentlock` 使用本地文件锁，避开 NFS 家目录的锁冲突。需要持久保存时，可用 `NOVOSENSE_FIREFOX_PROFILE` 指向个人的持久本地目录，或用优先级更高的 `--profile DIR` 指定。升级后默认创建新 profile；原家目录中的 profile 可用这两个选项显式选回。Firefox 使用 `--no-remote --profile`，不会把网址转交给桌面中已打开的其他 Firefox。启动器前台等待浏览器退出；关闭此专用 Firefox 后，自动停止对应的私有输入法服务。想放后台运行，可在命令末尾加 `&`。
 
 同一用户、同一 `DISPLAY` 同时只允许一套便携 Firefox/IBus 会话。再次运行会提示已有会话，应先关闭前一个专用 Firefox。不同用户或不同显示号使用不同的本机运行目录；如需同一用户多显示号同时运行，另用 `--profile` 分配不同的 Firefox profile，避免 Firefox 自身的 profile 锁冲突。
 
@@ -38,13 +38,13 @@ BASE=/var/tmp/novosense-analog-agent-base
 
 ```bash
 # 显式选系统 IBus，覆盖便携目录选择
-"$BASE/bin/novosense-firefox" --system-ime --dsh
+"$BASE/bin/novalab-firefox" --system-ime --dsh
 
 # 兼容早期仅拷贝 GTK 模块的安装；这不是零系统输入法依赖的方案 A
-"$BASE/bin/novosense-firefox" --ime-dir /path/to/legacy-ibus --dsh
+"$BASE/bin/novalab-firefox" --ime-dir /path/to/legacy-ibus --dsh
 ```
 
-浏览器选择依次为：`--firefox BIN`、环境变量 `NOVOSENSE_FIREFOX_BIN`、个人 `~/.novosense-analog-agent/user.env`、底座 `config/site.env`、可执行的 `<BASE>/runtime/firefox/firefox`，最后才回退系统 `firefox` / `firefox-esr`。`--system-firefox` 只跳过底座浏览器，显式路径及配置仍优先；未找到可用浏览器会明确报错。`--dry-run` 用 `FIREFOX_SOURCE=bundled`、`explicit` 或 `system` 标明实际来源；`MODE` 单独表示输入法模式。
+浏览器选择依次为：`--firefox BIN`、环境变量 `NOVOSENSE_FIREFOX_BIN`、个人 `~/.novalab/user.env`、底座 `config/site.env`、可执行的 `<BASE>/runtime/firefox/firefox`，最后才回退系统 `firefox` / `firefox-esr`。`--system-firefox` 只跳过底座浏览器，显式路径及配置仍优先；未找到可用浏览器会明确报错。`--dry-run` 用 `FIREFOX_SOURCE=bundled`、`explicit` 或 `system` 标明实际来源；`MODE` 单独表示输入法模式。
 
 `NOVOSENSE_IME_DIR` 同样支持环境、个人配置、站点配置的简单字符串赋值；命令行优先。脚本不会执行配置中的 shell 代码。`--system-ime` 始终覆盖输入法目录选择，与 `--system-firefox` 相互独立。
 
@@ -71,7 +71,7 @@ BASE=/var/tmp/novosense-analog-agent-base
 安装和日常使用不需要 sudo，不需要公司系统里的 IBus/Rime，也不改桌面 GNOME、`~/.bashrc`、Cadence 配置或共享底座。
 
 1. 启动器首先移除继承的 `LD_LIBRARY_PATH`、`LD_PRELOAD`；便携模式还移除 `IBUS_ADDRESS`、`IBUS_USE_PORTAL`，避免连接旧桌面总线。
-2. 按当前真实用户名和净化后的 `${DISPLAY:-none}` 分配 `/tmp/novosense-analog-agent-<USER>/ime/disp-<DISPLAY>/`。每级目录要求当前 UID 所有、不是软链、权限 `0700`；`umask 077`。原子会话锁与 `flock` 防止并发启动及陈旧锁回收竞争。
+2. 按当前真实用户名和净化后的 `${DISPLAY:-none}` 分配 `/tmp/novalab-<USER>/ime/disp-<DISPLAY>/`。每级目录要求当前 UID 所有、不是软链、权限 `0700`；`umask 077`。原子会话锁与 `flock` 防止并发启动及陈旧锁回收竞争。
 3. 从只读模板生成私有 D-Bus 配置、Rime 组件、panel/engine 包装脚本和仅注册私有 `im-ibus.so` 的 GTK 缓存。XML、GLib 引号及 shell 参数分别转义，支持底座路径中的空格。D-Bus 只使用该目录的 Unix socket。
 4. 先启动私有 D-Bus，socket 就绪后启动私有 `ibus-daemon`。不传 `--replace`、`--xim`、`--single`，不替换桌面 IBus，也不为其他 X11 程序接管输入。
 5. 私有 IBus 使用独立 `IBUS_ADDRESS_FILE`、`IBUS_COMPONENT_PATH`、keymaps、XDG config/cache 和内存 GSettings。引擎与 panel 的 `LD_LIBRARY_PATH` 仅指向便携 `lib64`；panel 明确指定便携 GSettings schema。
@@ -83,9 +83,9 @@ Rime 引擎包装脚本明确设置四个运行期路径：`NOVOSENSE_RIME_SHARE
 
 ### NFS 和 LevelDB 锁
 
-活跃词库、LevelDB、`LOCK` 均放在本机 `/tmp/novosense-analog-agent-<USER>/rime-user/disp-<DISPLAY>/`。不把数据库放进 NFS 家目录，避免 `LOCK: Resource temporarily unavailable`。
+活跃词库、LevelDB、`LOCK` 均放在本机 `/tmp/novalab-<USER>/rime-user/disp-<DISPLAY>/`。不把数据库放进 NFS 家目录，避免 `LOCK: Resource temporarily unavailable`。
 
-每个本机 Rime 用户目录首次启动时，只读复制 `~/.novosense-analog-agent/rime/*.custom.yaml`；不复制历史 LevelDB，不回写 NFS。此后保留本机用户目录，不覆盖已有定制。要重做导入，先关闭此会话，再备份并移走对应的本机 Rime 用户目录。`/tmp` 被系统清理或机器重启后，本机学习记录可能丢失；这里没有自动备份/恢复 NFS 数据库的机制。
+每个本机 Rime 用户目录首次启动时，只读复制 `~/.novalab/rime/*.custom.yaml`；不复制历史 LevelDB，不回写 NFS。此后保留本机用户目录，不覆盖已有定制。要重做导入，先关闭此会话，再备份并移走对应的本机 Rime 用户目录。`/tmp` 被系统清理或机器重启后，本机学习记录可能丢失；这里没有自动备份/恢复 NFS 数据库的机制。
 
 ## 无系统 Firefox 与输入法依赖验收
 
@@ -101,7 +101,7 @@ bash scripts/verify-portable-ime.sh --base /var/tmp/novosense-analog-agent-base
 
 - 用 bwrap 将整个系统与底座只读挂载，将底座搬到 `/tmp/novosense ime base`，验证配置不依赖构建时绝对路径。
 - 用空只读目录/文件遮蔽 `/usr/share/ibus`、系统 GTK `im-ibus.so`、`/usr/lib64/libibus-1.0.so.5`、`/usr/local/lib64`、`/usr/local/share/rime-data`、`/opt/rime-build`，同时用空文件遮蔽 `/usr/bin/firefox`（若有 `/usr/bin/firefox-esr` 也一起遮蔽）、用空目录遮蔽 `/usr/lib64/firefox`；隔离网络、PID、IPC 和 `/tmp`，不改宿主文件。
-- 新建 HOME、空白 Firefox profile 和独立 Xvfb，在本地 HTML 输入框上启动底座的 `bin/novosense-firefox`。
+- 新建 HOME、空白 Firefox profile 和独立 Xvfb，在本地 HTML 输入框上启动底座的 `bin/novalab-firefox`。
 - 用 `readlink -f /proc/<FIREFOX_PID>/exe` 检查 Firefox 主进程本体，必须位于搬迁后的 `/tmp/novosense ime base/runtime/firefox/` 下，证明浏览器来自只读底座。
 - 私有 `ibus list-engine --name-only` 必须仅有 `rime`。
 - 从 Firefox 主进程及其子进程的 `/proc/<PID>/maps` 检查 `im-ibus.so` 与 libibus：两者必须实际加载，所有匹配路径必须来自搬迁后的便携底座，不能混用系统 libibus。

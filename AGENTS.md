@@ -7,6 +7,7 @@
 | 写前端、改交互或评审界面 | [前端与 UI/UX](docs/engineering/frontend.md) |
 | 写 Host、Cordis 插件、配置与凭证、Agent 工具或 MCP | [后端与插件](docs/engineering/backend-and-plugins.md) |
 | 做离线部署、NFS 兼容、端口隔离或多同事验收 | [服务器基线](docs/engineering/server-baseline.md) |
+| 查速石（fastHub）计费定价接口或公司项目盘目录规则 | [速石与项目盘调研](docs/engineering/fasthub-and-project-dirs.md) |
 | 改便携 Firefox、中文输入法或验证裸机运行 | [Firefox 与输入法](docs/engineering/firefox-ime.md) |
 | 写仿真工具、分配热盘或读写 `run.json` | [仿真运行记录](docs/engineering/sim-run-records.md) |
 | 发版前做真实场景验收、记耗时和 Token | [发版与 Benchmark](docs/engineering/release-benchmark.md) |
