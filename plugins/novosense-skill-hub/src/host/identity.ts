@@ -25,7 +25,7 @@ export async function identity(paths: Paths): Promise<SkillHubIdentity> {
   requireValue(accountName.test(username), '当前 Linux 账号名无效', 403)
   const admins = (process.env.NOVOSENSE_ADMIN_USERS || '').split(/[\s,]+/)
   const canWriteCorporate = await writable(paths.companyRoot, true)
-  const canWriteProject = paths.hasProjectSkillsDir && await writable(paths.project)
+  const canWriteProject = paths.projectWritable
   return { username, uid, canWriteCorporate, canWriteProject, isProjectAdmin: canWriteProject,
     isCorporateAdmin: admins.includes(username) && canWriteCorporate }
 }
@@ -36,8 +36,15 @@ export async function canSubmit(paths: Paths, scope: SharedTargetScope, username
   const root = paths.queues[scope]
   if (!root) return false
   try {
-    if (await info(root)) return await writable(join(root, username), true)
-    return await writable(root, true)
-  } catch (e) { if (codeIs(e, 'EACCES', 'EPERM')) return false; throw e }
+    const queue = await info(root)
+    if (queue) {
+      if (!queue.isDirectory()) return false
+      const inbox = join(root, username)
+      const user = await info(inbox)
+      if (user && user.uid !== process.getuid?.()) return false
+      return await writable(inbox, true)
+    }
+    return (scope === 'corporate' || paths.projectWritable) && await writable(root, true)
+  } catch (e) { if (codeIs(e, 'EACCES', 'EPERM', 'ELOOP', 'ENOTDIR')) return false; throw e }
 }
 

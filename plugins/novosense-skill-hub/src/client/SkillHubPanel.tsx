@@ -9,6 +9,7 @@ import { detailMetadata, groupsFor, isAdmin, isPersonal, matchesFilter, statusKe
 import { useAction, useResource } from './hooks'
 import { ImportModal } from './ImportModal'
 import { categoryName, useLocale } from './locales'
+import { ProjectBar } from './ProjectBar'
 import { ReviewList, ReviewView } from './ReviewView'
 import { SkillDetailView } from './SkillDetailView'
 import { SubmitModal } from './SubmitModal'
@@ -99,13 +100,12 @@ function Hub({ ctx, scope, visible, subscribe, toast }: PanelProps) {
   const search = useRef<HTMLInputElement>(null)
   const [category, setCategory] = useState('')
   const authorized = !!(data?.identity.isCorporateAdmin || data?.identity.isProjectAdmin)
-  const project = !!data?.context.hasProjectSkillsDir
-  const tab = (selectedTab === 'project' && !project) || (selectedTab === 'reviews' && !authorized) ? 'corporate' : selectedTab
+  const tab = selectedTab === 'reviews' && !authorized ? 'corporate' : selectedTab
   const all = data?.skills ?? []
   const enabledCount = all.filter(s => s.enabled).length
   const pending = data?.pendingReviews.filter(item => item.status === 'pending' && isAdmin(data.identity, item.targetScope)) ?? []
   const tabs: { key: Tab; count: number }[] = [{ key: 'corporate', count: all.filter(s => s.scope === 'corporate').length }]
-  if (project) tabs.push({ key: 'project', count: all.filter(s => s.scope === 'project').length })
+  tabs.push({ key: 'project', count: all.filter(s => s.scope === 'project').length })
   tabs.push({ key: 'personal', count: all.filter(s => isPersonal(s.scope)).length })
   if (authorized) tabs.push({ key: 'reviews', count: pending.length })
   const matches = all.filter(s => matchesFilter(s, query, category))
@@ -139,6 +139,7 @@ function Hub({ ctx, scope, visible, subscribe, toast }: PanelProps) {
         {data && <>
           <TabStrip id={tabsId} label={t('hub')} active={tab} select={key => { setTab(key); back() }}
             items={tabs.map(item => ({ ...item, label: t(item.key), pending: item.key === 'reviews' && item.count > 0 }))}/>
+          {tab === 'project' && <ProjectBar {...{ api, refresh, toast }} context={data.context} writable={data.identity.isProjectAdmin}/>}
           <div className="nsh-filter">
             <div className="nsh-search">
               <Icon name="search" size={14}/>
@@ -169,11 +170,14 @@ function Hub({ ctx, scope, visible, subscribe, toast }: PanelProps) {
     {drawerOpen && skill && data && (
       <div className="nsh-drawer-backdrop" onClick={e => { if (e.target === e.currentTarget) back() }}>
         <div className="nsh-drawer" role="dialog" aria-modal="true" aria-label={skill.name.replace(/-/g, ' ')}>
-          <SkillDetailView key={skill.id} {...{ skill, api, revision, back, cite, refresh, toast }} identity={data.identity}/>
+          <SkillDetailView key={skill.id + ':' + (data.context.projectSkillsDir ?? '')} {...{ skill, api, revision, back, cite, refresh, toast }} identity={data.identity}
+            projectSkillsDir={data.context.projectSkillsDir}
+            exportForLead={data.context.hasProjectSkillsDir && !data.identity.isProjectAdmin && !data.context.canSubmitProject}/>
         </div>
       </div>
     )}
-    {visible && selected?.view === 'submit' && skill && data && <SubmitModal key={skill.id} {...{ api, skill, revision, refresh, toast }} context={data.context} close={back}/>}
-    {visible && selected?.view === 'import' && data && <ImportModal {...{ api, refresh, toast }} context={data.context} close={back}/>}
+    {visible && selected?.view === 'submit' && skill && data && <SubmitModal key={skill.id + ':' + (data.context.projectSkillsDir ?? '')} {...{ api, skill, revision, refresh, toast }} context={data.context} projectAdmin={data.identity.isProjectAdmin} close={back}/>}
+    {visible && selected?.view === 'import' && data && <ImportModal key={data.context.projectSkillsDir ?? ''} {...{ api, refresh, toast }} context={data.context} close={back}
+      projectTab={tab === 'project'} projectAdmin={data.identity.isProjectAdmin}/>}
   </section>
 }

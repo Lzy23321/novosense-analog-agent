@@ -1,7 +1,7 @@
 # DSH 对照实验、盲评与离线审阅循环指南
 
 所有评测临时文件统一放在外置热盘，避免污染用户工作区与 OA 设计库：
-`/var/tmp/novosense-analog-agent-$USER/skill-evals/<skill-name>/iteration-<N>/`
+`/var/tmp/novalab-<user>/skill-evals/<skill-name>/iteration-<N>/`
 
 ## 1. 准备测试题（`evals/evals.json`）
 

@@ -16,7 +16,7 @@ metadata:
 
 1. **明确意图与边界**：从当前对话或用户描述里定清“解决什么问题、怎么判断做好了、什么时候触发、什么时候别触发”。
 2. **起草或改写 Skill**：按人话写作原则与三层渐进式披露完成 `SKILL.md`（正文 ≤ 6,000 字符，防 DSH 压缩 8,192 截断；`description` ≤ 450 字符），细节拆 `references/`，确定性逻辑放 `scripts/`。
-3. **造 2～3 个真实提问并跑对照实验**：用 DSH 原生 `subagent` 并行跑“带 Skill”与“基线（无 Skill 或旧版）”，评测工作区统一放在外置热盘 `/var/tmp/novosense-analog-agent-$USER/skill-evals/<skill-name>/`，绝不污染工程工作区。
+3. **造 2～3 个真实提问并跑对照实验**：用 DSH 原生 `subagent` 并行跑“带 Skill”与“基线（无 Skill 或旧版）”，评测工作区统一放在外置热盘 `/var/tmp/novalab-<user>/skill-evals/<skill-name>/`，绝不污染工程工作区。
 4. **双维度验收（自动打分 + 人工审阅页）**：
    - 派发 `agents/grader.md`（带模拟 IC 真值核验）逐题打分，必要时派发 `agents/comparator.md` 盲测 A/B、`agents/analyzer.md` 揭盲复盘；
    - 运行 `scripts/aggregate_benchmark.py` 汇总通过率、耗时、Token 与峰值上下文；
@@ -39,7 +39,7 @@ python3 <本技能目录>/scripts/validate_skill.py <目标skill目录> --scope 
 python3 <本技能目录>/scripts/validate_skill.py <目标skill目录> --scope corporate  # 公司 Skill
 ```
 
-校验通过后，个人 Skill 存至 `$DSH_HOME/skills/<name>/`（或 `<workspace>/.dsh/skills/<name>/`）；公司 Skill 经管理员审核后入库。
+校验通过后，个人 Skill 存至 `$DSH_HOME/skills/<name>/`（默认 `~/.novalab/dsh/skills/<name>/`）或 `<workspace>/.dsh/skills/<name>/`；公司 Skill 经管理员审核后入库。
 
 ## 4. 配套文档、评审角色与脚本索引（按需读取）
 

@@ -6,21 +6,28 @@ import { useLocale, type Key } from './locales'
 import type { Toast } from './toast'
 import { Modal, Notice, Progress } from './ui'
 
-export function ImportModal({ api, context, close, refresh, toast }: { api: HubApi; context: SkillHubContextInfo; close(): void; refresh(): void; toast: Toast }) {
+interface Props {
+  api: HubApi; context: SkillHubContextInfo; close(): void; refresh(): void; toast: Toast
+  projectTab: boolean; projectAdmin: boolean
+}
+export function ImportModal({ api, context, close, refresh, toast, projectTab, projectAdmin }: Props) {
   const { t } = useLocale()
   const [file, setFile] = useState<File>()
-  const [choice, setChoice] = useState<ImportRequest['target']>('global-personal')
+  const [choice, setChoice] = useState<ImportRequest['target']>(
+    projectTab && projectAdmin ? 'project' : projectTab && context.canSubmitProject ? 'project-submission' : 'global-personal')
   const targets: [ImportRequest['target'], Key][] = [['global-personal', 'global']]
   if (context.cwd) targets.push(['workspace-personal', 'workspace'])
   if (context.canSubmitCorporate) targets.push(['corporate-submission', 'importCorporate'])
-  if (context.hasProjectSkillsDir && context.canSubmitProject) targets.push(['project-submission', 'importProject'])
+  if (context.hasProjectSkillsDir && projectAdmin) targets.push(['project', 'projectPublish'])
+  else if (context.hasProjectSkillsDir && context.canSubmitProject) targets.push(['project-submission', 'importProject'])
   const target = targets.some(([value]) => value === choice) ? choice : 'global-personal'
   const action = useAction()
   const send = () => {
     if (!file || !validPackage(file)) return
     void action.run(async () => {
-      await api.import({ target, filename: file.name, base64: await readPackage(file) })
-      toast('imported'); refresh(); close()
+      await api.import({ target, filename: file.name, base64: await readPackage(file),
+        projectSkillsDir: target === 'project' ? context.projectSkillsDir : undefined })
+      toast(target === 'project' ? 'projectPublished' : 'imported'); refresh(); close()
     })
   }
   return <Modal title={t('import')} close={close} busy={action.busy}><form className="nsh-form" onSubmit={e => { e.preventDefault(); send() }}>
@@ -28,7 +35,8 @@ export function ImportModal({ api, context, close, refresh, toast }: { api: HubA
     {file && !validPackage(file) && <span className="nsh-bad">{t('badFile')}</span>}
     <label>{t('targetImport')}<select disabled={action.busy} value={target} onChange={e => setChoice(e.target.value as ImportRequest['target'])}>
       {targets.map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}</select></label>
+    {target === 'project' && <><p>{t('projectUpgradeHint')}</p><code className="nsh-project-path">{context.projectSkillsDir}</code></>}
     <Notice error={action.error} retry={send} disabled={!file || !validPackage(file) || action.busy}/>{action.busy && <Progress/>}
-    <div className="nsh-actions"><button type="submit" className="nsh-btn nsh-primary" disabled={!file || !validPackage(file) || action.busy}>{t('import')}</button></div>
+    <div className="nsh-actions"><button type="submit" className="nsh-btn nsh-primary" disabled={!file || !validPackage(file) || action.busy}>{t(target === 'project' ? 'projectPublish' : 'import')}</button></div>
   </form></Modal>
 }

@@ -24,12 +24,13 @@ ALLOWED_FM_KEYS = {
     "user-invocable",
 }
 CATEGORIES = {
-    "sim-verify",
     "circuit-design",
-    "eda-tool",
+    "sim-verify",
     "layout-phys",
-    "report-flow",
+    "eda-tool",
     "script-util",
+    "report-flow",
+    "other",
 }
 ALLOWED_SCRIPT_EXTS = {
     ".py", ".sh", ".bash", ".il", ".ils", ".tcl", ".ocn", ".js", ".mjs", ".cjs",
@@ -97,7 +98,7 @@ def validate_skill(skill_dir: Path, scope: str = "auto") -> dict:
         warnings.append("Missing metadata.title (recommended concise Chinese title for Skill Hub UI)")
     cat = str(meta.get("category", "")).strip()
     if cat and cat not in CATEGORIES:
-        errors.append(f"Invalid metadata.category '{cat}' (allowed: {', '.join(sorted(CATEGORIES))})")
+        warnings.append(f"Unrecognized metadata.category, using other for '{cat}' (allowed: {', '.join(sorted(CATEGORIES))})")
     elif not cat:
         warnings.append("Missing metadata.category")
 

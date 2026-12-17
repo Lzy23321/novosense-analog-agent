@@ -1,8 +1,8 @@
-import { MAX_PACKAGE_BYTES, ROUTE_PREFIX } from '../shared/constants'
+import { HUB_ERROR_CODES, MAX_PACKAGE_BYTES, ROUTE_PREFIX } from '../shared/constants'
 import type {
-  ApproveRequest, CorporateTier, ExportResponse, ImportRequest, RejectRequest, RestorePrevRequest,
+  ApproveRequest, CorporateTier, DeletePersonalRequest, ExportResponse, ImportRequest, ProjectBindingRequest, ProjectBrowseResponse, PublishProjectRequest, RejectRequest, RestorePrevRequest,
   SetTierRequest, SharedTargetScope, SkillDetail, SkillHubSnapshot, SkillScope, SubmissionDetail,
-  SubmissionSummary, SubmitRequest, ToggleRequest,
+  SubmissionSummary, SubmitRequest, ToggleRequest, UnpublishRequest,
 } from '../shared/types'
 import type { SessionScope } from './client-context'
 import type { Key } from './locales'
@@ -22,6 +22,11 @@ function route(endpoint: string, params: Record<string, string | undefined> = {}
 async function json<T>(url: URL, init: RequestInit): Promise<T> {
   const res = await fetch(url, { credentials: 'same-origin', ...init })
   if (!res.ok) {
+    const body: unknown = await res.json().catch(() => null)
+    if (body && typeof body === 'object' && 'code' in body) {
+      const code = HUB_ERROR_CODES.find(value => value === body.code)
+      if (code) throw new RequestError(code)
+    }
     const key = ({ 401: 'denied', 403: 'denied', 404: 'notFound', 409: 'conflict', 400: 'invalid', 413: 'badFile', 422: 'invalid' } as Record<number, Key>)[res.status]
     throw new RequestError(key ?? (init.method === 'POST' ? 'saveError' : 'loadError'))
   }
@@ -39,12 +44,17 @@ export function createApi(session: SessionScope) {
     file: (skill: SkillKey, relPath: string, signal?: AbortSignal) => get<ResourceFile>('file', { scope: skill.scope, name: skill.name, relPath }, signal),
     submission: (id: string, targetScope: SharedTargetScope, signal?: AbortSignal) =>
       get<SubmissionDetail>('submission', { id, targetScope }, signal),
+    publishProject: (data: PublishProjectRequest) => post<Mutation & { publishedName: string; version: string }>('admin/publish-project', data),
+    browseProject: (path?: string, signal?: AbortSignal) => get<ProjectBrowseResponse>('project-browse', { path: path || undefined, sessionId: session.sessionId }, signal),
+    projectBinding: (data: ProjectBindingRequest) => post<Mutation & { path?: string; warning?: string }>('project-binding', { sessionId: session.sessionId, ...data }),
     toggle: (data: ToggleRequest) => post<Mutation & { enabled: boolean }>('toggle', data),
     submit: (data: SubmitRequest) => post<Mutation & { submission: SubmissionSummary }>('submit', data),
     approve: (data: ApproveRequest) => post<Mutation & { publishedName: string; version: string }>('review/approve', data),
     reject: (data: RejectRequest) => post<Mutation>('review/reject', data),
     tier: (data: SetTierRequest) => post<Mutation & { tier: CorporateTier; name: string }>('admin/tier', data, false),
     restore: (data: RestorePrevRequest) => post<Mutation & { name: string }>('admin/restore-prev', data),
+    deletePersonal: (data: DeletePersonalRequest) => post<Mutation>('delete', { sessionId: session.sessionId, ...data }),
+    unpublish: (data: UnpublishRequest) => post<Mutation>('admin/unpublish', data),
     export: (skill: SkillKey) => post<ExportResponse>('export', { scope: skill.scope, name: skill.name }),
     import: (data: ImportRequest) => post<Mutation & Pick<ImportRequest, 'target'> & { name: string }>('import', data),
   }

@@ -57,7 +57,7 @@ def resolve_models_patch(explicit: str | None = None) -> str | None:
     env_patch = os.environ.get("NOVOSENSE_SITE_MODELS_PATCH", "").strip()
     if env_patch and Path(env_patch).is_file():
         return env_patch
-    user_env = Path.home() / ".novosense-analog-agent" / "user.env"
+    user_env = Path.home() / ".novalab" / "user.env"
     if user_env.is_file():
         for line in user_env.read_text(encoding="utf-8", errors="ignore").splitlines():
             m = re.match(r"^\s*(?:export\s+)?NOVOSENSE_SITE_MODELS_PATCH\s*=\s*['\"]?([^'\"#]+)", line)
@@ -73,7 +73,7 @@ def resolve_models_patch(explicit: str | None = None) -> str | None:
 def resolve_dsh_home(explicit: str | None = None) -> str:
     if explicit:
         return explicit
-    return os.environ.get("DSH_HOME") or str(Path.home() / ".novosense-analog-agent" / "dsh")
+    return os.environ.get("DSH_HOME") or str(Path.home() / ".novalab" / "dsh")
 
 
 def build_dsh_env(dsh_home: str) -> dict[str, str]:

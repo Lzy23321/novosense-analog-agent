@@ -2,13 +2,15 @@ import { constants as F } from 'node:fs'
 import { chmod, lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { MAX_PACKAGE_BYTES, SKILL_NAME_RE } from '../shared/constants.ts'
+import { MAX_PACKAGE_BYTES, SKILL_NAME_RE, type HubErrorCode } from '../shared/constants.ts'
 
 export class HubError extends Error {
   readonly status: number
-  constructor(message: string, status = 400) {
+  readonly code?: HubErrorCode
+  constructor(message: string, status = 400, code?: HubErrorCode) {
     super(message)
     this.status = status
+    this.code = code
   }
 }
 export function requireValue(condition: unknown, message: string, status = 400): asserts condition {
@@ -29,18 +31,48 @@ export function relativeFile(path: string) {
 export async function info(path: string) {
   try { return await lstat(path) } catch (error) { if (codeIs(error, 'ENOENT')) return undefined; throw error }
 }
+async function setDirMode(path: string, mode: number) {
+  const h = await open(path, F.O_NOFOLLOW | F.O_DIRECTORY | F.O_RDONLY)
+  try {
+    const current = (await h.stat()).mode
+    if ((current & 0o777) !== mode) await h.chmod((current & 0o2000) | mode)
+  } finally { await h.close() }
+}
 export async function dir(path: string, mode = 0o700, enforceMode = false) {
-  const created = await mkdir(path, { recursive: true, mode })
+  const missing: string[] = []
+  let cur = path
+  while (cur !== dirname(cur)) {
+    const existing = await info(cur)
+    if (existing) {
+      requireValue(existing.isDirectory(), '目录无效或包含符号链接')
+      break
+    }
+    missing.push(cur)
+    cur = dirname(cur)
+  }
+  let createdLeaf = false
+  for (let i = missing.length - 1; i >= 0; i--) {
+    const seg = missing[i]
+    let created = false
+    try {
+      await mkdir(seg, { mode })
+      created = true
+      if (i === 0) createdLeaf = true
+    } catch (error) {
+      if (!codeIs(error, 'EEXIST')) throw error
+    }
+    const segStat = await lstat(seg)
+    requireValue(segStat.isDirectory(), '目录无效或包含符号链接')
+    if (created && mode !== 0o700 && (segStat.mode & 0o777) !== mode) {
+      await setDirMode(seg, mode)
+    }
+  }
   const st = await lstat(path)
   requireValue(st.isDirectory(), '目录无效或包含符号链接')
   const uid = process.getuid?.()
   const owned = uid === undefined || st.uid === uid
-  if ((enforceMode || (created && mode !== 0o700)) && (st.mode & 0o777) !== mode && (created || owned)) {
-    const h = await open(path, F.O_NOFOLLOW | F.O_DIRECTORY | F.O_RDONLY)
-    try {
-      const current = (await h.stat()).mode
-      if ((current & 0o777) !== mode) await h.chmod((current & 0o2000) | mode)
-    } finally { await h.close() }
+  if ((enforceMode || (createdLeaf && mode !== 0o700)) && (st.mode & 0o777) !== mode && (createdLeaf || owned)) {
+    await setDirMode(path, mode)
   }
 }
 export async function entries(path?: string) {

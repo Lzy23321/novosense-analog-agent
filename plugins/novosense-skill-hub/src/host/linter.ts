@@ -33,7 +33,7 @@ export function lintTree(tree: Tree, scope: SkillScope, expectedName?: string): 
     report.bodyLength = lengthOf(body)
     if (!desc.trim() || report.descriptionLength > MAX_DESCRIPTION_CHARS) issue('description', '简介不能为空且最多 450 个字符')
     if (report.bodyLength > MAX_BODY_CHARS) issue('body', '正文最多 6000 个字符，详细内容可放入 references/')
-    if (metadata.category !== undefined && !CATEGORY_SET.has(String(metadata.category))) issue('category', '技能分类无效')
+    if (metadata.category !== undefined && !CATEGORY_SET.has(String(metadata.category))) issue('category', '未识别的分类将归入其他', 'SKILL.md', 'warning')
     if (metadata.tier !== undefined && !['core', 'catalog', 'direct'].includes(String(metadata.tier))) issue('tier', '技能层级无效')
   } catch (e) { issue('frontmatter', e instanceof HubError ? e.message : '文件头无效') }
   for (const [path, content] of tree) {

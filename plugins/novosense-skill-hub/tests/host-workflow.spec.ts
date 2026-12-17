@@ -143,6 +143,169 @@ describe('分层目录和审核发布', () => {
     expect(await readFile(join(company, 'current/ns-index/SKILL.md'), 'utf8')).toContain('/ns-bandgap')
     await expect(hub.toggle({ scope: 'corporate', name: 'ns-index', enabled: false, cwd })).rejects.toMatchObject({ status: 403 })
   })
+  it.each([
+    ['global-personal', true], ['global-personal', false], ['workspace-personal', true], ['workspace-personal', false],
+  ] as const)('删除 %s 技能（启用 %s），清理偏好并通知重载，不影响同名技能', async (scope, enabled) => {
+    const other = scope === 'global-personal' ? 'workspace-personal' : 'global-personal'
+    const path = await source(raw(), scope)
+    const keep = await source(raw('保留'), other)
+    const request = { scope, name: 'bandgap', cwd }
+    if (!enabled) await hub.toggle({ ...request, enabled })
+    const prefs = join(home, 'novosense-skill-prefs.json')
+    const disabled = [other + ':bandgap', 'project:' + project + ':bandgap', 'corporate:ns-bandgap']
+    await writeFile(prefs, JSON.stringify({ disabled: [...disabled, scope + ':bandgap'] }))
+    const invalidate = vi.fn(), notify = vi.fn(), revision = hub.revision + 1
+    hub.invalidators.add(invalidate); hub.changes.add(notify)
+    await expect(hub.deletePersonal(request)).resolves.toEqual({ ok: true, name: 'bandgap', revision })
+    expect(invalidate).toHaveBeenCalledOnce()
+    expect(notify).toHaveBeenCalledWith(revision)
+    expect(JSON.parse(await readFile(prefs, 'utf8'))).toEqual({ disabled })
+    await expect(lstat(enabled ? path : join(dirname(dirname(path)), 'skills-disabled/bandgap'))).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readFile(join(keep, 'SKILL.md'), 'utf8')).toContain('保留')
+    expect((await hub.snapshot(cwd)).skills.some(s => s.scope === scope)).toBe(false)
+    await expect(hub.deletePersonal(request)).rejects.toMatchObject({ status: 404 })
+    expect(hub.revision).toBe(revision)
+  })
+  it('删除拒绝共享层、非法名、两个同名目录和锁冲突', async () => {
+    const path = await source(raw())
+    const request = { scope: 'global-personal' as const, name: 'bandgap', cwd }
+    for (const scope of ['corporate', 'project']) {
+      await expect(hub.deletePersonal({ ...request, scope } as typeof request)).rejects.toMatchObject({ status: 403 })
+    }
+    for (const name of ['../bandgap', '/etc', 'a/b', '', '..']) {
+      await expect(hub.deletePersonal({ ...request, name })).rejects.toMatchObject({ status: 400 })
+    }
+    await exclusive(home, async () => {
+      await expect(hub.deletePersonal(request)).rejects.toMatchObject({ status: 409 })
+    })
+    await mkdir(join(home, 'skills-disabled/bandgap'), { recursive: true })
+    await expect(hub.deletePersonal(request)).rejects.toMatchObject({ status: 409 })
+    expect(await readFile(join(path, 'SKILL.md'), 'utf8')).toBe(raw())
+  })
+  it.each(['.dsh', '.dsh/skills', '.dsh/skills-disabled', '.dsh/skills/bandgap'])('删除拒绝软链接 %s', async part => {
+    const path = await source(raw())
+    const link = join(cwd, part)
+    await mkdir(dirname(link), { recursive: true })
+    await symlink(part === '.dsh' ? home : part.endsWith('bandgap') ? path : dirname(path), link)
+    await expect(hub.deletePersonal({ scope: 'workspace-personal', name: 'bandgap', cwd })).rejects.toMatchObject({ status: 403 })
+    expect(await readFile(join(path, 'SKILL.md'), 'utf8')).toBe(raw())
+    expect((await lstat(link)).isSymbolicLink()).toBe(true)
+  })
+  it('删除拒绝祖先目录软链接、非本人属主及越权跨工作区会话', async () => {
+    const wsSkill = join(cwd, '.dsh/skills/ws-only')
+    await mkdir(wsSkill, { recursive: true })
+    await writeFile(join(wsSkill, 'SKILL.md'), raw('ws-only'))
+    const cwdLink = join(dirname(cwd), 'ws-symlink')
+    await symlink(cwd, cwdLink)
+    await expect(hub.deletePersonal({ scope: 'workspace-personal', name: 'ws-only', cwd: cwdLink })).rejects.toMatchObject({ status: 403 })
+    expect(await readFile(join(wsSkill, 'SKILL.md'), 'utf8')).toBe(raw('ws-only'))
+
+    const uidSpy = vi.spyOn(process, 'getuid').mockReturnValue((process.getuid?.() ?? 1000) + 9999)
+    try {
+      await expect(hub.deletePersonal({ scope: 'workspace-personal', name: 'ws-only', cwd })).rejects.toMatchObject({ status: 403 })
+      expect(await readFile(join(wsSkill, 'SKILL.md'), 'utf8')).toBe(raw('ws-only'))
+    } finally {
+      uidSpy.mockRestore()
+    }
+
+    const otherCwd = join(dirname(cwd), 'other-ws')
+    await mkdir(otherCwd, { recursive: true })
+    const sessionBound = new SkillHub(hub.options, id => (id === 'sess-1' ? otherCwd : undefined))
+    await expect(sessionBound.deletePersonal({ scope: 'workspace-personal', name: 'ws-only', cwd })).rejects.toMatchObject({ status: 403 })
+    await expect(sessionBound.deletePersonal({ scope: 'workspace-personal', name: 'ws-only', cwd, sessionId: 'unknown' })).rejects.toMatchObject({ status: 403 })
+    await expect(sessionBound.deletePersonal({ scope: 'workspace-personal', name: 'ws-only', cwd, sessionId: 'sess-1' })).rejects.toMatchObject({ status: 403 })
+    expect(await readFile(join(wsSkill, 'SKILL.md'), 'utf8')).toBe(raw('ws-only'))
+
+    const matching = new SkillHub(hub.options, id => (id === 'sess-ok' ? cwd : undefined))
+    await expect(matching.deletePersonal({ scope: 'workspace-personal', name: 'ws-only', cwd, sessionId: 'sess-ok' })).resolves.toMatchObject({ ok: true, name: 'ws-only' })
+    await expect(lstat(wsSkill)).rejects.toThrow()
+  })
+  it('个人技能目录与项目共享目录重合时禁止越权删除', async () => {
+    const path = await source(raw())
+    const overlap = new SkillHub({ ...hub.options, projectSkillsDir: dirname(path) })
+    await expect(overlap.deletePersonal({ scope: 'global-personal', name: 'bandgap', cwd })).rejects.toMatchObject({ status: 403 })
+    expect(await readFile(join(path, 'SKILL.md'), 'utf8')).toBe(raw())
+  })
+  it('偏好文件损坏时中止个人删除并保留原内容', async () => {
+    const path = await source(raw())
+    await writeFile(join(home, 'novosense-skill-prefs.json'), '{broken')
+    await expect(hub.deletePersonal({ scope: 'global-personal', name: 'bandgap', cwd })).rejects.toThrow(/记录格式/)
+    expect(await readFile(join(path, 'SKILL.md'), 'utf8')).toBe(raw())
+    expect(hub.revision).toBe(0)
+  })
+  it.each(['corporate', 'project'] as const)('管理员下线 %s，轮换备份、刷新清单并支持离线恢复', async scope => {
+    await mkdir(project)
+    await source(raw())
+    const { submission } = await submit(scope)
+    await approve(submission)
+    await source(raw('最新内容', '2'))
+    await approve((await submit(scope)).submission)
+    const name = submission.targetName
+    const base = scope === 'corporate' ? company : project
+    const live = scope === 'corporate' ? join(company, 'current', name) : join(project, name)
+    const backup = join(base, scope === 'corporate' ? 'backup' : '.backup', name + '.prev')
+    const index = join(company, 'current/ns-index/SKILL.md')
+    const registry = join(base, 'registry.json')
+    const other = { name: 'other', version: '1' }
+    await writeFile(registry, JSON.stringify([...JSON.parse(await readFile(registry, 'utf8')), other]))
+    if (scope === 'corporate') expect(await readFile(index, 'utf8')).toContain('/' + name)
+    expect(await readFile(join(backup, 'SKILL.md'), 'utf8')).toContain('检查电路')
+    const invalidate = vi.fn(), revision = hub.revision + 1
+    hub.invalidators.add(invalidate)
+    await expect(hub.unpublish({ scope, name, cwd })).resolves.toEqual({ ok: true, name, revision })
+    expect(invalidate).toHaveBeenCalledOnce()
+    await expect(lstat(live)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readFile(join(backup, 'SKILL.md'), 'utf8')).toContain('最新内容')
+    expect(JSON.parse(await readFile(backup + '.json', 'utf8'))).toMatchObject({ name, version: '2' })
+    expect(JSON.parse(await readFile(registry, 'utf8'))).toEqual([other])
+    if (scope === 'corporate') expect(await readFile(index, 'utf8')).not.toContain('/' + name)
+    else await expect(lstat(index)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await hub.snapshot(cwd)).skills.some(s => s.name === name)).toBe(false)
+    await expect(hub.unpublish({ scope, name, cwd })).rejects.toMatchObject({ status: 404 })
+    await hub.restorePrev({ scope, name, cwd })
+    expect((await hub.detail(scope, name, cwd)).body).toContain('最新内容')
+  })
+  it('公司总目录缩短时删除旧附页，不留下已下线条目的路径', async () => {
+    await source(raw())
+    await approve((await submit()).submission)
+    const refs = join(company, 'current/ns-index/references')
+    await mkdir(refs, { recursive: true })
+    await writeFile(join(refs, 'catalog.md'), '旧目录 /ns-bandgap')
+    await writeFile(join(refs, 'other.md'), '保留')
+    await hub.unpublish({ scope: 'corporate', name: 'ns-bandgap', cwd })
+    await expect(lstat(join(refs, 'catalog.md'))).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readFile(join(refs, 'other.md'), 'utf8')).toBe('保留')
+  })
+  it('公司与项目均拒绝普通同事下线，管理员也不能移除内置入口', async () => {
+    await mkdir(project)
+    vi.stubEnv('NOVOSENSE_ADMIN_USERS', '')
+    await chmod(project, 0o555)
+    try {
+      await expect(hub.unpublish({ scope: 'corporate', name: 'ns-demo', cwd })).rejects.toMatchObject({ status: 403 })
+      await expect(hub.unpublish({ scope: 'project', name: 'demo', cwd })).rejects.toMatchObject({ status: 403 })
+    } finally { await chmod(project, 0o755) }
+    vi.stubEnv('NOVOSENSE_ADMIN_USERS', userInfo().username)
+    for (const scope of ['corporate', 'project'] as const) {
+      for (const name of ['ns-index', 'ns-skill-creator-lite', 'ns-skill-creator']) {
+        await expect(hub.unpublish({ scope, name, cwd })).rejects.toMatchObject({ status: 403, code: 'protectedSkill' })
+      }
+      await expect(hub.unpublish({ scope, name: '../demo', cwd })).rejects.toMatchObject({ status: 400 })
+    }
+    expect(hub.revision).toBe(0)
+  })
+  it('下线写清单失败时恢复线上技能、旧备份及总目录', async () => {
+    await source(raw())
+    await approve((await submit()).submission)
+    await source(raw('第二版', '2'))
+    await approve((await submit()).submission)
+    const revision = hub.revision
+    await writeFile(join(company, 'registry.json'), '{broken')
+    await expect(hub.unpublish({ scope: 'corporate', name: 'ns-bandgap', cwd })).rejects.toThrow(/记录格式/)
+    expect(await readFile(join(company, 'current/ns-bandgap/SKILL.md'), 'utf8')).toContain('第二版')
+    expect(await readFile(join(company, 'backup/ns-bandgap.prev/SKILL.md'), 'utf8')).toContain('检查电路')
+    expect(await readFile(join(company, 'current/ns-index/SKILL.md'), 'utf8')).toContain('/ns-bandgap')
+    expect(hub.revision).toBe(revision)
+  })
   it('审核绑定到实际查看的快照，内容被换掉后拒绝发布', async () => {
     await source(raw())
     const s = (await submit()).submission
@@ -203,7 +366,9 @@ describe('分层目录和审核发布', () => {
     const exported = await hub.export('global-personal', 'bandgap', cwd)
     const input = { ...exported, target: 'workspace-personal' as const, cwd }
     expect(await hub.import(input)).toMatchObject({ ok: true, name: 'bandgap' })
-    await expect(hub.import(input)).rejects.toMatchObject({ status: 409 })
+    await expect(hub.import(input)).rejects.toMatchObject({ status: 409, code: 'alreadyExists' })
+    await hub.toggle({ scope: input.target, name: 'bandgap', enabled: false, cwd })
+    await expect(hub.import(input)).rejects.toMatchObject({ status: 409, code: 'alreadyExists' })
     expect((await hub.file('workspace-personal', 'bandgap', 'scripts/check.py', cwd)).content).toBe('# 检查输入\n')
     await hub.import({ ...input, target: 'corporate-submission', targetName: 'ns-from-package' })
     expect((await hub.snapshot(cwd)).pendingReviews.map(q => q.targetName)).toEqual(['ns-from-package'])

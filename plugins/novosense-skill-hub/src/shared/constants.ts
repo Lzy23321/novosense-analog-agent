@@ -5,6 +5,10 @@ export const SKILL_HUB_TAB_ID = 'novosense-skill-hub'
 export const CORPORATE_PREFIX = 'ns-'
 export const INDEX_SKILL_NAME = 'ns-index'
 export const AUTHOR_SKILL_NAME = 'ns-skill-creator-lite'
+export const PROTECTED_SHARED_SKILLS = new Set([INDEX_SKILL_NAME, AUTHOR_SKILL_NAME, 'ns-skill-creator'])
+
+export const HUB_ERROR_CODES = ['alreadyExists', 'conflict', 'protectedSkill', 'projectInvalid', 'projectConflict', 'projectNotSkills'] as const
+export type HubErrorCode = (typeof HUB_ERROR_CODES)[number]
 
 export const MAX_DESCRIPTION_CHARS = 450
 export const MAX_BODY_CHARS = 6000
@@ -28,12 +32,13 @@ export const ALLOWED_SCRIPT_EXTENSIONS = [
 ] as const
 
 export const SKILL_CATEGORIES = [
-  { id: 'sim-verify', zh: '仿真与验证', en: 'Simulation & Verification' },
   { id: 'circuit-design', zh: '电路设计', en: 'Circuit Design' },
-  { id: 'eda-tool', zh: 'EDA 工具', en: 'EDA Tools' },
-  { id: 'layout-phys', zh: '版图物理', en: 'Layout & Physical' },
-  { id: 'report-flow', zh: '报告规范', en: 'Reports & Flows' },
-  { id: 'script-util', zh: '脚本效率', en: 'Scripts & Utilities' },
+  { id: 'sim-verify', zh: '仿真验证', en: 'Sim & Verify' },
+  { id: 'layout-phys', zh: '版图', en: 'Layout' },
+  { id: 'eda-tool', zh: 'EDA工具', en: 'EDA Tools' },
+  { id: 'script-util', zh: '脚本效率', en: 'Scripts & Flow' },
+  { id: 'report-flow', zh: '报告规范', en: 'Reports' },
+  { id: 'other', zh: '其他', en: 'Other' },
 ] as const
 
 export type SkillCategoryId = (typeof SKILL_CATEGORIES)[number]['id']

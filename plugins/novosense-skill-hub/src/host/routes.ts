@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { MAX_PACKAGE_BYTES, ROUTE_PREFIX } from '../shared/constants'
-import type { ApproveRequest, ImportRequest, RejectRequest, RestorePrevRequest, SetTierRequest, SharedTargetScope, SkillScope, SubmitRequest, ToggleRequest } from '../shared/types'
+import type { ApproveRequest, DeletePersonalRequest, ImportRequest, ProjectBindingRequest, PublishProjectRequest, RejectRequest, RestorePrevRequest, SetTierRequest, SharedTargetScope, SkillScope, SubmitRequest, ToggleRequest, UnpublishRequest } from '../shared/types'
 import { codeIs, HubError, requireValue } from './files'
 import type { SkillHub } from './workflow'
 
@@ -43,7 +43,11 @@ export function registerRoutes(web: WebServer, hub: SkillHub, admit: (req: Incom
     ['review/approve', v => hub.approve(v as ApproveRequest)], ['review/reject', v => hub.reject(v as RejectRequest)],
     ['admin/tier', v => hub.setTier(v as SetTierRequest)], ['admin/restore-prev', v => hub.restorePrev(v as RestorePrevRequest)],
     ['export', v => { const { scope, name, cwd } = v as ToggleRequest; return hub.export(scope, name, cwd) }],
+    ['admin/publish-project', v => hub.publishProject(v as PublishProjectRequest)],
+    ['project-binding', v => hub.projectBinding(v as ProjectBindingRequest)],
     ['import', v => hub.import(v as ImportRequest)],
+    ['delete', v => hub.deletePersonal(v as DeletePersonalRequest)],
+    ['admin/unpublish', v => hub.unpublish(v as UnpublishRequest)],
   ])
   const dispose = web.register({ path: base, kind: 'prefix', auth: 'anonymous', async handler(req, res) {
     res.setHeader('Cache-Control', 'no-store')
@@ -65,10 +69,11 @@ export function registerRoutes(web: WebServer, hub: SkillHub, admit: (req: Incom
         const body = await readBody(req, endpoint === 'import' ? Math.ceil(MAX_PACKAGE_BYTES / 3) * 4 + 16384 : 16384)
         data = await action(body)
       } else {
-        requireValue(['snapshot','detail','file','submission','events'].includes(endpoint), '接口不存在', 404)
+        requireValue(['snapshot','detail','file','submission','project-browse','events'].includes(endpoint), '接口不存在', 404)
         requireValue(req.method === 'GET', '此接口需要 GET 请求', 405)
         switch (endpoint) {
           case 'snapshot': data = await hub.snapshot(cwd, q('sessionId')); break
+          case 'project-browse': data = await hub.browseProject(q('path') || undefined, cwd, q('sessionId') || undefined); break
           case 'detail': data = await hub.detail(scope, name, cwd); break
           case 'file': data = await hub.file(scope, name, q('relPath'), cwd); break
           case 'submission': data = await hub.submission(q('targetScope') as SharedTargetScope, q('id'), cwd); break
@@ -98,7 +103,7 @@ export function registerRoutes(web: WebServer, hub: SkillHub, admit: (req: Incom
     } catch (error) {
       const e = failure(error, warn)
       res.statusCode = e.status
-      res.end(JSON.stringify({ error: e.message }))
+      res.end(JSON.stringify({ error: e.message, code: e.code }))
     }
   } })
   return () => { dispose(); for (const close of streams) close() }

@@ -39,7 +39,7 @@ async function server(admit: (req: IncomingMessage) => Admission) {
 it('全部读写端点及 SSE 均先调用原生鉴权', async () => {
   const admit = vi.fn(() => ({ rejection: 401 }))
   const { url } = await server(admit)
-  const routes = ['snapshot','detail','file','submission','events','toggle','submit','review/approve','review/reject','admin/tier','admin/restore-prev','export','import']
+  const routes = ['snapshot','detail','file','submission','events','toggle','submit','review/approve','review/reject','admin/tier','admin/restore-prev','delete','admin/unpublish','export','import','project-binding','admin/publish-project']
   for (const path of routes) {
     const res = await fetch(url + path, { method: routes.indexOf(path) < 5 ? 'GET' : 'POST' })
     expect(res.status).toBe(401)
@@ -63,6 +63,48 @@ it('返回客户端约定的 JSON 结构，检查访客、错误方法、参数�
   expect((await post('toggle','x'.repeat(20000))).status).toBe(413)
   const res = await post('toggle', JSON.stringify({ scope:'corporate',name:'ns-skill-creator-lite',enabled:false,cwd:root }))
   expect(await res.json()).toEqual({ ok:true,enabled:false,revision:1 })
+})
+it('同名导入返回明确业务码，私有删除和共享下线分别检查权限', async () => {
+  const { url } = await server(() => ({ peer: { principal: { kind: 'owner' } } }))
+  const post = (path: string, body: object) => fetch(url + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, cwd: root }),
+  })
+  const path = join(root, 'home/skills/sample')
+  await mkdir(path, { recursive: true })
+  await writeFile(join(path, 'SKILL.md'), '---\nname: sample\ndescription: 示例\n---\n正文')
+  const data = { ...await hub.export('global-personal', 'sample', root), target: 'workspace-personal' }
+  expect((await post('import', data)).status).toBe(200)
+  const duplicate = await post('import', data)
+  expect(duplicate.status).toBe(409)
+  expect(await duplicate.json()).toEqual({ error: '目标位置已存在同名技能，未覆盖原内容', code: 'alreadyExists' })
+  expect((await post('delete', { scope: data.target, name: 'sample' })).status).toBe(200)
+  for (const scope of ['corporate', 'project']) {
+    expect((await post('delete', { scope, name: 'sample' })).status).toBe(403)
+  }
+  const shared = { scope: 'corporate', name: 'ns-sample' }
+  vi.stubEnv('NOVOSENSE_ADMIN_USERS', '')
+  expect((await post('admin/unpublish', shared)).status).toBe(403)
+  vi.stubEnv('NOVOSENSE_ADMIN_USERS', userInfo().username)
+  const protectedEntry = await post('admin/unpublish', { ...shared, name: 'ns-index' })
+  expect(protectedEntry.status).toBe(403)
+  expect(await protectedEntry.json()).toMatchObject({ code: 'protectedSkill', error: expect.stringContaining('内置入口') })
+  const live = join(root, 'company/current/ns-sample')
+  await mkdir(live, { recursive: true })
+  await writeFile(join(live, 'SKILL.md'), '---\nname: ns-sample\ndescription: 示例\n---\n正文')
+  expect(await (await post('admin/unpublish', shared)).json()).toEqual({ ok: true, name: 'ns-sample', revision: 3 })
+})
+it('项目绑定限原生 owner POST，返回可本地化的校验错误并通知变更', async () => {
+  const { url } = await server(req => ({ peer: { principal: { kind: req.headers['x-test-guest'] ? 'guest' : 'owner' } } }))
+  const post = (path: string, guest = false) => fetch(url + 'project-binding', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(guest ? { 'x-test-guest': '1' } : {}) },
+    body: JSON.stringify({ action: 'set', path, cwd: root }),
+  })
+  expect((await fetch(url + 'project-binding')).status).toBe(405)
+  const skills = join(root, 'skills')
+  await mkdir(skills)
+  expect((await post(skills, true)).status).toBe(403)
+  expect(await (await post('/tmp')).json()).toMatchObject({ code: 'projectConflict' })
+  expect(await (await post(skills)).json()).toEqual({ ok: true, path: skills, revision: 1 })
 })
 it('SSE 建连先发送当前版本，内部变更推送，断开与卸载释放连接', async () => {
   const { url, unregister } = await server(() => ({ peer: { principal: { kind:'owner' } } }))

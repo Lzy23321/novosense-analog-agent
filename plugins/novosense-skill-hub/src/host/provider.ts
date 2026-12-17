@@ -3,7 +3,8 @@ import { lstat } from 'node:fs/promises'
 import { PLUGIN_ID } from '../shared/constants'
 import type { SharedTargetScope } from '../shared/types'
 import { indexDocument, preferences, sharedCatalog } from './catalog'
-import { atomicText, codeIs, dir, pinnedDir, readText } from './files'
+import { unavailable } from './project-discovery'
+import { atomicText, dir, pinnedDir, readText } from './files'
 import { parseFrontmatter } from './frontmatter'
 import { resolvePaths, type Paths } from './paths'
 import type { SkillHub } from './workflow'
@@ -23,7 +24,7 @@ interface Provider {
 export interface SkillRegistry { registerProvider(factory: (control: Control) => Provider): () => void }
 async function fingerprint(path: string) {
   try { const s = await lstat(path, { bigint: true }); return s.mtimeNs + ':' + s.size }
-  catch (e) { if (codeIs(e, 'ENOENT', 'EACCES', 'EPERM', 'ENOTDIR')) return ''; throw e }
+  catch (e) { if (unavailable(e)) return ''; throw e }
 }
 export function registerProviders(registry: SkillRegistry, hub: SkillHub, warn: (error: unknown) => void) {
   const dispose: (() => void)[] = []
@@ -43,7 +44,7 @@ export function registerProviders(registry: SkillRegistry, hub: SkillHub, warn: 
           if (next !== prev) { observed.set(path, next); changed = true }
           if (scope === 'project' && !next) {
             try { await lstat(dirname(path)) }
-            catch (e) { if (!codeIs(e, 'ENOENT')) throw e; observed.delete(path); changed = true }
+            catch (e) { if (!unavailable(e)) throw e; observed.delete(path); changed = true }
           }
         }
         if (!observed.size) { clearInterval(timer); timer = undefined }

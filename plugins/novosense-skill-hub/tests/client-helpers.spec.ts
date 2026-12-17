@@ -222,27 +222,47 @@ describe('host HTTP contract', () => {
       ['submission', { cwd, id: 'a/b#digest', targetScope: 'project' }],
     ])
   })
-  it('posts all eight commands with same-origin credentials and JSON bodies', async () => {
+  it('posts all commands with same-origin credentials and JSON bodies', async () => {
     const fetcher = vi.fn(async (_url: URL, _init: RequestInit) => Response.json({ ok: true }))
     vi.stubGlobal('fetch', fetcher)
     const api = createApi({ sessionId: 's', cwd: '/proj' })
     const scope = 'corporate'
     await api.toggle({ scope, name: skill.name, enabled: false })
     await api.submit({ sourceScope: 'global-personal', name: 'bias', targetScope: scope, targetName: skill.name, category: skill.category, note: '' })
+    await api.projectBinding({ action: 'set', path: '/skills', cwd: '/proj' })
+    await api.publishProject({ sourceScope: 'workspace-personal', name: 'bias', targetName: 'bias', projectSkillsDir: '/skills' })
     await api.approve({ id: 's', targetScope: scope, tier: 'catalog' })
     await api.reject({ id: 's', targetScope: scope, reason: 'revise' })
     await api.tier({ name: skill.name, tier: 'core' })
     await api.restore({ scope, name: skill.name })
+    await api.deletePersonal({ scope: 'workspace-personal', name: 'bias' })
+    await api.unpublish({ scope, name: skill.name })
     await api.export(skill)
     await api.import({ target: 'workspace-personal', filename: 'b.tgz', base64: 'aaa' })
     expect(fetcher.mock.calls.map(([url]) => url.pathname.split('skill-hub/')[1])).toEqual(
-      ['toggle', 'submit', 'review/approve', 'review/reject', 'admin/tier', 'admin/restore-prev', 'export', 'import'])
+      ['toggle', 'submit', 'project-binding', 'admin/publish-project', 'review/approve', 'review/reject', 'admin/tier', 'admin/restore-prev', 'delete', 'admin/unpublish', 'export', 'import'])
     for (const [url, init] of fetcher.mock.calls) {
       expect(init).toMatchObject({ method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' } })
       const payload = JSON.parse(String(init.body))
+      if (url.pathname.endsWith('project-binding')) expect(payload).toEqual({ action: 'set', path: '/skills', cwd: '/proj', sessionId: 's' })
       if (url.pathname.endsWith('admin/tier')) expect(payload).toEqual({ name: skill.name, tier: 'core' })
       else expect(payload.cwd).toBe('/proj')
     }
+  })
+  it.each([
+    [409, '{"error":"同名","code":"alreadyExists"}', 'alreadyExists'],
+    [409, '{"error":"内容过期"}', 'conflict'],
+    [409, '{"code":"constructor"}', 'conflict'],
+    [409, 'not JSON', 'conflict'],
+    [400, '{"code":"conflict"}', 'conflict'],
+    [400, '{"code":"projectNotSkills"}', 'projectNotSkills'],
+    [403, '{"code":"protectedSkill"}', 'protectedSkill'],
+  ] as const)('only recognizes known error codes before HTTP %s fallback (%s)', async (status, body, key) => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status })))
+    const api = createApi({ sessionId: 's' })
+    await expect(api.import({ target: 'global-personal', filename: 'a.tgz', base64: 'aaa' })).rejects.toMatchObject({ key })
+    expect(dictionary('zh')('alreadyExists')).toBe('目标位置已存在同名技能，未覆盖原内容')
+    expect(dictionary('zh')('conflict')).toBe('内容已变更，请刷新后重试')
   })
   it('turns failed requests into a localized retry error', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: '内部原因' }, { status: 403 })))

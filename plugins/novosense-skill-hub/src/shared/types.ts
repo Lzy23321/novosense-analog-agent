@@ -119,7 +119,35 @@ export interface SkillHubIdentity {
   canWriteProject: boolean
 }
 
+export type ProjectBindingRequest = { cwd: string; sessionId?: string } & (
+  | { action: 'set'; path: string }
+  | { action: 'clear' | 'reset' }
+)
+
+export interface BrowseRoot {
+  kind: 'workspace' | 'projects' | 'home'
+  path: string
+}
+
+export interface BrowseEntry {
+  name: string
+  path: string
+}
+
+export interface ProjectBrowseResponse {
+  path: string
+  parent: string | null
+  roots: BrowseRoot[]
+  entries: BrowseEntry[]
+  truncated: boolean
+}
+export type ProjectSource = 'auto' | 'manual' | 'unlinked'
+
 export interface SkillHubContextInfo {
+  projectSource: ProjectSource
+  projectOverride: boolean
+  projectDisabled: boolean
+  projectEmptyReadOnly: boolean
   cwd: string
   projectRoot?: string
   projectName?: string
@@ -155,6 +183,15 @@ export interface SubmitRequest {
   cwd?: string
 }
 
+export interface PublishProjectRequest {
+  sourceScope: PersonalScope
+  name: string
+  targetName: string
+  category?: SkillCategoryId
+  projectSkillsDir?: string
+  cwd?: string
+}
+
 export interface ApproveRequest {
   id: string
   targetScope: SharedTargetScope
@@ -174,11 +211,22 @@ export interface SetTierRequest {
   tier: CorporateTier
 }
 
-export interface RestorePrevRequest {
-  scope: SharedTargetScope
+export interface DeletePersonalRequest {
+  scope: PersonalScope
   name: string
   cwd?: string
+  sessionId?: string
 }
+
+export interface SharedSkillRequest {
+  scope: SharedTargetScope
+  name: string
+  projectSkillsDir?: string
+  cwd?: string
+}
+
+export type RestorePrevRequest = SharedSkillRequest
+export type UnpublishRequest = SharedSkillRequest
 
 export interface ExportResponse {
   filename: string
@@ -186,9 +234,10 @@ export interface ExportResponse {
 }
 
 export interface ImportRequest {
-  target: 'global-personal' | 'workspace-personal' | 'corporate-submission' | 'project-submission'
+  target: 'global-personal' | 'workspace-personal' | 'corporate-submission' | 'project-submission' | 'project'
   filename: string
   base64: string
+  projectSkillsDir?: string
   targetName?: string
   category?: SkillCategoryId
   note?: string

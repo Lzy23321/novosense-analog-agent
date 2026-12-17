@@ -19,7 +19,7 @@ metadata:
 
 ## 2. 存放位置与命名
 
-- **个人全局（默认）**：`$DSH_HOME/skills/<skill-name>/SKILL.md`（通常为 `~/.novosense-analog-agent/dsh/skills/<skill-name>/SKILL.md`）。
+- **个人全局（默认）**：`$DSH_HOME/skills/<skill-name>/SKILL.md`（通常为 `~/.novalab/dsh/skills/<skill-name>/SKILL.md`）。
 - **仅当前项目用**：`<当前工作区>/.dsh/skills/<skill-name>/SKILL.md`。
 - **起名一眼看懂用途**：用小写英文、数字和单连字符，建议 `动作-对象` 或 `领域-动作`（如 `my-bandgap-startup-debug`、`my-ldo-loop-check`）。**个人目录不要用 `ns-` 开头**（`ns-` 留给公司审核发布的共享 Skill）；如果要改写公司 Skill，先读原文件再另起个人名保存，不改共享目录。
 
@@ -38,7 +38,7 @@ name: my-example-task
 description: 写清什么提问触发本技能，以及和相近技能的边界（≤ 450 字符）。
 metadata:
   title: 一句简洁中文标题
-  category: sim-verify   # 可选：sim-verify / circuit-design / eda-tool / layout-phys / report-flow / script-util
+  category: sim-verify   # 可选：circuit-design / sim-verify / layout-phys / eda-tool / script-util / report-flow / other，缺省或未知归入 other
 ---
 ```
 

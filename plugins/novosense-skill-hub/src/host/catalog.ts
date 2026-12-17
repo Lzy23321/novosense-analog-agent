@@ -1,5 +1,5 @@
 import { join, dirname } from 'node:path'
-import { readdir } from 'node:fs/promises'
+import { readdir, rm } from 'node:fs/promises'
 import { AUTHOR_SKILL_NAME, CATEGORY_SET, INDEX_SKILL_NAME, MAX_BODY_CHARS, SKILL_CATEGORIES, SKILL_NAME_RE, type SkillCategoryId } from '../shared/constants'
 import type { CorporateTier, PersonalScope, SharedTargetScope, SkillDetail, SkillScope, SkillSummary } from '../shared/types'
 import { atomicText, codeIs, dir, entries, failMissing, HubError, info, MAX_ENTRIES, pinnedDir, readJson, readText, readTree, type Tree } from './files'
@@ -33,7 +33,7 @@ export const prefKey = (p: Paths, s: SharedTargetScope, n: string) => s === 'cor
 export const personalScope = (s: SkillScope): s is PersonalScope => s === 'global-personal' || s === 'workspace-personal'
 const alwaysCore = (name: string) => name === INDEX_SKILL_NAME || name === AUTHOR_SKILL_NAME
 export function category(value: unknown): SkillCategoryId {
-  return typeof value === 'string' && CATEGORY_SET.has(value) ? value as SkillCategoryId : 'script-util'
+  return typeof value === 'string' && CATEGORY_SET.has(value) ? value as SkillCategoryId : 'other'
 }
 async function counts(path: string) {
   let refs = 0, scripts = 0, scanned = 0
@@ -165,10 +165,15 @@ export async function writeIndex(paths: Paths) {
   const root = join(current, INDEX_SKILL_NAME)
   await dir(root, 0o775)
   const index = indexDocument(await sharedCatalog(paths, 'corporate', { disabled: [] }, false))
+  const refs = join(root, 'references')
   if (index.overflow) {
-    await dir(join(root, 'references'), 0o775)
-    await atomicText(join(root, 'references/catalog.md'), index.body, 0o644)
+    await dir(refs, 0o775)
+    await atomicText(join(refs, 'catalog.md'), index.body, 0o644)
   }
   await atomicText(join(root, 'SKILL.md'), index.raw, 0o644)
+  // A smaller catalog no longer needs the previously generated overflow file.
+  if (!index.overflow && (await info(refs))?.isDirectory()) {
+    await pinnedDir(refs, at => rm(join(at, 'catalog.md'), { force: true }))
+  }
 }
 
