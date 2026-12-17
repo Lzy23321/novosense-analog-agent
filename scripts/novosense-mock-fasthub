@@ -118,7 +118,7 @@ function printHelp() {
       '选项：',
       `  --host <host>          监听地址，仅允许本机回环（默认 ${DEFAULT_HOST}）`,
       `  --port <port>          监听端口（默认 ${DEFAULT_PORT}，0 为随机端口）`,
-      '  --state-dir <dir>      私密状态目录，存放 state.json 与每次启动更新的 admin.token（默认 ~/.novosense-analog-agent/mock-fasthub）',
+      '  --state-dir <dir>      私密状态目录，存放 state.json 与每次启动更新的 admin.token（默认 ~/.novalab/mock-fasthub）',
       `  --shared-dir <dir>     双用户共享测试目录，存放零密钥模型补丁与遥测目录（默认 ${DEFAULT_SHARED_DIR}）`,
       '  --write-dev-config     在共享测试目录生成 dev-models.patch.yml 与 telemetry 目录并打印联调命令',
       '  -h, --help             显示帮助信息',
@@ -131,7 +131,7 @@ function parseCliArgs(argv) {
   const opts = {
     host: DEFAULT_HOST,
     port: DEFAULT_PORT,
-    stateDir: path.join(os.homedir(), '.novosense-analog-agent', 'mock-fasthub'),
+    stateDir: path.join(os.homedir(), '.novalab', 'mock-fasthub'),
     sharedDir: DEFAULT_SHARED_DIR,
     writeDevConfig: false,
     help: false,
@@ -514,9 +514,9 @@ function buildLaunchCommands(baseOrigin, sharedDir) {
   const adminUser = os.userInfo().username || 'mortal';
   const patchPath = path.join(sharedDir, 'dev-models.patch.yml');
   const telemetryDir = path.join(sharedDir, 'telemetry');
-  const dshBin = fs.existsSync('/var/tmp/novosense-analog-agent-base/bin/novosense-dsh')
-    ? '/var/tmp/novosense-analog-agent-base/bin/novosense-dsh'
-    : './scripts/novosense-dsh';
+  const dshBin = fs.existsSync('/var/tmp/novosense-analog-agent-base/bin/novalab')
+    ? '/var/tmp/novosense-analog-agent-base/bin/novalab'
+    : './scripts/novalab';
   const envArgs = [
     `NOVOSENSE_FASTHUB_URL=${formatShellValue(baseOrigin)}`,
     `NOVOSENSE_SITE_MODELS_PATCH=${formatShellValue(patchPath)}`,
@@ -673,11 +673,36 @@ function buildMockReply(protocol, modelId, lastUserText) {
   );
 }
 
+function getPublicModelPricing(m) {
+  const input = m?.inputPricePerMillion ?? 4.0;
+  const output = m?.outputPricePerMillion ?? 16.0;
+  const cacheRead = m?.cachedInputPricePerMillion ?? 0.4;
+  const cacheWrite = input * 1.25;
+  const tiers = m?.id === 'openai/gpt-6-sol' ? [{
+    above_input_tokens: 272000,
+    input_per_1m: input * 2,
+    output_per_1m: output * 1.5,
+    cache_read_per_1m: cacheRead * 2,
+    cache_write_per_1m: input * 2.5,
+    cache_write_12h_per_1m: input * 5,
+  }] : [];
+  return {
+    pricing_input_per_1m: input,
+    pricing_output_per_1m: output,
+    pricing_cache_read_per_1m: cacheRead,
+    pricing_cache_write_per_1m: cacheWrite,
+    pricing_cache_write_1h_per_1m: null,
+    pricing_cache_write_12h_per_1m: input * 2.5,
+    request_pricing_tiers: tiers,
+  };
+}
+
 function buildMockUsage(allPromptText, replyText) {
   const rawInput = Math.max(120, estimateTokens(allPromptText) + 96);
   const cachedTokens = Math.min(Math.floor(rawInput * 0.5), rawInput - 24);
-  const uncachedInput = Math.max(16, rawInput - cachedTokens);
-  const cacheWriteTokens = Math.min(32, Math.floor(uncachedInput * 0.25));
+  const remainingInput = Math.max(16, rawInput - cachedTokens);
+  const cacheWriteTokens = Math.min(32, Math.floor(remainingInput * 0.25));
+  const uncachedInput = Math.max(0, rawInput - cachedTokens - cacheWriteTokens);
   const reasoningTokens = 28;
   const outputTokens = Math.max(48, estimateTokens(replyText) + reasoningTokens);
   return {
@@ -692,18 +717,30 @@ function buildMockUsage(allPromptText, replyText) {
 }
 
 function computeBilling(modelMeta, normalizedUsage, priceMultiplier) {
-  const inPrice = modelMeta?.inputPricePerMillion ?? 4.0;
-  const cachePrice = modelMeta?.cachedInputPricePerMillion ?? 0.4;
-  const outPrice = modelMeta?.outputPricePerMillion ?? 16.0;
+  const pricing = getPublicModelPricing(modelMeta);
   const mult = Number.isFinite(priceMultiplier) && priceMultiplier > 0 ? priceMultiplier : 1.0;
 
-  const uncachedIn = Math.max(0, normalizedUsage.uncachedInputTokens ?? (normalizedUsage.inputTokens - normalizedUsage.cachedTokens));
   const cachedIn = Math.max(0, normalizedUsage.cachedTokens || 0);
   const cacheWrite = Math.max(0, normalizedUsage.cacheWriteTokens || 0);
+  const uncachedIn = Math.max(
+    0,
+    normalizedUsage.uncachedInputTokens ?? (normalizedUsage.inputTokens - cachedIn - cacheWrite),
+  );
   const outTok = Math.max(0, normalizedUsage.outputTokens || 0);
+  const totalIn = uncachedIn + cachedIn + cacheWrite;
+
+  const sortedTiers = [...pricing.request_pricing_tiers].sort((a, b) => a.above_input_tokens - b.above_input_tokens);
+  let activeTier = null;
+  for (const tier of sortedTiers) {
+    if (totalIn > tier.above_input_tokens) activeTier = tier;
+  }
+  const inPrice = activeTier?.input_per_1m ?? pricing.pricing_input_per_1m;
+  const cachePrice = activeTier?.cache_read_per_1m ?? pricing.pricing_cache_read_per_1m;
+  const cacheWritePrice = activeTier?.cache_write_per_1m ?? pricing.pricing_cache_write_per_1m;
+  const outPrice = activeTier?.output_per_1m ?? pricing.pricing_output_per_1m;
 
   const costCny =
-    ((uncachedIn * inPrice + cachedIn * cachePrice + cacheWrite * inPrice * 1.25 + outTok * outPrice) / 1_000_000) * mult;
+    ((uncachedIn * inPrice + cachedIn * cachePrice + cacheWrite * cacheWritePrice + outTok * outPrice) / 1_000_000) * mult;
   const creditsDeducted = Math.max(1, Math.round(costCny * CREDIT_RATE));
   return {
     creditsDeducted,
@@ -740,32 +777,40 @@ function normalizeUsageFromProtocol(protocol, rawUsage, fallbackPromptText = '',
     };
   }
   if (protocol === 'openai-responses') {
-    const totalIn = Number(rawUsage.input_tokens) || 0;
-    const cachedIn = Number(rawUsage.input_tokens_details?.cached_tokens) || 0;
-    const cacheWrite = Number(rawUsage.input_tokens_details?.cache_write_tokens) || 0;
-    const outTok = Number(rawUsage.output_tokens) || 0;
+    const totalIn = Math.max(0, Number(rawUsage.input_tokens) || 0);
+    const cachedIn = Math.min(totalIn, Math.max(0, Number(rawUsage.input_tokens_details?.cached_tokens) || 0));
+    const cacheWrite = Math.min(
+      Math.max(0, totalIn - cachedIn),
+      Math.max(0, Number(rawUsage.input_tokens_details?.cache_write_tokens) || 0),
+    );
+    const outTok = Math.max(0, Number(rawUsage.output_tokens) || 0);
     return {
       inputTokens: totalIn,
-      uncachedInputTokens: Math.max(0, totalIn - cachedIn),
+      uncachedInputTokens: Math.max(0, totalIn - cachedIn - cacheWrite),
       cachedTokens: cachedIn,
       cacheWriteTokens: cacheWrite,
       outputTokens: outTok,
       totalTokens: Number(rawUsage.total_tokens) || (totalIn + outTok),
     };
   }
-  const totalIn = Number(rawUsage.prompt_tokens ?? rawUsage.input_tokens) || 0;
-  const cachedIn = Number(
+  const totalIn = Math.max(0, Number(rawUsage.prompt_tokens ?? rawUsage.input_tokens) || 0);
+  const cachedIn = Math.min(totalIn, Math.max(0, Number(
     rawUsage.prompt_tokens_details?.cached_tokens ??
     rawUsage.prompt_cache_hit_tokens ??
     rawUsage.input_tokens_details?.cached_tokens ??
     0,
-  ) || 0;
-  const outTok = Number(rawUsage.completion_tokens ?? rawUsage.output_tokens) || 0;
+  ) || 0));
+  const cacheWrite = Math.min(Math.max(0, totalIn - cachedIn), Math.max(0, Number(
+    rawUsage.prompt_tokens_details?.cache_write_tokens ??
+    rawUsage.input_tokens_details?.cache_write_tokens ??
+    0,
+  ) || 0));
+  const outTok = Math.max(0, Number(rawUsage.completion_tokens ?? rawUsage.output_tokens) || 0);
   return {
     inputTokens: totalIn,
-    uncachedInputTokens: Math.max(0, totalIn - cachedIn),
-    cachedTokens: Math.min(totalIn, cachedIn),
-    cacheWriteTokens: 0,
+    uncachedInputTokens: Math.max(0, totalIn - cachedIn - cacheWrite),
+    cachedTokens: cachedIn,
+    cacheWriteTokens: cacheWrite,
     outputTokens: outTok,
     totalTokens: Number(rawUsage.total_tokens) || (totalIn + outTok),
   };
@@ -801,7 +846,7 @@ async function handleMockInference(protocol, body, modelId, res, gwHeaders) {
       prompt_tokens: usage.inputTokens,
       completion_tokens: usage.outputTokens,
       total_tokens: usage.totalTokens,
-      prompt_tokens_details: { cached_tokens: usage.cachedTokens },
+      prompt_tokens_details: { cached_tokens: usage.cachedTokens, cache_write_tokens: usage.cacheWriteTokens },
       completion_tokens_details: { reasoning_tokens: usage.reasoningTokens },
     };
     if (!stream) {
@@ -1200,7 +1245,7 @@ function renderTranslatedNonStreamJson(incomingProtocol, requestedModel, text, n
         prompt_tokens: normUsage.inputTokens,
         completion_tokens: normUsage.outputTokens,
         total_tokens: normUsage.totalTokens,
-        prompt_tokens_details: { cached_tokens: normUsage.cachedTokens },
+        prompt_tokens_details: { cached_tokens: normUsage.cachedTokens, cache_write_tokens: normUsage.cacheWriteTokens },
       },
     };
   }
@@ -1412,22 +1457,286 @@ async function handleProxyInference(incomingProtocol, body, requestedModel, upst
     ...gwHeaders,
   });
 
+  const createStreamRedactor = (secret, onEmit) => {
+    if (!secret) {
+      return {
+        push(text) { if (text) onEmit(text); },
+        flush() {},
+      };
+    }
+    const hold = Math.max(0, secret.length - 1);
+    let pending = '';
+    return {
+      push(text) {
+        if (!text) return;
+        pending = sanitizeSecretText(pending + text, secret);
+        if (pending.length > hold) {
+          const safe = pending.slice(0, pending.length - hold);
+          pending = pending.slice(pending.length - hold);
+          if (safe) onEmit(safe);
+        }
+      },
+      flush() {
+        if (!pending) return;
+        const safe = sanitizeSecretText(pending, secret);
+        pending = '';
+        if (safe) onEmit(safe);
+      },
+    };
+  };
+
   if (incomingProtocol === upstreamProtocol) {
     const reader = upstreamRes.body.getReader();
+    const rawRedactor = createStreamRedactor(upstream.apiKey, (safe) => res.write(safe));
+    const secret = upstream.apiKey || '';
+    const hold = Math.max(0, secret.length - 1);
+    let lineBuf = '';
+    let pendingEventName = null;
+    const eventQueue = [];
+    const closedStreams = new Set();
+
+    const extractEventStreams = (obj) => {
+      const streams = [];
+      if (incomingProtocol === 'openai-completions' && Array.isArray(obj.choices)) {
+        for (let idx = 0; idx < obj.choices.length; idx++) {
+          const choice = obj.choices[idx];
+          if (typeof choice?.delta?.content === 'string') {
+            const key = `chat:${choice.index ?? idx}`;
+            streams.push({
+              key,
+              getText: () => choice.delta.content,
+              setText: (val) => { choice.delta.content = val; },
+            });
+          }
+        }
+      } else if (
+        incomingProtocol === 'openai-responses' &&
+        obj.type === 'response.output_text.delta' &&
+        typeof obj.delta === 'string'
+      ) {
+        const key = `resp:${obj.item_id ?? ''}:${obj.output_index ?? 0}:${obj.content_index ?? 0}`;
+        streams.push({
+          key,
+          getText: () => obj.delta,
+          setText: (val) => { obj.delta = val; },
+        });
+      } else if (
+        incomingProtocol === 'anthropic-messages' &&
+        obj.type === 'content_block_delta' &&
+        obj.delta?.type === 'text_delta' &&
+        typeof obj.delta?.text === 'string'
+      ) {
+        const key = `anth:${obj.index ?? 0}`;
+        streams.push({
+          key,
+          getText: () => obj.delta.text,
+          setText: (val) => { obj.delta.text = val; },
+        });
+      }
+      return streams;
+    };
+
+    const markClosedStreams = (obj) => {
+      if (incomingProtocol === 'openai-completions' && Array.isArray(obj.choices)) {
+        for (let idx = 0; idx < obj.choices.length; idx++) {
+          const choice = obj.choices[idx];
+          if (choice?.finish_reason != null) closedStreams.add(`chat:${choice.index ?? idx}`);
+        }
+      } else if (incomingProtocol === 'openai-responses') {
+        if (obj.type === 'response.output_text.done' || obj.type === 'response.content_part.done') {
+          closedStreams.add(`resp:${obj.item_id ?? ''}:${obj.output_index ?? 0}:${obj.content_index ?? 0}`);
+        } else if (obj.type === 'response.completed' || obj.type === 'response.failed' || obj.type === 'response.incomplete') {
+          closedStreams.add('*');
+        }
+      } else if (incomingProtocol === 'anthropic-messages') {
+        if (obj.type === 'content_block_stop') {
+          closedStreams.add(`anth:${obj.index ?? 0}`);
+        } else if (obj.type === 'message_stop') {
+          closedStreams.add('*');
+        }
+      }
+    };
+
+    const redactQueueInPlace = () => {
+      if (!secret || eventQueue.length === 0) return;
+      const byKey = new Map();
+      for (const item of eventQueue) {
+        if (!item.streams || item.streams.length === 0) continue;
+        for (const ref of item.streams) {
+          let list = byKey.get(ref.key);
+          if (!list) {
+            list = [];
+            byKey.set(ref.key, list);
+          }
+          list.push(ref);
+        }
+      }
+      for (const refs of byKey.values()) {
+        const joined = refs.map((r) => r.getText()).join('');
+        if (!joined.includes(secret)) continue;
+        const matches = [];
+        let pos = 0;
+        while (pos <= joined.length - secret.length) {
+          const hit = joined.indexOf(secret, pos);
+          if (hit === -1) break;
+          matches.push([hit, hit + secret.length]);
+          pos = hit + secret.length;
+        }
+        if (matches.length === 0) continue;
+        let offset = 0;
+        let mIdx = 0;
+        for (const ref of refs) {
+          const textVal = ref.getText();
+          const segStart = offset;
+          const segEnd = offset + textVal.length;
+          offset = segEnd;
+          let out = '';
+          let cursor = segStart;
+          while (mIdx < matches.length && matches[mIdx][1] <= segStart) mIdx++;
+          let k = mIdx;
+          while (k < matches.length && matches[k][0] < segEnd) {
+            const [mStart, mEnd] = matches[k];
+            if (mStart > cursor) out += joined.slice(cursor, mStart);
+            if (mStart >= segStart && mStart < segEnd) out += '[REDACTED]';
+            cursor = Math.min(segEnd, mEnd);
+            if (mEnd <= segEnd) {
+              k++;
+              mIdx = k;
+            } else {
+              break;
+            }
+          }
+          if (cursor < segEnd) out += joined.slice(cursor, segEnd);
+          ref.setText(out);
+        }
+      }
+    };
+
+    const emitEventEntry = (entry) => {
+      if (entry.kind === 'raw') {
+        rawRedactor.push(entry.text);
+        return;
+      }
+      rawRedactor.flush();
+      if (entry.kind === 'done') {
+        res.write('data: [DONE]\n\n');
+        return;
+      }
+      if (entry.evName) res.write(`event: ${sanitizeSecretText(entry.evName, secret)}\n`);
+      res.write(`data: ${sanitizeSecretText(JSON.stringify(entry.obj), secret)}\n\n`);
+    };
+
+    const trailingCharsForKey = (key, startIdx) => {
+      let total = 0;
+      for (let i = startIdx; i < eventQueue.length; i++) {
+        const streams = eventQueue[i].streams;
+        if (!streams) continue;
+        for (const ref of streams) {
+          if (ref.key === key) total += ref.getText().length;
+        }
+      }
+      return total;
+    };
+
+    const drainSafeQueue = (forceAll = false) => {
+      redactQueueInPlace();
+      while (eventQueue.length > 0) {
+        const first = eventQueue[0];
+        if (!forceAll && first.streams && first.streams.length > 0) {
+          const allSafe = first.streams.every(
+            (ref) => closedStreams.has('*') || closedStreams.has(ref.key) || trailingCharsForKey(ref.key, 1) >= hold,
+          );
+          if (!allSafe) break;
+        }
+        eventQueue.shift();
+        emitEventEntry(first);
+      }
+    };
+
+    const handleSseLine = (rawLine, hasNewline) => {
+      const suffix = hasNewline ? '\n' : '';
+      const trimmed = rawLine.replace(/\r$/, '');
+      if (trimmed === '') {
+        if (pendingEventName !== null) pendingEventName = null;
+        return;
+      }
+      if (trimmed.startsWith('event:')) {
+        pendingEventName = trimmed.slice(6).replace(/^ /, '');
+        return;
+      }
+      if (trimmed.startsWith('data:')) {
+        const evName = pendingEventName;
+        pendingEventName = null;
+        const payload = trimmed.slice(5).replace(/^ /, '').trim();
+        if (payload === '[DONE]') {
+          closedStreams.add('*');
+          eventQueue.push({ kind: 'done', streams: [] });
+          drainSafeQueue(true);
+          return;
+        }
+        if (payload) {
+          let parsed = null;
+          try {
+            parsed = JSON.parse(payload);
+          } catch {
+            parsed = null;
+          }
+          if (parsed && typeof parsed === 'object') {
+            const streams = extractEventStreams(parsed);
+            eventQueue.push({ kind: 'json', evName, obj: parsed, streams });
+            markClosedStreams(parsed);
+            drainSafeQueue(false);
+            return;
+          }
+        }
+        const rawText = (evName ? `event: ${evName}\n` : '') + rawLine + suffix;
+        eventQueue.push({ kind: 'raw', text: rawText, streams: [] });
+        drainSafeQueue(false);
+        return;
+      }
+      const rawText = (pendingEventName !== null ? `event: ${pendingEventName}\n` : '') + rawLine + suffix;
+      pendingEventName = null;
+      eventQueue.push({ kind: 'raw', text: rawText, streams: [] });
+      drainSafeQueue(false);
+    };
+
+    const feedPassThrough = (text) => {
+      lineBuf += text;
+      let nl;
+      while ((nl = lineBuf.indexOf('\n')) !== -1) {
+        const line = lineBuf.slice(0, nl);
+        lineBuf = lineBuf.slice(nl + 1);
+        handleSseLine(line, true);
+      }
+    };
+
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         const decoded = decoder.decode(value, { stream: true });
         collector.feed(decoded);
-        if (upstream.apiKey && decoded.includes(upstream.apiKey)) {
-          res.write(sanitizeSecretText(decoded, upstream.apiKey));
+        if (upstream.apiKey) {
+          feedPassThrough(decoded);
         } else {
           res.write(Buffer.from(value));
         }
       }
       const tail = decoder.decode();
-      if (tail) collector.feed(tail);
+      if (tail) {
+        collector.feed(tail);
+        if (upstream.apiKey) feedPassThrough(tail);
+        else res.write(tail);
+      }
+      if (upstream.apiKey) {
+        if (lineBuf) {
+          handleSseLine(lineBuf, false);
+          lineBuf = '';
+        }
+        closedStreams.add('*');
+        drainSafeQueue(true);
+        rawRedactor.flush();
+      }
       collector.flush();
     } finally {
       reader.releaseLock();
@@ -1484,8 +1793,7 @@ async function handleProxyInference(incomingProtocol, body, requestedModel, upst
     });
   }
 
-  const emitDelta = (deltaText) => {
-    const safeDelta = sanitizeSecretText(deltaText, upstream.apiKey);
+  const writeDelta = (safeDelta) => {
     if (incomingProtocol === 'openai-completions') {
       writeSseEvent(res, null, {
         id: `chatcmpl-${streamId}`,
@@ -1510,6 +1818,8 @@ async function handleProxyInference(incomingProtocol, body, requestedModel, upst
       });
     }
   };
+  const deltaRedactor = createStreamRedactor(upstream.apiKey, writeDelta);
+  const emitDelta = (deltaText) => deltaRedactor.push(deltaText);
 
   const reader = upstreamRes.body.getReader();
   try {
@@ -1521,6 +1831,7 @@ async function handleProxyInference(incomingProtocol, body, requestedModel, upst
     const tail = decoder.decode();
     if (tail) collector.feed(tail, emitDelta);
     collector.flush(emitDelta);
+    deltaRedactor.flush();
   } finally {
     reader.releaseLock();
   }
@@ -1546,7 +1857,7 @@ async function handleProxyInference(incomingProtocol, body, requestedModel, upst
         prompt_tokens: normUsage.inputTokens,
         completion_tokens: normUsage.outputTokens,
         total_tokens: normUsage.totalTokens,
-        prompt_tokens_details: { cached_tokens: normUsage.cachedTokens },
+        prompt_tokens_details: { cached_tokens: normUsage.cachedTokens, cache_write_tokens: normUsage.cacheWriteTokens },
       },
     });
     writeSseEvent(res, null, '[DONE]');
@@ -3987,8 +4298,25 @@ function createMockFastHubServer(opts) {
       })),
     });
 
+    if (method === 'GET' && pathname === '/api/v1/public/pricing') {
+      sendJson(res, 200, {
+        analytics_max_query_days: 90, credit_rate: CREDIT_RATE, currency: 'CNY', deploy_mode: 'self_hosted',
+        display_mode: 'currency', edition: 'enterprise', payment_enabled: false, referral_enabled: false,
+        symbol: '¥', videos_enabled: false,
+      }, gwHeaders);
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/v1/public/models') {
-      sendJson(res, 200, buildModelsPayload(), gwHeaders);
+      sendJson(res, 200, store.state.models.map((m) => {
+        const name = m.id.split('/').at(-1);
+        return {
+          canonical_id: m.id, org: m.id.includes('/') ? m.id.split('/')[0] : m.ownedBy,
+          display_name: name, aliases: [name], status: 'active', contracts: m.contracts,
+          context_window: m.contextWindow, supported: true, access: 'open',
+          ...getPublicModelPricing(m),
+        };
+      }), gwHeaders);
       return;
     }
 

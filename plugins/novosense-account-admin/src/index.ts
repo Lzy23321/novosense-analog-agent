@@ -3,7 +3,9 @@ import type { IncomingMessage } from 'node:http'
 import { currentIdentity } from './host/identity'
 import { AccountService, type Credentials, type Options } from './host/service'
 import { registerRoutes, type WebServer, type Admission } from './host/routes'
-import { projection, UsageSource, type SessionQuery, type JournalEvent } from './host/usage'
+import { Gateway } from './host/gateway'
+import { PricingStore } from './host/pricing'
+import { foldPriced, projection, UsageSource, type SessionQuery, type JournalEvent } from './host/usage'
 
 export const name = 'novosense-account-admin'
 export const provide = ['novosenseAccount']
@@ -31,24 +33,30 @@ interface Host {
 }
 export async function apply(ctx: Host, options: Options) {
   const identity = await currentIdentity()
-  const handle = await ctx.sessionProjections.register(projection)
+  const gateway = new Gateway(options.fastHubUrl)
+  const warn = (message: string) => ctx.logger.warn(message)
+  const pricing = new PricingStore(gateway, process.env.DSH_HOME, warn)
+  await pricing.get()
+  const applyUsage: typeof projection.apply = (s,event) => foldPriced(s,event,pricing.at(event.time))
+  const handle = await ctx.sessionProjections.register({ ...projection, apply:applyUsage })
   const usage = new UsageSource(ctx.sessionQuery, id => {
     const live = ctx.sessions.get(id)
     return live ? handle.stateOf(live).usage : undefined
-  })
-  const service = new AccountService(options, identity, ctx.credentials, signal => usage.read(signal), msg => ctx.logger.warn(msg))
+  }, applyUsage)
+  const service = new AccountService(options, identity, ctx.credentials, signal => usage.read(signal), warn, gateway, pricing)
   ctx.provide('novosenseAccount', {
     getStatus: () => service.getStatus(),
     verifyAndBind: key => service.verifyAndBind(key),
     getBalance: () => service.getBalance(),
     unbind: () => service.unbind(),
-    getCompanyOverview: () => service.getCompanyOverview(),
+    getCompanyOverview: query => service.getCompanyOverview(query),
   })
   ctx.effect(() => {
     service.schedule(true)
     return () => service.dispose()
   })
   ctx.on('session/event', (session, event) => {
+    if (event.type === 'turn/start') void pricing.get()
     if (event.type === 'turn/end') { usage.mark(session.id); service.schedule() }
   }, { global: true })
   ctx.inject(['connection.authentication'], scoped => {

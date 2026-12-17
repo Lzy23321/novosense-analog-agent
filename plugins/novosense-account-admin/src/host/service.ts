@@ -1,4 +1,6 @@
-import type { Binding, Identity, Snapshot, Status } from '../types'
+import type { Binding, Identity, OverviewQuery, Snapshot, Status } from '../types'
+import { PricingStore } from './pricing'
+import { range } from './overview'
 import { AccountError, Gateway } from './gateway'
 import { bindingOf, overview, readMembers, type ReadUsage, writeSnapshot } from './telemetry'
 
@@ -19,7 +21,8 @@ export class AccountService {
   private stopped = new AbortController()
   constructor(private options: Options, private identity: Identity, private credentials: Credentials,
     private usage: ReadUsage, private warn: (message: string) => void,
-    private gateway = new Gateway(options.fastHubUrl)) {}
+    private gateway = new Gateway(options.fastHubUrl),
+    private pricing = new PricingStore(gateway, process.env.DSH_HOME, warn)) {}
   private get isAdmin() { return this.options.adminUsers.includes(this.identity.userId) }
   private async key() { return (await this.credentials.resolve(this.options.credentialRef))?.value }
   async getStatus(): Promise<Status> {
@@ -66,7 +69,7 @@ export class AccountService {
   dispose() {
     this.stopped.abort()
     clearTimeout(this.timer)
-    return this.tail
+    return Promise.all([this.tail, this.pricing.dispose()]).then(() => undefined)
   }
   verifyAndBind(input: unknown) {
     if (typeof input !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(input.trim()))
@@ -94,11 +97,15 @@ export class AccountService {
       return binding
     })
   }
-  async getCompanyOverview() {
+  async getCompanyOverview(query: OverviewQuery = {}) {
     if (!this.isAdmin) throw new AccountError('forbidden', '仅管理员可查看全公司用量', 403)
+    const now = Date.now()
+    const selection = range(query,now)
+    const pricing = await this.pricing.get(query.refreshPricing)
     const own = await this.serial(async () => this.snapshot(bindingOf(await this.key())))
     try {
-      return overview(await readMembers(this.options.telemetryDir, own, () => this.warn('已跳过无法读取的成员快照')))
+      return overview(await readMembers(this.options.telemetryDir, own, () => this.warn('已跳过无法读取的成员快照')),
+        now, selection, pricing, this.gateway.base)
     } catch { throw new AccountError('telemetryUnavailable', '无法读取公司用量目录，请检查权限', 503) }
   }
 }

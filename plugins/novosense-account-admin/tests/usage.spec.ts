@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { emptyUsage, fold, initial, projection, sumUsage, UsageSource, type JournalEvent } from '../src/host/usage'
+import { emptyUsage, fold, initial, projection, sumUsage, UsageSource, validUsage, type JournalEvent } from '../src/host/usage'
 import { readMembers, overview, writeSnapshot } from '../src/host/telemetry'
 import { companyCsv } from '../src/client/Overview'
 import type { Snapshot } from '../src/types'
@@ -24,6 +24,9 @@ describe('session projections', () => {
   it('counts a retried attempt, replaces a revised settlement, and sums active turn intervals', () => {
     const state = series.reduce(fold,initial())
     expect(state.usage).toEqual({totalInputTokens:20,totalOutputTokens:6,cacheReadTokens:3,cacheWriteTokens:1,
+      dailyActivity:{'2026-12-01':{activeMinutes:5,lastActiveAt:new Date(now + 360000).toISOString()}},
+      dailyByModel:{'2026-12-01':{'deepseek/v4':{input:16,output:6,cacheRead:3,cacheWrite:1,
+        costCny:null,unpriced:true,unpricedTokens:26}}},totalCostCny:0,unpricedTokens:26,
       activeMinutes:5, lastActiveAt:new Date(now + 360000).toISOString(),models:{'deepseek/v4':26},daily:{'2026-12-01':26}})
     expect(projection.stateSchema.parse(state)).toEqual(state)
     expect(fold(state,event('tool/result',7))).toBe(state)
@@ -78,7 +81,7 @@ describe('atomic publication and company aggregation', () => {
     try {
       const r = row('one')
       const withExtras = { ...r, message: 'private conversation', apiKey: 'private credential' }
-      await writeSnapshot(dir,withExtras)
+      await writeSnapshot(dir,withExtras,now)
       expect(JSON.parse(await readFile(join(dir,'one.json'),'utf8'))).toEqual(r)
       const writes = Array.from({length:12},(_,n) => writeSnapshot(dir,{...r,sessionsCount:n}))
       const reads = Array.from({length:12},async () => JSON.parse(await readFile(join(dir,'one.json'),'utf8')))
@@ -111,7 +114,7 @@ describe('atomic publication and company aggregation', () => {
     const dir = await mkdtemp(join(process.cwd(),'.acceptance-'))
     const own = row('one')
     try {
-      const two = {...row('two'), bound:false, displayName:'=cmd,"x"', daily:{'2026-11-30':16,'2026-12-01':10}, unexpected:'private'}
+      const two = {...row('two'), dailyByModel:undefined, dailyActivity:undefined, bound:false, displayName:'=cmd,"x"', daily:{'2026-11-30':16,'2026-12-01':10}, unexpected:'private'}
       await writeFile(join(dir,'two.json'),JSON.stringify(two))
       await writeFile(join(dir,'impostor.json'),JSON.stringify({...two,userId:'impostor'}))
       await writeFile(join(dir,'broken.json'),'[')
@@ -119,13 +122,50 @@ describe('atomic publication and company aggregation', () => {
       const warn = vi.fn()
       const list = await readMembers(dir,own,warn,async id => id === 'impostor' ? -1 : own.uid)
       expect(warn).toHaveBeenCalledTimes(2)
-      const result = overview(list,now)
-      expect(result.kpis).toEqual({boundMembers:1,monthTokens:36,activeMinutes:10,averageCacheHitRate:.15})
+      const result = overview(list,now,{from:"2026-12-01"})
+      expect(result.kpis).toMatchObject({boundMembers:1,totalTokens:36,activeMinutes:5,averageCacheHitRate:.15,
+        unpricedTokens:36, estimatedCostCny:null, incomplete:true})
+      expect(result.members[1]).toMatchObject({totalTokens:10,activeMinutes:0,activityIncomplete:true,sessionsCount:null})
       expect(result.members.map(m => m.userId)).toEqual(['one','two'])
       expect(result.members[1].keyTail).toBe('')
       expect(result.members[1]).not.toHaveProperty('unexpected')
       expect(companyCsv(result.members,k => k,'en')).toContain('"\'=cmd,""x"""')
       expect(await readMembers('',own,warn)).toEqual([own])
     } finally { await rm(dir,{recursive:true,force:true}) }
+  })
+  it('rejects corrupted snapshots where dailyByModel exceeds daily or totals or has contradictory unpriced flags', () => {
+    const base = row('one')
+    expect(validUsage(base)).toBe(true)
+    const day = Object.keys(base.daily)[0]
+    expect(validUsage({ ...base, daily: { [day]: 1 } })).toBe(false)
+    expect(validUsage({ ...base, totalInputTokens: 1 })).toBe(false)
+    expect(validUsage({ ...base, totalOutputTokens: 0 })).toBe(false)
+    expect(validUsage({ ...base, cacheReadTokens: base.totalInputTokens, cacheWriteTokens: 1 })).toBe(false)
+    const badDetail = {
+      ...base,
+      dailyByModel: { [day]: { 'deepseek/v4': { input: 3, output: 2, cacheRead: 3, cacheWrite: 1, costCny: null, unpriced: false } } },
+    }
+    expect(validUsage(badDetail)).toBe(false)
+    // Cost > totalCostCny rejected
+    expect(validUsage({
+      ...base,
+      totalCostCny: 0,
+      dailyByModel: { [day]: { 'deepseek/v4': { input: 3, output: 2, cacheRead: 3, cacheWrite: 1, costCny: 99 } } },
+    })).toBe(false)
+    // Uncached input > (totalInputTokens - cacheReadTokens - cacheWriteTokens) rejected
+    expect(validUsage({
+      ...base,
+      totalInputTokens: 100,
+      totalOutputTokens: 0,
+      cacheReadTokens: 99,
+      cacheWriteTokens: 0,
+      daily: { [day]: 100 },
+      dailyByModel: { [day]: { 'deepseek/v4': { input: 100, output: 0, cacheRead: 0, cacheWrite: 0, costCny: 0 } } },
+    })).toBe(false)
+    // costCny:null with unpricedTokens:0 on non-zero detail rejected
+    expect(validUsage({
+      ...base,
+      dailyByModel: { [day]: { 'deepseek/v4': { input: 3, output: 2, cacheRead: 3, cacheWrite: 1, costCny: null, unpricedTokens: 0 } } },
+    })).toBe(false)
   })
 })

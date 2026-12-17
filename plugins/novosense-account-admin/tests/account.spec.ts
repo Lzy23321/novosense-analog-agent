@@ -112,3 +112,41 @@ it('requires an admitted owner, a JSON POST and a backend-authorized admin', asy
     expect(await res.json()).toMatchObject({ok:true,data:{...identity,isAdmin:false}})
   } finally { web.closeAllConnections(); await new Promise<void>(resolve => web.close(() => resolve())) }
 })
+
+it('forwards the owner-admin date selection, refresh flag and safe pricing through the HTTP route', async () => {
+  vi.stubEnv('DSH_HOME','')
+  const {service,credentials} = fixture()
+  vi.unstubAllEnvs()
+  await credentials.set('NOVOSENSE_GATEWAY_KEY',good)
+  const pricing = vi.spyOn(Gateway.prototype,'publicPricing').mockResolvedValue({ currency:'CNY' })
+  const models = vi.spyOn(Gateway.prototype,'publicModels').mockResolvedValue([{
+    canonical_id:'deepseek/pro',pricing_input_per_1m:4,privateValue:good,
+  }])
+  let route!: Parameters<WebServer['register']>[0]
+  registerRoutes({ register:r => { route = r; return () => {} } },service,() => ({peer:{principal:{kind:'owner'}}}))
+  const web = createServer(route.handler)
+  await new Promise<void>(resolve => web.listen(0,'127.0.0.1',resolve))
+  const endpoint = 'http://127.0.0.1:'+(web.address() as AddressInfo).port + apiPrefix + 'getCompanyOverview'
+  const post = (data:object) => fetch(endpoint,{ method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data) })
+  try {
+    for (const query of [{from:null},{to:'2026-02-30'},{from:'2026-01-02',to:'2026-01-01'},{refreshPricing:'true'}])
+      expect((await post(query)).status).toBe(400)
+    expect(pricing).not.toHaveBeenCalled()
+    const query = {from:'2026-11-30',to:'2026-12-01'}
+    const payload = await (await post(query)).json()
+    expect(payload).toMatchObject({ok:true,data:{...query,fastHubAdminUrl:url+'/en/admin/analytics',
+      pricing:{source:'live',models:[{id:'deepseek/pro',input:4}]},members:[{userId:'mortal',keyTail:'test'}]}})
+    expect(payload.data.dailySeries.map((r:{date:string}) => r.date)).toEqual([query.from,query.to])
+    expect(JSON.stringify(payload)).not.toContain(good)
+    await post(query)
+    expect(models).toHaveBeenCalledTimes(1)
+    await post({...query,refreshPricing:true})
+    expect(models).toHaveBeenCalledTimes(2)
+  } finally {
+    pricing.mockRestore()
+    models.mockRestore()
+    await service.dispose()
+    web.closeAllConnections()
+    await new Promise<void>(resolve => web.close(() => resolve()))
+  }
+})

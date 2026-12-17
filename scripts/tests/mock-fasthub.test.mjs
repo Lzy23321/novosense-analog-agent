@@ -242,6 +242,14 @@ test('1. 预置账号、模型清单、余额契约、鉴权拒绝与安全文�
 
   const mortalKey = state.accounts[0].apiKey;
 
+  const pricing = await fetch(`${gw.origin}/api/v1/public/pricing`);
+  assert.equal(pricing.status, 200);
+  assert.deepEqual(await pricing.json(), {
+    analytics_max_query_days: 90, credit_rate: 10000, currency: 'CNY', deploy_mode: 'self_hosted',
+    display_mode: 'currency', edition: 'enterprise', payment_enabled: false, referral_enabled: false,
+    symbol: '¥', videos_enabled: false,
+  });
+
   // Public models without auth
   const pubRes = await fetch(`${gw.origin}/api/v1/public/models`);
   assert.equal(pubRes.status, 200);
@@ -249,11 +257,22 @@ test('1. 预置账号、模型清单、余额契约、鉴权拒绝与安全文�
   assert.ok(pubRes.headers.get('x-request-id'));
   assert.equal(pubRes.headers.get('x-ratelimit-limit-requests'), '1860');
   const pubJson = await pubRes.json();
-  assert.ok(pubJson.data.some((m) => m.id === 'deepseek/deepseek-v4-pro'));
-  assert.ok(pubJson.data.some((m) => m.id === 'anthropic/claude-opus-5'));
-  assert.ok(pubJson.data.some((m) => m.id === 'openai/gpt-6-sol'));
-  assert.ok(pubJson.data.some((m) => m.id === 'google/gemini-4-neon'));
-  assert.ok(pubJson.data[0].contracts.includes('openai_chat_completions'));
+  assert.ok(pubJson.some((m) => m.canonical_id === 'deepseek/deepseek-v4-pro'));
+  assert.ok(pubJson.some((m) => m.canonical_id === 'anthropic/claude-opus-5'));
+  assert.ok(pubJson.some((m) => m.canonical_id === 'openai/gpt-6-sol'));
+  assert.ok(pubJson.some((m) => m.canonical_id === 'google/gemini-4-neon'));
+  assert.ok(Array.isArray(pubJson));
+  assert.deepEqual(pubJson.map(m => m.canonical_id), state.models.map(m => m.id));
+  const tiered = pubJson.find(m => m.canonical_id === 'openai/gpt-6-sol');
+  assert.equal(tiered.org, 'openai');
+  assert.deepEqual(tiered.aliases, [tiered.display_name]);
+  assert.equal(tiered.status, 'active');
+  assert.deepEqual([tiered.pricing_input_per_1m, tiered.pricing_output_per_1m, tiered.pricing_cache_read_per_1m,
+    tiered.pricing_cache_write_per_1m, tiered.pricing_cache_write_1h_per_1m, tiered.pricing_cache_write_12h_per_1m],
+    [20, 80, 2, 25, null, 50]);
+  assert.deepEqual(tiered.request_pricing_tiers, [{ above_input_tokens: 272000, input_per_1m: 40,
+    output_per_1m: 120, cache_read_per_1m: 4, cache_write_per_1m: 50, cache_write_12h_per_1m: 100 }]);
+  assert.ok(pubJson[0].contracts.includes('openai_chat_completions'));
 
   // /v1/models requires auth, accepts both Authorization Bearer and X-Api-Key
   const noAuthRes = await fetch(`${gw.origin}/v1/models`);
@@ -896,7 +915,7 @@ test('7. --write-dev-config 生成共享测试目录与默认模型补丁', asyn
   assert.ok(stdout.includes(`${gw.origin}/admin`));
   assert.ok(stdout.includes('env NOVOSENSE_FASTHUB_URL='));
   assert.ok(stdout.includes('wsl -d Rocky-8.10 -u colleague1 -- env NOVOSENSE_FASTHUB_URL='));
-  assert.ok(stdout.includes('novosense-dsh url'));
+  assert.ok(stdout.includes('novalab url'));
 
   const stateJson = (await adminApi(gw, '/admin/api/state')).json;
   assert.equal(stateJson.server.balanceUrl, `${gw.origin}/balance`);
@@ -931,4 +950,359 @@ test('7. --write-dev-config 生成共享测试目录与默认模型补丁', asyn
     assert.ok(dumped.includes('id: llm-pi-ai-novosense-openai-responses'));
     assert.ok(dumped.includes('id: llm-pi-ai-novosense-anthropic'));
   });
+});
+
+test('8. 缓存写不重复计费、超 272K 阶梯价一致、跨 chunk 密钥流式脱敏', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'novosense-mock-fasthub-r1-'));
+  const gw = await startMockFastHub(path.join(tempRoot, 'state'));
+  const upstreamSecret = 'sk-split-secret-ABCDEF123456';
+  let mode = 'responses-cache';
+  const upstream = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    if (mode === 'responses-cache') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'resp_1', object: 'response', status: 'completed',
+        output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+        usage: {
+          input_tokens: 1000,
+          input_tokens_details: { cached_tokens: 200, cache_write_tokens: 100 },
+          output_tokens: 50,
+          total_tokens: 1050,
+        },
+      }));
+      return;
+    }
+    if (mode === 'tiered-sol') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'resp_tier', object: 'response', status: 'completed',
+        output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'tiered' }] }],
+        usage: {
+          input_tokens: 300000,
+          input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+          output_tokens: 10000,
+          total_tokens: 310000,
+        },
+      }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+    const half = Math.floor(upstreamSecret.length / 2);
+    const p1 = upstreamSecret.slice(0, half);
+    const p2 = upstreamSecret.slice(half);
+    if (mode === 'split-wire') {
+      const line = `data: ${JSON.stringify({ id: 'c0', choices: [{ index: 0, delta: { content: 'raw-' + upstreamSecret + '-end' }, finish_reason: 'stop' }] })}\n\n`;
+      const cut = line.indexOf(upstreamSecret) + half;
+      res.write(line.slice(0, cut));
+      setTimeout(() => {
+        res.write(line.slice(cut));
+        res.write('data: [DONE]\n\n');
+        res.end();
+      }, 15);
+      return;
+    }
+    if (mode === 'split-chat-role-and-field') {
+      res.write(`data: ${JSON.stringify({ id: 'id-' + upstreamSecret, choices: [{ index: 0, delta: { role: 'assistant', content: 'prefix-' + p1 }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ id: 'c2', choices: [{ index: 0, delta: { content: p2 + '-suffix' }, finish_reason: 'stop' }] })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    if (mode === 'split-responses-nospace') {
+      res.write(`event:response.output_text.delta\ndata:${JSON.stringify({ type: 'response.output_text.delta', sequence_number: 1, delta: 'r1-' + p1 })}\n\n`);
+      res.write(`event:response.output_text.delta\ndata:${JSON.stringify({ type: 'response.output_text.delta', sequence_number: 2, delta: p2 + '-r2' })}\n\n`);
+      res.write(`event:response.completed\ndata:${JSON.stringify({ type: 'response.completed', sequence_number: 3, response: { id: 'resp_done', status: 'completed', output: [], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } })}\n\n`);
+      res.end();
+      return;
+    }
+    if (mode === 'split-chat-empty-and-multichoice') {
+      res.write(`data: ${JSON.stringify({ id: 'm1', choices: [{ index: 0, delta: { content: 'c0-' + p1 }, finish_reason: null }, { index: 1, delta: { content: 'c1-' + p1 }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ id: 'm2', choices: [{ index: 0, delta: {}, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ id: 'm3', choices: [{ index: 0, delta: { content: p2 + '-end0' }, finish_reason: 'stop' }, { index: 1, delta: { content: p2 + '-end1' }, finish_reason: 'stop' }] })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    if (mode === 'split-responses-annotation-exact') {
+      res.write(`event:response.output_text.delta\ndata:${JSON.stringify({ type: 'response.output_text.delta', sequence_number: 1, delta: 'r1-' + p1 })}\n\n`);
+      res.write(`event:response.output_text.annotation.added\ndata:${JSON.stringify({ type: 'response.output_text.annotation.added', sequence_number: 2, annotation: { type: 'note' } })}\n\n`);
+      res.write(`event:response.output_text.delta\ndata:${JSON.stringify({ type: 'response.output_text.delta', sequence_number: 3, delta: p2 })}\n\n`);
+      res.write(`event:response.completed\ndata:${JSON.stringify({ type: 'response.completed', sequence_number: 4, response: { id: 'resp_done2', status: 'completed', output: [], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } })}\n\n`);
+      res.end();
+      return;
+    }
+    if (mode === 'split-anthropic-nospace') {
+      res.write(`event:content_block_delta\ndata:${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'a1-' + p1 } })}\n\n`);
+      res.write(`event:ping\ndata:${JSON.stringify({ type: 'ping' })}\n\n`);
+      res.write(`event:content_block_delta\ndata:${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: p2 + '-a2' } })}\n\n`);
+      res.write(`event:message_stop\ndata:${JSON.stringify({ type: 'message_stop' })}\n\n`);
+      res.end();
+      return;
+    }
+    res.write(`data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta: { content: 'prefix-' + p1 }, finish_reason: null }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ id: 'c2', choices: [{ index: 0, delta: { content: p2 + '-suffix' }, finish_reason: 'stop' }] })}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const upPort = upstream.address().port;
+  t.after(async () => {
+    await gw.stop();
+    await new Promise((r) => { upstream.closeAllConnections?.(); upstream.close(r); });
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const httpRequest = async (url, init) => {
+    const res = await fetch(url, init);
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { status: res.status, text, json };
+  };
+  const state0 = (await adminApi(gw, '/admin/api/state')).json;
+  const apiKey = state0.accounts[0].apiKey;
+
+  // (a) Mock usage accounting: Anthropic & Chat both report cacheWrite and uncached + cached + cacheWrite === inputTokens
+  const mockChat = await httpRequest(`${gw.origin}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek/deepseek-v4-pro', messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(mockChat.status, 200);
+  assert.ok(mockChat.json.usage.prompt_tokens_details.cache_write_tokens > 0);
+
+  const mockAnthropic = await httpRequest(`${gw.origin}/v1/messages`, {
+    method: 'POST',
+    headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: state0.models.find((m) => m.id.startsWith('anthropic/')).id, max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(mockAnthropic.status, 200);
+  const uA = mockAnthropic.json.usage;
+  assert.ok(uA.input_tokens > 0 && uA.cache_read_input_tokens > 0 && uA.cache_creation_input_tokens > 0);
+  const histMock = (await adminApi(gw, '/admin/api/state')).json.logs[0];
+  assert.equal(histMock.inputTokens, uA.input_tokens + uA.cache_read_input_tokens + uA.cache_creation_input_tokens);
+
+  // Fetch public pricing for openai/gpt-6-sol
+  const pubPricing = (await httpRequest(`${gw.origin}/api/v1/public/pricing`)).json;
+  const creditRate = pubPricing.credit_rate;
+  const pubModels = (await httpRequest(`${gw.origin}/api/v1/public/models`)).json;
+  const solPub = pubModels.find((m) => m.canonical_id === 'openai/gpt-6-sol');
+  assert.ok(solPub && solPub.request_pricing_tiers.length === 1);
+
+  // Switch gateway to real upstream proxy (openai-responses for M5 & M6)
+  const up1 = await adminApi(gw, '/admin/api/upstream', 'POST', {
+    mode: 'proxy',
+    protocol: 'openai-responses',
+    baseUrl: `http://127.0.0.1:${upPort}/v1`,
+    apiKey: upstreamSecret,
+    defaultModel: 'openai/gpt-6-sol',
+    priceMultiplier: 1.0,
+  });
+  assert.equal(up1.status, 200);
+
+  // Test M5: 1000 input (200 cached, 100 cache_write -> 700 uncached, NOT 800!), and translated Chat preserves cache_write_tokens
+  mode = 'responses-cache';
+  const rCacheChat = await httpRequest(`${gw.origin}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'openai/gpt-6-sol', messages: [{ role: 'user', content: 'test' }] }),
+  });
+  assert.equal(rCacheChat.status, 200);
+  assert.equal(rCacheChat.json.usage.prompt_tokens, 1000);
+  assert.equal(rCacheChat.json.usage.prompt_tokens_details.cached_tokens, 200);
+  assert.equal(rCacheChat.json.usage.prompt_tokens_details.cache_write_tokens, 100);
+
+  const rCache = await httpRequest(`${gw.origin}/v1/responses`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'openai/gpt-6-sol', input: 'test' }),
+  });
+  assert.equal(rCache.status, 200);
+  const hCache = (await adminApi(gw, '/admin/api/state')).json.logs[0];
+  const expectedBaseCost = (
+    700 * solPub.pricing_input_per_1m +
+    200 * solPub.pricing_cache_read_per_1m +
+    100 * solPub.pricing_cache_write_per_1m +
+    50 * solPub.pricing_output_per_1m
+  ) / 1_000_000;
+  assert.equal(hCache.creditsDeducted, Math.max(1, Math.round(expectedBaseCost * creditRate)));
+
+  // Test M6: >272K input triggers request_pricing_tiers (2x input, 1.5x output)
+  mode = 'tiered-sol';
+  const rTier = await httpRequest(`${gw.origin}/v1/responses`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'openai/gpt-6-sol', input: 'long' }),
+  });
+  assert.equal(rTier.status, 200);
+  const hTier = (await adminApi(gw, '/admin/api/state')).json.logs[0];
+  const tier = solPub.request_pricing_tiers[0];
+  const expectedTierCost = (300000 * tier.input_per_1m + 10000 * tier.output_per_1m) / 1_000_000;
+  assert.equal(hTier.creditsDeducted, Math.max(1, Math.round(expectedTierCost * creditRate)));
+
+  // Test M8: cross-chunk streaming secret redaction (pass-through & cross-protocol)
+  const up2 = await adminApi(gw, '/admin/api/upstream', 'POST', {
+    mode: 'proxy',
+    protocol: 'openai-completions',
+    baseUrl: `http://127.0.0.1:${upPort}/v1`,
+    apiKey: upstreamSecret,
+    defaultModel: 'deepseek/deepseek-v4-pro',
+    priceMultiplier: 1.0,
+  });
+  assert.equal(up2.status, 200);
+
+  mode = 'split-wire';
+  const sPass = await httpRequest(`${gw.origin}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek/deepseek-v4-pro', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(sPass.status, 200);
+  assert.equal(sPass.text.includes(upstreamSecret), false);
+  assert.ok(sPass.text.includes('[REDACTED]'));
+
+  // Same-protocol split across TWO SSE delta.content events (M8 Blocker regression)
+  mode = 'split-stream';
+  const sSameSplit = await httpRequest(`${gw.origin}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek/deepseek-v4-pro', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(sSameSplit.status, 200);
+  assert.equal(sSameSplit.text.includes(upstreamSecret), false);
+  const reassembledSame = sSameSplit.text
+    .split('\n')
+    .filter((l) => l.startsWith('data: ') && l !== 'data: [DONE]')
+    .map((l) => { try { return JSON.parse(l.slice(6)).choices?.[0]?.delta?.content || ''; } catch { return ''; } })
+    .join('');
+  assert.equal(reassembledSame.includes(upstreamSecret), false);
+  assert.ok(reassembledSame.includes('[REDACTED]'));
+  assert.ok(reassembledSame.includes('prefix-') && reassembledSame.includes('-suffix'));
+
+  // Same-protocol Chat: first delta has role:"assistant" + secret part 1, template id also has secret -> role before content, zero leak
+  mode = 'split-chat-role-and-field';
+  const sRole = await httpRequest(`${gw.origin}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek/deepseek-v4-pro', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(sRole.status, 200);
+  assert.equal(sRole.text.includes(upstreamSecret), false);
+  const roleEvents = sRole.text
+    .split('\n')
+    .filter((l) => l.startsWith('data: ') && l !== 'data: [DONE]')
+    .map((l) => JSON.parse(l.slice(6)));
+  const firstRoleIdx = roleEvents.findIndex((e) => e.choices?.[0]?.delta?.role === 'assistant');
+  const firstContentIdx = roleEvents.findIndex((e) => Boolean(e.choices?.[0]?.delta?.content));
+  assert.ok(firstRoleIdx !== -1 && firstContentIdx !== -1 && firstRoleIdx <= firstContentIdx);
+  const roleText = roleEvents.map((e) => e.choices?.[0]?.delta?.content || '').join('');
+  assert.equal(roleText.includes(upstreamSecret), false);
+  assert.equal(roleText, 'prefix-[REDACTED]-suffix');
+
+  // Same-protocol Chat: empty delta between halves + multi-choice (choice 0 & choice 1 both redacted)
+  mode = 'split-chat-empty-and-multichoice';
+  const sMulti = await httpRequest(`${gw.origin}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek/deepseek-v4-pro', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(sMulti.status, 200);
+  assert.equal(sMulti.text.includes(upstreamSecret), false);
+  const multiEvents = sMulti.text
+    .split('\n')
+    .filter((l) => l.startsWith('data: ') && l !== 'data: [DONE]')
+    .map((l) => JSON.parse(l.slice(6)));
+  const c0Text = multiEvents.flatMap((e) => e.choices || []).filter((c) => c.index === 0).map((c) => c.delta?.content || '').join('');
+  const c1Text = multiEvents.flatMap((e) => e.choices || []).filter((c) => c.index === 1).map((c) => c.delta?.content || '').join('');
+  assert.equal(c0Text, 'c0-[REDACTED]-end0');
+  assert.equal(c1Text, 'c1-[REDACTED]-end1');
+
+  // Same-protocol Responses: no-space `event:response.output_text.delta` + preserves sequence_number [1, 2]
+  await adminApi(gw, '/admin/api/upstream', 'POST', {
+    mode: 'proxy',
+    protocol: 'openai-responses',
+    baseUrl: `http://127.0.0.1:${upPort}/v1`,
+    apiKey: upstreamSecret,
+    defaultModel: 'openai/gpt-6-sol',
+    priceMultiplier: 1.0,
+  });
+  mode = 'split-responses-nospace';
+  const sResp = await httpRequest(`${gw.origin}/v1/responses`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'openai/gpt-6-sol', stream: true, input: 'hi' }),
+  });
+  assert.equal(sResp.status, 200);
+  assert.equal(sResp.text.includes(upstreamSecret), false);
+  const respDeltas = sResp.text
+    .split('\n')
+    .filter((l) => l.startsWith('data: '))
+    .map((l) => JSON.parse(l.slice(6)))
+    .filter((e) => e.type === 'response.output_text.delta');
+  assert.deepEqual(respDeltas.map((e) => e.sequence_number), [1, 2]);
+  assert.equal(respDeltas.map((e) => e.delta).join(''), 'r1-[REDACTED]-r2');
+
+  // Same-protocol Responses: annotation between halves + second delta only has secret tail -> preserves seq [1,2,3,4], zero leak
+  mode = 'split-responses-annotation-exact';
+  const sRespAnn = await httpRequest(`${gw.origin}/v1/responses`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'openai/gpt-6-sol', stream: true, input: 'hi' }),
+  });
+  assert.equal(sRespAnn.status, 200);
+  assert.equal(sRespAnn.text.includes(upstreamSecret), false);
+  const respAnnEvents = sRespAnn.text
+    .split('\n')
+    .filter((l) => l.startsWith('data: '))
+    .map((l) => JSON.parse(l.slice(6)));
+  assert.deepEqual(respAnnEvents.map((e) => e.sequence_number), [1, 2, 3, 4]);
+  assert.equal(respAnnEvents.filter((e) => e.type === 'response.output_text.delta').map((e) => e.delta).join(''), 'r1-[REDACTED]');
+
+  // Same-protocol Anthropic: no-space `event:content_block_delta`
+  await adminApi(gw, '/admin/api/upstream', 'POST', {
+    mode: 'proxy',
+    protocol: 'anthropic-messages',
+    baseUrl: `http://127.0.0.1:${upPort}/v1`,
+    apiKey: upstreamSecret,
+    defaultModel: state0.models.find((m) => m.id.startsWith('anthropic/')).id,
+    priceMultiplier: 1.0,
+  });
+  mode = 'split-anthropic-nospace';
+  const sAnth = await httpRequest(`${gw.origin}/v1/messages`, {
+    method: 'POST',
+    headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: state0.models.find((m) => m.id.startsWith('anthropic/')).id, stream: true, max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(sAnth.status, 200);
+  assert.equal(sAnth.text.includes(upstreamSecret), false);
+  const anthEvents = sAnth.text
+    .split('\n')
+    .filter((l) => l.startsWith('data: '))
+    .map((l) => JSON.parse(l.slice(6)));
+  assert.deepEqual(anthEvents.map((e) => e.type), ['content_block_delta', 'ping', 'content_block_delta', 'message_stop']);
+  const anthText = anthEvents
+    .filter((e) => e.type === 'content_block_delta')
+    .map((e) => e.delta?.text || '')
+    .join('');
+  assert.equal(anthText, 'a1-[REDACTED]-a2');
+
+  // Cross-protocol split across TWO SSE delta.content events
+  await adminApi(gw, '/admin/api/upstream', 'POST', {
+    mode: 'proxy',
+    protocol: 'openai-completions',
+    baseUrl: `http://127.0.0.1:${upPort}/v1`,
+    apiKey: upstreamSecret,
+    defaultModel: 'deepseek/deepseek-v4-pro',
+    priceMultiplier: 1.0,
+  });
+  mode = 'split-stream';
+  const sCross = await httpRequest(`${gw.origin}/v1/messages`, {
+    method: 'POST',
+    headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'deepseek/deepseek-v4-pro', stream: true, max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(sCross.status, 200);
+  assert.equal(sCross.text.includes(upstreamSecret), false);
+  assert.ok(sCross.text.includes('[REDACTED]'));
 });

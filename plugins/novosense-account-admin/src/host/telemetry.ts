@@ -4,8 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import type { Binding, Identity, Member, Overview, Snapshot } from '../types'
-import { count, dayOf, validUsage } from './usage'
+import type { Binding, Identity, Snapshot } from '../types'
+import { count, recentDetails, validUsage } from './usage'
 
 const accountName = /^[a-zA-Z0-9_][a-zA-Z0-9._$-]{0,127}$/
 const maxBytes = 2 * 1024 * 1024
@@ -18,7 +18,7 @@ async function accountUid(name: string) {
 export function bindingOf(key?: string): Binding {
   return { bound: !!key, keyTail: key && key.length > 4 ? key.slice(-4) : '' }
 }
-export async function writeSnapshot(dir: string, row: Snapshot) {
+export async function writeSnapshot(dir: string, row: Snapshot, now = Date.now()) {
   if (!dir) return
   if (!accountName.test(row.userId)) throw new Error('Invalid account name')
   const target = join(dir, row.userId + '.json')
@@ -28,7 +28,7 @@ export async function writeSnapshot(dir: string, row: Snapshot) {
   let renamed = false
   try {
     try {
-      const bytes = Buffer.from(JSON.stringify(publicRow(row, row.userId, row.uid)))
+      const bytes = Buffer.from(JSON.stringify(publicRow(row, row.userId, row.uid, now)))
       if (bytes.length > maxBytes) throw new Error('Snapshot exceeds size limit')
       await file.writeFile(bytes)
       // A setgid team directory may use group ownership alone. The launcher's
@@ -46,15 +46,15 @@ export async function writeSnapshot(dir: string, row: Snapshot) {
     if (!renamed) await unlink(tmp).catch(error => { if (error.code !== 'ENOENT') throw error })
   }
 }
-function publicRow(row: Snapshot, id: string, owner: number): Snapshot {
+function publicRow(row: Snapshot, id: string, owner: number, now = Date.now()): Snapshot {
   if (!row || row.userId !== id || row.uid !== owner || typeof row.displayName !== 'string' || row.displayName.length > 512 ||
     typeof row.bound !== 'boolean' || typeof row.keyTail !== 'string' || row.keyTail.length > 4 ||
     !count(row.sessionsCount) || !Number.isInteger(row.sessionsCount) || !validUsage(row))
     throw new Error('Invalid snapshot')
   const { uid, userId, displayName, bound, keyTail, sessionsCount, totalInputTokens, totalOutputTokens,
-    cacheReadTokens, cacheWriteTokens, activeMinutes, lastActiveAt, models, daily } = row
+    cacheReadTokens, cacheWriteTokens, activeMinutes, lastActiveAt, models, daily, totalCostCny, unpricedTokens } = row
   return { uid, userId, displayName, bound, keyTail: bound ? keyTail : '', sessionsCount, totalInputTokens, totalOutputTokens,
-    cacheReadTokens, cacheWriteTokens, activeMinutes, lastActiveAt, models, daily }
+    cacheReadTokens, cacheWriteTokens, activeMinutes, lastActiveAt, models, daily, totalCostCny, unpricedTokens, ...recentDetails(row, now) }
 }
 export async function readMembers(dir: string, own: Snapshot, warn: () => void, uidFor = accountUid) {
   const rows = [own]
@@ -81,20 +81,5 @@ export async function readMembers(dir: string, own: Snapshot, warn: () => void, 
   }
   return rows
 }
-export function overview(rows: Snapshot[], now = Date.now()): Overview {
-  const month = dayOf(now).slice(0, 7)
-  const members: Member[] = rows.map(row => ({ ...row,
-    totalTokens: row.totalInputTokens + row.totalOutputTokens,
-    monthTokens: Object.entries(row.daily).reduce((n, [d, v]) => d.startsWith(month + '-') ? n + v : n, 0),
-    mainModel: Object.entries(row.models).sort((a,b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0] ?? '',
-    cacheHitRate: row.totalInputTokens ? row.cacheReadTokens / row.totalInputTokens : null,
-  })).sort((a,b) => b.monthTokens - a.monthTokens || a.userId.localeCompare(b.userId))
-  const rates = members.flatMap(m => m.cacheHitRate === null ? [] : [m.cacheHitRate])
-  return { month, members, kpis: {
-    boundMembers: members.filter(m => m.bound).length,
-    monthTokens: members.reduce((s,m) => s + m.monthTokens, 0),
-    activeMinutes: members.reduce((s,m) => s + m.activeMinutes, 0),
-    averageCacheHitRate: rates.length ? rates.reduce((s,n) => s+n, 0) / rates.length : null,
-  } }
-}
+export { overview } from './overview'
 export type ReadUsage = (signal: AbortSignal) => Promise<Omit<Snapshot, keyof Identity | keyof Binding>>

@@ -45,7 +45,7 @@ export function registerRoutes(web: WebServer, service: AccountService, admit: (
           case 'verifyAndBind': data = await service.verifyAndBind(input.apiKey); break
           case 'getBalance': data = await service.getBalance(); break
           case 'unbind': data = await service.unbind(); break
-          case 'getCompanyOverview': data = await service.getCompanyOverview(); break
+          case 'getCompanyOverview': data = await service.getCompanyOverview(input); break
           default: throw new AccountError('notFound', '接口不存在', 404)
         }
         res.end(JSON.stringify({ ok: true, data }))

@@ -1,10 +1,10 @@
 import { useSyncExternalStore, type ComponentType } from 'react'
 import zh from '../../locale/zh.json'
 import en from '../../locale/en.json'
-import type { Status } from '../types'
-import { call, errorKey, type Key, type Translate } from './api'
+import { call, type Translate } from './api'
 import { Binding, Onboarding } from './Binding'
 import { Company } from './Overview'
+import { createStatusController } from './status-store'
 import css from './style.css'
 
 const id = 'novosense-account-admin'
@@ -34,10 +34,6 @@ export function apply(ctx: Client) {
   })
   ctx.effect(() => {
     const t = ctx.locale.bind(id)
-    const listeners = new Set<() => void>()
-    const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } }
-    let state: { status?: Status; error?: Key } = {}
-    let request: AbortController | undefined
     let admin: Dispose[] = []
     function syncAdmin(allowed: boolean) {
       if (!allowed) { admin.splice(0).reverse().forEach(off => off()); return }
@@ -49,29 +45,22 @@ export function apply(ctx: Client) {
         <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
           <path d="M4 4v16h16M8 16v-4m5 4V6m5 10V9"/></svg>)))
     }
-    function refresh() {
-      request?.abort()
-      const ctrl = request = new AbortController()
-      void call('getStatus', {}, ctrl.signal).then(status => {
-        if (ctrl.signal.aborted) return
-        state = { status }; syncAdmin(status.isAdmin)
-      }).catch(e => {
-        if (ctrl.signal.aborted) return
-        state = { error: errorKey(e) }; syncAdmin(false)
-      }).finally(() => { if (!ctrl.signal.aborted) listeners.forEach(fn => fn()) })
-    }
+    const controller = createStatusController({
+      fetchStatus: signal => call('getStatus', {}, signal),
+      onAdminChange: syncAdmin,
+    })
     const onboarding = ctx.slots.inject('settings.onboarding', () => ctx.slots.register({
       name: 'settings.onboarding', id, order: -110, locale: id,
     }, ({ complete }: { complete(): void }) => {
-      const snapshot = useSyncExternalStore(subscribe, () => state)
-      return <Onboarding {...snapshot} refresh={refresh} t={t} complete={complete}/>
+      const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+      return <Onboarding {...snapshot} refresh={controller.refresh} t={t} complete={complete}/>
     }))
     const overlay = ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name: 'shell.overlay', id, locale: id }, () => {
-      const snapshot = useSyncExternalStore(subscribe, () => state)
-      return <Binding {...snapshot} refresh={refresh} t={t}/>
+      const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+      return <Binding {...snapshot} refresh={controller.refresh} t={t}/>
     }))
-    const reset = ctx.on('connection/reset', refresh)
-    refresh()
-    return () => { request?.abort(); reset(); onboarding(); overlay(); syncAdmin(false); listeners.clear() }
+    const reset = ctx.on('connection/reset', controller.refresh)
+    controller.refresh()
+    return () => { reset(); onboarding(); overlay(); controller.dispose() }
   })
 }
