@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "技能中心",
-    "description": "分层管理公司、项目与个人 Skill，支持单条启停、提报审核与一键引用。"
+    "description": "分层管理公司、项目与个人 Skill，支持单条启停、提报审核与一键引用。",
+    "detail": "docs/DETAIL.md"
   }
 }

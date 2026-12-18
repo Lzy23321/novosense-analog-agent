@@ -45,8 +45,7 @@
     "icon.svg",
     "locale/*.json",
     "docs/DETAIL.md",
-    "README.md",
-    "README_ZH.md"
+    "README.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json && tsdown",

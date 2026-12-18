@@ -17,4 +17,4 @@ npm pack
 
 将生成的 `.tgz` 安装到 DSH profile 即可使用（需同时启用 Better Sidebar）。工作区绑定关系存储在插件的 DSH 存储域中，派生检索索引存放在本机 `/tmp` 下的个人私有目录。
 
-[插件详情](docs/DETAIL.md) · [详细中文说明](README_ZH.md)
+[插件详情](docs/DETAIL.md)

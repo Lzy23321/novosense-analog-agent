@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Skill Hub",
-    "description": "Manage corporate, project, and personal skills with per-skill toggles, review workflow, and quick citation."
+    "description": "Manage corporate, project, and personal skills with per-skill toggles, review workflow, and quick citation.",
+    "detail": "docs/DETAIL.md"
   }
 }
