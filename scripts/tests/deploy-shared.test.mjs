@@ -332,3 +332,76 @@ test('R2 hardening: ACL revocation & missing getfacl fail-closed, commented secr
   const edaSection = idxText.slice(idxText.indexOf('## EDA工具'), idxText.indexOf('## 脚本效率'));
   assert.match(edaSection, /\/ns-inline-cat/);
 });
+
+test('user-owned ancestor symlink in shared-dir is rejected while root-owned system symlink canonicalizes safely', t => {
+  const { root, release } = fixture(t);
+  const realParent = join(root, 'real-parent');
+  const linkParent = join(root, 'link-parent');
+  mkdirSync(realParent, { recursive: true });
+  symlinkSync(realParent, linkParent);
+  const bad = release('v-user-ancestor', '--shared-dir', join(linkParent, 'dsh-shared'));
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /unsafe shared-dir/);
+
+  // Verify canonicalize_safe_shared_dir accepts a root-owned system symlink ancestor (e.g. /var/run -> /run),
+  // rejects a root-owned symlink at the leaf itself, and rejects raw .. traversal.
+  const helper = execFileSync('bash', ['-c', `
+    set -euo pipefail
+    eval "$(sed -n '/^canonicalize_safe_shared_dir()/,/^}/p' "$1")"
+    out=$(canonicalize_safe_shared_dir /var/run/novalab-test-shared)
+    printf 'OK:%s\n' "$out"
+    if canonicalize_safe_shared_dir /var/run >/dev/null 2>&1; then
+      printf 'BAD_LEAF\n'
+      exit 1
+    fi
+    printf 'LEAF_REJECTED\n'
+    if canonicalize_safe_shared_dir /var/run/../dsh-shared >/dev/null 2>&1; then
+      printf 'BAD_DOTDOT\n'
+      exit 1
+    fi
+    printf 'DOTDOT_REJECTED\n'
+  `, '--', script], { encoding: 'utf8' });
+  assert.match(helper, /^OK:\/run\/novalab-test-shared$/m);
+  assert.match(helper, /^LEAF_REJECTED$/m);
+  assert.match(helper, /^DOTDOT_REJECTED$/m);
+});
+
+test('NFSv3 ACL fallback verifies private/admin group for 3777 and fails closed on shared peer groups or EACCES', t => {
+  const { root, base, releases, shared, deploy } = fixture(t);
+  deploy('v0', '--no-shared-dir');
+  const stubBin = join(root, 'nfs-bin');
+  mkdirSync(stubBin, { recursive: true });
+  write(join(stubBin, 'setfacl'), '#!/bin/sh\necho "setfacl: $3: Operation not supported" >&2\nexit 1\n', 0o755);
+  const env = { ...process.env, PATH: `${stubBin}:${process.env.PATH}` };
+  const res = spawnSync(script, ['--source', base, '--releases-dir', releases, '--release-id', 'v-nfs3', '--sync-builtin-skills', 'auto'], { encoding: 'utf8', env });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stderr, /does not support POSIX ACL/);
+  assert.equal(mode(join(shared, 'skills-submissions')), 0o3777);
+  assert.equal(mode(join(shared, 'telemetry')), 0o3777);
+
+  // Fail closed when directory group contains a non-admin peer (would leak telemetry/submissions via SGID)
+  const sharedGrpBin = join(root, 'shared-grp-bin');
+  mkdirSync(sharedGrpBin, { recursive: true });
+  write(join(sharedGrpBin, 'setfacl'), '#!/bin/sh\necho "setfacl: $3: Operation not supported" >&2\nexit 1\n', 0o755);
+  write(join(sharedGrpBin, 'getent'), '#!/bin/sh\nif [ "$1" = group ]; then echo "analog:x:$2:peer_not_admin"; exit 0; fi\nexec /usr/bin/getent "$@"\n', 0o755);
+  const failPeer = spawnSync(script, ['--source', base, '--releases-dir', releases, '--release-id', 'v-nfs3-peer', '--sync-builtin-skills', 'auto'], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${sharedGrpBin}:${process.env.PATH}` },
+  });
+  assert.notEqual(failPeer.status, 0);
+  assert.match(failPeer.stderr, /non-admin user 'peer_not_admin'/);
+  // Existing 3777 SGID permissions must NOT be stripped when a subsequent deploy fails validation
+  assert.equal(mode(join(shared, 'skills-submissions')), 0o3777);
+  assert.equal(mode(join(shared, 'telemetry')), 0o3777);
+
+  // Fail closed when setfacl returns Permission denied even if the pathname contains "Not supported"
+  const permBin = join(root, 'perm-bin');
+  mkdirSync(permBin, { recursive: true });
+  write(join(permBin, 'setfacl'), '#!/bin/sh\necho "setfacl: /tmp/Not supported/path: Permission denied" >&2\nexit 1\n', 0o755);
+  const failPerm = spawnSync(script, ['--source', base, '--releases-dir', releases, '--release-id', 'v-nfs3-perm', '--sync-builtin-skills', 'auto'], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${permBin}:${process.env.PATH}` },
+  });
+  assert.notEqual(failPerm.status, 0);
+  assert.match(failPerm.stderr, /failed to configure administrator access ACL/);
+});

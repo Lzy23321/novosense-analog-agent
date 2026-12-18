@@ -390,16 +390,78 @@ safe_file() {
     die "refusing symlink, hard link or unsafe file: $1"
 }
 
+# Allow root-owned system mount symlinks (e.g. /nashome -> /home) in ancestor paths,
+# while rejecting raw .. traversal, any user-owned symlink, chained unsafe targets, or leaf symlinks.
+canonicalize_safe_shared_dir() {
+  local raw=$1 path cur rest seg pdir pmode target hops=0
+  [[ -n $raw && $raw != *[$'\r\n"$\\']* ]] || return 1
+  # Reject raw parent-directory traversal before any lexical normalization.
+  [[ "/$raw/" != *"/../"* ]] || return 1
+  if [[ $raw == /* ]]; then
+    path=$raw
+  else
+    path="$PWD/$raw"
+    [[ "/$path/" != *"/../"* ]] || return 1
+  fi
+  path=$(realpath -ms -- "$path")
+  [[ -n $path && $path == /* ]] || return 1
+
+  while :; do
+    (( ++hops <= 16 )) || return 1
+    [[ ! -L $path ]] || return 1
+    cur=""
+    rest=${path#/}
+    local followed=0
+    while [[ -n $rest ]]; do
+      if [[ $rest == */* ]]; then
+        seg=${rest%%/*}
+        rest=${rest#*/}
+      else
+        seg=$rest
+        rest=""
+      fi
+      cur+="/$seg"
+      if [[ -L $cur ]]; then
+        # Leaf symlink is always rejected; only root-owned ancestor symlinks in safe root dirs are allowed.
+        [[ -n $rest ]] || return 1
+        pdir=$(dirname -- "$cur")
+        pmode=$(stat -c %a -- "$pdir" 2>/dev/null || printf '777')
+        [[ $(stat -c %u -- "$cur" 2>/dev/null || printf '1') == 0 &&
+           $(stat -c %u -- "$pdir" 2>/dev/null || printf '1') == 0 &&
+           ( $((8#$pmode & 022)) == 0 || -k $pdir ) ]] || return 1
+        target=$(readlink -- "$cur") || return 1
+        [[ -n $target && $target != *[$'\r\n"$\\']* ]] || return 1
+        if [[ $target == /* ]]; then
+          path="$target/$rest"
+        else
+          path="$pdir/$target/$rest"
+        fi
+        path=$(realpath -ms -- "$path")
+        [[ -n $path && $path == /* ]] || return 1
+        followed=1
+        break
+      fi
+    done
+    (( followed == 0 )) && break
+  done
+
+  [[ -n $path && $path == /* && ! -L $path && $path != *[$'\r\n"$\\']* && $(realpath -m -- "$path") == "$path" ]] || return 1
+  printf '%s' "$path"
+}
+
 prepare_shared() {
-  local current_user path parent_dir mode template old_id old_base site migrate=no
+  local current_user path parent_dir mode template old_id old_base site migrate=no home_canon
   current_user=$(id -un)
   shared_dir=${shared_dir:-$(dirname -- "$releases_dir")/dsh-shared}
   [[ $shared_dir != *[$'\r\n']* ]] || die 'invalid shared-dir'
-  shared_dir=$(realpath -ms -- "$shared_dir")
-  [[ $shared_dir != / && $shared_dir != "${HOME:-}" && $shared_dir != "$repo" &&
+  shared_dir=$(canonicalize_safe_shared_dir "$shared_dir") ||
+    die "unsafe shared-dir (symlink or overlapping paths): $shared_dir"
+  home_canon=""
+  [[ -z ${HOME:-} ]] || home_canon=$(realpath -m -- "$HOME")
+  [[ $shared_dir != / && $shared_dir != "${HOME:-}" && ( -z $home_canon || $shared_dir != "$home_canon" ) &&
+     $shared_dir != "$repo" &&
      $shared_dir != "$releases_dir" && $shared_dir != "$releases_dir/"* && $releases_dir != "$shared_dir/"* &&
-     $shared_dir != "$source_dir" && $shared_dir != "$source_dir/"* && $source_dir != "$shared_dir/"* &&
-     $shared_dir != *[$'\r\n"$\\']* && $(realpath -m -- "$shared_dir") == "$shared_dir" ]] ||
+     $shared_dir != "$source_dir" && $shared_dir != "$source_dir/"* && $source_dir != "$shared_dir/"* ]] ||
     die "unsafe shared-dir (symlink or overlapping paths): $shared_dir"
 
   # Serialize publishers sharing a site across different --releases-dir roots, too.
@@ -446,10 +508,11 @@ prepare_shared() {
     awk -v root="$shared_dir" -v publisher="$current_user" -v migrate="$migrate" '
       BEGIN {
         defaults["NOVOSENSE_ADMIN_USERS"] = publisher
+        defaults["NOVOSENSE_SHARED_DIR"] = root
         defaults["NOVOSENSE_SHARED_SKILLS_DIR"] = root "/shared-skills"
         defaults["NOVOSENSE_SKILL_SUBMISSIONS_DIR"] = root "/skills-submissions"
         defaults["NOVOSENSE_TELEMETRY_DIR"] = root "/telemetry"
-        n = split("NOVOSENSE_CANVAS_PORT_BASE NOVOSENSE_CANVAS_PORT_SPAN NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN NOVOSENSE_MANAGED_VIRTUOSO_MAX NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB NOVOSENSE_DEFAULT_LOCALE NOVOSENSE_ALLOW_NATIVE_PICKER NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SHARED_SKILLS_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN NOVOSENSE_BRIDGE_PORT_BASE NOVOSENSE_BRIDGE_PORT_SPAN NOVOSENSE_SIM_SCRATCH NOVOSENSE_EDA_ENV_SCRIPT NOVOSENSE_OCEAN_IDLE_TTL_SEC NOVOSENSE_SPECTRE_MAX_CONCURRENCY NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC NOVOSENSE_PORT NOVOSENSE_CANVAS_PORT NOVOSENSE_BRIDGE_PORT NOVOSENSE_DSH_PORT NOVOSENSE_DEFAULT_WORKSPACE NOVOSENSE_SITE_MODELS_PATCH", allowed_list, " ")
+        n = split("NOVOSENSE_CANVAS_PORT_BASE NOVOSENSE_CANVAS_PORT_SPAN NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN NOVOSENSE_MANAGED_VIRTUOSO_MAX NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB NOVOSENSE_DEFAULT_LOCALE NOVOSENSE_ALLOW_NATIVE_PICKER NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_SHARED_DIR NOVOSENSE_CADENCE_INDEX_DIR NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SHARED_SKILLS_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN NOVOSENSE_BRIDGE_PORT_BASE NOVOSENSE_BRIDGE_PORT_SPAN NOVOSENSE_SIM_SCRATCH NOVOSENSE_EDA_ENV_SCRIPT NOVOSENSE_OCEAN_IDLE_TTL_SEC NOVOSENSE_SPECTRE_MAX_CONCURRENCY NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC NOVOSENSE_PORT NOVOSENSE_CANVAS_PORT NOVOSENSE_BRIDGE_PORT NOVOSENSE_DSH_PORT NOVOSENSE_DEFAULT_WORKSPACE NOVOSENSE_SITE_MODELS_PATCH NOVOSENSE_IME_DIR NOVOSENSE_FIREFOX_BIN", allowed_list, " ")
         for (i = 1; i <= n; i++) allowed[allowed_list[i]] = 1
       }
       {
@@ -570,14 +633,76 @@ prepare_shared() {
 
   command -v setfacl >/dev/null && command -v getfacl >/dev/null ||
     die "setfacl and getfacl are required to configure and verify default administrator read ACL on 1777 shared directories"
+  local setfacl_err="" acl_supported
   for path in "$shared_dir/skills-submissions" "$shared_dir/telemetry"; do
-    owned_directory "$path" 1777
+    # Verify ownership without stripping existing SGID before ACL/fallback checks succeed.
+    [[ ! -L $path ]] || die "refusing symlink: $path"
+    if [[ ! -e $path ]]; then mkdir -m 0700 -- "$path"; fi
+    [[ -d $path && -O $path ]] || die "not a publisher-owned directory: $path"
+    acl_supported=yes
     # Atomically replace access and default ACLs so revoked admins never retain stale read rights.
-    # A shared primary group must not expose 0750/0640 submissions to peers.
-    setfacl --set="$full_access_acl" -- "$path" ||
-      die "failed to configure administrator access ACL on $path"
-    setfacl -d --set="$full_default_acl" -- "$path" ||
-      die "failed to configure default administrator read ACL on $path"
+    # On NFSv3 mounts without POSIX ACL support (ENOTSUP), allow SGID+sticky (3777) ONLY when the
+    # directory group is verified to contain no non-admin peers, and verify mode 3777 sticks.
+    if ! setfacl_err=$(LC_ALL=C setfacl --set="$full_access_acl" -- "$path" 2>&1); then
+      if grep -Eq ':[[:space:]]*(Operation not supported|Not supported)[[:space:]]*$' <<<"$setfacl_err"; then
+        acl_supported=no
+      else
+        [[ -z $setfacl_err ]] || printf '%s\n' "$setfacl_err" >&2
+        die "failed to configure administrator access ACL on $path"
+      fi
+    elif ! setfacl_err=$(LC_ALL=C setfacl -d --set="$full_default_acl" -- "$path" 2>&1); then
+      if grep -Eq ':[[:space:]]*(Operation not supported|Not supported)[[:space:]]*$' <<<"$setfacl_err"; then
+        acl_supported=no
+      else
+        [[ -z $setfacl_err ]] || printf '%s\n' "$setfacl_err" >&2
+        die "failed to configure default administrator read ACL on $path"
+      fi
+    fi
+
+    if [[ $acl_supported == no ]]; then
+      local dir_gid grp_line grp_name grp_members member primary_non_admin=""
+      dir_gid=$(stat -c %g -- "$path") || die "failed to inspect group of $path"
+      grp_line=$(getent group "$dir_gid" 2>/dev/null) ||
+        die "refusing NFSv3 SGID fallback on $path: unable to resolve group GID $dir_gid"
+      IFS=: read -r grp_name _ _ grp_members <<<"$grp_line"
+      [[ -n $grp_name ]] || die "refusing NFSv3 SGID fallback on $path: empty group name for GID $dir_gid"
+      # Reject any supplementary group member outside the administrator list.
+      if [[ -n $grp_members ]]; then
+        local IFS_OLD=$IFS
+        IFS=,
+        for member in $grp_members; do
+          [[ -z $member || -n ${acl_seen[$member]:-} ]] ||
+            die "refusing NFSv3 SGID fallback on $path: group '$grp_name' (gid $dir_gid) includes non-admin user '$member', which would expose peer telemetry/submissions"
+        done
+        IFS=$IFS_OLD
+      elif [[ $grp_name != "$current_user" ]]; then
+        die "refusing NFSv3 SGID fallback on $path: group '$grp_name' (gid $dir_gid) is not a dedicated admin group or publisher private group '$current_user'"
+      fi
+      # Reject if any NSS (local/NIS/LDAP) non-admin user shares this primary GID; fail closed if passwd cannot be enumerated.
+      local passwd_dump admins_csv
+      passwd_dump=$(getent passwd 2>/dev/null) ||
+        die "refusing NFSv3 SGID fallback on $path: unable to enumerate NSS passwd via 'getent passwd' to verify group '$grp_name' (gid $dir_gid)"
+      admins_csv=$(IFS=,; printf '%s' "${acl_users[*]}")
+      primary_non_admin=$(awk -F: -v gid="$dir_gid" -v csv="$admins_csv" '
+        BEGIN { n = split(csv, a, ","); for (i = 1; i <= n; i++) ok[a[i]] = 1 }
+        $4 == gid && !($1 in ok) { print $1; exit }
+      ' <<<"$passwd_dump")
+      [[ -z $primary_non_admin ]] ||
+        die "refusing NFSv3 SGID fallback on $path: non-admin user '$primary_non_admin' has primary GID $dir_gid ('$grp_name')"
+      log "WARNING: filesystem at $path does not support POSIX ACL (typical on NFSv3); verified private/admin group '$grp_name' (gid $dir_gid), applying mode 3777 (SGID + sticky)."
+      if [[ $path == */skills-submissions ]]; then
+        log "WARNING: without POSIX ACL, nested submission subdirectories created by non-group colleagues lose SGID on chmod; use .novosense-skill.tgz offline import or enable POSIX ACL for cross-account submissions."
+      fi
+      if (( ${#acl_users[@]} > 1 )) && [[ $grp_name == "$current_user" && -z $grp_members ]]; then
+        log "WARNING: group '$grp_name' only covers publisher '$current_user'; other NOVOSENSE_ADMIN_USERS will need membership in a dedicated admin group to read files under $path."
+      fi
+      chmod 3777 -- "$path" ||
+        die "failed to configure verified SGID+sticky (3777) fallback on $path"
+      [[ $(stat -c %a -- "$path" 2>/dev/null) == 3777 && $(stat -c %g -- "$path" 2>/dev/null) == "$dir_gid" ]] ||
+        die "failed to verify mode 3777 and group gid $dir_gid on $path after NFSv3 fallback"
+      continue
+    fi
+
     chmod 1777 -- "$path"
     local facl_out expected_csv
     facl_out=$(getfacl -p -- "$path" 2>/dev/null) || die "failed to verify ACL on $path"
