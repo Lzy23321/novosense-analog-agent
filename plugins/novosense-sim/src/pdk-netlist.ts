@@ -493,34 +493,34 @@ export function createPdkNetlistTool(
   return defineTool({
     name: 'pdk_netlist_gen',
     description:
-      'Generate PDK-accurate Spectre device instance lines (with real CDF-computed as/ad/ps/pd/nrs/nrd and PDK clamp detection) via headless OCEAN + si -batch in an isolated scratch library. Never modifies user design libraries.',
+      '为当前 cds.lib 中任意 PDK 有源或无源器件（MOS、BJT、电阻、电容、二极管、电感等）生成真实 Spectre 实例行。在隔离的临时库中用无界面 OCEAN 执行完整 CDF 回调并检查参数钳位，用 si -batch 导出网表，不修改用户设计库。',
     isConcurrencySafe: () => true,
     parameters: {
       cds_lib: {
         type: 'string',
-        description: 'Optional path to cds.lib. Defaults to the session bound Design Library cds.lib, or workspace ./cds.lib when unbound.',
+        description: 'cds.lib 路径，默认使用会话绑定的设计库配置，未绑定时使用工作区的 ./cds.lib。',
       },
       devices: {
         type: 'array',
         required: true,
-        description: `Batch of up to ${MAX_DEVICES_PER_CALL} PDK devices in one headless OCEAN call.`,
+        description: `一次无界面 OCEAN 调用处理的 PDK 器件列表，每批 1 至 ${MAX_DEVICES_PER_CALL} 个。`,
         items: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            instance_name: { type: 'string', required: true, description: 'Instance name, e.g. MN0 or MP0.' },
-            lib: { type: 'string', required: true, description: 'PDK library name, e.g. smic18mmrf.' },
-            cell: { type: 'string', required: true, description: 'Device cell name, e.g. n18 or p18.' },
-            view: { type: 'string', default: 'symbol', description: 'Master view name (default symbol).' },
+            instance_name: { type: 'string', required: true, description: '批内唯一的实例名，以英文字母开头，仅含英文字母、数字和下划线。' },
+            lib: { type: 'string', required: true, description: '当前 cds.lib 中定义的 PDK 库名。' },
+            cell: { type: 'string', required: true, description: '该库中器件的实际 Cell 名。' },
+            view: { type: 'string', default: 'symbol', description: '器件主视图名，默认 symbol。' },
             params: {
               type: 'object',
               additionalProperties: true,
-              description: 'CDF parameters to set in order (triggers formInitProc, per-param callbacks, and doneProc), e.g. { w: "2u", l: "180n", fingers: "2" }.',
+              description: '按给定顺序设置的 CDF 参数，值可为字符串、数值或布尔值。依次执行 formInitProc、逐参数回调和 doneProc。',
             },
             pin_nets: {
               type: 'object',
               additionalProperties: true,
-              description: 'Optional terminal-to-net map, e.g. { D: "out", G: "in", S: "0", B: "0" }. Unspecified pins get unique placeholder nets.',
+              description: '器件引脚名到网络名的映射。未指定的引脚各用独立的占位网络。',
             },
           },
         },
@@ -528,12 +528,12 @@ export function createPdkNetlistTool(
       timeout_sec: {
         type: 'number',
         default: 60,
-        description: 'End-to-end hard timeout in seconds covering OCEAN startup, CDF callbacks, and si netlisting (default 60).',
+        description: 'OCEAN 启动、CDF 回调和 si 网表导出的总超时（秒），须为正数，默认 60。',
       },
       keep_scratch_lib: {
         type: 'boolean',
         default: false,
-        description: 'Keep the temporary cell inside AI_SCRATCH_LIB for debugging (default false).',
+        description: '是否在 AI_SCRATCH_LIB 中保留临时 Cell 供调试，默认 false。',
       },
     },
     output: {

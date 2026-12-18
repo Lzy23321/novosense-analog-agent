@@ -636,9 +636,9 @@ export function createVirtuosoEnsureSessionTool(options: {
 }): ToolDefinition {
   return defineTool({
     name: 'virtuoso_ensure_session',
-    description: '复用目标 cds.lib 对应的空闲用户 GUI（自动避开正在跑仿真的窗口），或启动隔离的后台 Virtuoso。返回可用于后续操作的 instance_id。',
+    description: '目标 GUI 未打开或用户明确允许后台执行时，优先复用同一 cds.lib 的空闲 GUI，否则在独立 Xvfb 中启动托管 Virtuoso，空闲后自动退出。返回后续操作所需的 instance_id 和端口。',
     isConcurrencySafe: () => false,
-    parameters: { cds_lib_path: { type: 'string', description: '目标工程的 cds.lib 路径' } },
+    parameters: { cds_lib_path: { type: 'string', description: '目标工程的 cds.lib 路径。省略时优先使用工作区内绑定的 cds.lib，再就近查找。' } },
     output: {
       schema: {
         type: 'object', additionalProperties: false,

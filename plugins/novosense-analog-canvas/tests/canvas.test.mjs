@@ -94,6 +94,14 @@ test('native six-tool declarations stay under the 4-char/token budget', () => {
   expect(process.version).toBe('v26.13.1')
   expect(tools.size).toBe(6)
   const declarations = [...tools.values()].map(item => projectToolSchema(item, true))
+  for (const { description, parameters } of declarations) {
+    expect(description).toMatch(/\p{Script=Han}/u)
+    for (const field of Object.values(parameters.properties)) {
+      expect(field.description).toMatch(/\p{Script=Han}/u)
+    }
+  }
+  expect(tools.get('canvas_read').description).toMatch(/netlist_code.*SPICE.*Spectre/)
+  expect(tools.get('canvas_export').description).toMatch(/eda-source.*v2.*eda-source-v3/)
   const characters = JSON.stringify(declarations).length
   const tokens = Math.ceil(characters / 4)
   console.log({ characters, tokens })

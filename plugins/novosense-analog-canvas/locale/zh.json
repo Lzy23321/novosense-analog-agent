@@ -118,10 +118,10 @@
     "goToPath": "跳转到输入路径"
   },
   "tools": {
-    "status": "列出当前会话的画布、文件名、工程名、打开位置、器件数和配对状态",
-    "open": "打开或聚焦画布，申请连接当前工程",
-    "existing": "在多张已有画布中选择时，必须指定目标实例",
-    "createNew": "新建一张空白画布，此时不传 editorInstanceId"
+    "status": "列出当前会话的画布及其文件名 fileName、工程名 projectTitle、打开位置 surface、器件数 partCount 和配对状态 pairing。",
+    "open": "打开或聚焦画布，申请连接当前工程。",
+    "existing": "在多张已有画布中选择时，必须指定目标实例 ID。",
+    "createNew": "新建一张空白画布，此时不传 editorInstanceId。"
   },
   "host": {
     "pairingRequired": "请在编辑器中允许助手连接当前项目",

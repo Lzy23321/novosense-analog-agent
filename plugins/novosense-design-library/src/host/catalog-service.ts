@@ -346,11 +346,9 @@ export class ClvCatalog {
       const reference = parse.libraries.length - design.length
       const names = design.filter(library => !library.invisible).slice(0, 12)
         .map(library => JSON.stringify(library.name.slice(0, 80))).join(', ')
-      return [
-        'Virtuoso cds.lib: ' + JSON.stringify(binding.cdsLibPath.slice(0, 512)) + '.',
-        design.length + ' design libraries, ' + reference + ' reference libraries.' + (names ? ' Design libraries: ' + names + '.' : ''),
-        'Use virtuoso_design_library to resolve @clv[lib/cell/view] mentions in this workspace.',
-      ].join(' ')
+      return `当前工作区已绑定 Virtuoso cds.lib：${JSON.stringify(binding.cdsLibPath.slice(0, 512))}` +
+        `（${design.length} 个设计库，${reference} 个参考库${names ? `；设计库：${names}` : ''}）。` +
+        '请使用 virtuoso_design_library 解析本工作区中的 @clv[lib/cell/view] 引用。'
     } catch (error) {
       if (error instanceof CatalogError && error.status === 404) return ''
       throw error

@@ -12,16 +12,16 @@ const actions = ['status', 'list_libraries', 'list_cells', 'list_views', 'search
 export function registerAgentTool(tools: ToolRegistry, catalog: ClvCatalog): () => void {
   return tools.register(defineTool({
     name: 'virtuoso_design_library',
-    description: 'Read the bound Virtuoso libraries, cells and views in the current workspace. Resolve CLV references and locate their design files.',
+    description: '只读查询当前工作区绑定的 Virtuoso 库、单元和视图，解析 CLV 引用并定位设计文件。',
     parameters: {
-      action: { type: 'string', enum: actions, required: true },
-      library: { type: 'string', description: 'Library name for list_cells or list_views.' },
-      cell: { type: 'string', description: 'Cell name for list_views.' },
-      query: { type: 'string', description: 'Case-insensitive name filter for search, list_libraries or list_cells.' },
-      scope_library: { type: 'string', description: 'Restrict search to this library.' },
-      include_invisible: { type: 'boolean', default: false, description: 'Include libraries marked Invisible in cds.lib.' },
-      offset: { type: 'integer', default: 0, description: 'Zero-based result offset.' },
-      limit: { type: 'integer', default: 25, description: 'Page size from 1 to 100.' },
+      action: { type: 'string', enum: actions, required: true, description: '查询绑定状态、列出库、单元或视图，或搜索 CLV。' },
+      library: { type: 'string', description: '库名，list_cells 和 list_views 必填。' },
+      cell: { type: 'string', description: '单元名，list_views 必填。' },
+      query: { type: 'string', description: '用于 search、list_libraries 或 list_cells 的名称筛选条件，不区分大小写。' },
+      scope_library: { type: 'string', description: '将 search 限定在指定库内。' },
+      include_invisible: { type: 'boolean', default: false, description: '包含 cds.lib 中标记为 Invisible 的库。' },
+      offset: { type: 'integer', default: 0, description: '结果偏移量，从 0 开始。' },
+      limit: { type: 'integer', default: 25, description: '每页返回 1 到 100 条结果。' },
     },
     output: {
       schema: {
@@ -45,7 +45,7 @@ export function registerAgentTool(tools: ToolRegistry, catalog: ClvCatalog): () 
                 library: { type: 'string', required: true },
                 cell: { type: 'string' },
                 view: { type: 'string' },
-                path: { type: 'string', required: true, description: 'Library, cell or view path. Unresolved environment variables are shown literally.' },
+                path: { type: 'string', required: true, description: '库、单元或视图的路径。未解析的环境变量按原文显示。' },
                 group: { type: 'string', enum: ['design', 'reference'] },
                 available: { type: 'boolean' },
                 invisible: { type: 'boolean' },

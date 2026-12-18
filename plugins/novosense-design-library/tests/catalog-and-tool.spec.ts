@@ -150,8 +150,13 @@ describe('DSH host plugin', () => {
     expect(host.open).toHaveBeenCalledTimes(1)
     expect(await host.execute({ action: 'status' })).toMatchObject({ state: 'bound', designLibraries: 1 })
     const summary = await host.prompt(host.startSession)
-    expect(summary).toContain(join(alpha, 'cds.lib'))
-    expect(summary).toContain('@clv[lib/cell/view]')
+    expect(summary).toBe(`当前工作区已绑定 Virtuoso cds.lib：${JSON.stringify(join(alpha, 'cds.lib'))}` +
+      '（1 个设计库，0 个参考库；设计库："alpha"）。请使用 virtuoso_design_library 解析本工作区中的 @clv[lib/cell/view] 引用。')
+    expect(host.tool()!.description).toContain('解析 CLV 引用')
+    expect(host.tool()!.parameters).toMatchObject({ properties: {
+      library: { description: expect.stringContaining('list_cells 和 list_views 必填') },
+      include_invisible: { description: expect.stringContaining('cds.lib 中标记为 Invisible 的库') },
+    } })
     expect((await host.call('workspace.status', { ...coldId, cwd: alpha })).body.data.state).toBe('unbound')
     expect(host.sessionStat).toHaveBeenCalledWith(host.coldSession.id, expect.objectContaining({ signal: expect.any(AbortSignal) }))
     expect(await host.execute({ action: 'status' }, host.coldSession)).toEqual({ state: 'unbound' })

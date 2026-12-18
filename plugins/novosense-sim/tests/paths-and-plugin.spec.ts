@@ -16,6 +16,18 @@ function makeTemp(): string {
   return d
 }
 
+function checkParameterDescriptions(path: string, schema: unknown): void {
+  if (!schema || typeof schema !== 'object') return
+  if ('properties' in schema && schema.properties) {
+    for (const [key, field] of Object.entries(schema.properties)) {
+      const name = `${path}.${key}`
+      expect(field, name).toMatchObject({ description: expect.stringMatching(/\p{Script=Han}/u) })
+      checkParameterDescriptions(name, field)
+    }
+  }
+  if ('items' in schema) checkParameterDescriptions(path + '[]', schema.items)
+}
+
 afterEach(() => {
   vi.resetAllMocks()
   for (const d of temps.splice(0)) rmSync(d, { recursive: true, force: true })
@@ -155,6 +167,16 @@ describe('paths and plugin lifecycle', () => {
 
       apply(fakeCtx as never)
       expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances', 'virtuoso_ensure_session', 'virtuoso_preflight_cellview', 'capture_screenshot'])
+      for (const tool of registeredTools) {
+        expect(tool.description, tool.name).toMatch(/\p{Script=Han}/u)
+        checkParameterDescriptions(tool.name, tool.parameters)
+      }
+      expect(promptSections[0]).toMatch(/MOS、BJT、电阻、电容、二极管、电感.*pdk_netlist_gen.*CDF.*钳位/)
+      expect(promptSections[0]).toMatch(/workspace-write.*read-only.*受限沙盒.*bwrap/)
+      expect(promptSections[0]).toMatch(/自动审查.*完全权限.*不经过 `bwrap`/)
+      expect(promptSections[0]).toMatch(/用户已打开.*virtuoso_check_connection/)
+      expect(promptSections[0]).toMatch(/未打开.*明确允许后台执行.*virtuoso_ensure_session/)
+      expect(promptSections[0]).toMatch(/virtuoso_list_instances.*用户选择.*instance_id/)
       expect(promptSections[0]).toContain('仿真运行环境（novosense-sim）')
       expect(promptSections[0]).toContain('探索性仿真用单点 `scratch`')
       expect(promptSections[0]).toContain('`--tmpfs /tmp`')

@@ -864,7 +864,7 @@ function sessionWorkspace(options: WorkspaceOptions, exec: ToolRunContext): stri
 export function createVirtuosoListInstancesTool(options: WorkspaceOptions = {}): ToolDefinition {
   return defineTool({
     name: 'virtuoso_list_instances',
-    description: 'List live local Virtuoso instances and the current workspace match without contacting CIW. Use instance_id to select one when ambiguous.',
+    description: '列出本机运行中的 Virtuoso 实例及其与当前工作区的匹配结果，无需访问 CIW。无法区分时请用户选择 instance_id，后续沿用同一 ID。',
     isConcurrencySafe: () => true,
     parameters: {},
     output: {
@@ -904,18 +904,18 @@ export function createVirtuosoCheckTool(
   return defineTool({
     name: 'virtuoso_check_connection',
     description:
-      'Check whether the user\'s live Cadence Virtuoso GUI and RAMIC Bridge are reachable and responsive (fast bounded ~2s handshake + CIW 1+1 probe). Runs on the host outside the bash sandbox: when CIW is busy or blocked by a modal dialog, it also inspects host X11 dialogs read-only and returns blocking dialog titles. Call this ONCE before the first live Virtuoso GUI operation in a conversation, or immediately when CIW times out / reports IPC lane is busy. When CIW is busy or blocked by a modal dialog, it also attaches the recent ~/CDS.log tail and returns without ending the turn so you can diagnose and dismiss the dialog via virtuoso_dismiss_dialog. If Virtuoso is not running, this tool concludes the turn and surfaces an uncollapsed startup card.',
+      '首次操作用户已打开的 Virtuoso GUI 前，在宿主机检查 Bridge 连接和 CIW 响应。CIW 超时或报 IPC lane is busy 时重查，读取阻塞的 X11 弹窗和对应的 CDS.log 尾部。ciw_busy 时可继续排障，其他连接失败会结束当前轮次。',
     isConcurrencySafe: () => true,
     parameters: {
-      instance_id: { type: 'string', description: 'Exact instance_id from virtuoso_list_instances. Never guess between multiple instances.' },
-      cds_lib_path: { type: 'string', description: 'Optional absolute cds.lib path for instance selection.' },
+      instance_id: { type: 'string', description: '已选定的 instance_id。多实例无法区分时先用 virtuoso_list_instances 请用户选择。' },
+      cds_lib_path: { type: 'string', description: '用于匹配实例的 cds.lib 绝对路径。' },
       timeout_sec: {
         type: 'number',
-        description: 'Handshake timeout in seconds (default 2, range 0.5-10).',
+        description: '握手超时（秒），范围 0.5 至 10，默认 2。',
       },
       action_summary: {
         type: 'string',
-        description: 'Optional brief summary of the Virtuoso GUI task about to run.',
+        description: '即将执行的 Virtuoso GUI 任务摘要。',
       },
     },
     output: {
@@ -1239,14 +1239,14 @@ export function createVirtuosoDismissDialogTool(
   return defineTool({
     name: 'virtuoso_dismiss_dialog',
     description:
-      'Dismiss one specific blocking modal dialog belonging to the user\'s Virtuoso process via host-side X11 (outside the bash sandbox). Always inspect first via virtuoso_check_connection to obtain the exact window_id and title, then pass window_id and expected_title here so only the verified Virtuoso dialog is closed. Automatically probes CIW 1+1 afterward to confirm recovery.',
+      '通过宿主机 X11 关闭指定的 Virtuoso 阻塞弹窗。先用 virtuoso_check_connection 获取并核对实例、窗口 ID 和完整标题。关窗后自动检查 CIW 是否恢复。',
     isConcurrencySafe: () => false,
     parameters: {
-      instance_id: { type: 'string', description: 'Use the same instance_id returned by virtuoso_check_connection.' },
-      window_id: { type: 'string', required: true, description: 'Exact hexadecimal X11 window ID from virtuoso_check_connection (e.g. "0x280472a").' },
-      expected_title: { type: 'string', required: true, description: 'Exact dialog title from virtuoso_check_connection.' },
-      action: { type: 'string', enum: ['escape', 'enter', 'ok', 'yes', 'no'], description: 'Key action to send (default "escape").' },
-      timeout_sec: { type: 'number', description: 'Optional timeout in seconds (1 to 15, default 5).' },
+      instance_id: { type: 'string', description: '沿用 virtuoso_check_connection 返回的 instance_id。' },
+      window_id: { type: 'string', required: true, description: 'virtuoso_check_connection 返回的十六进制 X11 窗口 ID，如 0x280472a。' },
+      expected_title: { type: 'string', required: true, description: '必须与 virtuoso_check_connection 返回的弹窗标题完全一致。' },
+      action: { type: 'string', enum: ['escape', 'enter', 'ok', 'yes', 'no'], description: '发送给弹窗的按键动作，默认 escape。' },
+      timeout_sec: { type: 'number', description: '操作超时（秒），范围 1 至 15，默认 5。' },
     },
     output: {
       schema: {

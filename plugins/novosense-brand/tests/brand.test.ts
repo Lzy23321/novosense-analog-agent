@@ -13,7 +13,7 @@ vi.mock('react', async importOriginal => ({
   ...await importOriginal<typeof import('react')>(),
   useSyncExternalStore: store,
 }))
-afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); store.mockReset() })
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); store.mockReset() })
 
 function lifecycle() {
   const effects: (() => void)[] = []
@@ -181,11 +181,13 @@ it('disables only the offline web and official plugin recommendation rows', () =
   ].map(id => `${id}\n  disabled: true`).sort())
 })
 
-it('scopes the NovaLab identity and reevaluates only the skill hint at prompt assembly', () => {
+function promptHarness() {
+  type Scope = Parameters<Parameters<NonNullable<Parameters<typeof host>[0]['inject']>>[1]>[0]
+  let assemble: Parameters<Scope['on']>[1] | undefined
   expect(inject).toEqual(['webServer'])
   const life = lifecycle()
   const prompts = lifecycle()
-  const sections = new Map<string, { order: number; interpolate: boolean; text: string | (() => string) }>()
+  const sections = new Map<string, { order: number; interpolate: boolean; text: string }>()
   host({
     effect: life.effect,
     webServer: { register: () => vi.fn(), tapIndex: () => vi.fn() },
@@ -193,6 +195,13 @@ it('scopes the NovaLab identity and reevaluates only the skill hint at prompt as
       expect(services).toEqual(['systemPrompt'])
       mount({
         effect: prompts.effect,
+        on(event, callback) {
+          expect(event).toBe('system-prompt/assemble')
+          assemble = callback
+          const dispose = () => { assemble = undefined }
+          prompts.effect(() => dispose)
+          return dispose
+        },
         systemPrompt: {
           section(definition) {
             sections.set(definition.name, definition)
@@ -202,30 +211,39 @@ it('scopes the NovaLab identity and reevaluates only the skill hint at prompt as
       })
     },
   })
-  const identity = sections.get('harness:identity')
-  expect(identity).toMatchObject({ order: -1000, interpolate: false })
-  for (const term of ['纳芯智研（NovaLab）模拟芯片设计智能体', '离线内网', '纳芯微模拟 IC 工程师', '电路设计', 'Analog Canvas', 'Virtuoso/PDK', 'Spectre']) {
-    expect(identity?.text).toContain(term)
-  }
-  const workflow = sections.get('novosense-brand:workflow')
-  expect(workflow).toMatchObject({ order: 120, interpolate: false })
-  const render = workflow?.text
-  if (typeof render !== 'function') throw new Error('Expected a dynamic workflow section')
-  vi.stubEnv('NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS', undefined)
-  vi.stubEnv('NOVOSENSE_DISABLED_SKILLS', undefined)
-  const normal = render()
-  expect(normal).toMatch(/同一阶段的 5–15 个相关操作.*单次事务.*无需凑数.*按模块分批提交.*核对/)
-  expect(normal).toMatch(/Analog Canvas.*原理图.*网表.*SVG.*先按需加载 `ns-analog-canvas`.*再调用 `canvas_\*`/)
-  const batch = normal.split('\n')[0]
-  vi.stubEnv('NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS', '1')
-  expect(render()).toBe(batch)
-  vi.stubEnv('NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS', '0')
-  vi.stubEnv('NOVOSENSE_DISABLED_SKILLS', 'ns-spectre-run, ns-analog-canvas ,other')
-  expect(render()).toBe(batch)
-  vi.stubEnv('NOVOSENSE_DISABLED_SKILLS', 'ns-analog-canvas-extra,ns-spectre-run')
-  expect(render()).toBe(normal)
+  return { life, prompts, sections, listener: () => assemble }
+}
+
+it('registers only the broader NovaLab identity and releases prompt contributions on disposal', () => {
+  const { life, prompts, sections, listener } = promptHarness()
+  expect(sections.has('novosense-brand:workflow')).toBe(false)
+  expect([...sections.keys()]).toEqual(['harness:identity'])
+  expect(sections.get('harness:identity')).toMatchObject({
+    order: -1000, interpolate: false,
+    text: '你是纳芯智研（NovaLab）芯片设计智能体，在离线内网环境中协助纳芯微芯片工程师完成电路架构与器件设计、仿真与验证分析、EDA 流程自动化、工程脚本编写及技术文档整理等工作。',
+  })
+  expect(listener()).toBeDefined()
   prompts.dispose()
   expect(sections.size).toBe(0)
+  expect(listener()).toBeUndefined()
+  life.dispose()
+})
+
+it('localizes the effective preset prefix before model interpolation and preserves custom personas', async () => {
+  const { life, prompts, listener } = promptHarness()
+  const stock = { name: 'deployment:persona-prefix', order: 0, text: 'You are a coding agent powered by the {{model}} model.' }
+  const assemble = listener()!
+  const initial = { sections: [] }
+  const result = await assemble(initial, {}, async () => ({ sections: [{ ...stock }] }))
+  expect(result.sections).toEqual([{ ...stock, text: '当前由 {{model}} 模型提供推理支持。' }])
+  for (const section of [
+    { ...stock, text: 'Custom {{model}} persona' }, { ...stock, name: 'other' },
+    { ...stock, complete: true }, { ...stock, interpolate: false }, { ...stock, retire: true },
+  ]) {
+    const presentation = { sections: [{ ...section }] }
+    expect((await assemble(presentation, {}, async () => presentation)).sections).toEqual([section])
+  }
+  prompts.dispose()
   life.dispose()
 })
 

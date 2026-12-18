@@ -735,68 +735,68 @@ export function createSpectreTool(
   return defineTool({
     name: 'spectre_run',
     description:
-      'Run Cadence Spectre on the host with isolated hot-disk storage, atomic run.json provenance, activity-based stall watchdog, and automatic log error / PDK out-of-range warning scanning. Prefer this over raw bash spectre commands.',
+      '在宿主机运行独立 Spectre 网表，监测停滞并扫描日志错误和 PDK 越界警告。结果按次隔离在热盘，原子写入 run.json，返回状态、波形和日志路径。优先于直接用 bash 调用 spectre。',
     isConcurrencySafe: () => true,
     parameters: {
       mode: {
         type: 'string',
         enum: ['scratch', 'experiment'] as const,
         default: 'scratch',
-        description: 'scratch writes only to external hot disk (zero workspace writes); experiment writes heavy raw/log to hot disk and run.json to <workspace>/ai_sim/runs/<run_id>/.',
+        description: 'scratch（默认）只写外置热盘。experiment 将波形和日志写入热盘，将 run.json 写入 <workspace>/ai_sim/runs/<run_id>/。',
       },
       netlist_path: {
         type: 'string',
-        description: 'Path to an existing .scs netlist (absolute or relative to workspace). Mutually exclusive with netlist_content.',
+        description: '已有 .scs 网表的绝对路径或相对工作区的路径，与 netlist_content 二选一。',
       },
       netlist_content: {
         type: 'string',
-        description: 'Inline Spectre netlist content to write as input.scs. Mutually exclusive with netlist_path.',
+        description: '写入 input.scs 的完整 Spectre 网表文本，与 netlist_path 二选一。',
       },
       experiment_name: {
         type: 'string',
-        description: 'Optional experiment or block label recorded in run.json.',
+        description: '记录到 run.json 的实验名或模块名。',
       },
       solver_mode: {
         type: 'string',
         enum: ['spectre', 'aps', 'ax', 'cx', 'mx'] as const,
         default: 'spectre',
-        description: 'Spectre accuracy/acceleration preset.',
+        description: 'Spectre 求解器精度与加速预设，默认 spectre。',
       },
       output_format: {
         type: 'string',
         default: 'psfascii',
-        description: 'Waveform format passed to -format. Defaults to psfascii for built-in PSF parsers.',
+        description: '传给 -format 的波形格式，默认 psfascii，供内置 PSF 解析器读取。',
       },
       extra_args: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Optional extra CLI arguments passed to spectre.',
+        description: '传给 spectre 的额外命令行参数，禁止覆盖输出路径。',
       },
       stall_timeout_sec: {
         type: 'number',
         default: 600,
-        description: 'Kill the simulation if neither spectre.out nor spectre.raw shows activity for this many seconds. Set 0 to disable stall detection.',
+        description: 'spectre.out 和 spectre.raw 均无更新时终止仿真的等待秒数，默认 600，设为 0 关闭停滞检测。',
       },
       timeout_sec: {
         type: 'number',
         default: 0,
-        description: 'Optional absolute wall-clock ceiling in seconds. Default 0 means unlimited unless the site configures a ceiling.',
+        description: '仿真总时长上限（秒），默认 0 表示不限时，仍受站点上限约束。',
       },
       retry_of: {
         type: 'string',
-        description: 'Previous run_id when rerunning an experiment.',
+        description: '重跑时填入上一次的 run_id。',
       },
       expected_points: {
         type: 'array',
-        description: 'Optional expected sweep/corner point list frozen into run.json before Spectre starts.',
+        description: '预期扫参点或工艺角列表，启动 Spectre 前写入 run.json。',
         items: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            point_id: { type: 'string', required: true },
-            params: { type: 'object', additionalProperties: true, description: 'Point parameter values (strings or numbers).' },
-            seed: { type: 'integer' },
-            spec_criteria: { type: 'string' },
+            point_id: { type: 'string', required: true, description: '本次运行内唯一的仿真点 ID。' },
+            params: { type: 'object', additionalProperties: true, description: '该点的参数值，支持字符串或数值。' },
+            seed: { type: 'integer', description: '该点的随机种子。' },
+            spec_criteria: { type: 'string', description: '该点的指标与验收条件。' },
           },
         },
       },

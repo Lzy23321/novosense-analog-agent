@@ -11,16 +11,16 @@ import { listRegisteredVirtuosoInstances, selectVirtuosoInstance } from './virtu
 
 const targets = ['ciw', 'current', 'schematic', 'layout', 'maestro', 'viva']
 const parameters = {
-  source: { type: 'string', required: true, enum: ['svg', 'virtuoso', 'window', 'screen'], description: '渲染本地 SVG、截取 Virtuoso、指定 X11 窗口或整屏。' },
-  svg_path: { type: 'string', description: 'svg 必填，工作区或个人仿真热盘内的 .svg 文件。' },
+  source: { type: 'string', required: true, enum: ['svg', 'virtuoso', 'window', 'screen'], description: '截图来源，svg 渲染本地 SVG，virtuoso 截取 Virtuoso 窗口，window 截取指定 X11 窗口，screen 截取整屏。' },
+  svg_path: { type: 'string', description: 'source 为 svg 时必填，指定工作区或个人仿真热盘内的 .svg 文件。' },
   width: { type: 'integer', description: 'SVG 输出宽度（像素），只指定一边时按比例计算另一边。' },
   height: { type: 'integer', description: 'SVG 输出高度（像素），指定两边时等比居中。' },
   scale: { type: 'number', description: 'SVG 缩放倍数，默认 1。缩放后单边最多 16384 像素，总计最多 3200 万像素。' },
   background: { type: 'string', description: 'SVG 背景色：white（默认）、black 或 #RGB / #RRGGBB。' },
   target: { oneOf: [{ type: 'string', enum: targets }, { type: 'integer' }], description: 'Virtuoso 目标窗口，默认 ciw，也可指定非负整数窗口号。' },
-  instance_id: { type: 'string', description: '可选，来自 virtuoso_list_instances 的实例 ID。' },
-  window_title: { type: 'string', description: 'window 需提供标题子串（忽略大小写）或 window_id，二选一。' },
-  window_id: { oneOf: [{ type: 'string' }, { type: 'integer' }], description: 'X11 窗口 ID，十进制或 0x 十六进制。' },
+  instance_id: { type: 'string', description: 'source 为 virtuoso 时沿用已选定的 instance_id。' },
+  window_title: { type: 'string', description: 'source 为 window 时，与 window_id 二选一。按标题子串匹配，忽略大小写。' },
+  window_id: { oneOf: [{ type: 'string' }, { type: 'integer' }], description: 'X11 窗口 ID，支持十进制或 0x 开头的十六进制，与 window_title 二选一。' },
   display: { type: 'string', description: 'window / screen 使用的本机 X11 显示器，如 :0，默认 $DISPLAY。' },
   output_path: { type: 'string', description: 'PNG 输出路径；相对路径限工作区，绝对路径限工作区或个人仿真热盘。默认写入热盘的 screenshots/。' },
   attach_image: { type: 'boolean', description: '默认在模型支持时附图；设为 false 仅保存文件。' },

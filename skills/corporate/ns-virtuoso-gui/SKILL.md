@@ -1,6 +1,6 @@
 ---
 name: ns-virtuoso-gui
-description: 操作打开中的 Cadence Virtuoso 界面、原理图（Schematic）、符号（Symbol）、版图（Layout/GDS）、设计库管理、ADE Maestro 仿真、Cliosoft SOS 签入签出、或查本机 Cadence 官方手册与 SKILL 函数时，先读本技能。常规独立电路仿真默认用 ns-spectre-run；只读查库/搜 Cell 优先用 virtuoso_design_library。
+description: 无论 GUI 是否已打开，读写 Cadence Virtuoso 原理图（Schematic）、符号（Symbol）或版图（Layout/GDS），管理设计库，配置或运行 ADE Maestro，操作 Cliosoft SOS 版本管理，查本机 Cadence 官方手册或 SKILL 函数时，先读本技能。只读查库或搜 Cell 优先用 virtuoso_design_library。独立 Spectre 网表仿真与波形分析用 ns-spectre-run。
 metadata:
   title: Virtuoso 界面、原理图、版图与 Maestro 操作
   category: eda-tool
@@ -12,17 +12,14 @@ metadata:
 按任务选择接口，避免占用 GUI License：
 
 - **只读查库、列 Cell、找路径**：直接调用 DSH 工具 `virtuoso_design_library`（零 Virtuoso 启动、零 License）。
-- **常规电路仿真（瞬态 / DC / AC / 扫参 / 波形分析）**：优先走 `ns-spectre-run`（`pdk_netlist_gen` + `spectre_run`，无需打开 GUI，支持并行）。
-- **操作正在打开的 Virtuoso**：用本技能——单步体检/查状态/看弹窗用底座自带的 `virtuoso-bridge` CLI，所有结构化设计与多步读写用底座默认 `python3` 调 `virtuoso_bridge` Python SDK。
+- **独立 Spectre 网表仿真与波形分析**：使用 `ns-spectre-run`，无需打开 GUI。
+- **Virtuoso 设计操作与 ADE Maestro**：按下方规则选择会话，结构化读写用底座默认 `python3` 调用 `virtuoso_bridge`。离线查手册、SKILL 函数或只读查库无需启动或检查会话。
 
 ## 0. 先选会话，改已有 CellView 前做预检
 
-未打开 GUI 或不确定时，调用 `virtuoso_ensure_session`：优先复用同一 `cds.lib` 的用户 GUI，否则启动受管后台 Virtuoso。沿用返回的实例和端口。
-
-**首次操作实例前调用 `virtuoso_check_connection`** 检查端口和 CIW。仅在切换实例/端口、断连、超时或排障后重查；写操作超时先核对结果再决定是否重试。
-- **多实例**：工具按当前工作区和 `cds.lib` 自动匹配。遇到 `ambiguous`，用 `virtuoso_list_instances` 查看路径和端口，请用户确认 `instance_id`；后续检查和关窗沿用该 ID，不猜端口。
-- **受管会话仍未连通**：可让用户在终端执行一次 `novalab virtuoso-hook install`，下次启动自动连接；也可按卡片手动启动并 `load(...)`。**绝不要**去 `bash` 里私启 `virtuoso -nograph` 绕路。
-- 离线查手册、SKILL 函数或只读查库无需启动或检查会话。
+- **用户已打开目标 GUI**：首次操作该实例前调用一次 `virtuoso_check_connection` 检查 Bridge 和 CIW。同一实例后续正常时无需重复检查。Bridge 断开时严禁用 `virtuoso -nograph` 绕过。可按连接卡片提示恢复连接，或请用户执行 `novalab virtuoso-hook install` 使下次启动自动连接。
+- **用户未打开目标 `cds.lib` 对应的 GUI，或明确允许后台执行**：调用 `virtuoso_ensure_session`，优先复用匹配的空闲 GUI，否则在独立 Xvfb 中启动托管实例，空闲后自动退出。沿用返回的 `instance_id` 和端口。
+- **多个实例无法区分**：调用 `virtuoso_list_instances` 查看工程路径和端口，请用户选择 `instance_id`，后续操作沿用同一 ID，不猜端口。
 
 **所有模式下修改已有 CellView 前**调用 `virtuoso_preflight_cellview`，失败即停，只修改和验证 `target`。有锁、GUI 已打开或状态不明时，自动从磁盘版本创建 `<cell>__ai_draft_*`（不含未保存内容）。勿删锁或写回原图；完成后向工程师报告草稿路径、验证结果和 `engineer_notice`，请其确认是否合并，合并前核对原图未变。
 
@@ -31,9 +28,9 @@ metadata:
 底座已自带离线 `python3`（含 `virtuoso_bridge`）、`virtuoso-bridge` CLI 与 `ns-cadence-search` 离线索引检索，多用户端口已按账号 UID 自动隔离（`NOVOSENSE_BRIDGE_PORT` / `RB_PORT`），本机直连无需 SSH：
 
 ```bash
-# 单步体检、窗口快照、离线查 SKILL 函数与官方手册（毫秒级）
-virtuoso-bridge status
+# 已确认默认端口对应目标实例时，可获取窗口快照
 virtuoso-bridge snapshot
+# 离线查 SKILL 函数与官方手册
 ns-cadence-search search "dbOpenCellViewByType" --kinds skill
 ```
 
@@ -41,11 +38,11 @@ ns-cadence-search search "dbOpenCellViewByType" --kinds skill
 # 结构化设计操作：一次脚本完成读写、循环与校验
 from virtuoso_bridge import VirtuosoClient
 
-client = VirtuosoClient.from_env()  # 单实例或旧版默认端口
+client = VirtuosoClient.from_registry(instance_id="<instance_id>")  # 替换为已选实例 ID
 # 高层域：client.schematic / client.symbol / client.layout / client.library / client.maestro / client.sos
 ```
 
-宿主机可用 `VirtuosoClient.from_registry()` 自动发现，选定实例后用 `VirtuosoClient.from_registry(instance_id=instance_id)`。若沙箱看不到宿主注册表，用 `VirtuosoClient.local(port=port)` 指向检查结果中的端口，核对 PID 后再操作，不要回退到其他实例。
+若受限沙盒看不到宿主机注册表，用 `VirtuosoClient.local(port=port)` 指向 `virtuoso_check_connection` 或 `virtuoso_ensure_session` 返回的端口，核对 PID 后再操作。仅在确认默认端口对应目标实例时使用 `VirtuosoClient.from_env()`，不要回退到其他实例。
 
 只有在高层 SDK 未覆盖时，才用 `client.execute_skill(...)` 或 `client.load_il(...)` 兜底；写任何 SKILL 函数前先用 `ns-cadence-search` 或本地手册核对签名，不要凭记忆编造函数名和参数顺序。
 
@@ -53,7 +50,7 @@ client = VirtuosoClient.from_env()  # 单实例或旧版默认端口
 
 1. **改现有图用 `modify()`，建新图才用 `create()`**：`create()` 会覆盖已有视图并重置参数，绝不擅自删除已有 Cell；画原理图/测试台接地**必须放 `analogLib/gnd`（连全局 `gnd!`）**，禁止只把线网命名为 `"0"` 当地（网表器会重命名成浮空网络 `_net0`）；改完务必回读并 `check_and_save`。
 2. **接手 Maestro 先 `open_gui_session()` 再 `snapshot()`**：不要手写 `cat active.state` 读大 XML 或盲猜 `maeGetTests`，用 GUI 打开并拍一次快照就能一把看清全部 Test/DUT/变量/分析/输出/Corner。
-3. **遇到 CIW 卡死或 `IPC lane is busy`**：不要在沙箱 `bash` 里调 `inspect-dialogs`（沙箱看不见宿主机 PID），直接调用宿主机工具 **`virtuoso_check_connection`** 读取阻塞弹窗 `window_id`、标题和该实例的 `CDS.log` 报错上下文；看清原因后调用 **`virtuoso_dismiss_dialog(window_id, expected_title, action, instance_id)`** 精准关窗解锁 CIW，再修正根因继续执行（不要擅自重启忙碌的 daemon）。
+3. **CIW 超时或报 `IPC lane is busy`**：在受限沙盒模式下，`bash` 看不见宿主机 PID。为在所有权限模式下稳定排障，统一调用宿主机工具 `virtuoso_check_connection` 读取阻塞的 X11 弹窗和对应的 `CDS.log`。核对窗口 ID 和完整标题后，用 `virtuoso_dismiss_dialog(window_id, expected_title, action, instance_id)` 精准关窗，修复根因后继续。写操作超时先核对结果再决定是否重试，不要擅自重启忙碌的 daemon。
 4. **二进制文件禁止用文本工具修改**：`sch.oa`、`symbol.oa`、`layout.oa` 和 `data.dm` 均为二进制（用 `sed` 改 `data.dm` 会直接损坏属性包）；跨目录复制库时排除 `*.cdslck*`，避免带入旧锁。
 
 ## 3. 按当前任务只读对应分册（不要一次全读）

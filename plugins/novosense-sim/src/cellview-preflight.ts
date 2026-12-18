@@ -417,7 +417,9 @@ export async function preflightCellViewMutation(input: CellViewPreflightInput, d
 }
 
 const cellViewFields = {
-  lib: { type: 'string', required: true }, cell: { type: 'string', required: true }, view: { type: 'string', required: true },
+  lib: { type: 'string', required: true, description: '设计库名。' },
+  cell: { type: 'string', required: true, description: '单元名。' },
+  view: { type: 'string', required: true, description: '视图名。' },
 } as const
 const cellViewSchema = { type: 'object', required: true, additionalProperties: false, properties: cellViewFields } as const
 
@@ -426,14 +428,14 @@ export function createVirtuosoPreflightTool(options: {
 }): ToolDefinition {
   return defineTool({
     name: 'virtuoso_preflight_cellview',
-    description: 'Before modifying an existing CellView, check locks and live GUIs. Only edit and verify the returned target. For draft_fork, report engineer_notice and wait for merge confirmation.',
+    description: '修改已有 CellView 前检查锁和 GUI 打开状态。只编辑和验证返回的 target。若为 draft_fork，向工程师转达 engineer_notice，确认后再合并。',
     timeoutMs: 60_000,
     isConcurrencySafe: () => false,
     parameters: {
       ...cellViewFields,
-      cds_lib_path: { type: 'string', description: 'cds.lib path, default: nearest to the session workspace.' },
-      draft_lib: { type: 'string', description: 'Writable library for conflicts; defaults to the original library.' },
-      draft_cell: { type: 'string', description: 'New cell name only; defaults to <cell>__ai_draft_<shortId>.' },
+      cds_lib_path: { type: 'string', description: 'cds.lib 路径，默认使用离会话工作区最近的 cds.lib。' },
+      draft_lib: { type: 'string', description: '发生冲突时存放草稿的可写库，默认使用原库。' },
+      draft_cell: { type: 'string', description: '草稿的新 Cell 名，须未被占用，默认 <cell>__ai_draft_<shortId>。' },
     },
     output: {
       schema: {

@@ -3,7 +3,7 @@ import { constants } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { defineTool, type ParameterSchemaSpec, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { tools as messages } from '../../locale/en.json' with { type: 'json' }
+import { tools as messages } from '../../locale/zh.json' with { type: 'json' }
 import { STANDALONE_SESSION_ID } from '../shared/types.ts'
 import type { AgentClient, CanvasRuntime } from './artifact-locator.ts'
 import type { CanvasService } from './canvas-service.ts'
@@ -14,22 +14,28 @@ export interface ToolRegistry { register(tool: ToolDefinition): () => void }
 const reads = ['get_context', 'inspect', 'verify', 'netlist_code'] as const
 const writes = ['apply_actions', 'advanced_transact'] as const
 const formats = ['eda-source', 'eda-source-v3', 'svg', 'spice', 'spectre'] as const
-const target = { editorInstanceId: { type: 'string', description: 'Required if more than one editor is open.' } } as const
-const input = { type: 'object', additionalProperties: true, description: 'Operation arguments. See canvas_describe.' } as const
+const target = { editorInstanceId: { type: 'string', description: '同时打开多张画布时，必须指定目标实例 ID。' } } as const
+const input = { type: 'object', additionalProperties: true, description: '操作参数，格式见 canvas_describe。' } as const
 const declarations = [
   { name: 'canvas_status', description: messages.status, parameters: {} },
   { name: 'canvas_open', description: messages.open,
     parameters: { editorInstanceId: { type: 'string', description: messages.existing },
       createNew: { type: 'boolean', default: false, description: messages.createNew } } },
-  { name: 'canvas_read', description: 'Read the paired live project, always refreshed. netlist_code only reads SPICE or Spectre.',
-    parameters: { ...target, operation: { type: 'string', enum: reads, required: true }, input } },
-  { name: 'canvas_edit', description: 'Apply one transaction to the paired active project. Check live state first. Never replay an uncertain edit.',
-    parameters: { ...target, operation: { type: 'string', enum: writes, required: true }, input: { ...input, required: true } } },
-  { name: 'canvas_export', description: 'Atomically write an export in this workspace. eda-source is scalar v2; request v3 explicitly for vectors.',
-    parameters: { ...target, format: { type: 'string', enum: formats, default: 'eda-source' }, documentId: { type: 'string' },
-      outputPath: { type: 'string', required: true, description: 'Workspace-relative file under an existing directory. Replaces the destination.' } } },
-  { name: 'canvas_describe', description: 'Get local operation input schemas or an advanced edit contract. Narrow large schemas by action, field or editKind.',
-    parameters: { tool: { type: 'string', enum: [...reads, ...writes] }, action: { type: 'string' }, field: { type: 'string' }, editKind: { type: 'string' } } },
+  { name: 'canvas_read', description: '读取已配对工程的最新状态。netlist_code 仅支持读取 SPICE 或 Spectre 网表。',
+    parameters: { ...target, operation: { type: 'string', enum: reads, required: true, description: '读取操作名。' }, input } },
+  { name: 'canvas_edit', description: '先检查实时状态，再对已配对的当前工程提交一次编辑事务。若提交结果不确定，禁止重复提交。',
+    parameters: { ...target, operation: { type: 'string', enum: writes, required: true, description: '编辑操作名。' }, input: { ...input, required: true } } },
+  { name: 'canvas_export', description: '将导出文件原子写入当前工作区。eda-source 使用标量格式 v2，导出向量须显式指定 eda-source-v3。',
+    parameters: { ...target, format: { type: 'string', enum: formats, default: 'eda-source', description: '导出格式。' },
+      documentId: { type: 'string', description: '要导出的文档 ID，默认使用首个文档。' },
+      outputPath: { type: 'string', required: true, description: '相对于工作区的文件路径。父目录必须已存在，目标文件如已存在将被覆盖。' } } },
+  { name: 'canvas_describe', description: '查询本地操作的输入格式或高级编辑契约。用 action 或 field 缩小查询范围，或单独指定 editKind。',
+    parameters: {
+      tool: { type: 'string', enum: [...reads, ...writes], description: '要查询的操作名，与 editKind 互斥。' },
+      action: { type: 'string', description: '筛选 apply_actions 或 inspect 的动作，netlist_code 仅支持 read。' },
+      field: { type: 'string', description: '要查询的输入字段路径。' },
+      editKind: { type: 'string', description: '要查询契约的高级编辑类型。' },
+    } },
 ] as const satisfies readonly { name: string; description: string; parameters: ParameterSchemaSpec }[]
 
 type Args = Record<string, unknown>
