@@ -182,22 +182,117 @@ chmod 755 -- "$py_dir/bin/virtuoso-bridge"
 cat > "$py_dir/bin/ns-cadence-search" <<'SH'
 #!/bin/sh
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-exec "$here/python3" - "$@" <<'PYEOF'
-import argparse, json, os, re, sqlite3, sys
+exec "$here/python3" -I -B - "$@" <<'PYEOF'
+import argparse, json, os, re, shutil, sqlite3, sys
 from pathlib import Path
 
-def resolve_index_dir(explicit=None):
+def ic_path_tag(path):
+    return next((part for part in reversed(path.parts) if re.fullmatch(r"IC[0-9A-Za-z._-]+", part)), None)
+
+def detect_ic_tag(explicit):
     if explicit:
-        return Path(explicit).expanduser()
-    for env_key in ("NOVOSENSE_CADENCE_INDEX_DIR", "VB_INDEX_DIR"):
-        val = os.environ.get(env_key, "").strip()
-        if val and (Path(val).expanduser() / "search.sqlite").is_file():
-            return Path(val).expanduser()
-    base = os.environ.get("NOVOSENSE_BASE_DIR", "").strip()
-    if base and (Path(base) / "cadence-index" / "search.sqlite").is_file():
-        return Path(base) / "cadence-index"
-    inferred = Path(sys.executable).resolve().parents[3] / "cadence-index"
-    return inferred
+        return explicit
+    cds_dir = os.environ.get("CDS_INST_DIR", "").strip()
+    if cds_dir:
+        tag = re.sub(r"[^A-Za-z0-9._-]", "", Path(cds_dir).name)
+        if tag not in ("", ".", ".."):
+            return tag
+    virtuoso = shutil.which("virtuoso")
+    return ic_path_tag(Path(virtuoso).resolve()) if virtuoso else None
+
+def selected_version(manifest, version):
+    if manifest.get("ic_tag") or version:
+        return manifest.get("ic_tag") or version
+    # Older single-file indexes only recorded source roots, e.g. /eda/cadence/IC261/doc.
+    if manifest.get("cds_dir"):
+        return ic_path_tag(Path(manifest["cds_dir"]))
+    roots = manifest.get("roots", {})
+    tags = {ic_path_tag(Path(p)) for kind in ("skill", "doc") for p in roots.get(kind, [])}
+    tags.discard(None)
+    return next(iter(tags)) if len(tags) == 1 else None
+
+def index_roots(explicit):
+    if explicit is not None:
+        return [Path(explicit).expanduser()]
+    roots = []
+    for key in ("NOVOSENSE_CADENCE_INDEX_DIR", "VB_INDEX_DIR", "NOVOSENSE_SHARED_DIR", "NOVOSENSE_BASE_DIR"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            root = Path(value).expanduser()
+            roots.append(root / "cadence-index" if key in ("NOVOSENSE_SHARED_DIR", "NOVOSENSE_BASE_DIR") else root)
+    parents = Path(sys.executable).resolve().parents
+    # A system interpreter may not have the <base>/runtime/python/bin layout.
+    if len(parents) > 3:
+        roots.append(parents[3] / "cadence-index")
+    elif not roots:
+        roots.append(parents[-1] / "cadence-index")
+    return list(dict.fromkeys(roots))
+
+def version_parts(tag):
+    return re.split(r"[._-]+", tag.upper())
+
+def ic_sort_key(tag):
+    # Cadence IC6xx (6.1.x) predates IC231/IC251/IC261 (23.1/25.1/26.1).
+    m = re.match(r"^IC(\d+)(.*)$", tag.upper())
+    if not m:
+        return (0, 0, [], tag.upper())
+    num_str, rest = m.group(1), m.group(2)
+    major = int(num_str)
+    era = 1 if (len(num_str) in (2, 3) and num_str.startswith(("6", "5"))) else 2
+    sub = [(0, int(x)) if x.isdigit() else (1, x) for x in re.findall(r"\d+|[A-Z]+", rest)]
+    return (era, major, sub, tag.upper())
+
+def safe_regular_db(root_real, db, check_parent=False):
+    try:
+        if check_parent and db.parent.is_symlink():
+            return False
+        if db.is_symlink() or not db.is_file():
+            return False
+        return db.resolve().is_relative_to(root_real)
+    except OSError:
+        return False
+
+def resolve_index_dir(roots, tag):
+    # Match only discovered regular children inside each root; reject symlinks escaping the root.
+    versions = {}
+    direct_ok = {}
+    for root in roots:
+        try:
+            root_real = root.resolve()
+            direct_ok[root] = safe_regular_db(root_real, root / "search.sqlite", check_parent=False)
+            versions[root] = sorted(
+                (db.parent.name for db in root.glob("*/search.sqlite") if safe_regular_db(root_real, db, check_parent=True)),
+                key=ic_sort_key,
+            )
+        except OSError:
+            direct_ok[root] = False
+            versions[root] = []
+    available = sorted({name for names in versions.values() for name in names}, key=ic_sort_key)
+    if tag:
+        # Pass 1: exact match across all roots in priority order before any prefix match.
+        for root in roots:
+            if tag in versions[root]:
+                return root / tag, tag, available
+        # Pass 2: unambiguous prefix match in priority order.
+        wanted = version_parts(tag)
+        for root in roots:
+            matches = []
+            for name in versions[root]:
+                parts = version_parts(name)
+                common = min(len(wanted), len(parts))
+                if wanted[:common] == parts[:common]:
+                    matches.append(name)
+            if len(matches) == 1:
+                return root / matches[0], matches[0], available
+    # Respect configured root precedence on fallback: within each root, direct legacy DB beats
+    # arbitrary multi-version guess, while a higher-priority root beats any lower-priority root.
+    for root in roots:
+        if direct_ok[root]:
+            return root, None, available
+        if versions[root]:
+            name = versions[root][-1]
+            return root / name, name, available
+    return roots[0], None, available
 
 def fts_query(raw):
     try:
@@ -208,12 +303,15 @@ def fts_query(raw):
         return " ".join('"' + t.replace('"', '""') + '"' for t in toks)
 
 def open_ro(db_file):
-    uri = f"file:{db_file.resolve()}?mode=ro&immutable=1"
+    if db_file.is_symlink() or db_file.parent.is_symlink():
+        raise OSError(f"Refusing symlinked Cadence index: {db_file}")
+    uri = db_file.resolve().as_uri() + "?mode=ro&immutable=1"
     return sqlite3.connect(uri, uri=True)
 
 def main():
     ap = argparse.ArgumentParser(prog="ns-cadence-search", description="Read-only offline search over prebuilt Cadence SKILL/doc index.")
-    ap.add_argument("--index-dir", default=None)
+    ap.add_argument("--index-dir", default=None, help="Only search this index directory or its version subdirectories")
+    ap.add_argument("--ic-version", metavar="TAG", help="Prefer this Cadence version (e.g. IC618, IC231, IC251)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="Show index status and counts")
     sp = sub.add_parser("search", help="Search SKILL APIs and Cadence docs")
@@ -224,7 +322,8 @@ def main():
     sp.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args()
 
-    idx_dir = resolve_index_dir(args.index_dir)
+    detected = detect_ic_tag(args.ic_version)
+    idx_dir, version, available = resolve_index_dir(index_roots(args.index_dir), detected)
     db_file = idx_dir / "search.sqlite"
     man_file = idx_dir / "manifest.json"
     if args.cmd == "status":
@@ -232,6 +331,9 @@ def main():
         out = {
             "available": db_file.is_file(),
             "index_dir": str(idx_dir),
+            "detected_ic": detected,
+            "selected_version": selected_version(man, version),
+            "available_versions": available,
             "db": str(db_file),
             "size_bytes": db_file.stat().st_size if db_file.is_file() else 0,
             "built_at": man.get("built_at"),
