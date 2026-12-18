@@ -19,6 +19,9 @@ USER_UID=$(id -u)
 USER_KEY=$(id -un) || fail '无法识别当前用户'
 [[ $USER_KEY =~ ^[a-zA-Z0-9_.-]+$ ]] || fail '用户名无法安全用于临时目录'
 RUN_ROOT=/tmp/novalab-$USER_KEY
+FF_XDG_DIR=$RUN_ROOT/firefox-xdg
+FF_XDG_CONFIG=$FF_XDG_DIR/config
+FF_XDG_CACHE=$FF_XDG_DIR/cache
 PROFILE_DIR=${NOVOSENSE_FIREFOX_PROFILE:-$RUN_ROOT/firefox-profile}
 SYSTEM_IME=0 SYSTEM_FIREFOX=0 OPEN_DSH=0 DRY_RUN=0 DETACH=0
 ORIG_ARGS=("$@")
@@ -37,6 +40,7 @@ usage() {
   --dry-run       打印模式、路径、环境和命令，不创建文件或启动服务
   -h, --help      显示帮助
 默认使用 <BASE>/runtime/firefox/firefox 和 runtime/ime/IME_MARKER 标记的便携输入法。
+默认直连。设 NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY=1 可移除强制直连配置，沿用 Firefox 的代理设置。
 例：novalab-firefox --dsh
 HELP
 }
@@ -112,7 +116,13 @@ IM_CACHE_FILE=
 FONTCONFIG_DIR=
 FONTCONFIG_CONF=
 FONT_SANDBOX_WHITELIST=
+ORIG_XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
 FF_ENV=("GTK_IM_MODULE=ibus" "IBUS_ENABLE_SYNC_MODE=1" "MOZ_ENABLE_WAYLAND=0" "LANG=${LANG:-zh_CN.UTF-8}")
+# 避免 GTK/GIO 在 NFSv3 家目录上 mmap dconf/user 导致 SIGBUS（仅本机磁盘且确需 GNOME dconf 时可设 NOVOSENSE_FIREFOX_ALLOW_DCONF=1）。
+if [[ ${NOVOSENSE_FIREFOX_ALLOW_DCONF:-} != 1 ]]; then
+  FF_ENV+=('GSETTINGS_BACKEND=memory')
+fi
+FF_ENV+=("XDG_CONFIG_HOME=$FF_XDG_CONFIG" "XDG_CACHE_HOME=$FF_XDG_CACHE")
 if [[ -z ${FONTCONFIG_FILE:-} && -d $BASE_DIR/runtime/fonts && ( -f $BASE_DIR/runtime/fonts/FONTS_MARKER || -f $BASE_DIR/runtime/fonts/NotoSansCJK-Regular.ttc ) ]]; then
   BASE_FONT_KEY=$(printf '%s' "$BASE_DIR" | sha256sum | cut -c1-12)
   FONTCONFIG_DIR=$RUN_ROOT/fontconfig/$BASE_FONT_KEY
@@ -159,6 +169,43 @@ elif [[ $MODE == legacy-ime-dir ]]; then
     [[ ! -d $lib ]] || EXTRA_LD+=${EXTRA_LD:+:}$lib
   done
   [[ -z $EXTRA_LD ]] || FF_ENV+=("LD_LIBRARY_PATH=$EXTRA_LD")
+fi
+# 非便携模式下已重定位 XDG_CONFIG_HOME 到本机 /tmp，须保留原桌面 IBus 地址以免丢失中文输入。
+if [[ $MODE != portable && -z ${IBUS_ADDRESS:-} && -z ${IBUS_ADDRESS_FILE:-} ]]; then
+  sys_ibus_addr=
+  if command -v ibus >/dev/null 2>&1; then
+    sys_ibus_addr=$(ibus address 2>/dev/null || true)
+  fi
+  if [[ -n $sys_ibus_addr && $sys_ibus_addr != "(null)" ]]; then
+    FF_ENV+=("IBUS_ADDRESS=$sys_ibus_addr")
+  elif [[ -d $ORIG_XDG_CONFIG_HOME/ibus/bus && -n ${DISPLAY:-} ]]; then
+    ibus_disp=${DISPLAY#*:}
+    ibus_disp=${ibus_disp%%.*}
+    ibus_mid=
+    if [[ -r /etc/machine-id ]]; then
+      read -r ibus_mid < /etc/machine-id || true
+    elif [[ -r /var/lib/dbus/machine-id ]]; then
+      read -r ibus_mid < /var/lib/dbus/machine-id || true
+    fi
+    if [[ $ibus_disp =~ ^[0-9]+$ ]]; then
+      ibus_matches=()
+      ibus_exact_matches=()
+      for cand in "$ORIG_XDG_CONFIG_HOME/ibus/bus/"*; do
+        [[ -f $cand && ! -L $cand && -r $cand ]] || continue
+        cand_base=${cand##*/}
+        [[ $cand_base == *"-unix-${ibus_disp}" || $cand_base == *"-${ibus_disp}" ]] || continue
+        ibus_matches+=("$cand")
+        if [[ -n $ibus_mid && $cand_base == "${ibus_mid}-"* ]]; then
+          ibus_exact_matches+=("$cand")
+        fi
+      done
+      if (( ${#ibus_exact_matches[@]} == 1 )); then
+        FF_ENV+=("IBUS_ADDRESS_FILE=${ibus_exact_matches[0]}")
+      elif (( ${#ibus_exact_matches[@]} == 0 && ${#ibus_matches[@]} == 1 )); then
+        FF_ENV+=("IBUS_ADDRESS_FILE=${ibus_matches[0]}")
+      fi
+    fi
+  fi
 fi
 FF_CMD=("$FIREFOX_BIN" --no-remote --profile "$PROFILE_DIR")
 STARTUP_URLS=() EXTRA_FLAGS=() HAS_TOKEN_URL=0
@@ -225,8 +272,11 @@ secure_dir() {
   chmod 0700 -- "$dir"
 }
 [[ ! -L $PROFILE_DIR ]] || fail "profile 不可为软链：$PROFILE_DIR"
+secure_dir "$RUN_ROOT"
+secure_dir "$FF_XDG_DIR"
+secure_dir "$FF_XDG_CONFIG"
+secure_dir "$FF_XDG_CACHE"
 if [[ $PROFILE_DIR == "$RUN_ROOT/"* ]]; then
-  secure_dir "$RUN_ROOT"
   parent=$RUN_ROOT
   rest=${PROFILE_DIR#"$RUN_ROOT/"}
   while [[ $rest == */* ]]; do
@@ -347,7 +397,7 @@ try {
 } catch {}
 JS
 }
-sync_font_sandbox_prefs() {
+sync_profile_prefs() {
   local node_bin whitelist=$FONT_SANDBOX_WHITELIST real_fc_dir
   if [[ -n $whitelist && -d $FONTCONFIG_DIR ]]; then
     real_fc_dir=$(realpath -e -- "$FONTCONFIG_DIR" 2>/dev/null || printf '%s' "$FONTCONFIG_DIR")
@@ -356,17 +406,66 @@ sync_font_sandbox_prefs() {
     fi
   fi
   [[ ! -L $PROFILE_DIR/user.js ]] || fail "拒绝软链配置文件：$PROFILE_DIR/user.js"
+  [[ ! -L $PROFILE_DIR/prefs.js ]] || fail "拒绝软链配置文件：$PROFILE_DIR/prefs.js"
   node_bin=$(resolve_node_bin 2>/dev/null) || {
-    [[ -z $whitelist ]] && return 0
+    if [[ -z $whitelist ]]; then
+      if [[ ${NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY:-} != 1 && ! -e $PROFILE_DIR/user.js ]]; then
+        local proxy_tmp
+        proxy_tmp=$(mktemp -- "$PROFILE_DIR/.user.js.tmp.XXXXXX")
+        chmod 0600 -- "$proxy_tmp"
+        printf '%s\n' '// BEGIN novosense-firefox-proxy' 'user_pref("network.proxy.type", 0);' '// END novosense-firefox-proxy' > "$proxy_tmp"
+        mv -fT -- "$proxy_tmp" "$PROFILE_DIR/user.js"
+      elif [[ ${NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY:-} == 1 && -f $PROFILE_DIR/user.js && ! -L $PROFILE_DIR/user.js ]] &&
+           grep -qx '// BEGIN novosense-firefox-proxy' "$PROFILE_DIR/user.js"; then
+        local proxy_tmp prefs_tmp
+        proxy_tmp=$(mktemp -- "$PROFILE_DIR/.user.js.tmp.XXXXXX")
+        chmod 0600 -- "$proxy_tmp"
+        if ! awk '
+          $0 == "// BEGIN novosense-firefox-proxy" { if (skip) exit 2; skip = 1; next }
+          skip && $0 == "// END novosense-firefox-proxy" { skip = 0; next }
+          !skip { print }
+          END { if (skip) exit 2 }
+        ' "$PROFILE_DIR/user.js" > "$proxy_tmp"; then
+          rm -f -- "$proxy_tmp"
+          fail "Missing user.js marker: // END novosense-firefox-proxy (请手动删除 $PROFILE_DIR/user.js 中未闭合的托管块或删除该文件后重试)"
+        fi
+        if [[ -s $proxy_tmp ]]; then
+          mv -fT -- "$proxy_tmp" "$PROFILE_DIR/user.js"
+        else
+          rm -f -- "$proxy_tmp" "$PROFILE_DIR/user.js"
+        fi
+        if [[ -f $PROFILE_DIR/prefs.js && ! -L $PROFILE_DIR/prefs.js ]]; then
+          prefs_tmp=$(mktemp -- "$PROFILE_DIR/.prefs.js.tmp.XXXXXX")
+          chmod 0600 -- "$prefs_tmp"
+          awk '!/^[[:space:]]*user_pref\("network\.proxy\.type",[[:space:]]*0\);[[:space:]]*$/' "$PROFILE_DIR/prefs.js" > "$prefs_tmp"
+          mv -fT -- "$prefs_tmp" "$PROFILE_DIR/prefs.js"
+        fi
+      fi
+      return 0
+    fi
     fail '内置字体沙箱放行配置需要底座 Node'
   }
-  "$node_bin" - "$PROFILE_DIR" "$whitelist" <<'JS' || fail '无法写入 Firefox 字体沙箱配置'
+  "$node_bin" - "$PROFILE_DIR" "$whitelist" <<'JS' || fail '无法写入 Firefox 字体沙箱与代理配置'
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const [profileDir, rawWhitelist] = process.argv.slice(2);
-const startMark = "// BEGIN novosense-firefox-fonts";
-const endMark = "// END novosense-firefox-fonts";
+const fontsStart = "// BEGIN novosense-firefox-fonts";
+const fontsEnd = "// END novosense-firefox-fonts";
+const proxyStart = "// BEGIN novosense-firefox-proxy";
+const proxyEnd = "// END novosense-firefox-proxy";
 const userJs = path.join(profileDir, "user.js");
+const prefsJs = path.join(profileDir, "prefs.js");
+const writeAtomic = (target, content) => {
+  const tmp = path.join(profileDir, `.${path.basename(target)}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`);
+  try {
+    fs.writeFileSync(tmp, content, { mode: 0o600, flag: "wx" });
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
+};
 let existing = "";
 try {
   const st = fs.lstatSync(userJs);
@@ -377,36 +476,50 @@ try {
 }
 const lines = existing ? existing.split(/\r?\n/) : [];
 const kept = [];
-let skipping = false;
+let endMark;
+let hadManagedProxy = false;
 for (const line of lines) {
-  if (line === startMark) { skipping = true; continue; }
-  if (skipping) { if (line === endMark) skipping = false; continue; }
-  kept.push(line);
+  if (endMark) {
+    if (line === endMark) endMark = undefined;
+  } else if (line === fontsStart) endMark = fontsEnd;
+  else if (line === proxyStart) { hadManagedProxy = true; endMark = proxyEnd; }
+  else kept.push(line);
 }
+if (endMark) throw new Error(`Missing user.js marker: ${endMark} (请手动删除 ${userJs} 中未闭合的托管块或删除该文件后重试)`);
 const prefix = kept.join("\n").replace(/^\n+|\n+$/g, "");
 const entries = [...new Set(rawWhitelist.split(",").map((s) => s.trim()).filter(Boolean))];
-if (entries.length === 0) {
-  if (existing) {
-    if (!prefix) {
-      fs.unlinkSync(userJs);
-    } else {
-      const tmp = path.join(profileDir, `.user.js.tmp.${process.pid}`);
-      fs.writeFileSync(tmp, prefix + "\n", { mode: 0o600 });
-      fs.renameSync(tmp, userJs);
-    }
-  }
-  process.exit(0);
+const blocks = prefix ? [prefix] : [];
+if (entries.length) {
+  blocks.push(
+    fontsStart,
+    `user_pref("security.sandbox.content.read_path_whitelist", ${JSON.stringify(entries.join(","))});`,
+    'user_pref("network.manage-offline-status", false);',
+    fontsEnd,
+  );
 }
-const block = [
-  startMark,
-  `user_pref("security.sandbox.content.read_path_whitelist", ${JSON.stringify(entries.join(","))});`,
-  `user_pref("network.manage-offline-status", false);`,
-  endMark,
-].join("\n");
-const content = (prefix ? prefix + "\n" : "") + block + "\n";
-const tmp = path.join(profileDir, `.user.js.tmp.${process.pid}`);
-fs.writeFileSync(tmp, content, { mode: 0o600 });
-fs.renameSync(tmp, userJs);
+const useSystemProxy = process.env.NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY === "1";
+if (!useSystemProxy) {
+  blocks.push(proxyStart, 'user_pref("network.proxy.type", 0);', proxyEnd);
+}
+if (blocks.length) {
+  writeAtomic(userJs, blocks.join("\n") + "\n");
+} else if (existing) {
+  fs.unlinkSync(userJs);
+}
+// 仅当本启动器此前托管过直连代理块时，切回系统代理才清除 prefs.js 中残留的 network.proxy.type=0，避免误删用户独立配置。
+if (useSystemProxy && hadManagedProxy) {
+  try {
+    const st = fs.lstatSync(prefsJs);
+    if (st.isFile() && !st.isSymbolicLink()) {
+      const raw = fs.readFileSync(prefsJs, "utf8");
+      const filtered = raw.split(/\r?\n/).filter((line) => !/^\s*user_pref\("network\.proxy\.type",\s*0\);\s*$/.test(line));
+      const next = filtered.join("\n");
+      if (next !== raw) writeAtomic(prefsJs, next);
+    }
+  } catch (err) {
+    if (err && err.code !== "ENOENT") throw err;
+  }
+}
 JS
 }
 write_login_prefs() {
@@ -468,7 +581,7 @@ cleanup_firefox() {
 }
 launch_firefox() {
   local status=0
-  sync_font_sandbox_prefs
+  sync_profile_prefs
   if ((HAS_TOKEN_URL)); then
     write_login_prefs
   else

@@ -11,6 +11,10 @@
 - id: llm-deepseek-account
   disabled: true
 
+# 每个通道的 defaultInput: [text, image] 默认允许该通道下未在内置目录声明的模型接收文本和图片
+# （内置目录已有定义的模型保留其原始模态）。若某个模型在速石网关仅支持纯文本，在该模型条目下单独覆盖，例如：
+#   - id: deepseek/deepseek-v4-pro
+#     input: [text]
 - insert:
     - id: llm-pi-ai-novosense-openai-chat
       name: '@deepseek-ai/dsh-llm-pi-ai/provider'
@@ -20,22 +24,23 @@
         api: openai-completions
         baseURL: http://192.168.6.44:8080/v1
         apiKeyEnv: NOVOSENSE_GATEWAY_KEY
+        defaultInput: [text, image]
         models:
           - id: deepseek/deepseek-v4-pro
             contextWindow: 1048576
-            maxTokens: 16384
+            maxTokens: 65536
           - id: deepseek/deepseek-v4.1-flash
             contextWindow: 1048576
-            maxTokens: 16384
+            maxTokens: 65536
           - id: google/gemini-4-neon
             contextWindow: 1048576
-            maxTokens: 16384
+            maxTokens: 65536
           - id: google/gemini-4-carbon
             contextWindow: 1048576
-            maxTokens: 16384
+            maxTokens: 65536
           - id: google/gemini-4-argon
             contextWindow: 1048576
-            maxTokens: 16384
+            maxTokens: 65536
 - insert:
     - id: llm-pi-ai-novosense-openai-responses
       name: '@deepseek-ai/dsh-llm-pi-ai/provider'
@@ -45,10 +50,11 @@
         api: openai-responses
         baseURL: http://192.168.6.44:8080/v1
         apiKeyEnv: NOVOSENSE_GATEWAY_KEY
+        defaultInput: [text, image]
         models:
           - id: openai/gpt-6-sol
             contextWindow: 1050000
-            maxTokens: 16384
+            maxTokens: 65536
 - insert:
     - id: llm-pi-ai-novosense-anthropic
       name: '@deepseek-ai/dsh-llm-pi-ai/provider'
@@ -58,7 +64,8 @@
         api: anthropic-messages
         baseURL: http://192.168.6.44:8080
         apiKeyEnv: NOVOSENSE_GATEWAY_KEY
+        defaultInput: [text, image]
         models:
           - id: anthropic/claude-opus-5
             contextWindow: 1000000
-            maxTokens: 16384
+            maxTokens: 65536

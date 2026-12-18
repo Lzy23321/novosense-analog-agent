@@ -74,6 +74,53 @@ test('NovaLab aliases preserve help, status and Firefox paths for dotted usernam
   assert.ok(preview.includes('FIREFOX_PROFILE_DIR=' + runtime + '/firefox-profile'));
 });
 
+const proxyPrefs = [
+  '// BEGIN novosense-firefox-proxy',
+  'user_pref("network.proxy.type", 0);',
+  '// END novosense-firefox-proxy', '',
+].join('\n');
+
+test('Firefox isolates dconf and XDG on local storage and only manages its own direct proxy preference', t => {
+  const { home, base, bin, env, runtime } = launcherFixture(t);
+  const firefox = path.join(bin, 'firefox');
+  const profile = path.join(home, 'profile');
+  const xdg = path.join(runtime, 'firefox-xdg');
+  const prefs = path.join(profile, 'user.js');
+  const custom = 'user_pref("network.proxy.type", 5);\nuser_pref("custom.keep", true);\n';
+  write(prefs, custom);
+  write(firefox, `#!${process.execPath}
+const fs = require('node:fs');
+const { GSETTINGS_BACKEND, XDG_CONFIG_HOME, XDG_CACHE_HOME } = process.env;
+console.log(JSON.stringify({
+  env: [GSETTINGS_BACKEND, XDG_CONFIG_HOME, XDG_CACHE_HOME],
+  prefs: fs.readFileSync(process.argv[process.argv.indexOf('--profile') + 1] + '/user.js', 'utf8'),
+}));
+`, 0o700);
+  const cli = script('novalab-firefox');
+  const flags = ['--base', base, '--system-ime', '--firefox', firefox, '--profile', profile, '--headless'];
+  const dry = run(cli, [...flags, '--dry-run'], env).stdout;
+  assert.ok(dry.includes('FIREFOX_ENV GSETTINGS_BACKEND=memory\n'));
+  assert.ok(dry.includes('FIREFOX_ENV XDG_CONFIG_HOME=' + xdg + '/config\n'));
+  assert.ok(dry.includes('FIREFOX_ENV XDG_CACHE_HOME=' + xdg + '/cache\n'));
+  assert.equal(fs.existsSync(xdg), false);
+  assert.equal(fs.readFileSync(prefs, 'utf8'), custom);
+  for (const setting of [undefined, '0', '1']) {
+    const launched = JSON.parse(run(cli, flags, {
+      ...env, NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY: setting, GSETTINGS_BACKEND: 'dconf',
+      XDG_CONFIG_HOME: home, XDG_CACHE_HOME: home,
+    }).stdout);
+    assert.deepEqual(launched.env, ['memory', xdg + '/config', xdg + '/cache']);
+    assert.equal(launched.prefs, setting === '1' ? custom : custom + proxyPrefs);
+    assert.equal(fs.statSync(prefs).mode & 0o777, 0o600);
+    for (const dir of [xdg, xdg + '/config', xdg + '/cache']) {
+      assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    }
+  }
+  fs.rmdirSync(xdg + '/cache');
+  fs.symlinkSync(home, xdg + '/cache');
+  assert.match(run(cli, flags, env, 3).stderr, /拒绝软链目录/);
+});
+
 test('Firefox dry-run and launches use private user.js startup prefs and scrub tokens on exit', t => {
   const { home, base, bin, env, runtime } = launcherFixture(t);
   const firefox = path.join(bin, 'firefox');
@@ -152,11 +199,8 @@ process.exitCode = Number(process.env.FF_STATUS || 0);
     assert.match(userJs.text, /user_pref\("browser\.sessionstore\.resume_from_crash", false\);/);
 
     const userJsPath = path.join(options.profile, 'user.js');
-    if (options.keepCustom) {
-      assert.equal(fs.readFileSync(userJsPath, 'utf8'), 'user_pref("custom.keep", true);\n');
-    } else {
-      assert.equal(fs.existsSync(userJsPath), false, 'launcher must remove temporary user.js on Firefox exit');
-    }
+    const original = options.keepCustom ? 'user_pref("custom.keep", true);\n' : '';
+    assert.equal(fs.readFileSync(userJsPath, 'utf8'), original + proxyPrefs);
     const prefsText = fs.readFileSync(path.join(options.profile, 'prefs.js'), 'utf8');
     assert.match(prefsText, /intl\.locale\.requested/);
     assert.doesNotMatch(prefsText, /token=|fixture-secret/);
@@ -232,7 +276,7 @@ test('Real bundled Firefox preserves SameSite=Strict cookie on first DSH login w
   assert.match(rootHit.cookie, /dsh-auth=ok/, 'SameSite=Strict cookie must be sent on the initial 303 redirect');
 
   const profile = path.join(runtime, 'firefox-profile');
-  assert.equal(fs.existsSync(path.join(profile, 'user.js')), false, 'user.js must be scrubbed on exit');
+  assert.equal(fs.readFileSync(path.join(profile, 'user.js'), 'utf8'), proxyPrefs, 'only proxy prefs may remain after login');
   const prefsPath = path.join(profile, 'prefs.js');
   if (fs.existsSync(prefsPath)) {
     assert.doesNotMatch(fs.readFileSync(prefsPath, 'utf8'), /real-ff-samesite-secret/);
@@ -389,6 +433,24 @@ test('status lists only owned live Virtuoso identities without changing DSH stat
   assert.deepEqual(report().virtuoso_instances, []);
   env.NOVOSENSE_VIRTUOSO_REGISTRY_DIR = custom;
   assert.deepEqual(report().virtuoso_instances, [managed]);
+});
+
+test('launcher prefers shared Cadence indexes, falls back to bundled versions and respects explicit overrides', t => {
+  const { home, base, env } = launcherFixture(t);
+  prepareDsh(base);
+  const shared = path.join(home, 'shared root');
+  const launch = () => {
+    run(script('novalab'), ['--base', base, 'start', '--foreground', '--workspace', home], {
+      ...env, NOVOSENSE_SIM_SCRATCH: path.join(home, 'scratch'), NOVOSENSE_SHARED_DIR: shared,
+    });
+    return fs.readFileSync(path.join(home, 'child.env'), 'utf8').match(/^NOVOSENSE_CADENCE_INDEX_DIR=(.*)$/m)?.[1];
+  };
+  write(path.join(base, 'cadence-index/IC231/search.sqlite'), '');
+  assert.equal(launch(), path.join(base, 'cadence-index'));
+  write(path.join(shared, 'cadence-index/IC618/search.sqlite'), '');
+  assert.equal(launch(), path.join(shared, 'cadence-index'));
+  env.NOVOSENSE_CADENCE_INDEX_DIR = path.join(home, 'custom');
+  assert.equal(launch(), env.NOVOSENSE_CADENCE_INDEX_DIR);
 });
 
 test('launcher exports dynamic Bridge and managed Virtuoso settings with user and environment precedence', t => {
@@ -846,4 +908,91 @@ test('novalab-firefox whitelists bundled fonts in user.js for Linux content sand
   assert.match(after, /BEGIN novosense-firefox-fonts/, 'font sandbox whitelist must survive login scrub on exit');
   assert.match(after, /security\.sandbox\.content\.read_path_whitelist/);
   assert.doesNotMatch(after, /secret123/, 'login token must still be scrubbed on exit');
+});
+
+test('novalab-firefox isolates XDG/dconf, matches display IBus bus file, and tracks managed proxy state', t => {
+  const { home, bin, runtime, env: baseEnv } = launcherFixture(t);
+  const origXdg = path.join(home, 'orig-xdg');
+  const otherBus = path.join(origXdg, 'ibus/bus/other-unix-10');
+  const busFile = path.join(origXdg, 'ibus/bus/mock-unix-99');
+  const profileDir = path.join(home, 'profile');
+  fs.mkdirSync(path.dirname(busFile), { recursive: true });
+  fs.mkdirSync(profileDir, { recursive: true });
+  write(otherBus, 'IBUS_ADDRESS=unix:path=/tmp/other-ibus.sock\n');
+  write(busFile, 'IBUS_ADDRESS=unix:path=/tmp/mock-ibus.sock\n');
+  const stubFf = path.join(home, 'fake-firefox');
+  write(stubFf, '#!/bin/sh\nexit 0\n', 0o700);
+  // Build a clean PATH without system ibus while reusing launcherFixture's synthetic `id` stub
+  const cleanBin = path.join(home, 'clean-bin');
+  fs.mkdirSync(cleanBin, { recursive: true });
+  fs.symlinkSync(path.join(bin, 'id'), path.join(cleanBin, 'id'));
+  for (const cmd of ['bash', 'sh', 'readlink', 'realpath', 'tr', 'mkdir', 'chmod', 'stat', 'mktemp', 'mv', 'rm', 'cat', 'grep', 'awk', 'tail', 'dirname', 'printf', 'env', 'node']) {
+    for (const dir of ['/usr/bin', '/bin', path.dirname(process.execPath)]) {
+      const full = path.join(dir, cmd);
+      if (fs.existsSync(full) && !fs.existsSync(path.join(cleanBin, cmd))) {
+        fs.symlinkSync(full, path.join(cleanBin, cmd));
+      }
+    }
+  }
+  const env = { ...baseEnv, HOME: home, DISPLAY: ':99.0', XDG_CONFIG_HOME: origXdg, PATH: cleanBin };
+  delete env.IBUS_ADDRESS;
+  delete env.IBUS_ADDRESS_FILE;
+  delete env.NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY;
+  delete env.NOVOSENSE_FIREFOX_ALLOW_DCONF;
+
+  const dry = run(script('novalab-firefox'), [
+    '--dry-run', '--base', path.join(home, 'no-base'), '--system-ime', '--profile', profileDir, '--firefox', stubFf, 'http://127.0.0.1:17001/',
+  ], env);
+  assert.match(dry.stdout, /FIREFOX_ENV GSETTINGS_BACKEND=memory/);
+  assert.match(dry.stdout, new RegExp(`FIREFOX_ENV XDG_CONFIG_HOME=${runtime.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/firefox-xdg/config`));
+  assert.match(dry.stdout, new RegExp(`FIREFOX_ENV IBUS_ADDRESS_FILE=${busFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+
+  // ALLOW_DCONF=1 omits GSETTINGS_BACKEND=memory while keeping /tmp XDG isolation
+  const dryDconf = run(script('novalab-firefox'), [
+    '--dry-run', '--base', path.join(home, 'no-base'), '--system-ime', '--profile', profileDir, '--firefox', stubFf, 'http://127.0.0.1:17001/',
+  ], { ...env, NOVOSENSE_FIREFOX_ALLOW_DCONF: '1' });
+  assert.doesNotMatch(dryDconf.stdout, /GSETTINGS_BACKEND=memory/);
+
+  // Ambiguous bus files for the same display (neither matching machine-id) are skipped
+  write(path.join(origXdg, 'ibus/bus/ambig-unix-99'), 'IBUS_ADDRESS=unix:path=/tmp/ambig.sock\n');
+  const dryAmbig = run(script('novalab-firefox'), [
+    '--dry-run', '--base', path.join(home, 'no-base'), '--system-ime', '--profile', profileDir, '--firefox', stubFf, 'http://127.0.0.1:17001/',
+  ], env);
+  assert.doesNotMatch(dryAmbig.stdout, /IBUS_ADDRESS_FILE=/);
+
+  // Unmanaged prefs.js network.proxy.type=0 must NOT be stripped if launcher never managed proxy
+  write(path.join(profileDir, 'prefs.js'), 'user_pref("browser.foo", true);\nuser_pref("network.proxy.type", 0);\n');
+  run(script('novalab-firefox'), [
+    '--base', path.join(home, 'no-base'), '--system-ime', '--headless', '--profile', profileDir, '--firefox', stubFf, 'http://127.0.0.1:17001/',
+  ], { ...env, NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY: '1' });
+  assert.match(fs.readFileSync(path.join(profileDir, 'prefs.js'), 'utf8'), /user_pref\("network\.proxy\.type", 0\);/, 'unmanaged prefs.js direct setting must be preserved');
+
+  // Once launcher manages proxy in user.js, toggling USE_SYSTEM_PROXY=1 cleans both user.js and prefs.js
+  run(script('novalab-firefox'), [
+    '--base', path.join(home, 'no-base'), '--system-ime', '--headless', '--profile', profileDir, '--firefox', stubFf, 'http://127.0.0.1:17001/',
+  ], env);
+  assert.match(fs.readFileSync(path.join(profileDir, 'user.js'), 'utf8'), /user_pref\("network\.proxy\.type", 0\);/);
+
+  run(script('novalab-firefox'), [
+    '--base', path.join(home, 'no-base'), '--system-ime', '--headless', '--profile', profileDir, '--firefox', stubFf, 'http://127.0.0.1:17001/',
+  ], { ...env, NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY: '1' });
+  assert.equal(fs.existsSync(path.join(profileDir, 'user.js')), false, 'managed proxy-only user.js should be removed on opt-out');
+  const prefsAfter = fs.readFileSync(path.join(profileDir, 'prefs.js'), 'utf8');
+  assert.match(prefsAfter, /user_pref\("browser\.foo", true\);/);
+  assert.doesNotMatch(prefsAfter, /network\.proxy\.type/, 'stale managed network.proxy.type=0 must be stripped from prefs.js on opt-out');
+});
+
+test('novalab reads NOVOSENSE_SHARED_DIR from site.env to auto-discover shared multi-IC cadence-index', t => {
+  const { home, base, env } = launcherFixture(t);
+  prepareDsh(base);
+  const shared = path.join(home, 'dsh-shared');
+  write(path.join(shared, 'cadence-index/IC231/search.sqlite'), '');
+  write(path.join(base, 'config/site.env'), `NOVOSENSE_SHARED_DIR="${shared}"\nNOVOSENSE_FASTHUB_URL="http://192.168.6.44:8080"\n`);
+  const cleanEnv = { ...env, NOVOSENSE_SIM_SCRATCH: path.join(home, 'scratch') };
+  delete cleanEnv.NOVOSENSE_SHARED_DIR;
+  delete cleanEnv.NOVOSENSE_CADENCE_INDEX_DIR;
+  run(script('novalab'), ['--base', base, 'start', '--foreground', '--workspace', home], cleanEnv);
+  const childEnv = fs.readFileSync(path.join(home, 'child.env'), 'utf8');
+  assert.equal(childEnv.match(/^NOVOSENSE_SHARED_DIR=(.*)$/m)?.[1], shared);
+  assert.equal(childEnv.match(/^NOVOSENSE_CADENCE_INDEX_DIR=(.*)$/m)?.[1], path.join(shared, 'cadence-index'));
 });
