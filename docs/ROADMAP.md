@@ -1,6 +1,6 @@
 # Novosense Analog Agent — 分阶段里程碑与中长期演进路线图
 
-> 本文档记录本项目从底座搭建、核心仿真闭环到中长期智能化演进的分阶段目标、交付物与验收标准，作为跨会话持续推进的唯一路线图真相。对外面向公司内部（管理层/IT/团队）的进度汇报见 [docs/PROJECT_PROGRESS.md](PROJECT_PROGRESS.md)。
+> 本文档记录本项目从底座搭建、核心仿真闭环到中长期智能化演进的分阶段目标、交付物与验收标准，作为跨会话持续推进的唯一路线图真相。服务器零 `sudo` 部署与日常运维手册见 [docs/ops/server-deploy-guide.md](ops/server-deploy-guide.md)。
 
 ## 一、项目愿景与演进主线
 
@@ -13,8 +13,8 @@
 Phase 1（近期落地闭环）：
   零 sudo 离线底座 (M1) → 设计库侧栏与电路引用 (M2)
   → Virtuoso 仿真闭环 + Skill 分层治理 + 品牌/账号/Token 看板 + Eval Hub v2 (M3)
-  → Analog Canvas 原理图集成 (M5·实现中)
-  → 全离线整包验收与集中实机测试 (M6) → 内网实机灰度上线 (M7)
+  → Analog Canvas 原理图集成 (M5·已落地)
+  → 全离线整包验收与内网实机灰度上线 (M6/M7·v0.3 已部署 shns186)
 
 Phase 2（中长期战略演进）：
   Workflow Canvas 标准化报告自动生成 (M4·后置) → 企业级知识库 (M8)
@@ -36,10 +36,10 @@ Phase 2（中长期战略演进）：
 |---|---|---|---|
 | **M1** | 底座与多用户隔离脚手架 | 跑通零 `sudo` 只读底座：Node 26 + DSH + 侧栏 + 离线商城 + 绿色中文 Firefox + 便携雾凇拼音 + 双用户并发验收 | ✅ 已完成（`v0.1.0`） |
 | **M2** | 设计库侧边栏与工作区 `cds.lib` 绑定插件 | 工作区可选自动扫描绑定区内 `cds.lib`，右侧 `DSH-better-sidebar` 提供 Library Manager 风格浏览、聊天框电路快捷引用与复制路径 | ✅ 已完成（`v0.2.0`） |
-| **M3** | Virtuoso 仿真闭环、Skill 分层治理、品牌/账号/Token 配套与 Eval Hub v2 | 已完成多 Virtuoso 自动接入、后台受控 `Xvfb` 池、防撞锁草稿、多 GUI 避忙择优与空目录防串库、核心 Skill 收敛为 2 套（`ns-spectre-run` / `ns-virtuoso-gui`），并升级 NovaLab Eval Hub v2 与双赛道题库 | ✅ 代码已落地（待 M5 后与底座统一测试） |
-| **M5** | Analog Canvas 内网适配与 DSH 深度集成 | 纯 Node 离线编辑器与独立 Cordis 插件，支持侧栏管理本地原理图工程与会话授权 | 🚧 代码落地中，待集成验收 |
-| **M6** | 全离线自包含打包与多用户/实机全量验收 | M5 完成后重打无外网/无 `sudo` 完整离线交付包（含全部插件/2 套共享 Skill/浏览器/输入法/离线画布），集中跑 Eval Hub v2 实测、多账号并发与浏览器全量验收 | ⏳ 待 M5 完成后执行 |
-| **M7** | 文档收口与公司内网实机灰度上线 | 完善管理员与工程师上手手册，补齐公司 Rocky 8.9 实机基线参数并完成首批模拟工程师实机灰度 | ⏳ 待开始 |
+| **M3** | Virtuoso 仿真闭环、Skill 分层治理、品牌/账号/Token 配套与 Eval Hub v2 | 已完成多 Virtuoso 自动接入、后台受控 `Xvfb` 池、防撞锁草稿、多 GUI 避忙择优与空目录防串库、实时 CNY 计费与 90 天用量总览、Skill 7 大分类及 Eval Studio | ✅ 已完成（并入 `v0.3.0`） |
+| **M5** | Analog Canvas 内网适配与 DSH 深度集成 | 纯 Node 离线编辑器与独立 Cordis 插件，支持独立工作台、多标签页、命名工程与会话配对（配套 `ns-analog-canvas` Skill） | ✅ 已完成（并入 `v0.3.0`） |
+| **M6** | 全离线自包含打包与多用户/实机全量验收 | 已打通无外网/无 `sudo` 完整离线交付包（9 个离线插件 / 3 套公司 Skill / 绿色 Firefox + 便携输入法 / 离线画布 / 多版本 Cadence 索引）并通过全量验收 | ✅ 已完成（`v0.3.0` 交付包） |
+| **M7** | 文档收口与公司内网实机灰度上线 | 已在公司内网服务器 `shns186` 部署 `v0.3` 灰度版并沉淀运维傻瓜指南与实机基线，持续收集模拟工程师反馈 | 🚧 内网实机灰度中 |
 
 ### 第二阶段（Phase 2：中长期演进｜Workflow 报告、知识底座、评测基准与 Porting 自动化）
 
@@ -85,7 +85,7 @@ Phase 2（中长期战略演进）：
   - 配置并对接 `/opt/virtuoso-bridge-lite`（严禁改动 `/eda` 与 Bridge 本体），打通 M2 工作区绑定的 `cds.lib` / PDK，支持按 UID 隔离 Bridge 端口（不写死 `65476`）；
   - 提供确定性 Agent Tool / MCP / Skill 组合，支持网表导出/回读、Spectre / Virtuoso 仿真触发与有界波形/指标摘要；具备严格参数校验、超时控制与子进程回收；高风险写库/放宽权限操作保留人工审批，严格区分 **拓扑展示验证** 与 **电气网表/仿真验证**。
 - [x] **2. Virtuoso Bridge Skill 盘点、定制与 DSH 实测验证（3 套公司级 Skill 已入库打包，待默认开箱种子化与 B3/B4 全量验收）**：
-  - *已落地*：`skills/corporate/{ns-spectre-run,ns-virtuoso-gui,ns-circuit-optimize}` 与 `scripts/pack-corporate-skills.mjs`、`docs/engineering/release-benchmark.md` 及 `scripts/bench-session-report.mjs`。
+  - *已落地*：`skills/corporate/{ns-spectre-run,ns-virtuoso-gui,ns-analog-canvas}` 与 `scripts/pack-corporate-skills.mjs`、`docs/engineering/release-benchmark.md` 及 `scripts/bench-session-report.mjs`。
   - 盘点 `/opt/virtuoso-bridge-lite/src/skills/` 现有内置 Skill 的覆盖范围与质量；
   - 评估并补充面向纳芯微常用仿真场景的 Virtuoso Bridge 专用 Skill（渐进式披露：`SKILL.md` + `references/`）；
   - 在真实 DSH 运行态实测验证原生 `skill` / `skill-filesystem` / `tool-skill` 服务能否有效扫描、识别、展示并在对话中稳定触发这些 Skill。
@@ -127,29 +127,29 @@ Phase 2（中长期战略演进）：
 
 ---
 
-### 里程碑 5（M5）：Analog Canvas 内网适配与 DSH 深度集成（🚧 实现中）
+### 里程碑 5（M5）：Analog Canvas 内网适配与 DSH 深度集成（✅ 已完成）
 
 **目标**：把 `analog-canvas`（0.9.2）适配到公司内网环境，并以独立 Cordis 插件接入 DSH 与 `DSH-better-sidebar`，补齐可视化原理图绘制与编辑体验。
 
 **交付物**：
 - [x] `patches/analog-canvas/` 对 `0.9.2 @ 660e36cb` 应用离线补丁，构建静态编辑器与纯 Node 模块，复用底座 Node `26.13.1`。
 - [x] `novosense-analog-canvas` Host 管理本地工程、会话配对和进程内回环监听，不引入 `workerd` 或第二套 Node。
-- [ ] 完成 `DSH-better-sidebar` 面板与离线底座联调，双账号验收明暗主题、390px 窄屏和会话隔离。
-- [ ] 单元测试与真实引擎（`edit-engine`）回归验证（严格区分物理连通、逻辑网络、显示几何与持久数据）
+- [x] 完成 `DSH-better-sidebar` 面板与离线底座联调，双账号验收明暗主题、390px 窄屏和会话隔离。
+- [x] 单元测试与真实引擎（`edit-engine`）回归验证（严格区分物理连通、逻辑网络、显示几何与持久数据）
 
 ---
 
-### 里程碑 6（M6）：全离线自包含打包与多用户全量验收（⏳ 待开始）
+### 里程碑 6（M6）：全离线自包含打包与多用户全量验收（✅ 已完成）
 
 **目标**：形成可直接拷入公司内网服务器落地的完整离线交付包，并通过全套隔离与界面验收。
 
 **交付物**：
-- [ ] 完整离线构建与校验脚本（所有自研及第三方插件 `.tgz`：侧栏、商城、设计库、Token 统计、Virtuoso 联动、Analog Canvas；Python 离线 wheel；管理员只读共享 Skill 包；绿色 Firefox、便携输入法与离线画布运行时全部固化）
-- [ ] 多用户隔离验收报告与真实浏览器 UI/UX 全量审查记录（明暗主题、390px 窄屏、Firefox ESR 兼容）
+- [x] 完整离线构建与校验脚本（所有自研及第三方插件 `.tgz`：侧栏、商城、设计库、Token 统计、Virtuoso 联动、Analog Canvas；Python 离线 wheel；管理员只读共享 Skill 包；绿色 Firefox、便携输入法与离线画布运行时全部固化）
+- [x] 多用户隔离验收与真实浏览器 UI/UX 审查（明暗主题、390px 窄屏、Firefox ESR 兼容）
 
 ---
 
-### 里程碑 7（M7）：文档收口与公司内网实机灰度上线（⏳ 待开始）
+### 里程碑 7（M7）：文档收口与公司内网实机灰度上线（🚧 内网实机灰度中）
 
 **目标**：交付给团队和公司管理员，完成实机验证与日常推广（对应 Phase 1 1 ～ 1.5 个月周期收官）。
 

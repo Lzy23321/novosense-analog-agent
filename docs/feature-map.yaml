@@ -102,7 +102,7 @@ features:
       - plugins/novosense-design-library/tests/catalog-and-tool.spec.ts
       - plugins/novosense-design-library/tests/clv-mention.spec.ts
     docs:
-      - plugins/novosense-design-library/README_ZH.md
+      - plugins/novosense-design-library/README.md
     verify:
       - ./scripts/verify quick
   - id: novosense-skill-hub
@@ -116,7 +116,8 @@ features:
       - plugins/novosense-skill-hub/tests/host-workflow.spec.ts
       - plugins/novosense-skill-hub/tests/skill-packaging.spec.ts
     docs:
-      - docs/design/novosense-skill-hub.md
+      - plugins/novosense-skill-hub/README.md
+      - plugins/novosense-skill-hub/docs/DETAIL.md
     verify:
       - ./scripts/verify quick
   - id: novosense-sim-spectre
@@ -166,7 +167,7 @@ features:
       - scripts/tests/launcher-and-skills.test.mjs
       - patches/dsh-context/verify-offline-dsh-context.mjs
     docs:
-      - docs/PROJECT_PROGRESS.md
+      - docs/engineering/server-baseline.md
     verify:
       - node patches/dsh-context/verify-offline-dsh-context.mjs
   - id: mock-fasthub-and-gates

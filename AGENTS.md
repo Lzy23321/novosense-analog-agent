@@ -6,7 +6,7 @@
 |---|---|
 | 写前端、改交互或评审界面 | [前端与 UI/UX](docs/engineering/frontend.md) |
 | 写 Host、Cordis 插件、配置与凭证、Agent 工具或 MCP | [后端与插件](docs/engineering/backend-and-plugins.md) |
-| 做离线部署、NFS 兼容、端口隔离或多同事验收 | [服务器基线](docs/engineering/server-baseline.md) |
+| 做离线部署、NFS 兼容、端口隔离或多同事验收 | [服务器基线](docs/engineering/server-baseline.md)（运维手册见 [部署傻瓜指南](docs/ops/server-deploy-guide.md)） |
 | 查速石（fastHub）计费定价接口或公司项目盘目录规则 | [速石与项目盘调研](docs/engineering/fasthub-and-project-dirs.md) |
 | 改便携 Firefox、中文输入法或验证裸机运行 | [Firefox 与输入法](docs/engineering/firefox-ime.md) |
 | 写仿真工具、分配热盘或读写 `run.json` | [仿真运行记录](docs/engineering/sim-run-records.md) |
@@ -27,7 +27,7 @@
 | 什么时候 | 从仓库根目录运行 | 查什么 |
 |---|---|---|
 | 提交前（`pre-commit` 自动执行） | `./scripts/verify fast` | 约 2 秒，查语法、架构红线与测试完整性 |
-| 日常交卷 | `./scripts/verify quick` | 静态门禁、五个插件构建与单测、脚本测试、文档巡检 |
+| 日常交卷 | `./scripts/verify quick` | 静态门禁、六个插件构建与单测、脚本测试、文档巡检 |
 | 发版 | `MODE=release NOVOSENSE_BASE_DIR=<底座路径> ./scripts/verify full` | 对指定候选底座运行严格验收 |
 | 单查文档 | `./scripts/verify docs` | 查入口、路径与版本漂移 |
 | 双同事 Firefox 验收 | `./scripts/verify ui --base <底座路径>` | 查共享底座只读、实例与端口隔离 |

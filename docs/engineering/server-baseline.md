@@ -116,10 +116,17 @@
 
 1. **只读共享底座 + 个人独立目录**：公共软件/Canvas 底座安装后设为只读，每个同事的配置、工程、会话、日志、Token 只写各自家目录。
 2. **端口按用户隔离且避开系统临时端口段**：自动端口位于 `10000–32767`，系统临时端口从 `32768` 开始。`ns` 加纯数字的账号取数字部分，其他账号取 UID。设该值为 `n`，DSH 默认 `16000 + n % 6000`，Analog Canvas 默认候选为 `22000 + n % 4000`，Virtuoso Bridge 默认 `26000 + n % 6000`。
-3. **NFS v3 家目录适配**：`/home` 与 `/apps` 均为 NFS v3，文件监控必须支持轮询兜底；锁文件、PID、Socket 与高频缓存必须放到本机 xfs 临时目录（`/tmp/novalab-$USER/`，`0700`），严禁在 NFS 家目录使用 SQLite WAL。
+3. **NFS v3 家目录与挂载适配**：
+   - `/home` 与 `/apps` 均为 NFS v3，文件监控必须支持轮询兜底；锁文件、PID、Socket、Firefox XDG 缓存与高频缓存必须放到本机 xfs 临时目录（`/tmp/novalab-$USER/`，`0700`），严禁在 NFS 家目录使用 SQLite WAL 或 `mmap` `dconf/user`（详见 [firefox-ime.md](firefox-ime.md)）。
+   - **系统挂载软链（`/nashome -> /home`）**：`scripts/deploy-base.sh` 通过 `canonicalize_safe_shared_dir` 允许共享目录祖先路径中属主为 `root` 且父目录安全的系统挂载软链，但始终拒绝原始 `..` 穿越、用户自建软链及叶目录软链。
+   - **NFS v3 无 POSIX ACL 回退**：共享目录 `skills-submissions` 与 `telemetry` 默认尝试 `LC_ALL=C setfacl` 配置 `1777 + 管理员默认只读 ACL`；遇到 `ENOTSUP`（`Operation not supported` / `Not supported`）时，先通过全量 NSS `getent group` 与 `getent passwd` 校验目录属组不含非管理员同事（共享员工组直接 fail-closed 拒绝降级），确认属于发布者私有组或专用管理员组后才应用并校验 `chmod 3777`（失败不抹除已有 SGID）。注意：单层遥测文件 `telemetry/*.json` 可正常通过 SGID 给管理员读取；而 `skills-submissions/<user>/<id>/` 为多层子目录，非同组同事在无 POSIX ACL 的 NFS v3 上 `chmod` 时 Linux 会清除继承的 SGID，跨账号提报在 IT 开启 POSIX ACL 前应改用 `.novosense-skill.tgz` 离线导入。
 4. **鉴权边界清晰**：本机服务默认仅监听 `127.0.0.1`；个人模型密钥统一存各自 `$DSH_HOME/.credentials.yaml`（`0600`），零明文进命令行参数、日志或 Git；Canvas 本地工程接口校验每用户独立令牌。
 5. **离线自包含**：插件以含运行依赖的 `.tgz` 交付并支持 `--offline --ignore-scripts` 验证；绝不依赖外网 CDN、在线图标、外网价格表或系统自带的旧版 Python 3.6。
-6. **开发机 Cadence 环境变量隔离**：在 Rocky 8.10 WSL 中运行非 EDA 的网络/Node/curl 命令时，隔离 Cadence 注入的 `LD_LIBRARY_PATH`（避免命中旧版 `libcurl`）。
+6. **Cadence 环境变量与 `csh`/`tcsh` 终端惯例**：
+   - 在开发机与生产机运行非 EDA 的 Node/Python/部署脚本前须隔离 Cadence 注入的 `LD_LIBRARY_PATH`（避免命中旧版 `libcurl`）；生产机模拟工程师常用 `csh`/`tcsh`，不支持 bash 的 `unset LD_LIBRARY_PATH`，部署命令须用 `env -u LD_LIBRARY_PATH ./deploy-base.sh ...`，配置个人快捷路径用 `set path = (/nashome/<发布者>/novalab/current/bin $path)` 写入 `~/.cshrc`。
+   - **同包改 `site.env` 零影响切换**：`site.env` 在部署时固化进只读底座 `<BASE>/config/site.env`。修改 `<shared>/site.env` 后若复用同一 `.tar.gz` 归档包重跑 `deploy-base.sh`，必须显式传新的 `--release-id`（如 `v20261217-1802-cfg1`）生成独立版本目录并原子切换 `current`，避免撞已有目录或中断在线同事。
+   - **多版本 Cadence 离线索引**：`scripts/build-cadence-index.sh` 随底座分发于 `<BASE>/scripts/`，可在生产机执行 `--all-installed --by-version` 建 `<shared>/cadence-index/<IC版本>/search.sqlite`；启动器读取 `NOVOSENSE_SHARED_DIR` 自动发现共享索引，`ns-cadence-search` 按 `$CDS_INST_DIR` 或 `which virtuoso` 自动匹配对应 IC 版本（精确匹配优先跨根命中）。
+   - **默认模型模板参数**：`config/site-models.patch.yml.example` 三通道默认启用 `defaultInput: [text, image]`（配合 `capture_screenshot` 自动附图）与 **`maxTokens: 65536`**（已对齐 `shns186` 生产机配置；纯文本模型按需单条覆写 `input: [text]`）。
 
 <a id="bridge-port"></a>
 
@@ -134,10 +141,10 @@
 ## 5. 待向公司管理员 / 速石确认的 7 项遗留事项
 
 1. fastHub 的 `billing_account_id` 计费账户是“每人一户”还是“部门共用”？Linux 账号 `nsXXX` 与公司工号、域账号如何对应？
-2. 限流统计窗口、触发 `429` 时的具体报错 JSON 格式，以及各模型单次请求的输出长度上限（`max_tokens`）。
+2. 限流统计窗口与触发 `429` 时的具体报错 JSON 格式（模型站点模板 `maxTokens` 已在 `shns186` 实机调至 `65536`）。
 3. 网关是否会记录请求体里的 `user` 字段，或是否有约定的员工审计字段？
-4. 速石门户是否已接入公司 LDAP / OIDC 单点登录？是否开放部门/管理员视角的全员用量只读汇总接口？
-5. 申请团队可写、全员只读的共享发布目录（建议 `/apps/ai_studio/dsh/`，组 `analog`，权限 `2775`）。
+4. 速石门户是否开放部门/管理员视角的全员用量只读汇总接口？（已实测个人/公开定价/余额接口详见 [fasthub-and-project-dirs.md](fasthub-and-project-dirs.md)）
+5. 申请团队可写、全员只读的共享发布目录（建议 `/apps/ai_studio/dsh/`，组 `analog`，权限 `2775`）以及 NFS POSIX ACL 支持（未开启前临时发布在 `/nashome/ns503/novalab/`）。
 6. `/etc/sysconfig/nftables.conf` 规则是否对本机回环 `127.0.0.1` 端口存在限制。
 7. 生产机模拟团队默认 Virtuoso 版本以 `ic251` 还是 `ic618` 为准（需 `module avail` 实机确认）。
 

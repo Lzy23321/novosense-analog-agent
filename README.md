@@ -1,6 +1,6 @@
 # Novosense Analog Agent（纳芯微模拟电路 Agent 平台）
 
-Novosense 是基于 **DeepSeek Harness（DSH）** 的公司内网模拟电路工作台。管理员统一发布只读共享底座，分发运行时、插件与审核过的公司 Skill。每位同事零 `sudo` 按各自 Linux 账号独立运行个人 DSH 实例，独占端口，配置、工程和凭证保存在自己的目录。当前工作台提供增强侧栏、插件市场与受控仿真工具，Analog Canvas 接入列在 M5 规划中。
+Novosense 是基于 **DeepSeek Harness（DSH）** 的公司内网模拟电路工作台。管理员统一发布只读共享底座，分发运行时、插件与审核过的公司 Skill。每位同事零 `sudo` 按各自 Linux 账号独立运行个人 DSH 实例，独占端口，配置、工程和凭证保存在自己的目录。当前工作台已完整集成增强侧栏、离线插件市场、Virtuoso 设计库、技能中心、受控仿真与 PDK 网表引擎及离线 Analog Canvas 原理图画布，并在公司内网服务器（`shns186`）完成 `v0.3` 首批灰度部署。
 
 > **开发前必读**：所有开发者与 AI 请先阅读根目录 [AGENTS.md](AGENTS.md)，并按任务查阅 [docs/engineering/](docs/engineering/) 下的完整专项规范。
 
@@ -19,16 +19,17 @@ Novosense 是基于 **DeepSeek Harness（DSH）** 的公司内网模拟电路工
 | `docs/engineering/release-benchmark.md` | 发版实机验收与 Token、耗时基准 | 是 |
 | `docs/engineering/rules-ledger.md` | 红线 ID、执行器、错误码与人工评审项 | 是 |
 | `docs/engineering/knowledge-design.md` | M8 规划中的知识蒸馏、检索与资产治理 | 是 |
+| `docs/ops/server-deploy-guide.md` | 公司内网服务器零 `sudo` 部署、升级、回滚与运维傻瓜指南 | 是 |
 | `docs/ROADMAP.md` | 两阶段（Phase 1 M1～M7 + Phase 2 M8～M10）技术路线图与架构决策 | 是 |
-| `docs/PROJECT_PROGRESS.md` | 面向公司内部（管理层/IT/团队）的开发进度报告 | 是 |
 | `.agents/skills/` | 项目级 AI 技能：需求访谈 `grill-me` / `grilling`，重复错误下沉 `correct` | 是 |
-| `plugins/` | 自研 DSH 插件（设计库、NovaLab 品牌、账号管理、技能中心 `novosense-skill-hub`、受控仿真与 PDK 网表引擎 `novosense-sim`） | 是 |
+| `plugins/` | 6 个自研 DSH 插件（设计库、NovaLab 品牌、账号与用量、技能中心、受控仿真与 PDK 引擎、离线 Analog Canvas） | 是 |
+| `apps/eval-studio/` | 内部研发 Agent 评测工作台（Eval Studio 前端应用） | 是 |
 | `patches/` | 对开源软件做的最小化改动与离线适配脚本 | 是 |
 | `scripts/` | 一键环境准备、构建、启动与多用户验收脚本 | 是 |
 | `scripts/verify` | 开发、文档、发版和桌面验收的统一入口 | 是 |
 | `.githooks/` | 提交前自动运行静态门禁的 Git 钩子 | 是 |
-| `config/` | 服务器与个人配置模板（内网 API、PDK/EDA 路径、端口等） | 是 |
-| `upstream/` | 4 个开源项目的原始仓库（各自独立 Git，方便对照与升级） | 否（已忽略） |
+| `config/` | 服务器与个人配置模板（内网 API、模型补丁、PDK/EDA 路径、端口等） | 是 |
+| `upstream/` | 5 个开源对照仓库（含 `deepseek-harness`、`DSH-better-sidebar`、`dsh-market`、`analog-canvas`、`dsh-context-cache`） | 否（已忽略） |
 | `.runtime/` | 本地运行态数据、缓存与日志（运行后自动生成） | 否（已忽略） |
 
 ## 依赖的开源与外部底座
@@ -48,7 +49,7 @@ DSH、底座运行时和离线插件的发布版本统一取自 [config/versions
 
 ## 快速上手（零 `sudo` 共享只读底座，M1–M3）
 
-详细里程碑规划见 [docs/ROADMAP.md](docs/ROADMAP.md)，内部进度汇报见 [docs/PROJECT_PROGRESS.md](docs/PROJECT_PROGRESS.md)。
+详细里程碑规划见 [docs/ROADMAP.md](docs/ROADMAP.md)，服务器零 `sudo` 部署与运维操作见 [docs/ops/server-deploy-guide.md](docs/ops/server-deploy-guide.md)。
 
 ### 1. 构建与部署只读共享底座（管理员发布，零 `sudo`）
 
@@ -108,13 +109,13 @@ BASE=/var/tmp/novosense-analog-agent-base   # 生产发布目录示例：/nashom
 
 ### 4. 开发与交付前测试（源码仓库内）
 
-开发机需要 Node 24、pnpm、Python 3.11、Git 和五个自研插件的开发依赖。统一入口是 `./scripts/verify`。新检出仓库用 `git config core.hooksPath .githooks` 启用提交钩子。
+开发机需要 Node 24、pnpm、Python 3.11、Git 和六个自研插件的开发依赖。统一入口是 `./scripts/verify`。新检出仓库用 `git config core.hooksPath .githooks` 启用提交钩子。
 
 ```bash
 # 提交前静态门禁（pre-commit 自动调用）
 ./scripts/verify fast
 
-# 日常交卷：静态门禁、五个插件的类型检查/构建/单测、脚本测试和文档巡检
+# 日常交卷：静态门禁、六个插件的类型检查/构建/单测、脚本测试和文档巡检
 ./scripts/verify quick
 
 # 单查文档入口、路径与版本漂移
@@ -126,4 +127,4 @@ MODE=release NOVOSENSE_BASE_DIR="$PWD/.runtime/base-dist" ./scripts/verify full
 
 `quick` 允许缺少离线底座时跳过对应测试。`full` 需要完整候选底座、上游缓存与真实设计库样例，缺项或发现旧产物即失败。可用 `NOVOSENSE_TEST_WORKSPACE` 指定符合测试约定的工作区绝对路径。每次执行后从 `.runtime/verify/latest.json` 核对各项结果与跳过原因。
 
-`./scripts/test-all.sh` 继续保留兼容，直接运行五个插件与脚本的测试套件。版本与交付校验的具体约定见[工程改造报告](docs/M1-M2-ENGINEERING-REPORT.md)。
+`./scripts/test-all.sh` 继续保留兼容，直接运行六个插件与脚本的测试套件。红线与校验规则台账见 [docs/engineering/rules-ledger.md](docs/engineering/rules-ledger.md)。

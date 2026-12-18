@@ -69,7 +69,7 @@
    - 密钥通过 Loader `!!js` 从凭证引用，不把明文写死在配置或对话中；排错时修复同一个 Bundle，不制造重复 Bundle。
    - 涉及外部子进程或临时目录的测试/工具，必须使用独占临时目录、设置超时上限并等待清理完成。
 
-## 5. Analog Canvas 改造与集成规范 [M5 实现中]（源自 `upstream/analog-canvas`）
+## 5. Analog Canvas 改造与集成规范（源自 `upstream/analog-canvas`）
 
 > [!NOTE]
 > [离线构建器](../../patches/analog-canvas/build-offline-analog-canvas.mjs) 对锁定的 `analog-canvas 0.9.2 @ 660e36cb` 应用补丁，生成静态编辑器与纯 Node 运行模块。[独立 Cordis 插件](../../plugins/novosense-analog-canvas/README.md) 复用个人 DSH 的 Node 26.13.1 进程，按需在 `127.0.0.1` 启动 HTTP/WebSocket 监听（默认 `22000–25999`），不启动 `workerd` 或第二个 Node 进程。
@@ -88,9 +88,10 @@
 5. **用真实引擎测试，不弱化断言**
    - 能通过真实 `edit-engine` 或公开接口验证的行为，不用手写假替身替代证据；未解决问题如实保留记录，严禁通过删除旧边界用例或降低断言标准假装通过。
 
-## 6. 通用后端防翻车铁律（4 条）
+## 6. 通用后端防翻车铁律（5 条）
 
 1. **最小改动原则**：只改当前任务明确涉及的范围，不顺手“重构”无关文件或逻辑。
 2. **外部边界全部设防**：调用外部进程（Spectre / Virtuoso / Bridge / `workerd`）或执行文件/网络 I/O 时，必须做输入参数校验、设明确超时上限、退出清理子进程，并返回清晰结构化错误原因，**严禁 `catch {}` 静默吞错**。
 3. **确定性优先于 AI 猜测**：凡是能靠脚本、Schema 校验或自动化测试把关的约束，必须写成确定性代码，不靠提示词赌模型自觉。
 4. **单点真相（Single Source of Truth）**：同一份版本、配置或接口契约只在仓库中定义一处，其余位置引用它，禁止复制多份导致改漏。
+5. **中文提示词与多模态默认契约**：面向工程师的系统提示词、工具描述与公司 Skill 统一使用中文（品牌身份与 `deployment:persona-prefix` 由 `novosense-brand` 统一本地化）；站点模型模板默认开启 `defaultInput: [text, image]` 与 `maxTokens: 65536`。

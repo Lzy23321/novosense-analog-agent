@@ -81,6 +81,12 @@ BASE=/var/tmp/novosense-analog-agent-base
 
 Rime 引擎包装脚本明确设置四个运行期路径：`NOVOSENSE_RIME_SHARED_DATA_DIR`、`NOVOSENSE_RIME_USER_DATA_DIR`、`NOVOSENSE_RIME_ICON_DIR`、`NOVOSENSE_RIME_LOG_DIR`。共享词库及图标来自底座；日志写在私有运行目录。
 
+### NFS v3、`dconf` SIGBUS 防护与代理配置
+
+- **规避 `dconf` mmap `SIGBUS`**：RHEL/Rocky 8 上 GTK/GIO 在 NFS v3 家目录 `mmap` `~/.config/dconf/user` 易触发 `SIGBUS` 崩溃。`novalab-firefox` 默认设置 `GSETTINGS_BACKEND=memory`，并将 `XDG_CONFIG_HOME` / `XDG_CACHE_HOME` 重定向至本机 `/tmp/novalab-<USER>/firefox-xdg/{config,cache}`（`0700`）。仅在纯本地盘且确需 GNOME dconf 时可设 `NOVOSENSE_FIREFOX_ALLOW_DCONF=1`。
+- **默认直连与托管态回退**：内网环境默认在 profile `user.js` 写入托管块 `network.proxy.type = 0` 直连本机回环与内网网关。确需沿用浏览器/系统代理时设 `NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY=1`，启动器会移除自身托管块并仅清理其此前写入的 `prefs.js` 直连项，不误删用户独立配置。
+- **非便携模式保留桌面 IBus**：当显式启用 `--system-ime` 或旧模式时，因 `XDG_CONFIG_HOME` 已迁至本机 `/tmp`，启动器会先读取 `ibus address`，缺失时在原 `XDG_CONFIG_HOME/ibus/bus/` 中按当前 `DISPLAY` 号与 `/etc/machine-id` 唯一匹配（拒绝软链与多候选歧义），防止丢中文输入。
+
 ### NFS 和 LevelDB 锁
 
 活跃词库、LevelDB、`LOCK` 均放在本机 `/tmp/novalab-<USER>/rime-user/disp-<DISPLAY>/`。不把数据库放进 NFS 家目录，避免 `LOCK: Resource temporarily unavailable`。
