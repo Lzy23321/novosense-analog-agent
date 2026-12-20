@@ -41,6 +41,7 @@ usage() {
   -h, --help      显示帮助
 默认使用 <BASE>/runtime/firefox/firefox 和 runtime/ime/IME_MARKER 标记的便携输入法。
 默认直连。设 NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY=1 可移除强制直连配置，沿用 Firefox 的代理设置。
+自动选用的底座 Firefox 默认关闭平滑滚动并减少动画。设 NOVOSENSE_FIREFOX_VNC_OPTIMIZE=0 可撤回优化。
 例：novalab-firefox --dsh
 HELP
 }
@@ -397,6 +398,80 @@ try {
 } catch {}
 JS
 }
+# 没有 Node 时也要先验证完整的托管边界，再清理 prefs.js，最后替换 user.js。
+sync_profile_prefs_without_node() {
+  local vnc=$1 user_js=$PROFILE_DIR/user.js prefs_js=$PROFILE_DIR/prefs.js
+  local input=/dev/null user_tmp prefs_tmp managed remove=
+  [[ ! -f $user_js ]] || input=$user_js
+  user_tmp=$(mktemp -- "$PROFILE_DIR/.user.js.tmp.XXXXXX")
+  if ! managed=$(USER_TMP="$user_tmp" awk '
+    BEGIN { out = ENVIRON["USER_TMP"]; n = 0 }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^\/\/ (BEGIN|END) novosense-firefox-(fonts|proxy|vnc|login)$/) {
+        split(line, fields, " ")
+        name = fields[3]
+        if (fields[2] == "BEGIN") {
+          if (block) exit 2
+          block = name
+          skip = (block == "novosense-firefox-fonts" || block == "novosense-firefox-proxy" || block == "novosense-firefox-vnc")
+          if (skip) print block
+        } else {
+          if (name != block) exit 2
+          block = ""
+          if (skip) { skip = 0; next }
+        }
+        if (!skip) kept[++n] = $0
+        next
+      }
+      if (!skip) {
+        if (!block && line ~ /[^[:space:]]/) has_custom = 1
+        kept[++n] = $0
+      }
+    }
+    END {
+      if (block) exit 2
+      s = 1; while (s <= n && kept[s] ~ /^[[:space:]]*$/) s++
+      e = n; while (e >= s && kept[e] ~ /^[[:space:]]*$/) e--
+      for (i = s; i <= e; i++) print kept[i] > out
+      if (has_custom) print "has-custom"
+    }
+  ' "$input"); then
+    rm -f -- "$user_tmp"
+    fail "user.js 托管块标记不匹配：$user_js"
+  fi
+  # 无 Node 时沿用旧规则，不给已有的用户自定义配置强加直连代理（忽略托管块与空白行）。
+  if [[ ${NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY:-} == 1 ]]; then
+    [[ $managed != *-proxy* ]] || remove+=proxy
+  elif [[ $managed != *has-custom* || $managed == *-proxy* ]]; then
+    printf '%s\n' '// BEGIN novosense-firefox-proxy' 'user_pref("network.proxy.type", 0);' '// END novosense-firefox-proxy' >> "$user_tmp"
+  fi
+  if ((vnc)); then
+    printf '%s\n' '// BEGIN novosense-firefox-vnc' 'user_pref("general.smoothScroll", false);' \
+      'user_pref("ui.prefersReducedMotion", 1);' '// END novosense-firefox-vnc' >> "$user_tmp"
+  elif [[ $managed == *-vnc* ]]; then
+    remove+=vnc
+  fi
+  if [[ -n $remove && -f $prefs_js ]]; then
+    prefs_tmp=$(mktemp -- "$PROFILE_DIR/.prefs.js.tmp.XXXXXX")
+    if ! awk -v remove="$remove" '
+      remove ~ /proxy/ && /^[[:space:]]*user_pref\("network\.proxy\.type",[[:space:]]*0\);[[:space:]]*$/ { next }
+      remove ~ /vnc/ && /^[[:space:]]*user_pref\("general\.smoothScroll",[[:space:]]*false\);[[:space:]]*$/ { next }
+      remove ~ /vnc/ && /^[[:space:]]*user_pref\("ui\.prefersReducedMotion",[[:space:]]*1\);[[:space:]]*$/ { next }
+      { print }
+    ' "$prefs_js" > "$prefs_tmp"; then
+      rm -f -- "$user_tmp" "$prefs_tmp"
+      fail "无法清理 $prefs_js"
+    fi
+    mv -fT -- "$prefs_tmp" "$prefs_js"
+  fi
+  if [[ -s $user_tmp ]]; then
+    mv -fT -- "$user_tmp" "$user_js"
+  else
+    rm -f -- "$user_tmp" "$user_js"
+  fi
+}
 sync_profile_prefs() {
   local node_bin whitelist=$FONT_SANDBOX_WHITELIST real_fc_dir
   if [[ -n $whitelist && -d $FONTCONFIG_DIR ]]; then
@@ -405,55 +480,33 @@ sync_profile_prefs() {
       whitelist+=",${real_fc_dir}/"
     fi
   fi
-  [[ ! -L $PROFILE_DIR/user.js ]] || fail "拒绝软链配置文件：$PROFILE_DIR/user.js"
-  [[ ! -L $PROFILE_DIR/prefs.js ]] || fail "拒绝软链配置文件：$PROFILE_DIR/prefs.js"
+  local vnc=0 file
+  case ${NOVOSENSE_FIREFOX_VNC_OPTIMIZE:-} in
+    '') [[ $FIREFOX_SOURCE != bundled ]] || vnc=1 ;;
+    0) vnc=0 ;;
+    1) vnc=1 ;;
+    *) fail "NOVOSENSE_FIREFOX_VNC_OPTIMIZE 仅支持 0 或 1（当前：${NOVOSENSE_FIREFOX_VNC_OPTIMIZE}）" ;;
+  esac
+  for file in "$PROFILE_DIR/user.js" "$PROFILE_DIR/prefs.js"; do
+    [[ ! -L $file ]] || fail "拒绝软链配置文件：$file"
+    [[ ! -e $file || -f $file ]] || fail "拒绝非普通配置文件：$file"
+  done
   node_bin=$(resolve_node_bin 2>/dev/null) || {
-    if [[ -z $whitelist ]]; then
-      if [[ ${NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY:-} != 1 && ! -e $PROFILE_DIR/user.js ]]; then
-        local proxy_tmp
-        proxy_tmp=$(mktemp -- "$PROFILE_DIR/.user.js.tmp.XXXXXX")
-        chmod 0600 -- "$proxy_tmp"
-        printf '%s\n' '// BEGIN novosense-firefox-proxy' 'user_pref("network.proxy.type", 0);' '// END novosense-firefox-proxy' > "$proxy_tmp"
-        mv -fT -- "$proxy_tmp" "$PROFILE_DIR/user.js"
-      elif [[ ${NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY:-} == 1 && -f $PROFILE_DIR/user.js && ! -L $PROFILE_DIR/user.js ]] &&
-           grep -qx '// BEGIN novosense-firefox-proxy' "$PROFILE_DIR/user.js"; then
-        local proxy_tmp prefs_tmp
-        proxy_tmp=$(mktemp -- "$PROFILE_DIR/.user.js.tmp.XXXXXX")
-        chmod 0600 -- "$proxy_tmp"
-        if ! awk '
-          $0 == "// BEGIN novosense-firefox-proxy" { if (skip) exit 2; skip = 1; next }
-          skip && $0 == "// END novosense-firefox-proxy" { skip = 0; next }
-          !skip { print }
-          END { if (skip) exit 2 }
-        ' "$PROFILE_DIR/user.js" > "$proxy_tmp"; then
-          rm -f -- "$proxy_tmp"
-          fail "Missing user.js marker: // END novosense-firefox-proxy (请手动删除 $PROFILE_DIR/user.js 中未闭合的托管块或删除该文件后重试)"
-        fi
-        if [[ -s $proxy_tmp ]]; then
-          mv -fT -- "$proxy_tmp" "$PROFILE_DIR/user.js"
-        else
-          rm -f -- "$proxy_tmp" "$PROFILE_DIR/user.js"
-        fi
-        if [[ -f $PROFILE_DIR/prefs.js && ! -L $PROFILE_DIR/prefs.js ]]; then
-          prefs_tmp=$(mktemp -- "$PROFILE_DIR/.prefs.js.tmp.XXXXXX")
-          chmod 0600 -- "$prefs_tmp"
-          awk '!/^[[:space:]]*user_pref\("network\.proxy\.type",[[:space:]]*0\);[[:space:]]*$/' "$PROFILE_DIR/prefs.js" > "$prefs_tmp"
-          mv -fT -- "$prefs_tmp" "$PROFILE_DIR/prefs.js"
-        fi
-      fi
-      return 0
-    fi
-    fail '内置字体沙箱放行配置需要底座 Node'
+    [[ -z $whitelist ]] || fail '内置字体沙箱放行配置需要底座 Node'
+    sync_profile_prefs_without_node "$vnc"
+    return 0
   }
-  "$node_bin" - "$PROFILE_DIR" "$whitelist" <<'JS' || fail '无法写入 Firefox 字体沙箱与代理配置'
+  "$node_bin" - "$PROFILE_DIR" "$whitelist" "$vnc" <<'JS' || fail '无法写入 Firefox 字体沙箱、代理与 VNC 配置'
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const [profileDir, rawWhitelist] = process.argv.slice(2);
+const [profileDir, rawWhitelist, vnc] = process.argv.slice(2);
 const fontsStart = "// BEGIN novosense-firefox-fonts";
 const fontsEnd = "// END novosense-firefox-fonts";
 const proxyStart = "// BEGIN novosense-firefox-proxy";
 const proxyEnd = "// END novosense-firefox-proxy";
+const vncStart = "// BEGIN novosense-firefox-vnc";
+const vncEnd = "// END novosense-firefox-vnc";
 const userJs = path.join(profileDir, "user.js");
 const prefsJs = path.join(profileDir, "prefs.js");
 const writeAtomic = (target, content) => {
@@ -476,16 +529,22 @@ try {
 }
 const lines = existing ? existing.split(/\r?\n/) : [];
 const kept = [];
-let endMark;
-let hadManagedProxy = false;
+const managed = new Set();
+let block;
 for (const line of lines) {
-  if (endMark) {
-    if (line === endMark) endMark = undefined;
-  } else if (line === fontsStart) endMark = fontsEnd;
-  else if (line === proxyStart) { hadManagedProxy = true; endMark = proxyEnd; }
-  else kept.push(line);
+  const marker = /^\/\/ (BEGIN|END) novosense-firefox-(fonts|proxy|vnc|login)$/.exec(line);
+  if (marker?.[1] === "BEGIN") {
+    if (block) throw new Error('Nested user.js marker: ' + line);
+    block = marker[2];
+    managed.add(block);
+  }
+  if (!block || block === "login") kept.push(line);
+  if (marker?.[1] === "END") {
+    if (block !== marker[2]) throw new Error('Unexpected user.js marker: ' + line);
+    block = undefined;
+  }
 }
-if (endMark) throw new Error(`Missing user.js marker: ${endMark} (请手动删除 ${userJs} 中未闭合的托管块或删除该文件后重试)`);
+if (block) throw new Error('Missing user.js marker: // END novosense-firefox-' + block + ' (请检查 ' + userJs + ' 中未闭合的托管块)');
 const prefix = kept.join("\n").replace(/^\n+|\n+$/g, "");
 const entries = [...new Set(rawWhitelist.split(",").map((s) => s.trim()).filter(Boolean))];
 const blocks = prefix ? [prefix] : [];
@@ -501,24 +560,30 @@ const useSystemProxy = process.env.NOVOSENSE_FIREFOX_USE_SYSTEM_PROXY === "1";
 if (!useSystemProxy) {
   blocks.push(proxyStart, 'user_pref("network.proxy.type", 0);', proxyEnd);
 }
+if (vnc === "1") {
+  blocks.push(vncStart, 'user_pref("general.smoothScroll", false);', 'user_pref("ui.prefersReducedMotion", 1);', vncEnd);
+}
+// 先清理已托管且值仍匹配的残留项，失败时保留 user.js 标记以供重试。
+const remove = [];
+if (useSystemProxy && managed.has("proxy")) remove.push(/^\s*user_pref\("network\.proxy\.type",\s*0\);\s*$/);
+if (vnc === "0" && managed.has("vnc")) {
+  remove.push(/^\s*user_pref\("general\.smoothScroll",\s*false\);\s*$/, /^\s*user_pref\("ui\.prefersReducedMotion",\s*1\);\s*$/);
+}
+if (remove.length) {
+  try {
+    const st = fs.lstatSync(prefsJs);
+    if (!st.isFile()) throw new Error("prefs.js is not a regular file");
+    const raw = fs.readFileSync(prefsJs, "utf8");
+    const next = raw.split(/\r?\n/).filter(line => !remove.some(pattern => pattern.test(line))).join("\n");
+    if (next !== raw) writeAtomic(prefsJs, next);
+  } catch (err) {
+    if (err && err.code !== "ENOENT") throw err;
+  }
+}
 if (blocks.length) {
   writeAtomic(userJs, blocks.join("\n") + "\n");
 } else if (existing) {
   fs.unlinkSync(userJs);
-}
-// 仅当本启动器此前托管过直连代理块时，切回系统代理才清除 prefs.js 中残留的 network.proxy.type=0，避免误删用户独立配置。
-if (useSystemProxy && hadManagedProxy) {
-  try {
-    const st = fs.lstatSync(prefsJs);
-    if (st.isFile() && !st.isSymbolicLink()) {
-      const raw = fs.readFileSync(prefsJs, "utf8");
-      const filtered = raw.split(/\r?\n/).filter((line) => !/^\s*user_pref\("network\.proxy\.type",\s*0\);\s*$/.test(line));
-      const next = filtered.join("\n");
-      if (next !== raw) writeAtomic(prefsJs, next);
-    }
-  } catch (err) {
-    if (err && err.code !== "ENOENT") throw err;
-  }
 }
 JS
 }
