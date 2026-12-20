@@ -201,8 +201,8 @@
       "assertions": 44
     },
     "scripts/tests/deploy-shared.test.mjs": {
-      "tests": 15,
-      "assertions": 158
+      "tests": 17,
+      "assertions": 241
     },
     "scripts/tests/eval-agent.test.mjs": {
       "tests": 15,

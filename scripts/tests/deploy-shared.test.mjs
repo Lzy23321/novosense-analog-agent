@@ -613,8 +613,194 @@ test('two Linux UIDs can deploy, sync, skip foreign read-only history and roll b
     assert.match(next.stderr, /cleaned: v1; skipped: v2/);
     assert.equal(read(join(live, reference)), 'v3');
     assert.equal(read(join(skills, 'backup/ns-existing.prev/references/data.txt')), 'v2');
+    // P1-1: Admin A stages v4, Admin B promotes v4 and syncs built-in skills across UIDs
+    write(join(defaults, 'current', reference), 'v4');
+    f.prepare();
+    const stagedByA = namespace(String(process.getuid()), 'bash', deploy, ...f.deployArgs('v4'), '--stage', '--keep', '2', '--check');
+    assert.equal(stagedByA.status, 0, stagedByA.stderr);
+    assert.equal(readlinkSync(current), 'releases/v3');
+    assert.equal(readlinkSync(join(releases, 'candidate')), 'releases/v4');
+    assert.equal(read(join(live, reference)), 'v3');
+    const promotedByB = asB('bash', deploy, '--releases-dir', releases, '--promote', '--sync-builtin-skills', 'auto', '--keep', '2', '--check');
+    assert.equal(promotedByB.status, 0, promotedByB.stderr);
+    assert.equal(readlinkSync(current), 'releases/v4');
+    assert.equal(existsSync(join(releases, 'candidate')), false);
+    assert.equal(read(join(live, reference)), 'v4');
+    assert.equal(read(join(skills, 'backup/ns-existing.prev/references/data.txt')), 'v3');
   } finally {
     const cleanup = asB('find', root, '-uid', peer.stdout.trim(), '-type', 'd', '-exec', 'chmod', 'ug+w', '--', '{}', '+');
     assert.equal(cleanup.status, 0, cleanup.stderr);
   }
+});
+
+test('--stage installs candidate without mutating live shared state, protects current/candidate, and --promote switches atomically', t => {
+  const { root, releases, current, shared, skills, live, site, reference, defaults, bin, run, deployArgs, prepare } = managed(t);
+  const candidate = join(releases, 'candidate');
+
+  // Initial live release v1, then upgrade to v2
+  assert.equal(run(...deployArgs('v1'), '--keep', '3').status, 0);
+  write(join(defaults, 'current', reference), 'v2');
+  prepare();
+  assert.equal(run(...deployArgs('v2'), '--keep', '3').status, 0);
+  assert.equal(readlinkSync(current), 'releases/v2');
+  assert.equal(read(join(live, reference)), 'v2');
+
+  // Record live shared stats and arm a setfacl spy to prove --stage never mutates existing shared dirs/ACLs (P1-5)
+  const subs = join(shared, 'skills-submissions');
+  const tel = join(shared, 'telemetry');
+  const before = [shared, skills, subs, tel, site].map(p => {
+    const st = statSync(p);
+    return { p, ino: st.ino, mode: st.mode, mtimeMs: st.mtimeMs };
+  });
+  const siteBefore = read(site);
+  const spyLog = join(root, 'setfacl-called.log');
+  write(join(bin, 'setfacl'), '#!/bin/sh\necho called >> "' + spyLog + '"\nexit 99\n', 0o755);
+
+  // Stage v3 with --keep 1: current stays v2, shared skills stay v2, both v2 & v3 survive prune
+  write(join(defaults, 'current', reference), 'v3');
+  prepare();
+  const staged = run(...deployArgs('v3'), '--stage', '--keep', '1', '--check');
+  assert.equal(staged.status, 0, staged.stderr);
+  assert.equal(existsSync(spyLog), false, 'setfacl must not run during --stage on an existing site');
+  for (const snap of before) {
+    const st = statSync(snap.p);
+    assert.equal(st.ino, snap.ino, 'inode unchanged during --stage: ' + snap.p);
+    assert.equal(st.mode, snap.mode, 'mode unchanged during --stage: ' + snap.p);
+  }
+  assert.equal(read(site), siteBefore);
+  assert.equal(readlinkSync(current), 'releases/v2');
+  assert.equal(readlinkSync(candidate), 'releases/v3');
+  assert.equal(read(join(live, reference)), 'v2');
+  assert.equal(existsSync(join(releases, 'releases/v2')), true);
+  assert.equal(existsSync(join(releases, 'releases/v3')), true);
+  assert.equal(existsSync(join(releases, 'releases/v1')), false);
+  assert.equal(mode(join(releases, 'releases/v3')), 0o555);
+  assert.match(staged.stderr, /candidate\/bin\/novalab open/);
+  assert.match(staged.stderr, /--promote --sync-builtin-skills auto --check/);
+
+  // Auto --rollback must skip unpromoted candidate v3 (and fail since v1 was pruned)
+  const autoRbNoPrev = run('--releases-dir', releases, '--rollback');
+  assert.notEqual(autoRbNoPrev.status, 0);
+  assert.match(autoRbNoPrev.stderr, /no previous release/);
+  assert.equal(readlinkSync(current), 'releases/v2');
+
+  // Non-interactive prompt --promote promotes v3, keeps live skills until pinned retry command runs (P1-6)
+  const promotedPrompt = run('--releases-dir', releases, '--promote', '--sync-builtin-skills', 'prompt', '--keep', '2', '--check');
+  assert.equal(promotedPrompt.status, 0, promotedPrompt.stderr);
+  assert.equal(readlinkSync(current), 'releases/v3');
+  assert.equal(existsSync(candidate), false);
+  assert.equal(read(join(live, reference)), 'v2');
+  assert.match(promotedPrompt.stderr, /--promote v3 --shared-dir /);
+  assert.match(promotedPrompt.stderr, /--sync-only --sync-builtin-skills auto/);
+
+  // Running the exact pinned --sync-only retry command succeeds idempotently while v3 is current
+  const retrySync = run('--releases-dir', releases, '--promote', 'v3', '--shared-dir', shared, '--sync-only', '--sync-builtin-skills', 'auto');
+  assert.equal(retrySync.status, 0, retrySync.stderr);
+  assert.equal(readlinkSync(current), 'releases/v3');
+  assert.equal(read(join(live, reference)), 'v3');
+  assert.equal(existsSync(join(releases, 'releases/v2')), true);
+
+  // Rollback after promote returns cleanly to v2
+  const rb = run('--releases-dir', releases, '--rollback', '--check');
+  assert.equal(rb.status, 0, rb.stderr);
+  assert.equal(readlinkSync(current), 'releases/v2');
+
+  // Stale --sync-only retry for v3 after current moved back to v2 MUST fail closed and never flip current (P1-3)
+  const staleRetry = run('--releases-dir', releases, '--promote', 'v3', '--shared-dir', shared, '--sync-only', '--sync-builtin-skills', 'auto');
+  assert.notEqual(staleRetry.status, 0);
+  assert.match(staleRetry.stderr, /no longer active as current/);
+  assert.equal(readlinkSync(current), 'releases/v2');
+});
+
+test('--stage and --promote enforce safety rails, consecutive-stage rollback safety, config drift refusal, and first-ever stage->promote', t => {
+  const { root, releases, current, shared, live, site, defaults, reference, run, deployArgs, prepare } = managed(t);
+  const candidate = join(releases, 'candidate');
+
+  // 1. First-ever --stage (no current yet) -> --promote initializes current & built-in skills
+  const firstStage = run(...deployArgs('v1'), '--stage', '--keep', '4', '--check');
+  assert.equal(firstStage.status, 0, firstStage.stderr);
+  assert.equal(existsSync(current), false);
+  assert.equal(readlinkSync(candidate), 'releases/v1');
+  assert.equal(existsSync(join(live, reference)), false);
+  const firstPromote = run('--releases-dir', releases, '--promote', '--sync-builtin-skills', 'auto', '--keep', '4', '--check');
+  assert.equal(firstPromote.status, 0, firstPromote.stderr);
+  assert.equal(readlinkSync(current), 'releases/v1');
+  assert.equal(existsSync(candidate), false);
+  assert.equal(read(join(live, reference)), 'v1');
+
+  // Deploy v2 live
+  write(join(defaults, 'current', reference), 'v2');
+  prepare();
+  assert.equal(run(...deployArgs('v2'), '--keep', '4').status, 0);
+
+  // 2. Flag & target safety rails
+  const overCurrent = run(...deployArgs('v2'), '--stage');
+  assert.notEqual(overCurrent.status, 0);
+  assert.match(overCurrent.stderr, /cannot stage over the active current release/);
+  assert.notEqual(run(...deployArgs('v3'), '--stage', '--writable').status, 0);
+  assert.notEqual(run('--releases-dir', releases, '--promote', '--writable').status, 0);
+  assert.notEqual(run('--releases-dir', releases, '--promote').status, 0);
+  assert.notEqual(run(...deployArgs('v3'), '--stage', '--promote').status, 0);
+  assert.notEqual(run(...deployArgs('v3'), '--stage', '--rollback').status, 0);
+  assert.notEqual(run('--source', join(releases, 'releases/v1'), '--stage').status, 0);
+
+  // 3. Reject non-symlink candidate regular file before modifying anything (P1-7)
+  write(candidate, 'not a symlink');
+  const badCand = run(...deployArgs('v3'), '--stage');
+  assert.notEqual(badCand.status, 0);
+  assert.match(badCand.stderr, /candidate is not a symlink/);
+  assert.equal(existsSync(join(releases, 'releases/v3')), false);
+  rmSync(candidate);
+
+  // 4. Consecutive stages v3 then v4: auto-rollback MUST skip BOTH unpromoted v3 and v4 and land on v1 (P1-4)
+  write(join(defaults, 'current', reference), 'v3');
+  prepare();
+  assert.equal(run(...deployArgs('v3'), '--stage', '--keep', '5').status, 0);
+  write(join(defaults, 'current', reference), 'v4');
+  prepare();
+  assert.equal(run(...deployArgs('v4'), '--stage', '--keep', '5').status, 0);
+  assert.equal(readlinkSync(candidate), 'releases/v4');
+  const rb = run('--releases-dir', releases, '--rollback');
+  assert.equal(rb.status, 0, rb.stderr);
+  assert.equal(readlinkSync(current), 'releases/v1');
+  assert.equal(readlinkSync(candidate), 'releases/v4');
+
+  // Cannot promote already-active release without explicit --sync-builtin-skills auto
+  const dupPromote = run('--releases-dir', releases, '--promote', 'v1');
+  assert.notEqual(dupPromote.status, 0);
+  assert.match(dupPromote.stderr, /already active as current/);
+
+  // 5. Promote refuses mismatched --shared-dir and refuses security-sensitive site.env drift even with --sync-builtin-skills skip (P1-2, P1-3)
+  const wrongShared = join(root, 'other-shared');
+  mkdirSync(wrongShared, { recursive: true });
+  const wrongPromote = run('--releases-dir', releases, '--shared-dir', wrongShared, '--promote', 'v4', '--sync-builtin-skills', 'skip');
+  assert.notEqual(wrongPromote.status, 0);
+  assert.match(wrongPromote.stderr, /does not match staged release shared root/);
+
+  const origSite = read(site);
+  write(site, origSite + '\nNOVOSENSE_FASTHUB_URL="http://127.0.0.1:19999"\n', 0o664);
+  const driftPromote = run('--releases-dir', releases, '--promote', 'v4', '--sync-builtin-skills', 'skip');
+  assert.notEqual(driftPromote.status, 0);
+  assert.match(driftPromote.stderr, /security-sensitive site\.env drift/);
+  assert.equal(readlinkSync(current), 'releases/v1');
+  write(site, origSite, 0o664);
+
+  // 6. Existing live site with missing site.env MUST fail closed during --stage without recreating site.env (P1-1)
+  rmSync(site);
+  const missingSiteStage = run(...deployArgs('v5'), '--stage');
+  assert.notEqual(missingSiteStage.status, 0);
+  assert.match(missingSiteStage.stderr, /missing or unsafe site\.env/);
+  assert.equal(existsSync(site), false);
+  write(site, origSite, 0o664);
+
+  // 7. Candidate symlink pointing to an unmarked existing directory MUST be rejected (P1-4)
+  const bogus = join(releases, 'releases/v9');
+  mkdirSync(bogus, { recursive: true });
+  rmSync(candidate);
+  symlinkSync('releases/v9', candidate);
+  const badTargetStage = run(...deployArgs('v5'), '--stage');
+  assert.notEqual(badTargetStage.status, 0);
+  assert.match(badTargetStage.stderr, /invalid candidate target directory/);
+  rmSync(candidate);
+  rmSync(bogus, { recursive: true });
 });

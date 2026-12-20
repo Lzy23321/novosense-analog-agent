@@ -1,6 +1,8 @@
 # 发版前人工验收清单与 Token 效率基准（Release UAT & Benchmark）
 
 > 本文档把模拟 IC 工程师在 Web 界面里的**真实人工操作测试**沉淀为标准发版 Check List 与跨版本 Token 效率基准表。自动化单测验证代码逻辑，本清单验证真实大模型 + 真实 EDA 环境下的端到端体验、速度、Token 成本与防误伤底线。
+> **版本增量人工交互测试手册**：`v0.3.1` 新增功能（灰度预发布、VNC 流畅度、多标签 WebSocket、提问润色、离线 GenUI/3D、SVG 预览、`virtuoso -nograph` 硬拦截与 NFSv3 提报）的逐题 Prompt 与人工打卡步骤见 [docs/ops/v0.3.1-manual-uat.md](../ops/v0.3.1-manual-uat.md)。
+
 
 ---
 

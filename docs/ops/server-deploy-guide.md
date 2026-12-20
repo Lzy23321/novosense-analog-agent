@@ -484,9 +484,58 @@ novalab virtuoso-hook install
 
 ## 8. 第七步：版本升级、一键回滚与聊天记录完整转移
 
-### 8.1 管理员日常升级（不丢团队配置、不丢任何人的聊天记录）
+### 8.1 管理员日常升级（推荐先灰度内测、确认无误再一键切全员）
 
-上传新版离线包后，再跑一遍和首次部署一模一样的命令即可：
+升级过程中**不会丢失团队配置，也不会丢失任何人的聊天记录与速石绑定**。
+
+#### 推荐流程：三步灰度升级（同事不动 → 管理员和内测同事试跑 → 一键全员切换）
+
+**① 预安装新版到 `candidate`（绝不改动线上 `current` 与共享 Skill）**
+
+```bash
+unset LD_LIBRARY_PATH
+./deploy-base.sh \
+  --archive /nashome/ns503/novalab/incoming/novalab-base-<新版本号>.tar.gz \
+  --releases-dir /nashome/ns503/novalab/novalab \
+  --shared-dir /nashome/ns503/novalab/dsh-shared \
+  --stage \
+  --keep 5 \
+  --check
+```
+- 此时全员的 `current` 软链依然指向旧版本，**其他同事照常工作、随时执行 `novalab restart` 或 `novalab open` 都不会误切到新版**。
+- 清理旧版本时会自动同时保护 `current` 和 `candidate` 两个版本。
+
+**② 管理员与指定内测同事试跑新版（直接复用各自历史对话和速石绑定）**
+
+把下面这一行发给参与内测的同事即可（无需新建配置目录）：
+
+```bash
+/nashome/ns503/novalab/novalab/candidate/bin/novalab open
+```
+- 启动器会自动停掉当前账号的旧版进程、同步标配插件、**100% 保留原有历史对话、速石绑定和工作区**。
+- 如果内测中途想切回旧版，直接敲平时用的正式版命令 `novalab open`（或 `novalab restart`）即可切回旧版进程，历史对话和速石绑定零损失（旧版启动器会校验旧版必需插件就位，不会主动卸载新版多装的 3 个离线插件；如需彻底还原纯净 9 插件目录，停服后删除 `~/.novalab/dsh/profiles/web` 再跑 `novalab open` 即可）。
+
+**③ 内测确认没问题后，一键切换全员底座（`--promote`）**
+
+```bash
+unset LD_LIBRARY_PATH
+./deploy-base.sh \
+  --releases-dir /nashome/ns503/novalab/novalab \
+  --shared-dir /nashome/ns503/novalab/dsh-shared \
+  --promote \
+  --sync-builtin-skills auto \
+  --keep 5 \
+  --check
+```
+- 原子把 `current` 切到刚才内测的 `candidate` 版本、同步更新内置公司 Skill、并自动移除已转正的 `candidate` 软链。
+- 切换不会强杀同事正在跑的旧版进程；群里通知同事有空执行下方命令（或直接 `novalab open`）即可全部平滑切到新版：
+
+```bash
+novalab restart
+```
+（若希望提前强制重同步一次 12 个标配插件，也可执行 `novalab sync-plugins && novalab restart`。）
+
+#### 备选：直接全员发布（无需内测、直接切换 `current`）
 
 ```bash
 unset LD_LIBRARY_PATH
@@ -498,14 +547,6 @@ unset LD_LIBRARY_PATH
   --keep 5 \
   --check
 ```
-
-**升级后同事端生效命令**（只需 1 行）：
-
-```bash
-novalab sync-plugins && novalab restart
-```
-- `novalab sync-plugins`：把底座新版本的 12 个标配插件同步进个人配置目录（不碰个人聊天记录和私有 Skill）。
-- `novalab restart`：平滑重启当前账号的 NovaLab 服务，刷新网页即可用到新版。
 
 ### 8.2 管理员一键回滚（发现新版本有问题时 3 秒切回上一版）
 
@@ -612,8 +653,11 @@ novalab start
 | 命令 | 作用 |
 |---|---|
 | `unset LD_LIBRARY_PATH` | 跑部署/Node/curl 命令前先清掉 Cadence 动态库变量，防兼容报错 |
-| `./deploy-base.sh --archive <包.tar.gz> --releases-dir <发布根> --shared-dir <共享根> --sync-builtin-skills auto --keep 5 --check` | 首次部署或发布新版本（自动切软链、同步内置技能并体检） |
-| `./deploy-base.sh --releases-dir <发布根> --rollback --check` | 一键回滚到上一个版本并体检 |
+| `./deploy-base.sh --archive <包.tar.gz> --releases-dir <发布根> --shared-dir <共享根> --stage --keep 5 --check` | 灰度预装新版到 `candidate`（不动 `current` 和共享 Skill，不影响同事） |
+| `<发布根>/candidate/bin/novalab open` | 管理员/内测同事直接用本人历史数据试跑灰度新版 |
+| `./deploy-base.sh --releases-dir <发布根> --shared-dir <共享根> --promote --sync-builtin-skills auto --keep 5 --check` | 内测通过后一键全员转正（原子切 `current` + 同步内置 Skill） |
+| `./deploy-base.sh --archive <包.tar.gz> --releases-dir <发布根> --shared-dir <共享根> --sync-builtin-skills auto --keep 5 --check` | 首次部署或直接全员发布（不经过灰度直接切 `current`） |
+| `./deploy-base.sh --releases-dir <发布根> --rollback --check` | 一键回滚到上一个版本并体检（自动跳过未转正的 `candidate`） |
 | `./deploy-base.sh --releases-dir <发布根> --rollback <版本ID> --check` | 回滚到指定的历史版本 |
 | `ls -la /nashome/ns503/novalab/novalab/current` | 查看当前线上生效的版本号 |
 | `ls /nashome/ns503/novalab/novalab/releases` | 查看服务器上保留的全部历史版本 |
