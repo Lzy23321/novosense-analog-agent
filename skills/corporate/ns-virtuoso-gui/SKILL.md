@@ -17,8 +17,11 @@ metadata:
 
 ## 0. 先选会话，改已有 CellView 前做预检
 
-- **用户已打开目标 GUI**：首次操作该实例前调用一次 `virtuoso_check_connection` 检查 Bridge 和 CIW。同一实例后续正常时无需重复检查。Bridge 断开时严禁用 `virtuoso -nograph` 绕过。可按连接卡片提示恢复连接，或请用户执行 `novalab virtuoso-hook install` 使下次启动自动连接。
-- **用户未打开目标 `cds.lib` 对应的 GUI，或明确允许后台执行**：调用 `virtuoso_ensure_session`，优先复用匹配的空闲 GUI，否则在独立 Xvfb 中启动托管实例，空闲后自动退出。沿用返回的 `instance_id` 和端口。
+禁止在 `bash` 中直接启动 Virtuoso（含 `virtuoso -nograph`、`icfb`、`layoutPlus`）。命中时工具直接拒绝，不弹审批框，会话继续。不要重试原命令，也不要改用其他 Shell、Python 或临时脚本启动。
+
+- **明确操作用户已打开的目标 GUI**：首次操作该实例前调用一次 `virtuoso_check_connection` 检查 Bridge 和 CIW。同一实例后续正常时无需重复检查。Bridge 断开时按连接卡片提示恢复连接，或请用户执行 `novalab virtuoso-hook install` 使下次启动自动连接。
+- **需要设计操作且目标 GUI 未打开、状态未知或用户明确允许后台执行**：调用一次 `virtuoso_ensure_session`。优先复用同一 `cds.lib` 的空闲 GUI，否则自动在隔离的后台 Xvfb 中启动受管实例。本轮沿用返回的 `instance_id` 和端口，勿切换到默认端口。受管实例在本轮由当前会话独占，轮次结束或取消后才开始空闲计时（默认 300 秒），下一轮需要后台操作时重新获取。用户 GUI 永不由池回收。
+- **后台池禁用或启动失败**：说明具体原因和下一步，停止重试。遇到 `MANAGED_DISABLED` 时请用户在目标工程目录启动 GUI 并连接 Bridge，勿自行修改站点配置。
 - **多个实例无法区分**：调用 `virtuoso_list_instances` 查看工程路径和端口，请用户选择 `instance_id`，后续操作沿用同一 ID，不猜端口。
 
 **所有模式下修改已有 CellView 前**调用 `virtuoso_preflight_cellview`，失败即停，只修改和验证 `target`。有锁、GUI 已打开或状态不明时，自动从磁盘版本创建 `<cell>__ai_draft_*`（不含未保存内容）。勿删锁或写回原图；完成后向工程师报告草稿路径、验证结果和 `engineer_notice`，请其确认是否合并，合并前核对原图未变。

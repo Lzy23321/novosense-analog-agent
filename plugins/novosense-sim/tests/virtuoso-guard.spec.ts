@@ -6,7 +6,7 @@ import { randomInt } from 'node:crypto'
 import { once } from 'node:events'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { PreToolDecision, ToolExecution, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { PreToolDecision, ToolExecution, ToolGuard, ToolRunContext } from '@deepseek-ai/dsh-tools'
 
 vi.mock('react', () => ({
   createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) => ({
@@ -58,12 +58,107 @@ describe('detectDirectVirtuosoCommand', () => {
     }
   })
 
+  it('follows literal shell, Python and same-command script launches', () => {
+    for (const cmd of [
+      '</dev/null virtuoso -nograph',
+      '2>/dev/null virtuoso -nograph',
+      'FOO=1 2>&1 xvfb-run -a -s "-screen 0 1024x768x24" /opt/icfb',
+      'xvfb-run --server-num 105 layoutPlus',
+      ...['bash', 'sh', 'csh', 'tcsh', 'zsh', 'ksh', 'dash'].flatMap(shell =>
+        ['-c', '-lc', '-ec'].map(flag => shell + ' ' + flag + ' "exec /opt/virtuoso -nograph"')),
+      "script -q -c 'virtuoso -nograph' /dev/null",
+      "eval 'env FOO=1 virtuoso' '-nograph'",
+      'echo "$(virtuoso -nograph)"',
+      'x=$(echo "$(icfb)")',
+      'echo "\x60layoutPlus -nograph\x60"',
+      'python -c \'import subprocess; subprocess.Popen(["/eda/virtuoso", "-nograph"])\'',
+      'python3 -c \'import os; os.popen("icfb -nograph")\'',
+      'python3 -c \'import subprocess; subprocess.check_output(["bash","-lc","virtuoso -nograph"])\'',
+      "python3 - <<'PY'\nimport os\nos.system('xvfb-run -a virtuoso -nograph')\nPY",
+      "python3 <<'PY'\nimport pty\npty.spawn(['layoutPlus', '-nograph'])\nPY",
+      "python3 <<'PY'\nsubprocess.run(args=['/opt/virtuoso', '-nograph'])\nPY",
+      "python3 -c 'subprocess.call(\"virtuoso -nograph\", shell=True)'",
+      "cat <<EOF > run.sh\n#!/bin/sh\nvirtuoso -nograph\nEOF\nbash run.sh",
+      "cat >'run.sh' <<'EOF'\nicfb -nograph\nEOF\nchmod +x run.sh && ./run.sh",
+      "cat <<-EOF > /tmp/run.py\n\tos.system('layoutPlus')\n\tEOF\npython3 /tmp/run.py",
+    ]) expect(detectDirectVirtuosoCommand(cmd).matched, cmd).toBe(true)
+  })
+
+  it('fails closed when oversized, over-deep, or budget-exhausted commands mention Virtuoso', () => {
+    expect(detectDirectVirtuosoCommand('eval '.repeat(10000) + 'echo ok').matched).toBe(false)
+    expect(detectDirectVirtuosoCommand('echo ' + 'x'.repeat(500000)).matched).toBe(false)
+    expect(detectDirectVirtuosoCommand('#' + 'x'.repeat(132000) + '\nvirtuoso -nograph').matched).toBe(true)
+    expect(detectDirectVirtuosoCommand('$('.repeat(10) + 'virtuoso -nograph' + ')'.repeat(10)).matched).toBe(true)
+    const pad = '#'.repeat(60000)
+    const budgetBomb = `cat <<'EOF' > a.sh\n${pad}\nEOF\n` + 'bash a.sh\n'.repeat(18) + `bash -c '${pad} virtuoso -nograph'`
+    expect(detectDirectVirtuosoCommand(budgetBomb).matched).toBe(true)
+  })
+
+  it('catches shell pipe, stdin redirect, source, non-cat script writers, lookup substitution, and Python import aliases', () => {
+    for (const cmd of [
+      "echo 'virtuoso -nograph' | bash",
+      "cat <<'EOF' | sh\nvirtuoso -nograph\nEOF",
+      "cat <<'EOF' > a.sh\nvirtuoso -nograph\nEOF\nbash < a.sh",
+      "cat <<'EOF' > a.sh\nvirtuoso -nograph\nEOF\nsource a.sh",
+      "cat <<'EOF' > a.sh\nvirtuoso -nograph\nEOF\n. a.sh",
+      "echo 'virtuoso -nograph' > a.sh && bash a.sh",
+      "printf '%s\n' 'icfb -nograph' > a.sh && sh a.sh",
+      "tee a.sh <<'EOF'\nlayoutPlus -nograph\nEOF\nbash a.sh",
+      '$(which virtuoso) -nograph',
+      '`command -v virtuoso` -nograph',
+      'exec -a custom virtuoso -nograph',
+      'function f { virtuoso -nograph; }',
+      `python3 -c 'from subprocess import run; run(["virtuoso", "-nograph"])'`,
+      `python3 -c 'import subprocess as sp; sp.Popen(["icfb", "-nograph"])'`,
+      `python3 -c 'import os; os.execvp("virtuoso", ["virtuoso", "-nograph"])'`,
+      'case $(virtuoso -nograph) in *) ;; esac',
+      'case x in $(virtuoso -nograph)) ;; esac',
+      'echo "virtuoso -nograph" > s.sh; echo true >> s.sh; bash s.sh',
+      'echo "virtuoso -nograph" > s.sh; echo true | tee -a s.sh; bash s.sh',
+      `python3 -c 'import subprocess; subprocess.run(f"virtuoso -nograph", shell=True)'`,
+      `python3 -c 'import os; os.system(rb"virtuoso -nograph")'`,
+    ]) expect(detectDirectVirtuosoCommand(cmd).matched, cmd).toBe(true)
+    expect(detectDirectVirtuosoCommand('case "$t" in\n  virtuoso|icfb) echo gui ;;\nesac').matched).toBe(false)
+  })
+
+  it('parses 128 KiB adversarial Python strings in linear time (< 100ms)', () => {
+    const adversarial = `python3 -c '${'"\\'.repeat(60000)}'`
+    const t0 = performance.now()
+    const res = detectDirectVirtuosoCommand(adversarial)
+    const elapsed = performance.now() - t0
+    expect(res.matched).toBe(false)
+    expect(elapsed).toBeLessThan(100)
+  })
+
   it('does not false-positive on virtuoso-bridge, ocean, args, quotes, comments, version checks, or heredocs', () => {
     const negatives = [
       'virtuoso-bridge status',
       'virtuoso-bridge skill-find schCreateSymbolPin',
       'virtuoso-bridge skill-info schCreateSymbolPin',
       'which virtuoso',
+      'command -v virtuoso',
+      'command -V icfb',
+      'echo \'$(virtuoso -nograph)\'',
+      'echo \x27\x60virtuoso\x60\x27',
+      'echo "\\$(virtuoso -nograph)"',
+      'echo "$(virtuoso-bridge status)"',
+      'bash -c "echo virtuoso -nograph"',
+      'bash -n -c "virtuoso -nograph"',
+      'bash script.sh -c "virtuoso -nograph"',
+      'xvfb-run -a /opt/virtuoso --version 2>&1',
+      'icfb -V > /tmp/log',
+      'layoutPlus -h',
+      'script -c "virtuoso -W" /dev/null',
+      'eval "echo virtuoso -nograph"',
+      'python3 -c \'import subprocess; subprocess.run(["virtuoso-bridge","status"])\'',
+      'python -c \'import os; os.system("echo virtuoso -nograph")\'',
+      'python3 -c \'import pty; pty.spawn(["virtuoso", "-W"])\'',
+      'python3 -c \'print("os.system(\\\"virtuoso -nograph\\\")")\'',
+      "python3 - <<'PY'\n# subprocess.run(['virtuoso'])\nprint('''os.popen('icfb')''')\nPY",
+      "python3 <<'PY'\nimport virtuoso_bridge\nsubprocess.run(['echo', 'virtuoso'])\nPY",
+      "cat <<EOF > note.txt\nvirtuoso -nograph\nEOF\ncat note.txt",
+      "cat <<'EOF' > run.sh\nvirtuoso -nograph\nEOF\nbash other.sh",
+      "cat <<'EOF' > run.sh\necho 'virtuoso -nograph'\nEOF\n./run.sh",
       'ls -la /eda/cadence/IC261/tools.lnx86/dfII/bin/64bit/virtuoso',
       'grep "virtuoso -nograph" run.log',
       'echo "please run RB_PORT=27000 virtuoso &"',
@@ -349,45 +444,42 @@ def dismiss_window(*args, pid, display, **kwargs):
 })
 
 describe('installVirtuosoBashApprovalHook', () => {
-  it('uses pure one-shot native ask approval showing original command without session bypass', async () => {
-    let preListener: ((exec: ToolExecution, next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>) | undefined
-    const ctx: BashApprovalHookContext = {
-      on(event: string, listener: unknown) {
-        if (event === 'tools/pre-execute') preListener = listener as typeof preListener
-        return () => {}
+  it('denies before interactive approval and independently guards final dispatch without disclosing arguments', async () => {
+    let pre!: Parameters<BashApprovalHookContext['on']>[1]
+    let guard!: ToolGuard
+    const offPre = vi.fn()
+    const offGuard = vi.fn()
+    const hook = installVirtuosoBashApprovalHook({
+      on(event, listener, options) {
+        expect(event).toBe('tools/pre-execute')
+        expect(options).toEqual({ prepend: true })
+        pre = listener
+        return offPre
       },
+      tools: { guard(fn) { guard = fn; return offGuard } },
+    })
+    const cmd = 'cd /secret && TOKEN=private virtuoso -nograph -restore dump.il'
+    const exec = (command: string, name = 'bash') => ({ name, arguments: { command } }) as ToolExecution
+    const next = vi.fn(async (): Promise<PreToolDecision> => ({ kind: 'ask', reason: 'interactive approval' }))
+    const refusal = await pre(exec(cmd), next)
+    expect(next).not.toHaveBeenCalled()
+    expect(refusal).toMatchObject({
+      kind: 'deny', info: { name: 'VirtuosoGuardError', code: 'DIRECT_VIRTUOSO_LAUNCH_DENIED' },
+    })
+    if (refusal.kind !== 'deny') throw new Error('expected denial')
+    expect(guard(exec(cmd))).toEqual({ info: refusal.info, reason: refusal.reason })
+    expect(refusal.reason).not.toMatch(/secret|private|dump.il/)
+    for (const keyword of ['不要重试', 'Shell', 'Python', '临时脚本', 'pdk_netlist_gen', 'spectre_run',
+      'virtuoso_check_connection', 'virtuoso_ensure_session', 'Xvfb', 'instance_id', '端口', '禁用', '启动失败']) {
+      expect(refusal.reason).toContain(keyword)
     }
-    const hook = installVirtuosoBashApprovalHook(ctx)
-    const runPre = (callId: string, command: string) =>
-      preListener!(
-        {
-          callId,
-          name: 'bash',
-          arguments: { command },
-          agent: { session: { id: 's1' } },
-        } as unknown as ToolExecution,
-        () => Promise.resolve<PreToolDecision>({ kind: 'allow' }),
-      )
-
-    expect(await runPre('c0', 'virtuoso-bridge status')).toEqual({ kind: 'allow' })
-    expect(await runPre('c1', 'ocean -nograph < run.ocn')).toEqual({ kind: 'allow' })
-
-    const cmd = 'cd /work && virtuoso -nograph -restore dump.il'
-    for (const decision of [{ kind: 'deny', reason: 'site policy' }, { kind: 'ask', reason: 'workspace review' }, { kind: 'cancel' }] as const) {
-      const next = vi.fn(async () => decision)
-      expect(await preListener!({ name: 'bash', arguments: { command: cmd } } as ToolExecution, next)).toBe(decision)
-      expect(next).toHaveBeenCalledOnce()
+    for (const safe of [exec('virtuoso-bridge status'), exec('ocean -nograph'), exec(cmd, 'other'), exec('virtuoso -W')]) {
+      expect(guard(safe)).toBeUndefined()
+      expect((await pre(safe, next)).kind).toBe('ask')
     }
-    const first = await runPre('c2', cmd)
-    expect(first.kind).toBe('ask')
-    if (first.kind === 'ask') {
-      expect(first.displayReason?.zh).toContain(cmd)
-      expect(first.displayReason?.zh).toContain('允许')
-      expect(first.displayReason?.zh).toContain('拒绝')
-    }
-    // Pure one-shot: subsequent direct virtuoso call still asks.
-    expect((await runPre('c3', cmd)).kind).toBe('ask')
     hook.dispose()
+    expect(offPre).toHaveBeenCalledOnce()
+    expect(offGuard).toHaveBeenCalledOnce()
   })
 })
 

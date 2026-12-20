@@ -57,15 +57,16 @@ function fixture(modalities = ['text'], svgLibrary?: string, store = true) {
   return { tool, resolveModelInfo, saveImage, ref }
 }
 
-function registerInstance(display: string) {
+function registerInstance(display: string, log = '') {
+  const kind = log ? 'managed_xvfb' : 'gui'
   const pid = process.pid
   const start = readProcStartTicks(pid)
-  const instance_id = `gui-${pid}-${start}`
+  const instance_id = `${kind}-${pid}-${start}`
   const now = new Date().toISOString()
   writeFileSync(join(root, `${pid}.json`), JSON.stringify({
-    schema_version: 1, instance_id, kind: 'gui', pid, start_ticks: start, boot_id: readCurrentBootId(),
+    schema_version: 1, instance_id, kind, pid, start_ticks: start, boot_id: readCurrentBootId(),
     host: '127.0.0.1', port: 29282, display, cwd: workspace, cds_lib_path: join(workspace, 'cds.lib'),
-    cds_log_path: '', identity_path: join(root, 'identity'), log_path: '', started_at: now, updated_at: now,
+    cds_log_path: log, identity_path: join(root, 'identity'), log_path: '', started_at: now, updated_at: now,
   }), { mode: 0o600 })
   return instance_id
 }
@@ -233,6 +234,24 @@ describe('capture_screenshot', () => {
     expect(opts.signal).toBe(exec.signal)
     expect(opts.maxWallTimeoutMs).toBeLessThanOrEqual(30_000)
     expect(existsSync(opts.cwd)).toBe(false)
+  })
+
+  it('selects the private Xauthority for managed screenshots only', async () => {
+    const { tool } = fixture()
+    const dir = join(root, 'managed-virtuoso', 'worker-test')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const auth = join(dir, 'Xauthority')
+    writeFileSync(auth, '', { mode: 0o600 })
+    const instance_id = registerInstance(':108', join(dir, 'CDS.log'))
+    const spy = vi.spyOn(processes, 'spawnManaged').mockReturnValue({
+      pid: undefined, cancel: vi.fn(), promise: Promise.resolve({
+        exitCode: 1, exitSignal: null, stdoutTail: '', stderrTail: 'offline', elapsedMs: 1,
+      }),
+    })
+    await tool.execute({ source: 'virtuoso', instance_id }, execution())
+    await tool.execute({ source: 'screen', display: ':108.0' }, execution())
+    await tool.execute({ source: 'screen', display: ':109' }, execution())
+    expect(spy.mock.calls.map(([, , opts]) => opts.env?.XAUTHORITY)).toEqual([auth, auth, undefined])
   })
 
   it('gracefully reports an unreachable X11 server for screen and window requests', async () => {

@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { VirtuosoPool, type VirtuosoPoolOptions } from '../src/virtuoso-pool.ts'
+import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { createVirtuosoEnsureSessionTool, VirtuosoPool, type VirtuosoPoolOptions } from '../src/virtuoso-pool.ts'
 import { readCurrentBootId, readProcStartTicks } from '../src/virtuoso-registry.ts'
 
 describe('VirtuosoPool managed child ownership', () => {
@@ -77,7 +78,10 @@ describe('VirtuosoPool managed child ownership', () => {
     expect((await pool.acquire({ workspaceDir: root, boundCdsLibPath: join(first.workspaceDir, 'cds.lib') })).instance.pid).toBe(process.pid)
     await expect(pool.acquire({ workspaceDir: root })).rejects.toThrow(/防跨工程串库/)
     await expect(pool.acquire({ workspaceDir: root })).rejects.toThrow(join(first.workspaceDir, 'cds.lib'))
-    await expect(pool.acquire(project('second'))).rejects.toThrow(/通道已满/)
+    await expect(pool.acquire(project('second'))).rejects.toMatchObject({
+      code: 'MANAGED_DISABLED',
+      message: expect.stringMatching(/MANAGED_DISABLED.*目标工程.*启动 GUI.*virtuoso_check_connection/),
+    })
     expect(launches).toHaveLength(0)
   })
 
@@ -156,6 +160,13 @@ describe('VirtuosoPool managed child ownership', () => {
     expect(lease.source).toBe('managed_spawned')
     expect(launches[1].env).toMatchObject({ HOME: root, RB_INSTANCE_KIND: 'managed_xvfb', RB_LOG_ENABLED: '0', DISPLAY: lease.instance.display })
     expect(launches[1].env.DSH_TOKEN).toBeUndefined()
+    const auth = join(launches[0].cwd, 'Xauthority')
+    expect(launches[0].args).toContain('-nolisten')
+    expect(launches[0].args).toContain('-auth')
+    expect(launches[0].args[launches[0].args.indexOf('-auth') + 1]).toBe(auth)
+    expect(launches[1].env.XAUTHORITY).toBe(auth)
+    expect(statSync(auth).mode & 0o777).toBe(0o600)
+    expect(readFileSync(auth).includes('MIT-MAGIC-COOKIE-1')).toBe(true)
     expect(dirname(launches[1].env.TMPDIR ?? '')).toBe(launches[0].cwd)
     await lease.release()
     const reused = await pool.acquire(first)
@@ -164,6 +175,72 @@ describe('VirtuosoPool managed child ownership', () => {
     expect(reused.instance).toEqual(lease.instance)
     await expect(pool.acquire(first)).rejects.toThrow('1/1 忙碌中')
     expect(launches).toHaveLength(2)
+  })
+
+  it('keeps one tool lease per canonical library for a full turn and refuses cross-session reuse or eviction', async () => {
+    const first = project('first')
+    const other = project('other')
+    const alias = join(root, 'alias')
+    symlinkSync(join(first.workspaceDir, 'cds.lib'), alias)
+    const pool = create({ maxManaged: 1 })
+    const tool = createVirtuosoEnsureSessionTool({ pool, getWorkspaceDir: () => first.workspaceDir })
+    const ensure = (id: string, path?: string) => tool.execute(path ? { cds_lib_path: path } : {}, {
+      signal: new AbortController().signal, agent: { session: { id } },
+    } as unknown as ToolRunContext)
+    expect(pool.idleTtlSec).toBe(300)
+    const [initial, concurrent] = await Promise.all([ensure('a'), ensure('a', alias)])
+    expect(concurrent).toEqual(initial)
+    expect(await ensure('a')).toEqual(initial)
+    await pool.releaseSession('b')
+    await expect(ensure('b')).rejects.toThrow('1/1 忙碌中')
+    await expect(pool.acquire({ sessionId: 'b', ...other })).rejects.toThrow('1/1 忙碌中')
+    expect(launches).toHaveLength(2)
+    await pool.releaseSession('a')
+    const reused = await pool.acquire({ sessionId: 'b', ...first })
+    expect(reused.source).toBe('managed_reused')
+    expect(reused.instance.pid).toBe(pids[1])
+    await pool.releaseSession('a')
+    await expect(ensure('a')).rejects.toThrow('1/1 忙碌中')
+  })
+
+  it('starts the idle clock only on release and bounds abandoned turns', async () => {
+    const pool = create({ idleTtlSec: 1 })
+    const first = project('first')
+    const other = project('other')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const held = await pool.acquire({ sessionId: 'a', ...first })
+    const orphan = await pool.acquire({ sessionId: 'b', ...other })
+    vi.advanceTimersByTime(301000)
+    expect(held.terminationReason).toBeUndefined()
+    await pool.releaseSession('a')
+    vi.advanceTimersByTime(999)
+    expect(held.terminationReason).toBeUndefined()
+    vi.advanceTimersByTime(1)
+    expect(held.terminationReason).toBe('idle')
+    expect(orphan.terminationReason).toBeUndefined()
+    vi.advanceTimersByTime(6 * 60 * 60 * 1000)
+    expect(orphan.terminationReason).toBe('lease_timeout')
+    vi.useRealTimers()
+  })
+
+  it('cancels pending startup, releases every library in the session and never retains a GUI', async () => {
+    const first = project('first')
+    const other = project('other')
+    const pool = create({ idleTtlSec: 0 })
+    const stalled = create({ displayReady: () => false })
+    const pending = stalled.acquire({ sessionId: 'a', ...first })
+    const rejected = expect(pending).rejects.toThrow(/abort/i)
+    await stalled.releaseSession('a')
+    await rejected
+    const a = await pool.acquire({ sessionId: 'a', ...first })
+    const b = await pool.acquire({ sessionId: 'a', ...other })
+    expect(a.instance.pid).not.toBe(b.instance.pid)
+    await pool.releaseSession('a')
+    expect([a.terminationReason, b.terminationReason]).toEqual(['idle', 'idle'])
+    const gui = register(first.workspaceDir)
+    expect((await pool.acquire({ sessionId: 'a', ...first })).source).toBe('user_gui')
+    await pool.releaseSession('a')
+    expect(existsSync(gui)).toBe(true)
   })
 
   it('counts in-flight reservations across pools and recovers a stale PID/ticks lock', async () => {

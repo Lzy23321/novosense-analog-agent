@@ -7,7 +7,7 @@ import { defineTool, type InferArgs, type InferValue, type ToolDefinition, type 
 import { buildScrubbedEdaEnv } from './paths.ts'
 import { spawnManaged } from './process.ts'
 import { resolveBridgePortFromEnv } from './virtuoso-guard.ts'
-import { listRegisteredVirtuosoInstances, selectVirtuosoInstance } from './virtuoso-registry.ts'
+import { applyManagedXAuthority, listRegisteredVirtuosoInstances, selectVirtuosoInstance } from './virtuoso-registry.ts'
 
 const targets = ['ciw', 'current', 'schematic', 'layout', 'maestro', 'viva']
 const parameters = {
@@ -371,6 +371,7 @@ function resolveVirtuoso(args: CaptureArgs, workspaceDir: string, env: NodeJS.Pr
   if (instance) {
     env.DISPLAY = instance.display
     env.RB_IDENTITY_PATH = instance.identity_path
+    applyManagedXAuthority(env, instance)
     env.RB_VIRTUOSO_PID = String(instance.pid)
   }
   const port = instance?.port ?? resolveBridgePortFromEnv(env)
@@ -405,6 +406,10 @@ function renderOptions(args: CaptureArgs, workspace: string, env: NodeJS.Process
       invalid('display 仅供 window 或 screen 指定本机 X11 显示器，例如 :0。')
     }
     env.DISPLAY = args.display
+    const localDisplay = args.display.replace(/\.\d+$/, '')
+    const managed = listRegisteredVirtuosoInstances({ env, pruneStale: false })
+      .find(record => record.kind === 'managed_xvfb' && record.display === localDisplay)
+    if (managed) applyManagedXAuthority(env, managed)
   }
   if (args.source === 'svg') {
     const { width, height, scale } = args

@@ -1,4 +1,6 @@
 import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { hostname } from 'node:os'
 import { promisify } from 'node:util'
 import {
   accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync,
@@ -15,7 +17,7 @@ import {
   type VirtuosoInstanceRecord,
 } from './virtuoso-registry.ts'
 
-type StopReason = 'idle' | 'evicted' | 'memory_limit' | 'disposed' | 'startup_failed' | 'exited'
+type StopReason = 'idle' | 'evicted' | 'memory_limit' | 'disposed' | 'startup_failed' | 'exited' | 'lease_timeout'
 
 interface Launch {
   cmd: string
@@ -49,6 +51,8 @@ export interface GuiBusyCheck {
 }
 
 export interface VirtuosoAcquireOptions {
+  /** With a session, ownership lasts until releaseSession; standalone callers release explicitly. */
+  sessionId?: string
   workspaceDir?: string
   cdsLibPath?: string
   boundCdsLibPath?: string
@@ -63,6 +67,16 @@ export interface VirtuosoLease {
   readonly terminationReason?: StopReason
   release(): Promise<void>
 }
+
+interface TurnReservation {
+  controller: AbortController
+  pending: Promise<VirtuosoLease>
+  lease?: VirtuosoLease
+  timer?: NodeJS.Timeout
+}
+
+// A lost turn/end must not hold a license forever. This is independent of the idle clock.
+const TURN_LEASE_LIMIT_MS = 6 * 60 * 60 * 1000
 
 interface OwnedProcess {
   pid: number
@@ -306,6 +320,21 @@ function readRssMb(pid: number) {
   return Number(match[1]) / 1024
 }
 
+// Xauthority wire format: FamilyLocal, hostname, display number, protocol, cookie.
+// Write it directly so offline hosts do not need xauth or expose the cookie in argv.
+function createXAuthority(dir: string, display: string) {
+  const path = join(dir, 'Xauthority')
+  const fields = [Buffer.from(hostname()), Buffer.from(display.slice(1)), Buffer.from('MIT-MAGIC-COOKIE-1'), randomBytes(16)]
+  const record = [Buffer.from([1, 0])] // FamilyLocal = 256, big endian
+  for (const field of fields) {
+    const size = Buffer.alloc(2)
+    size.writeUInt16BE(field.length)
+    record.push(size, field)
+  }
+  writeFileSync(path, Buffer.concat(record), { flag: 'wx', mode: 0o600 })
+  return path
+}
+
 function displayReady(display: string, pid: number) {
   const number = display.slice(1)
   if (!statSync(`/tmp/.X11-unix/X${number}`, { throwIfNoEntry: false })?.isSocket()) return false
@@ -368,6 +397,7 @@ export class VirtuosoPool {
   private readonly env: NodeJS.ProcessEnv
   private readonly root: string
   private readonly workers = new Set<Worker>()
+  private readonly reservations = new Map<string, Map<string, TurnReservation>>()
   private readonly shutdown = new AbortController()
   private systemd?: boolean
   readonly maxManaged: number
@@ -399,6 +429,71 @@ export class VirtuosoPool {
     const registeredGuis = this.registered().filter(record => record.kind === 'gui' && record.cds_lib_path)
     const cdsLibPath = libraryFor(options, registeredGuis)
     const matchingGuis = registeredGuis.filter(record => canonicalLibrary(record.cds_lib_path) === cdsLibPath)
+    const { sessionId } = options
+    if (!sessionId) return this.acquireWorker(options, signal, cdsLibPath, matchingGuis)
+
+    // Reserve before awaiting startup so concurrent calls share a single worker.
+    const turn = this.reservations.get(sessionId) ?? new Map<string, TurnReservation>()
+    const current = turn.get(cdsLibPath)
+    if (current && !current.lease?.terminationReason) return current.pending
+    clearTimeout(current?.timer)
+    const controller = new AbortController()
+    const active = AbortSignal.any([signal, controller.signal])
+    const forget = () => {
+      if (turn.get(cdsLibPath) !== slot) return
+      turn.delete(cdsLibPath)
+      if (!turn.size && this.reservations.get(sessionId) === turn) this.reservations.delete(sessionId)
+      clearTimeout(slot.timer)
+    }
+    const pending = this.acquireWorker(options, active, cdsLibPath, matchingGuis).then(async lease => {
+      if (active.aborted) {
+        await lease.release()
+        active.throwIfAborted()
+      }
+      if (lease.source === 'user_gui') {
+        forget()
+        return lease
+      }
+      const held: VirtuosoLease = {
+        ...lease,
+        get terminationReason() { return lease.terminationReason },
+        release() {
+          forget()
+          return lease.release()
+        },
+      }
+      slot.lease = held
+      slot.timer = setTimeout(() => {
+        forget()
+        const worker = [...this.workers].find(w => w.instance?.instance_id === lease.instance.instance_id)
+        if (worker) this.retire(worker, 'lease_timeout')
+        else void lease.release().catch(error => console.error('[novosense-sim] Virtuoso lease timeout:', error))
+      }, TURN_LEASE_LIMIT_MS).unref()
+      return held
+    }).catch(error => {
+      forget()
+      throw error
+    })
+    const slot: TurnReservation = { controller, pending }
+    turn.set(cdsLibPath, slot)
+    this.reservations.set(sessionId, turn)
+    return pending
+  }
+
+  async releaseSession(sessionId: string): Promise<void> {
+    const turn = this.reservations.get(sessionId)
+    if (!turn) return
+    this.reservations.delete(sessionId)
+    await Promise.all([...turn.values()].map(async slot => {
+      clearTimeout(slot.timer)
+      slot.controller.abort()
+      if (slot.lease) await slot.lease.release()
+      else await Promise.allSettled([slot.pending])
+    }))
+  }
+
+  private async acquireWorker(options: VirtuosoAcquireOptions, signal: AbortSignal, cdsLibPath: string,
+    matchingGuis: VirtuosoInstanceRecord[]): Promise<VirtuosoLease> {
     let busyFallbackNotice: string | undefined
     if (matchingGuis.length > 0) {
       const checker = this.options.checkGuiBusy ?? ((inst, sig) => defaultCheckGuiBusy(inst, this.env, sig))
@@ -428,26 +523,32 @@ export class VirtuosoPool {
       busyFallbackNotice = `检测到同工程的 ${busyGuis.length} 个用户 Virtuoso 均正在忙碌/仿真中，已自动启用隔离后台 Virtuoso 以避免干扰。`
     }
 
+    if (this.maxManaged === 0) {
+      throw Object.assign(new Error('MANAGED_DISABLED：后台受管 Virtuoso 已禁用。请用户在目标工程的 cds.lib 目录启动 GUI 并连接 Bridge，随后调用 virtuoso_check_connection。不要重试或修改站点配置。'), {
+        code: 'MANAGED_DISABLED',
+      })
+    }
+
     const root = privateDir(this.root)
     const deadline = performance.now() + this.acquireTimeoutMs
     for (;;) {
       signal.throwIfAborted()
       const decision = withAdmissionLock(root, () => this.admit(cdsLibPath, true))
       if (decision && 'lease' in decision) {
-        return busyFallbackNotice ? { ...decision.lease, notice: busyFallbackNotice } : decision.lease
+        return busyFallbackNotice ? Object.assign(decision.lease, { notice: busyFallbackNotice }) : decision.lease
       }
       if (decision && 'start' in decision) {
         const started = await this.start(decision.start, options, signal)
-        return busyFallbackNotice ? { ...started, notice: busyFallbackNotice } : started
+        return busyFallbackNotice ? Object.assign(started, { notice: busyFallbackNotice }) : started
       }
       if (decision && 'evict' in decision) {
         await this.stop(decision.evict, 'evicted')
         continue
       }
       const remaining = deadline - performance.now()
-      if (remaining <= 0 || this.maxManaged === 0) {
+      if (remaining <= 0) {
         if (!decision) throw new Error('等待后台 Virtuoso 准入锁超时，请稍后再试')
-        throw new Error(`后台 Virtuoso 通道已满（${decision.count}/${this.maxManaged} 忙碌中），请稍后再试或调大 NOVOSENSE_MANAGED_VIRTUOSO_MAX`)
+        throw new Error(`后台 Virtuoso 通道已满（${decision.count}/${this.maxManaged} 忙碌中），请等待其他会话结束或请用户打开目标工程 GUI`)
       }
       await delay(Math.min(remaining, 100), undefined, { signal })
     }
@@ -524,9 +625,10 @@ export class VirtuosoPool {
       const tmp = privateDir(join(dir, 'tmp'))
       const log = join(dir, 'CDS.log')
       writeFileSync(join(dir, '.cdsenv'), 'license useNextLicense string "never"\n', { mode: 0o600 })
+      env.XAUTHORITY = createXAuthority(dir, display)
       const args = basename(server) === 'Xvfb' ? ['-screen', '0', '1280x1024x24'] : ['-geometry', '1280x1024', '-rfbport', '-1']
       worker.server = this.launch(worker, {
-        cmd: server, args: [display, '-nolisten', 'tcp', ...args], cwd: dir, env: { ...env, TMPDIR: tmp }, log: join(dir, 'xvfb.log'),
+        cmd: server, args: [display, '-nolisten', 'tcp', '-auth', env.XAUTHORITY, ...args], cwd: dir, env: { ...env, TMPDIR: tmp }, log: join(dir, 'xvfb.log'),
       })
       const ready = this.options.displayReady ?? displayReady
       while (!ready(display, worker.server.pid)) {
@@ -625,6 +727,7 @@ export class VirtuosoPool {
 
   async dispose() {
     this.shutdown.abort(new Error('VirtuosoPool 已关闭'))
+    await Promise.all([...this.reservations.keys()].map(id => this.releaseSession(id)))
     await Promise.all([...this.workers].map(worker => this.stop(worker, 'disposed')))
   }
 }
@@ -636,7 +739,7 @@ export function createVirtuosoEnsureSessionTool(options: {
 }): ToolDefinition {
   return defineTool({
     name: 'virtuoso_ensure_session',
-    description: '目标 GUI 未打开或用户明确允许后台执行时，优先复用同一 cds.lib 的空闲 GUI，否则在独立 Xvfb 中启动托管 Virtuoso，空闲后自动退出。返回后续操作所需的 instance_id 和端口。',
+    description: '目标 GUI 未打开、状态未知或用户明确允许后台执行时调用一次。优先复用同一 cds.lib 的空闲 GUI，否则在独立 Xvfb 中启动托管 Virtuoso，本轮独占，轮次结束后才开始空闲回收。沿用返回的 instance_id 和端口。',
     isConcurrencySafe: () => false,
     parameters: { cds_lib_path: { type: 'string', description: '目标工程的 cds.lib 路径。省略时优先使用工作区内绑定的 cds.lib，再就近查找。' } },
     output: {
@@ -655,18 +758,19 @@ export function createVirtuosoEnsureSessionTool(options: {
     },
     async execute(args, exec: ToolRunContext) {
       const session = exec.agent?.session
-      const sessionId = session?.id ?? 'default'
-      const workspaceDir = options.getWorkspaceDir?.(sessionId, session)
+      const realSessionId = session?.id
+      const lookupId = realSessionId ?? 'default'
+      const workspaceDir = options.getWorkspaceDir?.(lookupId, session)
       let boundCdsLibPath: string | undefined
       if (!args.cds_lib_path && options.resolveBoundCdsLib) {
         try {
-          boundCdsLibPath = await options.resolveBoundCdsLib(sessionId, exec.signal, session)
+          boundCdsLibPath = await options.resolveBoundCdsLib(lookupId, exec.signal, session)
         } catch {
           boundCdsLibPath = undefined
         }
       }
       const lease = await options.pool.acquire({
-        workspaceDir, cdsLibPath: args.cds_lib_path, boundCdsLibPath, signal: exec.signal,
+        sessionId: realSessionId, workspaceDir, cdsLibPath: args.cds_lib_path, boundCdsLibPath, signal: exec.signal,
       })
       try {
         const { instance_id, kind, host, port, pid, cds_lib_path, display } = lease.instance
@@ -677,7 +781,7 @@ export function createVirtuosoEnsureSessionTool(options: {
           message,
         }
       } finally {
-        await lease.release()
+        if (!realSessionId) await lease.release()
       }
     },
   })

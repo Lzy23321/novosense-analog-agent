@@ -12,6 +12,8 @@ metadata:
 
 本技能**仅用于独立 Spectre 网表仿真与波形分析**。独立 `.scs` 的瞬态、DC、AC、扫参、波形测量和排错可直接在本机完成，无需打开 GUI、连接 SSH 或启动 Virtuoso Bridge。
 
+严禁在 `bash` 中自行启动 `virtuoso -nograph`，也不要改用其他 Shell、Python 或临时脚本。独立器件网表用 `pdk_netlist_gen`，独立仿真用 `spectre_run`。操作原理图或从已有原理图导出网表时，切换到 `ns-virtuoso-gui`。目标 GUI 未打开或状态未知时调用一次 `virtuoso_ensure_session`，明确操作已打开的 GUI 时先调用 `virtuoso_check_connection`。
+
 凡涉及 Virtuoso 原理图/Symbol/版图读写、设计库管理、ADE Maestro 配置或运行、SOS 版本管理或查本机 Cadence 手册，**无论当前 GUI 是否已打开**，一律改用 `ns-virtuoso-gui`。
 
 ## 2. 两种仿真模式（先定模式再动手）

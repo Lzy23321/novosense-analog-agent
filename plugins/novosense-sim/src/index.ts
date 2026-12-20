@@ -1,7 +1,7 @@
 import { lstatSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { PreToolDecision, ToolDefinition, ToolExecution } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { createVirtuosoPreflightTool } from './cellview-preflight.ts'
 import { OceanPool } from './ocean-pool.ts'
 import { createVirtuosoEnsureSessionTool, VirtuosoPool } from './virtuoso-pool.ts'
@@ -10,6 +10,7 @@ import { createPdkNetlistTool, PdkNetlistService, type ClvCatalogLike } from './
 import { createScreenshotTool } from './screenshot.ts'
 import { createSpectreTool, resolveSpectreLimits, SpectreService } from './spectre.ts'
 import {
+  type BashApprovalHookContext,
   createVirtuosoCheckTool,
   createVirtuosoDismissDialogTool,
   createVirtuosoListInstancesTool,
@@ -36,7 +37,7 @@ interface AgentLike {
   readonly session: SessionLike
 }
 
-type HostContext = Context & {
+type HostContext = Context & BashApprovalHookContext & {
   tools: { register(tool: ToolDefinition): () => void }
   systemPrompt: {
     section(section: {
@@ -54,10 +55,8 @@ type HostContext = Context & {
   }
   on(event: 'agent/created', listener: (payload: { agent: AgentLike }) => void): () => void
   on(event: 'agent/disposed', listener: (payload: { agent: AgentLike }) => void): () => void
-  on(
-    event: 'tools/pre-execute',
-    listener: (exec: ToolExecution, next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>,
-  ): () => void
+  on(event: 'session/event', listener: (session: SessionLike, event: { type: string }) => void, options: { global: true }): () => void
+  on(event: 'session/disposed', listener: (session: SessionLike) => void, options: { global: true }): () => void
 }
 
 export interface NovosenseSimService {
@@ -139,10 +138,23 @@ export function apply(context: Context): void {
     grants.set(session, () => { for (const revoke of revokers) revoke() })
   }
 
+  const releaseTurn = (session: SessionLike): void => {
+    const cleanup = virtuosoPool.releaseSession(session.id)
+      .catch(error => console.error('[novosense-sim] Virtuoso lease cleanup:', error))
+      .finally(() => pendingCleanups.delete(cleanup))
+    pendingCleanups.add(cleanup)
+  }
+  // DSH emits turn/end in finally, including aborted turns. Also clear an orphan at the next turn.
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'turn/end' || event.type === 'turn/start') releaseTurn(session)
+  }, { global: true })
+  ctx.on('session/disposed', releaseTurn, { global: true })
+
   const revokeSession = (session: SessionLike): void => {
     grants.get(session)?.()
     grants.delete(session)
     sessionsById.delete(session.id)
+    releaseTurn(session)
     oceanPool.cancelSession(session.id)
     const cleanup = spectre.cancelSession(session.id).finally(() => pendingCleanups.delete(cleanup))
     pendingCleanups.add(cleanup)
@@ -204,7 +216,7 @@ export function apply(context: Context): void {
         `- 所有权限模式下，跨命令传递或与宿主机 Virtuoso 共享的文件一律放在当前工作区或 \`$VB_REMOTE_SCRATCH_ROOT\`（\`${vbIpcTmpDir}\`），切勿依赖 \`/tmp\`。排查宿主机弹窗一律使用 \`virtuoso_check_connection\`。`,
         `- 外置可写热盘为 \`${userSimDir}\`。已配置 \`VB_CACHE_DIR\` 和 \`VB_REMOTE_SCRATCH_ROOT\`。默认 \`python3\` 含 \`numpy\`、\`matplotlib\`、\`Pillow\`、\`virtuoso_bridge\`。`,
         `- 首次操作用户已打开的 Cadence Virtuoso GUI（原理图、符号、版图、Maestro、SOS）前调用一次 \`virtuoso_check_connection\`。同一实例后续正常时无需重复检查。Bridge 断开时严禁用 \`virtuoso -nograph\` 绕过。`,
-        `- 若用户未打开目标 \`cds.lib\` 对应的 Virtuoso GUI 或明确允许后台执行，调用 \`virtuoso_ensure_session\`。优先复用匹配的空闲 GUI，否则在独立 Xvfb 中启动托管实例，空闲后自动退出。`,
+        `- 若用户未打开目标 \`cds.lib\` 对应的 Virtuoso GUI、状态未知或明确允许后台执行，调用一次 \`virtuoso_ensure_session\`。优先复用匹配的空闲 GUI，否则在独立 Xvfb 中启动托管实例。本轮沿用返回的实例 ID 和端口，轮次结束后才开始空闲回收。禁用或启动失败时说明原因和下一步，不要重试或自行启动。`,
         `- 多个实例无法区分时，调用 \`virtuoso_list_instances\` 请用户选择 \`instance_id\`，后续操作沿用同一 ID。`,
         `- CIW 超时或报 \`IPC lane is busy\` 时，调用 \`virtuoso_check_connection\` 在宿主机读取阻塞的 X11 弹窗和对应的 \`CDS.log\`。确认弹窗后用 \`virtuoso_dismiss_dialog(window_id, expected_title, action, instance_id)\` 精准关窗，修复根因后继续。`,
         `- 编辑已有 CellView 前先调用 \`virtuoso_preflight_cellview\`。若已锁定或已在用户界面打开，只编辑自动创建的并排草稿，合并回原件前请工程师确认。`,

@@ -140,6 +140,7 @@ describe('paths and plugin lifecycle', () => {
         provide: vi.fn(),
         get: vi.fn((key: string) => key === 'sessions' ? { list: () => [restored] } : undefined),
         tools: {
+          guard: vi.fn(() => vi.fn()),
           register: vi.fn((tool: ToolDefinition) => {
             registeredTools.push(tool)
             return () => undefined
@@ -215,6 +216,15 @@ describe('paths and plugin lifecycle', () => {
       }
 
       const service = fakeCtx.provide.mock.calls[0][1] as NovosenseSimService
+      const releaseSession = vi.spyOn(service.virtuosoPool, 'releaseSession')
+      expect(fakeCtx.tools.guard).toHaveBeenCalledOnce()
+      const [event] = listeners.get('session/event') as Array<(session: unknown, event: { type: string }) => void>
+      event(session, { type: 'step/end' })
+      expect(releaseSession).not.toHaveBeenCalled()
+      event(session, { type: 'turn/end' })
+      expect(releaseSession).toHaveBeenCalledWith(session.id)
+      for (const fn of listeners.get('session/disposed') ?? []) fn(session)
+      expect(releaseSession).toHaveBeenCalledTimes(2)
       const run = vi.spyOn(service.spectre, 'run').mockResolvedValue({} as never)
       const generate = vi.spyOn(service.pdkNetlist, 'generate').mockResolvedValue({} as never)
       const live = { id: session.id, workingDirectory: { get: () => join(base, 'live') } }
@@ -231,6 +241,7 @@ describe('paths and plugin lifecycle', () => {
       expect(run.mock.lastCall?.[1].workspaceDir).toBe(base)
 
       for (const fn of listeners.get('agent/disposed') ?? []) fn({ agent: { session } })
+      expect(releaseSession).toHaveBeenCalledTimes(3)
       expect(revokeMock).toHaveBeenCalledTimes(3)
 
       for (const d of effects) await d()

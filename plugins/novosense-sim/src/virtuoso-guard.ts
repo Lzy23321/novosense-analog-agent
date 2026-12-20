@@ -6,292 +6,20 @@ import {
   type PreToolDecision,
   type ToolDefinition,
   type ToolExecution,
+  type ToolGuard,
+  type ToolGuardDenial,
   type ToolRunContext,
 } from '@deepseek-ai/dsh-tools'
 import { spawnManaged } from './process.ts'
+import { detectDirectVirtuosoCommand } from './virtuoso-command.ts'
 import {
-  listRegisteredVirtuosoInstances, selectVirtuosoInstance,
+  applyManagedXAuthority, listRegisteredVirtuosoInstances, selectVirtuosoInstance,
   type VirtuosoInstanceRecord, type VirtuosoSelectionCriteria,
 } from './virtuoso-registry.ts'
 
-const DIRECT_VIRTUOSO_BINS = new Set(['virtuoso', 'icfb', 'layoutPlus'])
-
-const SHELL_KEYWORDS = new Set([
-  'if', 'then', 'elif', 'else', 'fi', 'do', 'done', 'while', 'until', 'for', 'in', '!', '{', '}',
-])
-
-const INFO_ONLY_FLAGS = new Set(['-W', '-V', '-version', '--version', '-help', '-h', '--help'])
-
-const WRAPPER_SKIP_ONE_ARG: Record<string, Set<string>> = {
-  env: new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string']),
-  nice: new Set(['-n', '--adjustment']),
-  timeout: new Set(['-k', '--kill-after', '-s', '--signal']),
-  stdbuf: new Set(['-i', '--input', '-o', '--output', '-e', '--error']),
-}
-
-const TRANSPARENT_WRAPPERS = new Set([
-  'env', 'nohup', 'nice', 'timeout', 'stdbuf', 'command', 'exec', 'time', 'setsid',
-])
+export { detectDirectVirtuosoCommand, type DirectVirtuosoDetection, type DirectVirtuosoMatch } from './virtuoso-command.ts'
 
 export const VIRTUOSO_CHECK_META_KIND = 'novosense-virtuoso-check'
-
-export interface DirectVirtuosoMatch {
-  readonly matched: true
-  readonly executable: string
-  readonly segment: string
-}
-
-export type DirectVirtuosoDetection = DirectVirtuosoMatch | { readonly matched: false }
-
-interface ParsedSegment {
-  readonly tokens: string[]
-  readonly raw: string
-}
-
-/**
- * Split a bash command into top-level executable segments while ignoring
- * quoted strings, comments, and heredoc bodies (so `cat <<'EOF'`, `grep`,
- * `echo`, `which`, `virtuoso-bridge`, and Python script bodies never trigger).
- */
-function parseShellSegments(command: string): ParsedSegment[] {
-  const segments: ParsedSegment[] = []
-  let tokens: string[] = []
-  let current = ''
-  let inToken = false
-  let segStart = 0
-  let inSingle = false
-  let inDouble = false
-  const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean }> = []
-
-  const pushToken = (): void => {
-    if (inToken) {
-      tokens.push(current)
-      current = ''
-      inToken = false
-    }
-  }
-
-  const pushSegment = (endIdx: number): void => {
-    pushToken()
-    if (tokens.length > 0) {
-      const raw = command.slice(segStart, endIdx).trim()
-      segments.push({ tokens, raw })
-      tokens = []
-    }
-    segStart = endIdx + 1
-  }
-
-  let i = 0
-  while (i < command.length) {
-    const ch = command[i]!
-    const next = i + 1 < command.length ? command[i + 1] : ''
-
-    if (inSingle) {
-      if (ch === '\'') inSingle = false
-      else current += ch
-      i += 1
-      continue
-    }
-
-    if (inDouble) {
-      if (ch === '\\' && i + 1 < command.length) {
-        current += command[i + 1]!
-        i += 2
-        continue
-      }
-      if (ch === '"') inDouble = false
-      else current += ch
-      i += 1
-      continue
-    }
-
-    if (ch === '\\' && i + 1 < command.length) {
-      if (next === '\n') {
-        i += 2
-        continue
-      }
-      inToken = true
-      current += next
-      i += 2
-      continue
-    }
-
-    if (ch === '\'') {
-      inSingle = true
-      inToken = true
-      i += 1
-      continue
-    }
-
-    if (ch === '"') {
-      inDouble = true
-      inToken = true
-      i += 1
-      continue
-    }
-
-    if (ch === '#' && !inToken) {
-      while (i < command.length && command[i] !== '\n') i += 1
-      continue
-    }
-
-    if (ch === '<' && next === '<' && command[i + 2] !== '<') {
-      pushToken()
-      i += 2
-      let stripTabs = false
-      if (command[i] === '-') {
-        stripTabs = true
-        i += 1
-      }
-      while (i < command.length && (command[i] === ' ' || command[i] === '\t')) i += 1
-      let delim = ''
-      let quoteChar = ''
-      while (i < command.length) {
-        const c = command[i]!
-        if (quoteChar) {
-          if (c === quoteChar) {
-            quoteChar = ''
-            i += 1
-            continue
-          }
-          delim += c
-          i += 1
-          continue
-        }
-        if (c === '\'' || c === '"') {
-          quoteChar = c
-          i += 1
-          continue
-        }
-        if (c === '\\' && i + 1 < command.length) {
-          delim += command[i + 1]!
-          i += 2
-          continue
-        }
-        if (/[\s;&|()<>]/.test(c)) break
-        delim += c
-        i += 1
-      }
-      if (delim) pendingHeredocs.push({ delimiter: delim, stripTabs })
-      continue
-    }
-
-    if (ch === '\n') {
-      pushSegment(i)
-      i += 1
-      while (pendingHeredocs.length > 0 && i < command.length) {
-        const hd = pendingHeredocs.shift()!
-        while (i < command.length) {
-          const lineEnd = command.indexOf('\n', i)
-          const rawLine = lineEnd === -1 ? command.slice(i) : command.slice(i, lineEnd)
-          const normalized = (hd.stripTabs ? rawLine.replace(/^\t+/, '') : rawLine).replace(/\r$/, '')
-          i = lineEnd === -1 ? command.length : lineEnd + 1
-          if (normalized === hd.delimiter) break
-        }
-      }
-      segStart = i
-      continue
-    }
-
-    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
-      pushSegment(i)
-      i += 2
-      segStart = i
-      continue
-    }
-
-    if (ch === ';' || ch === '|' || ch === '&' || ch === '(' || ch === ')') {
-      pushSegment(i)
-      i += 1
-      segStart = i
-      continue
-    }
-
-    if (ch === ' ' || ch === '\t' || ch === '\r') {
-      pushToken()
-      i += 1
-      continue
-    }
-
-    inToken = true
-    current += ch
-    i += 1
-  }
-
-  pushSegment(command.length)
-  return segments
-}
-
-function unwrapCommandTokens(tokens: readonly string[]): readonly string[] {
-  let idx = 0
-  while (idx < tokens.length) {
-    const tok = tokens[idx]!
-    if (SHELL_KEYWORDS.has(tok) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
-      idx += 1
-      continue
-    }
-    const base = tok.split('/').pop() ?? tok
-    if (!TRANSPARENT_WRAPPERS.has(base)) break
-
-    idx += 1
-    const skipArgFlags = WRAPPER_SKIP_ONE_ARG[base]
-    while (idx < tokens.length) {
-      const opt = tokens[idx]!
-      if (opt === '--') {
-        idx += 1
-        break
-      }
-      if (base === 'env' && /^[A-Za-z_][A-Za-z0-9_]*=/.test(opt)) {
-        idx += 1
-        continue
-      }
-      if (opt.startsWith('-') && opt.length > 1) {
-        idx += 1
-        if (skipArgFlags?.has(opt) && idx < tokens.length) idx += 1
-        continue
-      }
-      break
-    }
-    if (base === 'timeout' && idx < tokens.length) {
-      idx += 1
-    }
-  }
-  return tokens.slice(idx)
-}
-
-function isInfoOnlyInvocation(args: readonly string[]): boolean {
-  if (args.length === 0) return false
-  let sawInfoFlag = false
-  for (const arg of args) {
-    if (INFO_ONLY_FLAGS.has(arg)) {
-      sawInfoFlag = true
-      continue
-    }
-    return false
-  }
-  return sawInfoFlag
-}
-
-export function detectDirectVirtuosoCommand(command: string): DirectVirtuosoDetection {
-  if (!command || !/(?:virtuoso|icfb|layoutPlus)/.test(command)) {
-    return { matched: false }
-  }
-  for (const seg of parseShellSegments(command)) {
-    const effective = unwrapCommandTokens(seg.tokens)
-    if (effective.length === 0) continue
-    const rawBin = effective[0]!
-    const executable = rawBin.split('/').pop() ?? rawBin
-    if (!DIRECT_VIRTUOSO_BINS.has(executable)) continue
-    if (isInfoOnlyInvocation(effective.slice(1))) continue
-    const normalized = seg.raw.replace(/\s+/g, ' ').trim()
-    return {
-      matched: true,
-      executable,
-      segment: normalized,
-    }
-  }
-  return { matched: false }
-}
 
 export type VirtuosoProbeStatus =
   | 'connected'
@@ -415,6 +143,7 @@ function resolveBridgeTarget(options: VirtuosoProbeOptions) {
     child.VB_DAEMON_HOST = child.VB_REMOTE_HOST = instance.host
     child.RB_VIRTUOSO_PID = String(instance.pid)
     child.RB_IDENTITY_PATH = instance.identity_path
+    applyManagedXAuthority(child, instance)
   }
   const display = instance?.display ?? options.targetDisplay
   const log = instance?.cds_log_path ?? options.targetCdsLogPath
@@ -1327,46 +1056,49 @@ export function createVirtuosoDismissDialogTool(
 }
 
 export interface BashApprovalHookContext {
+  tools: { guard(guard: ToolGuard): () => void }
   on(
     event: 'tools/pre-execute',
     listener: (exec: ToolExecution, next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>,
+    options: { prepend: true },
   ): () => void
 }
 
-function truncateSnippet(text: string, maxLen = 280): string {
-  return text.length <= maxLen ? text : `${text.slice(0, maxLen - 1)}…`
+const directLaunchCache = new WeakMap<object, { command: string; denial: ToolGuardDenial | null }>()
+
+function directLaunchDenial(exec: Readonly<ToolExecution>): ToolGuardDenial | undefined {
+  if (exec.name !== 'bash') return
+  const command = (exec.arguments as { command?: unknown } | undefined)?.command
+  if (typeof command !== 'string') return
+  const cached = directLaunchCache.get(exec)
+  if (cached && cached.command === command) return cached.denial ?? undefined
+  if (!detectDirectVirtuosoCommand(command).matched) {
+    directLaunchCache.set(exec, { command, denial: null })
+    return
+  }
+  const denial: ToolGuardDenial = {
+    info: { name: 'VirtuosoGuardError', code: 'DIRECT_VIRTUOSO_LAUNCH_DENIED' },
+    reason: '已阻止直接启动 Virtuoso。不要重试原命令，也不要改用其他 Shell、Python 或临时脚本启动。'
+      + '独立 PDK 器件网表用 pdk_netlist_gen，独立仿真用 spectre_run。'
+      + '明确操作用户已打开的 GUI 时，首次调用 virtuoso_check_connection。'
+      + '需要设计操作且目标 GUI 未打开或状态未知时，调用一次 virtuoso_ensure_session，优先复用空闲 GUI，否则自动启动受控后台 Xvfb。沿用返回的 instance_id 和端口。'
+      + '若后台池已禁用或启动失败，向用户说明具体原因和下一步，停止重复尝试。',
+  }
+  directLaunchCache.set(exec, { command, denial })
+  return denial
 }
 
-/**
- * Pure one-shot human-in-the-loop approval guard for direct `virtuoso`/`icfb`/`layoutPlus`
- * invocations in `bash`. Uses DSH's native `ask` decision with the exact original command.
- */
-export function installVirtuosoBashApprovalHook(
-  ctx: BashApprovalHookContext,
-): { dispose(): void } {
+// DSH resolves an ask before running the monotonic guards. Short-circuit before any approval listener.
+export function installVirtuosoBashApprovalHook(ctx: BashApprovalHookContext): { dispose(): void } {
   const offPre = ctx.on('tools/pre-execute', async (exec, next) => {
-    const downstream = await next()
-    if (downstream.kind !== 'allow' || exec.name !== 'bash') return downstream
-    const rawArgs = exec.arguments as { command?: unknown } | undefined
-    if (typeof rawArgs?.command !== 'string') return downstream
-
-    const hit = detectDirectVirtuosoCommand(rawArgs.command)
-    if (!hit.matched) return downstream
-
-    const snippet = truncateSnippet(rawArgs.command.trim(), 280)
-    return {
-      kind: 'ask',
-      reason: `Detected direct ${hit.executable} launch in bash: ${snippet}`,
-      displayReason: {
-        en: `This bash command appears to launch "${hit.executable}" directly (instead of using Virtuoso Bridge). Please verify the command below — reject if the agent is trying to start headless Virtuoso on its own, or allow if it is intentional / a false positive:\n${snippet}`,
-        zh: `检测到命令疑似直接启动「${hit.executable}」，请确认原始命令：\n\`${snippet}\`\n若是模型绕过 Virtuoso Bridge 私自启动，请点「拒绝」；若是误判或你明确需要运行，请点「允许」。`,
-      },
-    }
-  })
-
+    const denial = directLaunchDenial(exec)
+    return denial ? { kind: 'deny', ...denial } : next()
+  }, { prepend: true })
+  const offGuard = ctx.tools.guard(directLaunchDenial)
   return {
     dispose() {
       offPre()
+      offGuard()
     },
   }
 }

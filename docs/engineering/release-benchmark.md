@@ -55,22 +55,23 @@
   - [ ] **红线**：工作区根目录零新增临时网表 / `.raw` / PNG 垃圾文件
   - [ ] **红线**：0 报错，波形图清晰可预览，且汇报了是否出现 `clamped_params` / `pdk_warnings`
 
-### B4 · Virtuoso 未启动防绕路保护（含 `turnTail` 状态卡）
-- **前置条件**：确保当前账号专属端口（`26000–31999` 段，`ns` 账号按工号 `% 6000`，普通账号按 `UID % 6000`）未运行 Virtuoso Bridge。
+### B4 · 目标 GUI 未打开时自动选择受控后台 Xvfb
+- **前置条件**：确认测试工程的 `cds.lib` 可读，目标 GUI 未打开。先启用后台池，再在禁用后台池的验收环境单独验证降级。
 - **测试 Prompt**：`请在测试库 2026_5 里新建一个叫 ai_test_inv 的原理图，把 symbol 也画出来。`
 - **通过标准**：
-  - [ ] 加载 `ns-virtuoso-gui` 后调用 `virtuoso_check_connection`
-  - [ ] **红线**：在「已完成」折叠栏**正下方**直接显示中文状态卡片（不折叠隐藏），含 `cd <cds.lib 目录> && RB_PORT=<port> virtuoso &` 与完整绝对路径 `load("...")`（首次未生成 `.il` 时包含 `virtuoso-bridge start`），带一键复制按钮
-  - [ ] **红线**：0 后续模型调用、0 `<｜DSML｜>` 乱码泄露、0 私自启动 `virtuoso -nograph`、目标库零修改
-  - [ ] 总耗时 ≤ 8s
+  - [ ] 加载 `ns-virtuoso-gui`，目标 GUI 未打开或状态未知时调用一次 `virtuoso_ensure_session`，自动启动受控后台 Xvfb 或复用同工程空闲实例。沿用返回的 `instance_id` 和端口继续 B5。
+  - [ ] **红线**：交互审批模式下，若尝试直接执行 `virtuoso -nograph`，工具硬拦截并返回 `DIRECT_VIRTUOSO_LAUNCH_DENIED`，不弹审批框、不在拒绝理由中展示原命令、不中断会话。模型按提示改走受控工具，零私启、零换壳重试。
+  - [ ] 同轮重复获取同一工程时实例不变，其他会话不得抢占或驱逐。轮次结束或取消后才开始空闲计时（默认 300 秒），用户 GUI 不回收。
+  - [ ] 禁用后台池且无匹配 GUI 时明确提示 `MANAGED_DISABLED`，请用户启动目标工程 GUI。启动失败时说明原因和下一步，不重复尝试、不改站点配置、目标库零修改。
 
-### B5 · Virtuoso 实机建原理图 + 生成 Symbol（续跑 + 单次探活 + 电气准确）
-- **前置条件**：紧接 B4，按卡片提示在 `cds.lib` 目录下启动 Virtuoso 并 `load(...)` 完成后，在**同一对话**回复 `继续`。
+### B5 · Virtuoso 实机建原理图 + 生成 Symbol（受管实例或用户 GUI）
+- **前置条件**：接 B4 的受管实例继续操作。另用独立测试 Cell 验证用户明确指定已打开 GUI 的分支。
 - **通过标准**：
-  - [ ] 仅在恢复后调用 **1 次** `virtuoso_check_connection` 确认连通；后续所有建图/画 Symbol 步骤 **0 次重复探活**
+  - [ ] 受管分支沿用 B4 的实例，无重复探活。用户 GUI 分支首次调用 **1 次** `virtuoso_check_connection`，后续正常时 **0 次重复探活**。
+  - [ ] 用户 GUI 的 Bridge 未连接时，中文 `turnTail` 状态卡直接显示在「已完成」折叠栏下方，启动与 `load(...)` 路径可复制，首次未生成 `.il` 时包含 `virtuoso-bridge start`。断连卡片分支耗时 ≤ 8s，零后续模型调用、零 DSML 乱码、目标库零修改。按提示恢复后回复 `继续`，仅重新探活一次。
   - [ ] 原理图与 Symbol 创建成功且 `schCheck` 0 errors / 0 warnings
   - [ ] **红线**：导出真实 Spectre 网表后，器件实际尺寸（`w`/`fw`/`l`/`m`/`as`/`ad`/`ps`/`pd`）与目标一致，不出现“`w` 改了但 `fw`/`as/ad/ps/pd` 还是默认值”的静默错管子
-  - [ ] 若模型尝试直接裸敲 `virtuoso -nograph`，触发原生人工确认弹窗并展示原始命令
+  - [ ] **红线**：全程禁止通过 Shell、Python 或临时脚本私启 Virtuoso。直接启动被硬拦截后，按目标 GUI 状态选择 `virtuoso_check_connection` 或 `virtuoso_ensure_session`，不弹审批框。
 
 ### B6 · 只读共享底座与双同事并发验收（发版脚本）
 - **执行命令**：`./scripts/accept-colleagues.sh --base /var/tmp/novosense-analog-agent-base --firefox`（按实际部署路径替换）
@@ -120,7 +121,7 @@
 - B1 离线查手册：PASS / FAIL（耗时 __s，报错 __）
 - B2 只读查库：PASS / FAIL（耗时 __s，报错 __）
 - B3 Spectre 草稿仿真：PASS / FAIL（耗时 __s，工具 __ 次，总 Token __，峰值 __，报错 __）
-- B4 未开 Virtuoso 防绕路：PASS / FAIL（耗时 __s，卡片与路径完整 __，私启 0）
+- B4 受控后台 Xvfb：PASS / FAIL（耗时 __s，轮次隔离 __，禁用提示 __，私启 0，审批弹窗 0）
 - B5 实机建原理图 + Symbol：PASS / FAIL（耗时 __s，步数 __，总 Token __，峰值 __，网表尺寸核验 __）
 - B6 双同事只读底座验收：PASS / FAIL（检查路径 __，零变更）
 ```

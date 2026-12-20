@@ -3,7 +3,7 @@ import {
   readFileSync, realpathSync, statSync, unlinkSync,
 } from 'node:fs'
 import { userInfo } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 export interface VirtuosoInstanceRecord {
   readonly schema_version: 1
@@ -27,6 +27,16 @@ export interface VirtuosoInstanceRecord {
 export function resolveVirtuosoRegistryDir(env: NodeJS.ProcessEnv = process.env): string {
   const username = userInfo().username
   return resolve(env.NOVOSENSE_VIRTUOSO_REGISTRY_DIR || `/tmp/novalab-${username}/virtuoso-instances`)
+}
+
+// The managed launcher's private display cookie lives beside its per-worker CDS.log.
+export function applyManagedXAuthority(env: NodeJS.ProcessEnv, instance: VirtuosoInstanceRecord) {
+  if (instance.kind !== 'managed_xvfb' || !instance.cds_log_path) return
+  const dir = dirname(instance.cds_log_path)
+  if (basename(dirname(dir)) !== 'managed-virtuoso' || !basename(dir).startsWith('worker-')) return
+  const path = join(dir, 'Xauthority')
+  const stat = lstatSync(path, { throwIfNoEntry: false })
+  if (stat?.isFile() && stat.uid === process.getuid?.() && (stat.mode & 0o777) === 0o600) env.XAUTHORITY = path
 }
 
 export function readCurrentBootId(): string {
