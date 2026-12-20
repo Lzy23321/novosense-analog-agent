@@ -61,6 +61,7 @@ features:
       - patches/ibus-rime-portable-env.patch
     tests:
       - scripts/tests/launcher-and-skills.test.mjs
+      - scripts/tests/firefox-vnc.test.mjs
       - scripts/verify-portable-ime.sh
     docs:
       - docs/engineering/firefox-ime.md
@@ -170,6 +171,58 @@ features:
       - docs/engineering/server-baseline.md
     verify:
       - node patches/dsh-context/verify-offline-dsh-context.mjs
+  - id: dsh-genui-offline
+    name: "@changfenhuang/dsh-genui 离线交互图表、表单与三维场景"
+    status: active
+    sources:
+      - patches/dsh-genui/build-offline-dsh-genui.mjs
+      - patches/dsh-genui/prune.mjs
+      - patches/dsh-genui/client.tsx
+      - scripts/build-base.sh
+      - scripts/novosense-dsh
+    tests:
+      - patches/dsh-genui/verify.mjs
+      - patches/dsh-genui/verify-loader.mjs
+      - scripts/tests/versions.test.mjs
+      - scripts/tests/launcher-and-skills.test.mjs
+    docs:
+      - patches/dsh-genui/README.md
+    verify:
+      - node patches/dsh-genui/verify.mjs
+      - node patches/dsh-genui/verify-loader.mjs
+      - ./scripts/verify quick
+  - id: novosense-svg-preview
+    name: 对话内 SVG 安全预览、放大与导出
+    status: active
+    sources:
+      - plugins/novosense-svg-preview/src/client.tsx
+      - plugins/novosense-svg-preview/src/svg.ts
+    tests:
+      - plugins/novosense-svg-preview/tests/preview.test.tsx
+    docs:
+      - plugins/novosense-svg-preview/README.md
+      - plugins/novosense-svg-preview/docs/DETAIL.md
+    verify:
+      - ./scripts/verify quick
+  - id: novosense-prompt-polish
+    name: 模拟 IC 提问润色、参数核对与草稿采纳
+    status: active
+    sources:
+      - plugins/novosense-prompt-polish/src/client/index.tsx
+      - plugins/novosense-prompt-polish/src/host/polish.ts
+      - plugins/novosense-prompt-polish/src/host/validator.ts
+      - plugins/novosense-prompt-polish/src/host/routes.ts
+    tests:
+      - plugins/novosense-prompt-polish/tests/client.spec.ts
+      - plugins/novosense-prompt-polish/tests/host.spec.ts
+      - plugins/novosense-prompt-polish/tests/lifecycle.spec.ts
+      - plugins/novosense-prompt-polish/tests/routes.spec.ts
+      - plugins/novosense-prompt-polish/tests/validator.spec.ts
+    docs:
+      - plugins/novosense-prompt-polish/README.md
+      - plugins/novosense-prompt-polish/docs/DETAIL.md
+    verify:
+      - ./scripts/verify quick
   - id: mock-fasthub-and-gates
     name: 本地开发 Mock fastHub 与全仓质量门禁
     status: active

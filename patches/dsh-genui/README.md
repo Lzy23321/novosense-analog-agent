@@ -22,7 +22,7 @@ node patches/dsh-genui/verify.mjs
 node patches/dsh-genui/verify-loader.mjs
 ```
 
-默认产物为 `.runtime/cache/dsh-genui-dist/changfenhuang-dsh-genui-0.18.2.tgz`。构建支持 `--out 目录`、`--pnpm 可执行文件或入口脚本`，两个校验脚本也接受归档路径作为首个参数。只校验自行构建的可信归档，校验过程会执行包内代码。
+默认产物为 `.runtime/cache/dsh-genui-dist/changfenhuang-dsh-genui-0.18.2.tgz`。底座构建先核对版本锁中的 `dshGenuiOfflineSha256`，缓存缺失或摘要不符时，从同一缓存根目录下的 `dsh-genui-src` 离线重建。升级上游或修改补丁时，重新构建并复核归档后同步更新锁定摘要。构建支持 `--src 源码目录`、`--out 目录`、`--pnpm 可执行文件或入口脚本`，两个校验脚本也接受归档路径作为首个参数。只校验自行构建的可信归档，校验过程会执行包内代码。
 
 构建读取固定提交的 git archive，忽略工作区文件。prepare.mjs 仅保留编译与渲染依赖，沿用上游锁定的版本及完整性校验。使用 frozen-lockfile 和 ignore-scripts。prune.mjs 的行号针对该提交，升级须复核裁剪范围和网络入口，再运行回归。产物按文件白名单收集，统一时间戳、权限、排序和属主，验证后原子替换。内网安装只需归档和 DSH 自带的 React 运行环境。
 

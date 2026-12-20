@@ -159,7 +159,14 @@ worker_init() {
       "$CLI" --base "$BASE_DIR" init </dev/null || fail "$USER_KEY 干净离线初始化失败"
   # init checks the installed bundles and the resolved web configuration.
   [[ -f $DSH_HOME/profiles/web/package.json ]] || fail '离线 init 没有生成 web profile'
-  pass "$USER_KEY 干净离线 init 和八个标配离线插件的最终配置校验通过"
+  "$NODE" - "$BASE_DIR/plugins-offline/installed-manifest.json" "$DSH_HOME/profiles/web/package.json" <<'JS'
+const assert = require('node:assert/strict');
+const expected = require(process.argv[2]).plugins.map(p => p.name);
+assert.equal(new Set(expected).size, 12);
+const bundles = require(process.argv[3]).dsh.profile.bundles;
+for (const name of expected) assert.ok(bundles.includes(name), '未启用标配插件 ' + name);
+JS
+  pass "$USER_KEY 干净离线 init 和十二个标配离线插件的最终配置校验通过"
   worker_cli init || fail '重复 init 失败'
   pass "$USER_KEY 重复 init 可用"
 }
@@ -281,10 +288,10 @@ choose_runner() {
 }
 run_as() {
   local user=$1 phase=$2 cmd
-  local -a args=(--base "$BASE_DIR" --users "$USERS_TEXT" --mode single-user --phase "$phase" --run-id "$RUN_ID")
-  local -a clean=(env -u LD_LIBRARY_PATH -u LD_PRELOAD -u NODE_OPTIONS -u NODE_PATH -u DSH_HOME -u NOVOSENSE_BASE_DIR
+  local -a args=(--base "$REPORT_DIR/base" --users "$USERS_TEXT" --mode single-user --phase "$phase" --run-id "$RUN_ID")
+  local -a clean=(env -u LD_LIBRARY_PATH -u LD_PRELOAD -u NODE_OPTIONS -u NODE_PATH -u DSH_HOME -u NOVOSENSE_BASE_DIR -u NOVOSENSE_ADMIN_USERS -u NOVOSENSE_ADMIN_GROUP
     -u NOVOSENSE_PORT -u NOVOSENSE_PORT_BASE -u NOVOSENSE_PORT_SPAN -u NOVOSENSE_DSH_PORT -u NOVOSENSE_DEFAULT_WORKSPACE -u NOVOSENSE_SITE_MODELS_PATCH)
-  clean+=("NOVOSENSE_SITE_MODELS_PATCH=$REPORT_DIR/site-models.patch.yml" "NOVOSENSE_FASTHUB_URL=$MOCK_URL" "NOVOSENSE_ADMIN_USERS=${TEST_USERS[0]}" "NOVOSENSE_TELEMETRY_DIR=$REPORT_DIR/telemetry" "NOVOSENSE_SHARED_SKILLS_DIR=$REPORT_DIR/shared-skills" "NOVOSENSE_SKILL_SUBMISSIONS_DIR=$REPORT_DIR/skills-submissions" "ACCEPT_HELPER=$REPORT_DIR/account.mjs")
+  clean+=("NOVOSENSE_SITE_MODELS_PATCH=$REPORT_DIR/site-models.patch.yml" "NOVOSENSE_FASTHUB_URL=$MOCK_URL" "NOVOSENSE_TELEMETRY_DIR=$REPORT_DIR/telemetry" "NOVOSENSE_SHARED_SKILLS_DIR=$REPORT_DIR/shared-skills" "NOVOSENSE_SKILL_SUBMISSIONS_DIR=$REPORT_DIR/skills-submissions" "ACCEPT_HELPER=$REPORT_DIR/account.mjs")
   if [[ $phase == firefox ]]; then clean+=("NOVOSENSE_ACCEPT_ESR140=$ESR140"); fi
   case ${RUNNER[$user]} in
     self) "${clean[@]}" bash "$SELF" "${args[@]}" ;;
@@ -348,7 +355,10 @@ finish() {
   fi
   if ((!KEEP || rc != 0)); then
     if [[ -n $MOCK_PID ]]; then kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null || true; fi
-    if ((!changed)); then rm -rf -- "$REPORT_DIR"; fi
+    if ((!changed)); then
+      if [[ -d $REPORT_DIR/base ]]; then find "$REPORT_DIR/base" -type d -exec chmod u+w -- {} +; fi
+      rm -rf -- "$REPORT_DIR"
+    fi
   else
     printf '本次 mock 服务 PID %s，测试数据目录 %s\n' "$MOCK_PID" "$REPORT_DIR"
   fi
@@ -399,6 +409,22 @@ sed "s|http://192.168.6.44:8080|$MOCK_URL|g" "$BASE_DIR/config/site-models.patch
 chmod 0444 "$REPORT_DIR/site-models.patch.yml"
 manifest "$REPORT_DIR/before.json" || fail '共享底座权限检查失败'
 MANIFEST_READY=1
+# Keep the candidate (including its production site.env) immutable. The test
+# base shares its binaries and assets but has a private, read-only site policy.
+test_base="$REPORT_DIR/base"
+mkdir -p -- "$test_base/config" "$test_base/dsh/node_modules/.bin"
+for entry in "$BASE_DIR"/* "$BASE_DIR/config"/*; do
+  relative=${entry#"$BASE_DIR/"}
+  case $relative in config|config/site.env|dsh) continue ;; esac
+  ln -s -- "$entry" "$test_base/$relative"
+done
+# The DSH wrapper resolves its parent with pwd -P. Keep .bin local so the
+# process command line stays under the same base that the launcher records.
+ln -s -- "$BASE_DIR/dsh/node_modules/.bin/dsh" "$test_base/dsh/node_modules/.bin/dsh"
+ln -s -- "$BASE_DIR/dsh/node_modules/@deepseek-ai" "$test_base/dsh/node_modules/@deepseek-ai"
+printf 'NOVOSENSE_ADMIN_USERS=%s\nNOVOSENSE_ADMIN_GROUP=\n' "${TEST_USERS[0]}" > "$test_base/config/site.env"
+chmod 0444 "$test_base/config/site.env"
+find "$test_base" -type d -exec chmod 0555 -- {} +
 for user in "${TEST_USERS[@]}"; do
   # Register before init so an interrupted initialization is also cleaned.
   STARTED_USERS+=("$user")

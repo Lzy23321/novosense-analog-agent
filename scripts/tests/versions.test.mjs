@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,8 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { baseDir, lockedValue } from './test-environment.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
-const plugins = ['brand', 'account-admin', 'design-library', 'skill-hub', 'sim', 'analog-canvas'].map(id => `novosense-${id}`);
-const runtimeKeys = ['node', 'pnpm', 'dsh', 'python', 'firefox', 'firefoxLang', 'analogCanvas', 'analogCanvasCommit'];
+const plugins = ['brand', 'account-admin', 'design-library', 'skill-hub', 'sim', 'analog-canvas', 'svg-preview', 'prompt-polish'].map(id => `novosense-${id}`);
+const runtimeKeys = ['node', 'pnpm', 'dsh', 'python', 'firefox', 'firefoxLang', 'analogCanvas', 'analogCanvasCommit', 'dshGenuiCommit', 'dshGenuiOfflineSha256', 'dshGenuiPatchDir'];
 
 function fixture(context, scripts) {
   const root = mkdtempSync(join(tmpdir(), 'ns-versions-'));
@@ -21,13 +22,20 @@ function fixture(context, scripts) {
   return root;
 }
 
-test('six local plugin manifests match the DSH and plugin locks', () => {
+test('eight local plugin manifests match the DSH and plugin locks', () => {
   const engine = '^' + lockedValue('dsh');
   for (const name of plugins) {
     const pkg = JSON.parse(readFileSync(join(repo, 'plugins', name, 'package.json'), 'utf8'));
     assert.equal(pkg.version, lockedValue(name, 'plugins'), name);
     assert.equal(pkg.engines.dsh, engine, name);
   }
+});
+
+test('GenUI lock names the scoped bundle, pinned offline archive and patch builder', () => {
+  assert.equal(lockedValue('@changfenhuang/dsh-genui', 'plugins'), '0.18.2');
+  assert.match(lockedValue('dshGenuiCommit'), /^[0-9a-f]{40}$/);
+  assert.match(lockedValue('dshGenuiOfflineSha256'), /^[0-9a-f]{64}$/);
+  assert.ok(lstatSync(join(repo, lockedValue('dshGenuiPatchDir'), 'build-offline-dsh-genui.mjs')).isFile());
 });
 
 function checkReleaseVersions(manifest) {
@@ -52,7 +60,7 @@ if (process.env.NOVOSENSE_TEST_MODE === 'release') {
     checkReleaseVersions(join(baseDir, 'manifest/versions.lock.yaml'));
   });
 
-  test('release base ships the current launchers, checks and six rebuilt plugins', () => {
+  test('release base ships the current launchers, checks and eight rebuilt plugins', () => {
     const stale = file => `E_STALE_BASE: ${file} 与本次构建不同，请重新构建或检查 NOVOSENSE_BASE_DIR`;
     for (const [name, legacy] of [['novalab', 'novosense-dsh'], ['novalab-firefox', 'novosense-firefox']]) {
       const launcher = join(baseDir, 'bin', name);
@@ -68,12 +76,21 @@ if (process.env.NOVOSENSE_TEST_MODE === 'release') {
     const offline = join(baseDir, 'plugins-offline');
     execFileSync('sha256sum', ['--check', '--strict', '--quiet', 'SHA256SUMS'], { cwd: offline, timeout: 30000 });
     const installed = JSON.parse(readFileSync(join(offline, 'installed-manifest.json'), 'utf8')).plugins;
-    for (const name of plugins) {
+    const catalog = JSON.parse(readFileSync(join(offline, 'plugins.json'), 'utf8'));
+    assert.equal(installed.length, 12);
+    assert.equal(catalog.count, 9);
+    assert.deepEqual(catalog.plugins, installed.filter(p => !['dshmarket', 'novosense-account-admin', 'novosense-brand'].includes(p.name)));
+    for (const name of [...plugins, '@changfenhuang/dsh-genui']) {
       const entries = installed.filter(plugin => plugin.name === name);
       assert.equal(entries.length, 1, name);
       const [{ version, tarball }] = entries;
       assert.equal(version, lockedValue(name, 'plugins'), name);
       assert.match(tarball, /^\.\/tarballs\/[\w.-]+\.tgz$/);
+      if (name === '@changfenhuang/dsh-genui') {
+        const sha = createHash('sha256').update(readFileSync(join(offline, tarball))).digest('hex');
+        assert.equal(sha, lockedValue('dshGenuiOfflineSha256'));
+        continue;
+      }
       for (const file of ['lib/index.js', 'lib/client.js']) {
         const bundled = execFileSync('tar', ['-xzOf', join(offline, tarball), `package/${file}`], { timeout: 10000, encoding: 'utf8' });
         const fresh = readFileSync(join(repo, 'plugins', name, file), 'utf8');

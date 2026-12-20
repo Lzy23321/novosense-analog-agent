@@ -7,11 +7,12 @@ import { parseArgs } from 'node:util'
 const here = import.meta.dirname
 const cache = resolve(here, '../../.runtime/cache')
 const revision = '23b5a282e8b3a7cedbd459eb71bba4efdf1976b6'
-const src = join(cache,'dsh-genui-src')
 const { values } = parseArgs({ options: {
+  src: { type: 'string', default: join(cache, 'dsh-genui-src') },
   offline: { type: 'boolean' }, out: { type: 'string', default: join(cache, 'dsh-genui-dist') },
   pnpm: { type: 'string', default: process.env.NOVOSENSE_PNPM_BIN || 'pnpm' }
 }})
+const src = resolve(values.src)
 const out = resolve(values.out)
 const env = { ...process.env, TZ: 'UTC', LC_ALL: 'C', NODE_ENV: 'production' }
 delete env.LD_LIBRARY_PATH

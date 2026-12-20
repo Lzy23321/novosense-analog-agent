@@ -22,7 +22,7 @@ Novosense 是基于 **DeepSeek Harness（DSH）** 的公司内网模拟电路工
 | `docs/ops/server-deploy-guide.md` | 公司内网服务器零 `sudo` 部署、升级、回滚与运维傻瓜指南 | 是 |
 | `docs/ROADMAP.md` | 两阶段（Phase 1 M1～M7 + Phase 2 M8～M10）技术路线图与架构决策 | 是 |
 | `.agents/skills/` | 项目级 AI 技能：需求访谈 `grill-me` / `grilling`，重复错误下沉 `correct` | 是 |
-| `plugins/` | 6 个自研 DSH 插件（设计库、NovaLab 品牌、账号与用量、技能中心、受控仿真与 PDK 引擎、离线 Analog Canvas） | 是 |
+| `plugins/` | 8 个自研 DSH 插件（设计库、NovaLab 品牌、账号与用量、技能中心、受控仿真与 PDK 引擎、离线 Analog Canvas、SVG 预览、提问润色） | 是 |
 | `apps/eval-studio/` | 内部研发 Agent 评测工作台（Eval Studio 前端应用） | 是 |
 | `patches/` | 对开源软件做的最小化改动与离线适配脚本 | 是 |
 | `scripts/` | 一键环境准备、构建、启动与多用户验收脚本 | 是 |
@@ -40,6 +40,7 @@ DSH、底座运行时和离线插件的发布版本统一取自 [config/versions
 - `upstream/DSH-better-sidebar`：https://github.com/omdsh-dev/DSH-better-sidebar
 - `upstream/dsh-market`：https://github.com/dsh-market/dsh-market
 - `upstream/analog-canvas`（0.9.2）：https://github.com/cascode-ai/analog-canvas
+- [GenUI 离线适配与缓存准备](patches/dsh-genui/README.md)（`@changfenhuang/dsh-genui`）：https://github.com/omdsh-dev/dsh-genui
 - 外部系统组件 `virtuoso-bridge-lite`（装于 `/opt/virtuoso-bridge-lite`）：https://github.com/Arcadia-1/virtuoso-bridge-lite
 
 ## 本地模拟同事测试账号（Rocky 8.10 WSL）
@@ -71,10 +72,10 @@ DSH、底座运行时和离线插件的发布版本统一取自 [config/versions
 ```bash
 BASE=/var/tmp/novosense-analog-agent-base   # 生产发布目录示例：/nashome/ns503/novalab/current
 
-# 一键启动（任意目录均可执行：自动同步九个标配离线插件、拉起个人 DSH，并用内置绿色中文 Firefox + 雾凇拼音打开）
+# 一键启动（任意目录均可执行：自动同步十二个标配离线插件、拉起个人 DSH，并用内置绿色中文 Firefox + 雾凇拼音打开）
 "$BASE/bin/novalab" open
 
-# 手动同步九个标配离线插件（兼容旧软链 "$BASE/bin/novosense-dsh"）
+# 手动同步十二个标配离线插件（兼容旧软链 "$BASE/bin/novosense-dsh"）
 "$BASE/bin/novalab" sync-plugins
 
 # 其他常用运维命令（后台启动 / 重启 / 停止 / 状态 / 登录地址 / 日志）
@@ -88,7 +89,9 @@ BASE=/var/tmp/novosense-analog-agent-base   # 生产发布目录示例：/nashom
 
 共享底座自带官方绿色简体中文版 **Firefox ESR**（版本见 `config/versions.lock.yaml`，位于 `runtime/firefox/`，企业离线策略禁自动更新与遥测），以及自包含的 **IBus + Rime 雾凇拼音**（`runtime/ime/`）。用户无需安装系统 Firefox 或中文输入法；系统仍需 X11 桌面及 GTK 等基础库。默认优先使用底座浏览器，`--firefox BIN` / `NOVOSENSE_FIREFOX_BIN` 可显式指定，`--system-firefox` 可跳过底座浏览器；`--dry-run` 会打印 `FIREFOX_SOURCE`。详见 [Firefox 与中文输入法说明](docs/engineering/firefox-ime.md)。
 
-默认启用增强侧栏、插件市场、设计库、NovaLab 品牌、账号管理、技能中心、仿真与 PDK 网表引擎（`novosense-sim`）和上下文洞察八个标配插件。市场「发现」列出增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎和上下文洞察五个工程工具。底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–31999` 段 Virtuoso Bridge 隔离端口。启动器默认加载 `config/site-models.patch.yml.example`，新会话使用 fastHub Chat 的 `deepseek/deepseek-v4-pro`。
+底座默认启用 12 个插件，其中市场「发现」展示 9 个工程工具，包括增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎（`novosense-sim`）、Analog Canvas、上下文洞察、GenUI 工程图表、[SVG 预览](plugins/novosense-svg-preview/README.md)和[提问润色](plugins/novosense-prompt-polish/README.md)。其余 3 个为插件市场、NovaLab 品牌与账号管理。
+
+底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–31999` 段 Virtuoso Bridge 隔离端口。启动器默认加载 `config/site-models.patch.yml.example`，新会话使用 fastHub Chat 的 `deepseek/deepseek-v4-pro`。
 
 普通账号的首选端口为 `16000 + UID % 6000`（`16000–21999` 段，例如 `colleague1` 使用 `17001`），`ns503` 等生产账号按工号数字对 `6000` 取模分配（`16503`），若端口冲突则在段内自动递增顺延。`--port` 指定的是 DSH 端口。Virtuoso Bridge 自动分配在 `26000–31999` 段；本机显式指定值须在 `1024–32767`，请自行避开其他服务，详见[端口优先级](docs/engineering/server-baseline.md#bridge-port)。
 
@@ -109,13 +112,13 @@ BASE=/var/tmp/novosense-analog-agent-base   # 生产发布目录示例：/nashom
 
 ### 4. 开发与交付前测试（源码仓库内）
 
-开发机需要 Node 24、pnpm、Python 3.11、Git 和六个自研插件的开发依赖。统一入口是 `./scripts/verify`。新检出仓库用 `git config core.hooksPath .githooks` 启用提交钩子。
+开发机需要 Node 24、pnpm、Python 3.11、Git 和八个自研插件的开发依赖。统一入口是 `./scripts/verify`。新检出仓库用 `git config core.hooksPath .githooks` 启用提交钩子。
 
 ```bash
 # 提交前静态门禁（pre-commit 自动调用）
 ./scripts/verify fast
 
-# 日常交卷：静态门禁、六个插件的类型检查/构建/单测、脚本测试和文档巡检
+# 日常交卷：静态门禁、八个插件的类型检查/构建/单测、脚本测试和文档巡检
 ./scripts/verify quick
 
 # 单查文档入口、路径与版本漂移
@@ -127,4 +130,4 @@ MODE=release NOVOSENSE_BASE_DIR="$PWD/.runtime/base-dist" ./scripts/verify full
 
 `quick` 允许缺少离线底座时跳过对应测试。`full` 需要完整候选底座、上游缓存与真实设计库样例，缺项或发现旧产物即失败。可用 `NOVOSENSE_TEST_WORKSPACE` 指定符合测试约定的工作区绝对路径。每次执行后从 `.runtime/verify/latest.json` 核对各项结果与跳过原因。
 
-`./scripts/test-all.sh` 继续保留兼容，直接运行六个插件与脚本的测试套件。红线与校验规则台账见 [docs/engineering/rules-ledger.md](docs/engineering/rules-ledger.md)。
+`./scripts/test-all.sh` 继续保留兼容，直接运行八个插件与脚本的测试套件。红线与校验规则台账见 [docs/engineering/rules-ledger.md](docs/engineering/rules-ledger.md)。

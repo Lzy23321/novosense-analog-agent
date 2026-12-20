@@ -11,7 +11,7 @@
 
 | 区域 | 服务器典型路径 | 谁能写 | 里面放什么 | 升级/回滚受影响吗？ |
 |---|---|---|---|---|
-| **① 共享只读底座** | `/nashome/ns503/novalab/novalab/current`（软链指向 `releases/<版本号>`） | 发布者或专用管理员组切换版本，版本内容只读 | 程序本体、离线 Node/Python、绿色 Firefox + 便携中文输入法、9 个标配插件、默认 Cadence 文档索引 | 升级建新目录并原子切换软链，旧版本自动保留可一键回滚 |
+| **① 共享只读底座** | `/nashome/ns503/novalab/novalab/current`（软链指向 `releases/<版本号>`） | 发布者或专用管理员组切换版本，版本内容只读 | 程序本体、离线 Node/Python、绿色 Firefox + 便携中文输入法、12 个标配插件、默认 Cadence 文档索引 | 升级建新目录并原子切换软链，旧版本自动保留可一键回滚 |
 | **② 团队共享数据** | `/nashome/ns503/novalab/dsh-shared/` | 按子目录分权 | `site.env`（站点配置）、自定义模型补丁（如 `site-models.patch.yml`）、`shared-skills`（公司共享技能）、`skills-submissions`（全员提报箱）、`telemetry`（团队用量）、`cadence-index`（可选多 IC 版本索引） | **完全不受影响**（独立放在版本目录外，升级/回滚不丢数据） |
 | **③ 个人配置与聊天记录** | `~/.novalab/`（每个同事家目录下各一份） | 仅本人（`0700`） | `user.env`（个人覆盖配置）、`dsh/sessions/`（**全部聊天记录**）、`dsh/skills/`（个人私有技能）、`dsh/.credentials.yaml`（个人速石 Key，`0600`）、`dsh/storages/`（工作区与 `cds.lib` 绑定） | **完全不受影响** |
 | **④ 本机临时盘与热盘** | `/tmp/novalab-<账号>/` 与 `/simulation/<账号>/ai_sim` | 仅本人（`0700`） | Firefox 临时 Profile、XDG 本地缓存（避免 NFS 崩溃）、便携输入法运行态、Virtuoso 实例注册表；`/simulation` 放 Spectre 大波形 | 临时/运行态数据，迁移服务器时**不需要拷贝** |
@@ -467,7 +467,7 @@ unset LD_LIBRARY_PATH
 novalab open
 ```
 
-**作用**：这一条命令会按顺序自动完成 3 件事：① 首次运行时自动初始化 `~/.novalab/` 并安装 9 个离线插件；② 在后台启动当前账号专属端口的 NovaLab 服务；③ 弹出自带绿色 Firefox + 便携中文输入法（Rime），并自动登录你的工作台。
+**作用**：这一条命令会按顺序自动完成 3 件事：① 首次运行时自动初始化 `~/.novalab/` 并安装 12 个离线插件；② 在后台启动当前账号专属端口的 NovaLab 服务；③ 弹出自带绿色 Firefox + 便携中文输入法（Rime），并自动登录你的工作台。
 
 > **如果你是在纯 SSH 终端里操作（没有图形桌面 `DISPLAY`）**：  
 > 改用 `novalab start` 启动服务，然后敲 `novalab url` 拿到登录地址，直接贴到你本机 Windows 浏览器（需通端口或 SSH 端口转发）或远程桌面里打开即可。
@@ -504,7 +504,7 @@ unset LD_LIBRARY_PATH
 ```bash
 novalab sync-plugins && novalab restart
 ```
-- `novalab sync-plugins`：把底座新版本的 9 个标配插件同步进个人配置目录（不碰个人聊天记录和私有 Skill）。
+- `novalab sync-plugins`：把底座新版本的 12 个标配插件同步进个人配置目录（不碰个人聊天记录和私有 Skill）。
 - `novalab restart`：平滑重启当前账号的 NovaLab 服务，刷新网页即可用到新版。
 
 ### 8.2 管理员一键回滚（发现新版本有问题时 3 秒切回上一版）
@@ -576,7 +576,7 @@ novalab start
 
 **作用**：
 - `chmod 700` / `chmod 600`：恢复安全权限（NovaLab 会严格检查密钥和个人目录不能对他人可读）。
-- `novalab init --reinit-plugins`：按新服务器底座路径干净重建 `profiles/` 里的 9 个插件，不触碰刚恢复出来的 `sessions/` 和 `skills/`。
+- `novalab init --reinit-plugins`：按新服务器底座路径干净重建 `profiles/` 里的 12 个插件，不触碰刚恢复出来的 `sessions/` 和 `skills/`。
 
 #### 场景 2：从极早期旧目录 `~/.novosense-analog-agent` 迁到新版 `~/.novalab`
 
@@ -630,7 +630,7 @@ novalab start
 | `novalab status` | 查看当前服务状态、监听端口和本机存活的 Virtuoso 实例（不泄露令牌） |
 | `novalab url` | 查看最新登录链接（含个人登录令牌，**切勿发给他人**） |
 | `novalab logs -n 100` / `novalab logs -f` | 查看最近 100 行日志 / 实时追踪个人服务日志 |
-| `novalab sync-plugins` | 底座升级后同步最新 9 个标配插件到个人目录 |
+| `novalab sync-plugins` | 底座升级后同步最新 12 个标配插件到个人目录 |
 | `novalab init --reinit-plugins` | 重建插件运行环境（迁机后或插件异常时使用，不删聊天记录） |
 | `novalab-firefox --dsh` | 单独用内置绿色中文 Firefox 打开当前用户的 NovaLab 界面 |
 | `novalab-firefox --dry-run --dsh` | 仅打印 Firefox 启动参数与隔离环境，不真正拉起浏览器（排错用） |

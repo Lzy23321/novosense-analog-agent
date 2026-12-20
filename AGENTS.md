@@ -27,7 +27,7 @@
 | 什么时候 | 从仓库根目录运行 | 查什么 |
 |---|---|---|
 | 提交前（`pre-commit` 自动执行） | `./scripts/verify fast` | 约 2 秒，查语法、架构红线与测试完整性 |
-| 日常交卷 | `./scripts/verify quick` | 静态门禁、六个插件构建与单测、脚本测试、文档巡检 |
+| 日常交卷 | `./scripts/verify quick` | 静态门禁、八个插件构建与单测、脚本测试、文档巡检 |
 | 发版 | `MODE=release NOVOSENSE_BASE_DIR=<底座路径> ./scripts/verify full` | 对指定候选底座运行严格验收 |
 | 单查文档 | `./scripts/verify docs` | 查入口、路径与版本漂移 |
 | 双同事 Firefox 验收 | `./scripts/verify ui --base <底座路径>` | 查共享底座只读、实例与端口隔离 |

@@ -167,15 +167,15 @@
 
 本地开发工具 `novosense-mock-fasthub` 的管理员页面使用用户名 `admin`，密码从启动者私有状态目录的 `admin.token`（`0600`）读取。每次启动生成新令牌，也可通过 `MOCK_FASTHUB_ADMIN_TOKEN` 提供。脚本访问管理 API 时使用 `X-Admin-Token`，写操作还需原有的 `X-Requested-With` 校验头。修改上游地址时须同时提供新密钥或清除旧密钥。
 
-双账号验收使用 `scripts/accept-colleagues.sh --firefox`。测试为两名员工建立独立 HOME，启动回环 mock fastHub，并给测试管理员授予共享遥测快照的读取权限。验收环境可在独立网络命名空间中仅启用回环网卡。浏览器使用共享底座中的 Firefox 和临时 profile，执行绑定、刷新、换绑、设计库及总览操作。
+双账号验收使用 `scripts/accept-colleagues.sh --firefox`。验收脚本在临时只读底座的 `<BASE>/config/site.env` 中指定首个测试账号为管理员，复用候选底座的程序和资源，保留原站点配置。测试为两名员工建立独立 HOME，启动回环 mock fastHub，并给测试管理员授予共享遥测快照的读取权限。验收环境可在独立网络命名空间中仅启用回环网卡。浏览器使用共享底座中的 Firefox 和临时 profile，执行绑定、刷新、换绑、设计库及总览操作。
 
 使用 `/nashome/ns503/novalab/current/bin/novalab open` 启动个人工作台。默认配置在 `~/.novalab/user.env`，会话与凭证在 `~/.novalab/dsh/`。旧命令通过相对软链调用同一启动器。升级前先用旧底座停止个人服务，按需备份并迁移个人数据，新启动器不会自动迁移。运行目录取 `id -un` 返回的账号名，保留其中的点号。
 
 启动器先读取进程环境，再按个人 `user.env`、底座 `config/site.env` 的顺序取值。端口可用 `--port` 覆盖 `NOVOSENSE_PORT`，老配置 `NOVOSENSE_DSH_PORT` 仍可使用。`colleague1`、`colleague2`、`ns503` 的默认 DSH 端口分别为 `17001`、`17002`、`16503`。站点可在各服务保留段内调整 base 和 span。自动选择遇占用时在 DSH 段内回绕，如果探测后绑定仍遇占用，最多启动五次。`--port` 固定端口，遇占用即报错。显式 DSH / Bridge 端口接受 `1024–32767`。本地 `launcher.lock` 由内核 `flock` 管理，空闲时文件可以保留，进程退出后锁自动释放。
 
-站点配置可设置 `NOVOSENSE_FASTHUB_URL`、`NOVOSENSE_ADMIN_USERS`、`NOVOSENSE_TELEMETRY_DIR`、`NOVOSENSE_SHARED_SKILLS_DIR`、`NOVOSENSE_SKILL_SUBMISSIONS_DIR`、`NOVOSENSE_PROJECT_SKILLS_DIR`、`NOVOSENSE_NFS_POLLING` 与 `NOVOSENSE_CHOKIDAR_INTERVAL`。生产站点应按管理员身份配置共享目录的操作系统读取权限，普通员工仅需向目录发布自己的快照。修改 `NOVOSENSE_FASTHUB_URL` 后启动器将默认模型模板渲染为本用户运行目录中的 `site-models.patch.yml`（`0600`），使绑定、余额与三类模型使用同一地址。`NOVOSENSE_SITE_MODELS_PATCH` 可指向自定义补丁，启动器直接传入该文件。`NOVOSENSE_DEFAULT_LOCALE` 控制新配置的默认语言，`NOVOSENSE_ALLOW_NATIVE_PICKER=true` 允许 DSH 使用图形环境中的原生选择器。新会话默认走 fastHub Chat 的 `deepseek/deepseek-v4-pro`。模板关闭 DeepSeek 官方 API Key 和账号两个公网入口。
+站点配置可设置 `NOVOSENSE_FASTHUB_URL`、`NOVOSENSE_ADMIN_USERS`、`NOVOSENSE_ADMIN_GROUP`、`NOVOSENSE_TELEMETRY_DIR`、`NOVOSENSE_SHARED_SKILLS_DIR`、`NOVOSENSE_SKILL_SUBMISSIONS_DIR`、`NOVOSENSE_PROJECT_SKILLS_DIR`、`NOVOSENSE_NFS_POLLING` 与 `NOVOSENSE_CHOKIDAR_INTERVAL`。生产站点应按管理员身份配置共享目录的操作系统读取权限，普通员工仅需向目录发布自己的快照。修改 `NOVOSENSE_FASTHUB_URL` 后启动器将默认模型模板渲染为本用户运行目录中的 `site-models.patch.yml`（`0600`），使绑定、余额与三类模型使用同一地址。`NOVOSENSE_SITE_MODELS_PATCH` 可指向自定义补丁，启动器直接传入该文件。`NOVOSENSE_DEFAULT_LOCALE` 控制新配置的默认语言，`NOVOSENSE_ALLOW_NATIVE_PICKER=true` 允许 DSH 使用图形环境中的原生选择器。新会话默认走 fastHub Chat 的 `deepseek/deepseek-v4-pro`。模板关闭 DeepSeek 官方 API Key 和账号两个公网入口。
 
-离线包按 `plugins-offline/installed-manifest.json` 预装 9 个插件；市场「发现」展示 `plugins-offline/plugins.json` 中的 6 个工程工具（增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎、Analog Canvas、上下文洞察）。启动器将 `NOVOSENSE_ANALOG_CANVAS_DIST` 默认指向底座 `runtime/analog-canvas`，显式覆盖只应指向可信产物，Host 会在进程内加载其中的代码。底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–31999` 段 Virtuoso Bridge 隔离端口。
+离线包按 `plugins-offline/installed-manifest.json` 预装 12 个插件；市场「发现」展示 `plugins-offline/plugins.json` 中的 9 个工程工具（增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎、Analog Canvas、上下文洞察、GenUI 工程图表、SVG 预览、提问润色）。启动器将 `NOVOSENSE_ANALOG_CANVAS_DIST` 默认指向底座 `runtime/analog-canvas`，显式覆盖只应指向可信产物，Host 会在进程内加载其中的代码。底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–31999` 段 Virtuoso Bridge 隔离端口。
 ---
 
 ## 7. NovaLab 对外命令与目录命名规范

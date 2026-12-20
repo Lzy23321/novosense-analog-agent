@@ -90,6 +90,7 @@ test('CLI appends versioned JSONL, compares last matching scenario and returns 1
   assert.equal(report.costUsd, 250 / 1e6);
   assert.equal(report.versions.dsh, readVersions().versions.dsh);
   assert.ok(report.versions.plugins['novosense-sim']);
+  assert.ok(report.versions.plugins['@changfenhuang/dsh-genui']);
   assert.equal(readVersions(dir).sha, 'unknown');
   assert.equal(fs.readFileSync(ledger, 'utf8').trim().split('\n').length, 3);
 });

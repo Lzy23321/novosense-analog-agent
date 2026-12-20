@@ -2,6 +2,8 @@
 
 locked_value() {
   local file=$1 key=$2 section=${3:-}
+  # YAML reserves @ at the start of a scalar, so scoped npm keys are quoted.
+  if [[ $section == plugins && $key == @*/* ]]; then key="\"$key\""; fi
   awk -v key="$key" -v section="$section" '
     /^[^[:space:]#]/ { active = ($0 == section ":") }
     {
@@ -12,7 +14,8 @@ locked_value() {
       }
     }
     END {
-      if (count != 1 || value !~ /^ +"[A-Za-z0-9.+_-]+"$/) {
+      valid = (key == "dshGenuiPatchDir" ? value ~ /^ +"patches\/[a-z0-9-]+"$/ : value ~ /^ +"[A-Za-z0-9.+_-]+"$/)
+      if (count != 1 || !valid) {
         print "E_VERSION_LOCK: missing, duplicate or invalid " section "/" key " in " FILENAME > "/dev/stderr"
         exit 1
       }

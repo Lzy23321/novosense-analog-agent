@@ -13,6 +13,9 @@ dsh_version=$(locked_value "$lock" dsh)
 pnpm_version=$(locked_value "$lock" pnpm)
 canvas_version=$(locked_value "$lock" analogCanvas)
 canvas_commit=$(locked_value "$lock" analogCanvasCommit)
+genui_commit=$(locked_value "$lock" dshGenuiCommit)
+genui_patch=$(locked_value "$lock" dshGenuiPatchDir)
+genui_sha256=$(locked_value "$lock" dshGenuiOfflineSha256)
 locked_plugin_version() {
   local version
   version=$(locked_value "$lock" "$1" plugins) || return 1
@@ -63,6 +66,7 @@ done
 [[ $node_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid Node version: $node_version"
 [[ $pnpm_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid pnpm version: $pnpm_version"
 [[ $canvas_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $canvas_commit =~ ^[0-9a-f]{40}$ ]] || die 'invalid Analog Canvas lock'
+[[ $genui_commit =~ ^[0-9a-f]{40}$ && $genui_sha256 =~ ^[0-9a-f]{64}$ ]] || die 'invalid GenUI lock'
 [[ $dsh_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] ||
   die "invalid DSH version: $dsh_version"
 [[ $firefox_version =~ ^[0-9]+(\.[0-9]+)+([a-z][a-z0-9]*)?$ ]] ||
@@ -328,15 +332,15 @@ export PNPM_CONFIG_FETCH_TIMEOUT=120000 PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE=
 offline_args=()
 if [[ $offline == true ]]; then
   offline_args=(--offline)
-  export PNPM_CONFIG_OFFLINE=true npm_config_offline=true
+  export PNPM_CONFIG_OFFLINE=true npm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0
   export HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 NO_PROXY=
   export http_proxy=$HTTP_PROXY https_proxy=$HTTPS_PROXY all_proxy=$ALL_PROXY no_proxy=
 fi
 bounded() { timeout --kill-after=10s 15m "$@"; }
 
-canvas_install() {
+install_with_local_cache() {
   if [[ $offline == true && $cache == "$repo/.runtime/cache" && -d ${HOME:-}/.local/share/pnpm/store ]]; then
-    log 'trying the local development pnpm cache for the offline Canvas build'
+    log 'trying the local development pnpm cache for the offline build'
     if bounded env -u PNPM_CONFIG_STORE_DIR -u XDG_DATA_HOME -u XDG_CACHE_HOME "$@"; then return 0; fi
     log 'retrying with the base builder cache'
   fi
@@ -419,8 +423,8 @@ build_plugin() (
       pkg.packageManager = "pnpm@" + process.argv[1];
       fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
     ' "$pnpm_version"
-    if [[ $name == novosense-analog-canvas ]]; then
-      canvas_install pnpm install --frozen-lockfile --ignore-scripts --fetch-retries=0 "${offline_args[@]}"
+    if [[ $name == novosense-analog-canvas || $name == novosense-skill-hub || $name == novosense-svg-preview || $name == novosense-prompt-polish ]]; then
+      install_with_local_cache pnpm install --frozen-lockfile --ignore-scripts --fetch-retries=0 "${offline_args[@]}"
     else
       bounded pnpm install --frozen-lockfile --ignore-scripts "${offline_args[@]}"
     fi
@@ -469,7 +473,7 @@ if (Object.hasOwn(descriptions, name)) {
   locale.meta.description = pkg.description;
   fs.writeFileSync('locale/zh.json', JSON.stringify(locale, null, 2) + '\n');
 }
-if (name === 'novosense-analog-canvas') {
+if (name === 'novosense-analog-canvas' || name === 'novosense-svg-preview') {
   pkg.description = JSON.parse(fs.readFileSync('locale/zh.json', 'utf8')).meta.description;
 }
 if (name === 'dshmarket') {
@@ -560,7 +564,7 @@ build_canvas() (
       die 'Analog Canvas checkout does not match config/versions.lock.yaml'
     log "building Analog Canvas $canvas_version @ $canvas_commit"
     export NOVOSENSE_PNPM_BIN="$dist/runtime/pnpm/node_modules/pnpm/bin/pnpm.cjs"
-    canvas_install node "$patch_dir/build-offline-analog-canvas.mjs" --stage-dir "$work/canvas-stage" \
+    install_with_local_cache node "$patch_dir/build-offline-analog-canvas.mjs" --stage-dir "$work/canvas-stage" \
       --out "$work/canvas-dist" "${offline_args[@]}"
     mkdir -p -- "$cached"
     cp -a -- "$work/canvas-dist/"{runtime,dist-novosense} "$cached/"
@@ -581,14 +585,39 @@ NODE
 )
 build_canvas
 
-names=(dsh-better-sidebar dshmarket novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context)
+build_genui() (
+  local archive=$1 version=$2 patch_dir="$repo/$genui_patch" offline=true
+  local filename=${archive##*/} cached="$cache/dsh-genui-dist/${archive##*/}"
+  # The verifier executes bundle code. Check the pinned bytes in our private
+  # staging directory before running it, even on a warm cache.
+  if [[ -f $cached && ! -L $cached ]] && cp -- "$cached" "$archive" &&
+      [[ $(sha256sum < "$archive") == "$genui_sha256 "* ]]; then
+    log "using verified GenUI cache $cached"
+  else
+    log "rebuilding offline GenUI from $cache/dsh-genui-src"
+    install_with_local_cache node "$patch_dir/build-offline-dsh-genui.mjs" --offline \
+      --src "$cache/dsh-genui-src" --out "$work/genui" --pnpm "$dist/runtime/pnpm/bin/pnpm"
+    mv -fT -- "$work/genui/$filename" "$archive"
+    [[ $(sha256sum < "$archive") == "$genui_sha256 "* ]] || die 'GenUI archive differs from the offline lock'
+  fi
+  bounded node "$patch_dir/verify.mjs" "$archive"
+  tar -xzOf "$archive" package/package.json | node -e '
+    const pkg = JSON.parse(require("node:fs").readFileSync(0));
+    if (pkg.version !== process.argv[1] || pkg.novosense?.revision !== process.argv[2] ||
+        pkg.novosense.fenceSection !== "minimal") throw Error("GenUI package does not match lock or default policy");
+  ' "$version" "$genui_commit"
+)
+
+names=(dsh-better-sidebar dshmarket novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context @changfenhuang/dsh-genui novosense-svg-preview novosense-prompt-polish)
 archives=()
 for name in "${names[@]}"; do
   version=$(locked_plugin_version "$name")
-  archive="$tarballs/$name-$version.tgz"
+  filename=${name#@}
+  archive="$tarballs/${filename//\//-}-$version.tgz"
   case $name in
     dsh-better-sidebar) build_plugin "$repo/upstream/DSH-better-sidebar" "$name" "$version" ws yaml ;;
     dshmarket) build_plugin "$repo/upstream/dsh-market" "$name" "$version" js-yaml argparse undici ;;
+    @changfenhuang/dsh-genui) build_genui "$archive" "$version" ;;
     dsh-context)
       bounded node "$repo/patches/dsh-context/build-offline-dsh-context.mjs" --out "$archive" \
         --cache-dir "$repo/upstream/dsh-context-cache" --base-dsh-dir "$dist/dsh" ;;
@@ -627,11 +656,20 @@ const entries = [
     'Offline schematic editor and session-authorized circuit tools'],
   ['dsh-context', 'bowenliang123', 'https://github.com/bowenliang123/dsh-context',
     'Balance and context usage'],
+  ['@changfenhuang/dsh-genui', 'omdsh-dev', 'https://github.com/omdsh-dev/dsh-genui',
+    'Offline interactive charts, forms and 3D scenes'],
+  ['novosense-svg-preview', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-svg-preview',
+    'Safe SVG preview and export'],
+  ['novosense-prompt-polish', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-prompt-polish',
+    'Preview and review suggested edits to analog IC prompts'],
 ];
 const plugins = entries.map(([name, owner, url, en], index) => {
   const tarball = tarballs[index];
   const manifest = JSON.parse(execFileSync('tar', ['-xzOf', path.join(dir, tarball), 'package/package.json']));
-  const { version, description: zh } = manifest;
+  const { version } = manifest;
+  const zh = name === '@changfenhuang/dsh-genui'
+    ? JSON.parse(execFileSync('tar', ['-xzOf', path.join(dir, tarball), 'package/locale/zh.json'])).meta.description
+    : manifest.description;
   if (manifest.name !== name || !zh) throw new Error('Invalid offline manifest: ' + tarball);
   return {
     name, owner, url, category: 'tools', description: { zh, en }, npm: name, install: name,
@@ -639,7 +677,7 @@ const plugins = entries.map(([name, owner, url, en], index) => {
   };
 });
 fs.writeFileSync(path.join(dir, 'installed-manifest.json'), JSON.stringify({ plugins }, null, 2) + '\n');
-const discoverable = new Set(['dsh-better-sidebar', 'novosense-design-library', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context']);
+const discoverable = new Set(['dsh-better-sidebar', 'novosense-design-library', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context', '@changfenhuang/dsh-genui', 'novosense-svg-preview', 'novosense-prompt-polish']);
 const marketPlugins = plugins.filter(plugin => discoverable.has(plugin.name));
 const catalog = {
   updated, count: marketPlugins.length, label: { zh: '纳芯智研离线插件库', en: 'Novosense offline plugins' },
@@ -753,6 +791,9 @@ pnpm: "$actual_pnpm"
 dsh: "$dsh_version"
 analogCanvas: "$canvas_version"
 analogCanvasCommit: "$canvas_commit"
+dshGenuiCommit: "$genui_commit"
+dshGenuiPatchDir: "$genui_patch"
+dshGenuiOfflineSha256: "$genui_sha256"
 plugins:
 EOF
 {
@@ -760,8 +801,10 @@ EOF
     name=${names[$index]}
     archive=${archives[$index]}
     digest=$(sha256sum < "$archive")
+    key=$name
+    if [[ $name == @*/* ]]; then key="\"$name\""; fi
     printf '  %s:\n    version: "%s"\n    tarball: "%s"\n    sha256: "%s"\n' \
-      "$name" "$(locked_plugin_version "$name")" "${archive#"$dist/"}" "${digest%% *}"
+      "$key" "$(locked_plugin_version "$name")" "${archive#"$dist/"}" "${digest%% *}"
   done
   if [[ $build_firefox == true ]]; then
     printf 'firefox: "%s"\nfirefoxLang: "%s"\nfirefoxPath: "%s"\n' "$firefox_version" "$firefox_lang" "$firefox_path"

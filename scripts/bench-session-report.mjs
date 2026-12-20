@@ -64,9 +64,9 @@ export function readVersions(repo = root) {
   const versions = { plugins: {} }
   if (fs.existsSync(file)) {
     const yaml = fs.readFileSync(file, 'utf8')
-    for (const [, indent, key, value] of yaml.matchAll(/^(  )?([\w-]+): +"([\w.+-]+)"/gm)) {
+    for (const [, indent, key, scoped, value] of yaml.matchAll(/^(  )?(?:([\w-]+)|"(@[\w-]+\/[\w-]+)"): +"([\w.+/-]+)"/gm)) {
       const section = indent ? versions.plugins : versions
-      section[key] = value
+      section[key ?? scoped] = value
     }
   }
   const git = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: repo, encoding: 'utf8', timeout: 3000 })

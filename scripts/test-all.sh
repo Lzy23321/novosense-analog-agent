@@ -39,7 +39,7 @@ if [[ $NOVOSENSE_TEST_MODE == dev && ! -d $canvas_dist ]]; then
   if [[ ! -d $canvas_dist ]]; then canvas_dist="$PWD/.runtime/cache/analog-canvas-build/dist"; fi
   canvas_dist=${NOVOSENSE_ANALOG_CANVAS_DIST:-${ANALOG_CANVAS_DIST:-$canvas_dist}}
 fi
-for plugin in novosense-{brand,design-library,account-admin,skill-hub,sim,analog-canvas}; do
+for plugin in novosense-{brand,design-library,account-admin,skill-hub,sim,analog-canvas,svg-preview,prompt-polish}; do
   printf '\n检查 %s\n' "$plugin"
   (
     if [[ $plugin == novosense-analog-canvas ]]; then

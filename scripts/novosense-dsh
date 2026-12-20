@@ -11,7 +11,7 @@ usage() {
 用法：novalab [--base DIR] <命令> [选项]
   open [--port PORT] [--workspace DIR]     一键启动 DSH 并用内置绿色中文 Firefox 打开（推荐）
   init [--reinit-plugins]                 初始化个人配置和离线插件
-  sync-plugins                           同步九个标配离线插件
+  sync-plugins                           同步十二个标配离线插件
   start|restart [--foreground] [--port PORT] [--workspace DIR]
   stop                                   停止个人服务
   status [--json]                         查看 DSH 和存活的 Virtuoso 实例（不输出登录令牌）
@@ -350,7 +350,7 @@ const items = plugins.map(({ name, version, tarball }) => {
   if (!version || !/^\.\/tarballs\/[\w.+-]+\.tgz$/.test(tarball)) throw new Error('Invalid offline tarball');
   return { name, version, tarball: path.join(dir, tarball) };
 });
-const required = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context'];
+const required = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context', '@changfenhuang/dsh-genui', 'novosense-svg-preview', 'novosense-prompt-polish'];
 if (items.length !== required.length || !required.every(name => items.some(item => item.name === name))) process.exit(1);
 process.stdout.write(JSON.stringify(items));
 JS
@@ -390,7 +390,7 @@ check_plugins() {
     rm -f -- "$dump"; die 5 'DSH 最终配置校验失败，请检查个人配置和插件'
   fi
   local plugin
-  for plugin in better-sidebar dsh-market novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context; do
+  for plugin in better-sidebar dsh-market novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context @changfenhuang/dsh-genui novosense-svg-preview novosense-prompt-polish; do
     grep -Fq -- "$plugin" "$dump" || { rm -f -- "$dump"; die 5 "最终配置缺少 $plugin"; }
   done
   rm -f -- "$dump"
@@ -462,14 +462,14 @@ JS
     for tb in "${tarballs[@]}"; do
       [[ -r ${tb#*@file:} ]] || die 3 "缺少离线插件包：${tb#*@file:}"
     done
-    printf '正在从本地离线包同步九个标配插件……\n'
+    printf '正在从本地离线包同步十二个标配插件……\n'
     (cd -- "$DSH_HOME" && timeout 180s "$DSH_BIN" plugin --profile web add --offline --ignore-scripts "${tarballs[@]}") ||
       die 5 '离线插件安装失败'
   fi
   ensure_default_locale
   check_plugins
   sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS" > "$DSH_HOME/profiles/web/.novosense-plugins"
-  printf '个人初始化完成：%s（九个标配插件已校验）\n' "$DSH_HOME"
+  printf '个人初始化完成：%s（十二个标配插件已校验）\n' "$DSH_HOME"
 }
 valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1024 && 10#$1 < 32768)); }
 check_range() {

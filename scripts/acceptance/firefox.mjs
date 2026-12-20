@@ -1,6 +1,7 @@
 // Run inside the acceptance worker, with its fresh HOME, mock and authenticated DSH.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { constants, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { once } from 'node:events'
 import { join } from 'node:path'
@@ -301,8 +302,8 @@ async function verifyBrowser() {
   const readManifest = async file => JSON.parse(await readFile(join(base, 'plugins-offline', file), 'utf8'))
   const { plugins, count } = await readManifest('plugins.json')
   const { plugins: installed } = await readManifest('installed-manifest.json')
-  const names = ['dsh-better-sidebar', 'dsh-context', 'novosense-analog-canvas', 'novosense-design-library', 'novosense-sim', 'novosense-skill-hub']
-  assert.equal(count, 6)
+  const names = ['@changfenhuang/dsh-genui', 'dsh-better-sidebar', 'dsh-context', 'novosense-analog-canvas', 'novosense-design-library', 'novosense-prompt-polish', 'novosense-sim', 'novosense-skill-hub', 'novosense-svg-preview']
+  assert.equal(count, 9)
   assert.deepEqual(plugins.map(p => p.name).sort(), names)
   assert.deepEqual(installed.map(p => p.name).sort(), [...names, 'dshmarket', 'novosense-account-admin', 'novosense-brand'].sort())
   for (const { description } of plugins) assert.match(description.zh, /\p{Script=Han}/u)

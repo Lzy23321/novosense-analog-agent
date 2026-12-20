@@ -291,17 +291,36 @@ function prepareDsh(base, web = 'env > "$HOME/child.env"\nsleep 0.2') {
   fs.mkdirSync(path.join(base, 'runtime/node/bin'), { recursive: true });
   fs.symlinkSync(process.execPath, path.join(base, 'runtime/node/bin/node'));
   write(path.join(base, 'runtime/pnpm/bin/pnpm'), '#!/bin/sh\nexit 0\n', 0o700);
-  const bundles = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context'];
-  const plugins = bundles.map(name => ({ name, version: '1', tarball: './tarballs/' + name + '.tgz' }));
+  const bundles = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context', '@changfenhuang/dsh-genui', 'novosense-svg-preview', 'novosense-prompt-polish'];
+  const plugins = bundles.map(name => ({ name, version: '1', tarball: './tarballs/' + name.replace(/^@/, '').replace('/', '-') + '.tgz' }));
   for (const { tarball } of plugins) write(path.join(base, 'plugins-offline', tarball), '');
   write(path.join(base, 'plugins-offline/installed-manifest.json'), JSON.stringify({ plugins }));
   write(path.join(base, 'plugins-offline/SHA256SUMS'), '');
   write(path.join(base, 'dsh/node_modules/.bin/dsh'), `#!/bin/bash
-if [[ $1 == plugin ]]; then mkdir -p "$DSH_HOME/profiles/web"; exit; fi
+if [[ $1 == plugin ]]; then mkdir -p "$DSH_HOME/profiles/web"; printf '%s\\n' "$@" > "$HOME/plugin-args"; exit; fi
 if [[ " $* " == *" --dump-config "* ]]; then echo 'better-sidebar dsh-market ${bundles.join(' ')}'; exit; fi
 ${web}
 `, 0o700);
 }
+
+test('sync-plugins passes the scoped GenUI package as one named local archive and requires all twelve bundles', t => {
+  const { home, base, env } = launcherFixture(t);
+  prepareDsh(base);
+  const sync = ['--base', base, 'sync-plugins'];
+  run(script('novalab'), sync, env);
+  const args = fs.readFileSync(path.join(home, 'plugin-args'), 'utf8').trim().split('\n');
+  assert.deepEqual(args.slice(0, 6), ['plugin', '--profile', 'web', 'add', '--offline', '--ignore-scripts']);
+  assert.equal(args.length, 18);
+  const offline = path.join(base, 'plugins-offline');
+  for (const name of ['@changfenhuang/dsh-genui', 'novosense-svg-preview', 'novosense-prompt-polish']) {
+    const file = name === '@changfenhuang/dsh-genui' ? 'changfenhuang-dsh-genui' : name;
+    assert.ok(args.includes(name + '@file:' + path.join(offline, 'tarballs', file + '.tgz')));
+  }
+  const manifest = path.join(offline, 'installed-manifest.json');
+  const { plugins } = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  write(manifest, JSON.stringify({ plugins: plugins.slice(0, 9) }));
+  assert.match(run(script('novalab'), sync, env, 3).stderr, /installed-manifest/);
+});
 
 test('virtuoso-hook backs up once, updates only its guarded block and preserves engineer code', t => {
   const { home, base, env } = launcherFixture(t);
