@@ -1,15 +1,16 @@
-import { apiPrefix, STANDALONE_SESSION_ID, type CanvasEvent, type OpenResult } from '../shared/types.ts'
+import { apiPrefix, STANDALONE_SESSION_ID, type CanvasNotice, type OpenResult } from '../shared/types.ts'
 import { ApiError, post, type Target } from './api.ts'
 import type { CanvasSessionManager } from './canvas-session-manager.ts'
 import type { ClientContext, Sidebar } from './client-context.ts'
 import type { CloseCoordinator, ExportDialogRequest, ImportDialogRequest } from './close-coordinator.ts'
-import { hostRouteUrl } from './host-route-url.ts'
+import { eventSocket } from './event-socket.ts'
 import { localeCode, pluginId } from './locales.ts'
 
-function parseEvent(data: string): CanvasEvent | undefined {
+function parseEvent(data: string): CanvasNotice | undefined {
   try {
     const event = JSON.parse(data)
     if ((event?.type === 'open' || event?.type === 'focus') &&
+      Number.isSafeInteger(event.sequence) && event.sequence > 0 &&
       typeof event.editorInstanceId === 'string' && event.editorInstanceId &&
       typeof event.sessionId === 'string' && event.sessionId && typeof event.title === 'string') {
       return event
@@ -35,27 +36,53 @@ export class CanvasClient {
   listen() {
     const controller = new AbortController()
     const { signal } = controller
-    const source = new EventSource(hostRouteUrl(`${apiPrefix}/events`))
-    source.addEventListener('message', event => {
-      const value = parseEvent(event.data)
-      if (!value || value.sessionId === STANDALONE_SESSION_ID || this.sidebar.isTabEnabled?.(pluginId) === false) return
-      const panel = this.mounted.get(value.editorInstanceId)
-      if (panel && panel.target.sessionId !== value.sessionId) return
-      if (value.type === 'open' && !panel) this.requested.add(value.editorInstanceId)
-      this.reveal(value)
-      if (value.type !== 'open' || !panel) return
-      void post('status', { sessionId: value.sessionId }, signal).then(({ instances }) => {
-        const current = instances.find(item => item.editorInstanceId === value.editorInstanceId && item.sessionId === value.sessionId)
-        if (!signal.aborted && this.mounted.get(value.editorInstanceId) === panel && current && !current.handoff &&
+    const deferred = new Map<string, CanvasNotice>()
+    let sequence = 0
+    const reconcile = async (value: CanvasNotice) => {
+      const { sessionId, editorInstanceId, sequence } = value
+      const panel = this.mounted.get(editorInstanceId)
+      if (panel && panel.target.sessionId !== sessionId) return
+      if (!panel && globalThis.document?.hidden) {
+        if (deferred.size >= 128) deferred.delete(deferred.keys().next().value!)
+        deferred.set(editorInstanceId, value)
+        return
+      }
+      try {
+        const { instances, claimed } = await post('status', {
+          sessionId, claim: { editorInstanceId, sequence, mounted: !!panel },
+        }, signal)
+        const current = instances.find(item => item.editorInstanceId === editorInstanceId && item.sessionId === sessionId)
+        if (signal.aborted || claimed !== true || !current) return
+        if (value.type === 'open' && !panel) this.requested.add(editorInstanceId)
+        this.reveal(value)
+        if (value.type === 'open' && panel && this.mounted.get(editorInstanceId) === panel && !current.handoff &&
             (current.connected === false || current.surface === 'standalone')) panel.recover()
-      }).catch(error => {
+      } catch (error) {
         if (!signal.aborted) console.warn(pluginId, 'status', error instanceof ApiError ? error.code : 'NETWORK')
-      })
-    }, { signal })
+      }
+    }
+    const flush = () => {
+      if (document.hidden) return
+      for (const value of deferred.values()) void reconcile(value)
+      deferred.clear()
+    }
+    globalThis.document?.addEventListener?.('visibilitychange', flush, { signal })
+    const stopSocket = eventSocket(this.ctx.connection, apiPrefix + '/ws', text => {
+      const value = parseEvent(text)
+      if (!value || value.sequence <= sequence || value.sessionId === STANDALONE_SESSION_ID ||
+          this.sidebar.isTabEnabled?.(pluginId) === false) return
+      sequence = value.sequence
+      void reconcile(value)
+    }, () => {
+      // A fresh Host can restart numbering. It replays unclaimed events in sequence order.
+      sequence = 0
+      deferred.clear()
+    })
     const stopTheme = this.listenTheme()
     return () => {
       controller.abort()
-      source.close()
+      stopSocket()
+      deferred.clear()
       stopTheme()
       this.requested.clear()
     }

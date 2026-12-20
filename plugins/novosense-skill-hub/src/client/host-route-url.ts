@@ -35,3 +35,10 @@ function directoryBase(baseUrl: string): string {
 export function hostRouteUrl(path: string, baseUrl: string = hostHttpBase()): URL {
   return new URL(path.replace(/^\/+/, ''), directoryBase(baseUrl))
 }
+
+export function hostWebSocketUrl(path: string): URL {
+  const base = (globalThis as { __DSH_TRANSPORT__?: { streamBaseUrl?: string } }).__DSH_TRANSPORT__?.streamBaseUrl
+  const url = hostRouteUrl(path, base || globalThis.document?.baseURI)
+  url.protocol = url.protocol === 'https:' || url.protocol === 'wss:' ? 'wss:' : 'ws:'
+  return url
+}

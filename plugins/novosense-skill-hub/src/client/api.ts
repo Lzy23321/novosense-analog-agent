@@ -61,61 +61,6 @@ export function createApi(session: SessionScope) {
 }
 export type HubApi = ReturnType<typeof createApi>
 
-export function subscribeEvents(onChange: () => void, base?: string): () => void {
-  let stream: EventSource | undefined
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let delay = 1000
-  let closed = false
-  let lastRevision: number | undefined
-  function reconnect() {
-    stream?.close()
-    stream = undefined
-    if (closed || timer !== undefined) return
-    timer = setTimeout(() => { timer = undefined; connect() }, delay)
-    delay = Math.min(delay * 2, 30000)
-  }
-  function connect() {
-    if (closed) return
-    try {
-      const source = new EventSource(route('events', {}, base))
-      stream = source
-      source.onopen = () => {
-        if (stream !== source) return
-        // A reconnect may follow a host restart or changes missed while disconnected.
-        onChange()
-      }
-      source.addEventListener('change', event => {
-        if (stream !== source) return
-        delay = 1000
-        let revision: number | undefined
-        try {
-          revision = JSON.parse((event as MessageEvent<string>).data).revision
-        } catch {
-          // allow-silent-catch: A change event without a readable revision still triggers a full refresh below.
-        }
-        if (revision !== undefined && revision === lastRevision) return
-        lastRevision = revision
-        onChange()
-      })
-      source.onerror = () => { if (stream === source) reconnect() }
-    } catch { reconnect() }
-  }
-  const stop = () => { closed = true; stream?.close(); stream = undefined; clearTimeout(timer) }
-  const onUnload = () => stop()
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('pagehide', onUnload)
-    window.addEventListener('beforeunload', onUnload)
-  }
-  connect()
-  return () => {
-    stop()
-    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-      window.removeEventListener('pagehide', onUnload)
-      window.removeEventListener('beforeunload', onUnload)
-    }
-  }
-}
-
 export async function downloadSkill(api: HubApi, skill: SkillKey) {
   const { filename, base64 } = await api.export(skill)
   const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0))

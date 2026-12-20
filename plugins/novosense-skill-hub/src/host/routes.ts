@@ -1,11 +1,20 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Duplex } from 'node:stream'
+import { WebSocket, WebSocketServer } from 'ws'
 import { MAX_PACKAGE_BYTES, ROUTE_PREFIX } from '../shared/constants'
 import type { ApproveRequest, DeletePersonalRequest, ImportRequest, ProjectBindingRequest, PublishProjectRequest, RejectRequest, RestorePrevRequest, SetTierRequest, SharedTargetScope, SkillScope, SubmitRequest, ToggleRequest, UnpublishRequest } from '../shared/types'
 import { codeIs, HubError, requireValue } from './files'
 import type { SkillHub } from './workflow'
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
-export interface WebServer { register(route: { kind: 'prefix'; path: string; auth: 'anonymous'; handler: Handler }): () => void }
+interface Peer { principal: { kind: string }; signal: AbortSignal }
+export interface WebServer {
+  registerUpgrade(route: {
+    path: string
+    handler(req: IncomingMessage, socket: Duplex, head: Buffer, peer?: Peer): void
+  }): () => void
+  register(route: { kind: 'prefix'; path: string; auth: 'anonymous'; handler: Handler }): () => void
+}
 export type Admission = { rejection: number } | { peer: { principal: { kind: string }; signal?: AbortSignal } }
 const base = '/' + ROUTE_PREFIX
 async function readBody(req: IncomingMessage, limit: number): Promise<Record<string, unknown>> {
@@ -36,8 +45,14 @@ function failure(e: unknown, warn: (e: unknown) => void): HubError {
   warn(e)
   return new HubError('技能中心暂时无法完成此操作', 500)
 }
+function send(ws: WebSocket, revision: number) {
+  if (ws.readyState !== WebSocket.OPEN) return
+  const payload = JSON.stringify({ revision })
+  if (Buffer.byteLength(payload) > 8192 || ws.bufferedAmount > 64 * 1024) ws.terminate()
+  else ws.send(payload)
+}
+
 export function registerRoutes(web: WebServer, hub: SkillHub, admit: (req: IncomingMessage) => Admission, warn: (e: unknown) => void) {
-  const streams = new Set<() => void>()
   const actions = new Map<string, (input: unknown) => Promise<unknown>>([
     ['toggle', v => hub.toggle(v as ToggleRequest)], ['submit', v => hub.submit(v as SubmitRequest)],
     ['review/approve', v => hub.approve(v as ApproveRequest)], ['review/reject', v => hub.reject(v as RejectRequest)],
@@ -59,6 +74,7 @@ export function registerRoutes(web: WebServer, hub: SkillHub, admit: (req: Incom
       requireValue(admission.peer.principal.kind === 'owner' && !admission.peer.signal?.aborted, '请使用自己的工作台登录', 403)
       const url = new URL(req.url || '/', 'http://dsh.internal')
       const endpoint = url.pathname.startsWith(base + '/') ? url.pathname.slice(base.length + 1) : ''
+      if (endpoint === 'ws' && req.method === 'GET') { res.writeHead(204).end(); return }
       const q = (key: string) => url.searchParams.get(key) ?? ''
       const cwd = q('cwd') || undefined
       const scope = q('scope') as SkillScope, name = q('name')
@@ -69,7 +85,7 @@ export function registerRoutes(web: WebServer, hub: SkillHub, admit: (req: Incom
         const body = await readBody(req, endpoint === 'import' ? Math.ceil(MAX_PACKAGE_BYTES / 3) * 4 + 16384 : 16384)
         data = await action(body)
       } else {
-        requireValue(['snapshot','detail','file','submission','project-browse','events'].includes(endpoint), '接口不存在', 404)
+        requireValue(['snapshot','detail','file','submission','project-browse'].includes(endpoint), '接口不存在', 404)
         requireValue(req.method === 'GET', '此接口需要 GET 请求', 405)
         switch (endpoint) {
           case 'snapshot': data = await hub.snapshot(cwd, q('sessionId')); break
@@ -77,26 +93,6 @@ export function registerRoutes(web: WebServer, hub: SkillHub, admit: (req: Incom
           case 'detail': data = await hub.detail(scope, name, cwd); break
           case 'file': data = await hub.file(scope, name, q('relPath'), cwd); break
           case 'submission': data = await hub.submission(q('targetScope') as SharedTargetScope, q('id'), cwd); break
-          case 'events': {
-            requireValue(streams.size < 128, '已打开的实时连接过多', 429)
-            res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no' })
-            const send = (revision: number) => {
-              if (!res.write('event: change\ndata: ' + JSON.stringify({ revision }) + '\n\n')) close()
-            }
-            const close = () => {
-              streams.delete(close)
-              hub.changes.delete(send)
-              res.off('close', close)
-              admission.peer.signal?.removeEventListener('abort', close)
-              res.end()
-            }
-            res.once('close', close)
-            admission.peer.signal?.addEventListener('abort', close, { once: true })
-            hub.changes.add(send)
-            streams.add(close)
-            send(hub.revision)
-            return
-          }
         }
       }
       res.end(JSON.stringify(data))
@@ -106,6 +102,49 @@ export function registerRoutes(web: WebServer, hub: SkillHub, admit: (req: Incom
       res.end(JSON.stringify({ error: e.message, code: e.code }))
     }
   } })
-  return () => { dispose(); for (const close of streams) close() }
-}
 
+  // DSH checks Host, Origin and authentication before dispatching this exact path.
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 })
+  let disposed = false
+  let unregisterUpgrade: () => void
+  try {
+    unregisterUpgrade = web.registerUpgrade({
+      path: base + '/ws',
+      handler(req, socket, head, peer) {
+        if (peer?.principal.kind !== 'owner' || !peer.signal || peer.signal.aborted) {
+          socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+          return
+        }
+        if (disposed || wss.clients.size >= 128) {
+          socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
+          return
+        }
+        wss.handleUpgrade(req, socket, head, ws => {
+          const revoke = () => ws.close(4403, 'Forbidden')
+          peer.signal.addEventListener('abort', revoke, { once: true })
+          ws.once('close', () => peer.signal.removeEventListener('abort', revoke))
+          ws.on('error', warn)
+          ws.once('message', () => ws.close(1008, 'Read only'))
+          send(ws, hub.revision)
+        })
+      },
+    })
+  } catch (error) {
+    dispose()
+    wss.close()
+    throw error
+  }
+  const broadcast = (revision: number) => {
+    for (const ws of wss.clients) send(ws, revision)
+  }
+  hub.changes.add(broadcast)
+  return () => {
+    if (disposed) return
+    disposed = true
+    unregisterUpgrade()
+    dispose()
+    hub.changes.delete(broadcast)
+    for (const ws of wss.clients) ws.terminate()
+    wss.close()
+  }
+}

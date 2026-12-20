@@ -2,10 +2,11 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ts from 'typescript'
-import { createApi, readPackage, RequestError, subscribeEvents } from '../src/client/api'
+import { createApi, readPackage, RequestError } from '../src/client/api'
 import type { ClientContext, Draft } from '../src/client/client-context'
 import { citeSkill, createSkill } from '../src/client/composer-insert'
 import { detailMetadata, groupsFor, matchesFilter, skillTitle, statusKey } from '../src/client/helpers'
+import { panelEvents } from '../src/client/event-socket'
 import { hostRouteUrl } from '../src/client/host-route-url'
 import { dictionary } from '../src/client/locales'
 import { MarkdownView } from '../src/client/markdown'
@@ -269,37 +270,108 @@ describe('host HTTP contract', () => {
     await expect(createApi({ sessionId: 's' }).snapshot()).rejects.toMatchObject({ key: 'denied' } satisfies Partial<RequestError>)
   })
 })
-describe('SSE lifecycle', () => {
-  it('subscribes to change, deduplicates revisions, backs off, and cleans up on dispose', () => {
+describe('WebSocket lifecycle', () => {
+  class Socket extends EventTarget {
+    close = vi.fn()
+    constructor(readonly url?: URL) { super() }
+    open() { this.dispatchEvent(new Event('open')) }
+    end(code = 1011) { this.dispatchEvent(Object.assign(new Event('close'), { code })) }
+    change(revision: number) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ revision }) })) }
+  }
+  function setup() {
     vi.useFakeTimers()
-    const streams: FakeSource[] = []
-    class FakeSource extends EventTarget {
-      close = vi.fn()
-      onopen?: () => void
-      onerror?: () => void
-      constructor(readonly url: URL) { super(); streams.push(this) }
-      change(revision: number) { this.dispatchEvent(new MessageEvent('change', { data: JSON.stringify({ revision }) })) }
-    }
-    vi.stubGlobal('EventSource', FakeSource)
+    const sockets: Socket[] = []
+    const openWebSocket = vi.fn(() => { const socket = new Socket(); sockets.push(socket); return socket })
+    return { sockets, openWebSocket, events: panelEvents({ openWebSocket }) }
+  }
+  it('shares one lazily acquired connection, deduplicates revisions and delays final release', () => {
+    const { sockets, openWebSocket, events } = setup()
+    expect(sockets).toHaveLength(0)
     const change = vi.fn()
-    const off = subscribeEvents(change, 'https://lab.test/prefix/')
-    expect(streams[0].url.href).toBe('https://lab.test/prefix/api/novosense-skill-hub/events')
-    streams[0].change(7); streams[0].change(7); streams[0].change(8)
-    expect(change).toHaveBeenCalledTimes(2)
-    streams[0].onerror!()
-    expect(streams[0].close).toHaveBeenCalledTimes(1)
-    vi.advanceTimersByTime(999); expect(streams).toHaveLength(1)
-    vi.advanceTimersByTime(1); expect(streams).toHaveLength(2)
-    streams[1].onerror!()
-    vi.advanceTimersByTime(1999); expect(streams).toHaveLength(2)
-    vi.advanceTimersByTime(1); expect(streams).toHaveLength(3)
-    streams[2].onopen!()
-    expect(change).toHaveBeenCalledTimes(3)
+    const off = events.subscribe(change)
+    const other = events.subscribe(vi.fn())
+    expect(openWebSocket).toHaveBeenCalledWith('/api/novosense-skill-hub/ws')
+    expect(sockets).toHaveLength(1)
+    sockets[0].open()
+    sockets[0].change(7); sockets[0].change(7); sockets[0].change(8)
+    expect(change.mock.calls).toEqual([[7], []])
+    other()
+    vi.advanceTimersByTime(1000)
+    expect(sockets[0].close).not.toHaveBeenCalled()
     off()
-    streams[2].change(9); streams[2].onerror!(); vi.runAllTimers()
-    expect(change).toHaveBeenCalledTimes(3)
-    expect(streams[2].close).toHaveBeenCalled()
-    expect(streams).toHaveLength(3)
+    vi.advanceTimersByTime(999)
+    const again = events.subscribe(change)
+    expect(sockets).toHaveLength(1)
+    again()
+    vi.advanceTimersByTime(1000)
+    expect(sockets[0].close).toHaveBeenCalledTimes(1)
+    events.subscribe(change)
+    expect(sockets).toHaveLength(2)
+    events.dispose()
+    expect(sockets[1].close).toHaveBeenCalledTimes(1)
+  })
+  it('cancels a pending retry as soon as the last panel hides', () => {
+    const { sockets, events } = setup()
+    const hide = events.subscribe(vi.fn())
+    sockets[0].end()
+    hide()
+    expect(vi.getTimerCount()).toBe(1)
+    vi.advanceTimersByTime(30000)
+    expect(sockets).toHaveLength(1)
+    expect(vi.getTimerCount()).toBe(0)
+    events.dispose()
+  })
+  it('backs off once per failure, refreshes on reconnect and pauses after revocation', () => {
+    const { sockets, events } = setup()
+    const change = vi.fn()
+    events.subscribe(change)
+    for (const wait of [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+      const count = sockets.length
+      const socket = sockets.at(-1)!
+      socket.dispatchEvent(new Event('error'))
+      socket.end(); socket.end()
+      expect(vi.getTimerCount()).toBe(1)
+      vi.advanceTimersByTime(wait - 1)
+      expect(sockets).toHaveLength(count)
+      vi.advanceTimersByTime(Math.ceil(wait / 4) + 1)
+      expect(sockets).toHaveLength(count + 1)
+    }
+    const current = sockets.at(-1)!
+    current.open(); current.change(0)
+    expect(change).toHaveBeenCalledTimes(1)
+    current.end(4403)
+    expect(vi.getTimerCount()).toBe(0)
+    events.dispose()
+  })
+  it('uses the stream mount on fallback and pauses when a masked handshake failure is unauthorized', async () => {
+    vi.useFakeTimers()
+    const sockets: Socket[] = []
+    vi.stubGlobal('document', { baseURI: 'http://other.test/' })
+    vi.stubGlobal('__DSH_TRANSPORT__', { streamBaseUrl: 'https://lab.test/prefix/' })
+    vi.stubGlobal('WebSocket', class extends Socket { constructor(url: URL) { super(url); sockets.push(this) } })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 401 })))
+    const events = panelEvents()
+    events.subscribe(vi.fn())
+    expect(sockets[0].url?.href).toBe('wss://lab.test/prefix/api/novosense-skill-hub/ws')
+    sockets[0].end(1006)
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(sockets).toHaveLength(1)
+    events.dispose()
+  })
+  it.each(['pagehide', 'beforeunload'])('cleans up on %s and resumes on pageshow', name => {
+    vi.stubGlobal('window', new EventTarget())
+    const { sockets, events } = setup()
+    events.subscribe(vi.fn())
+    window.dispatchEvent(new Event(name))
+    sockets[0].end()
+    vi.runAllTimers()
+    expect(sockets[0].close).toHaveBeenCalledTimes(1)
+    expect(sockets).toHaveLength(1)
+    window.dispatchEvent(new Event('pageshow'))
+    expect(sockets).toHaveLength(2)
+    events.dispose()
+    window.dispatchEvent(new Event('pageshow'))
+    expect(sockets).toHaveLength(2)
   })
 })
 describe('script review', () => {
@@ -340,7 +412,7 @@ describe('client module boundary', () => {
 })
 
 describe('client activation', () => {
-  it('mounts both entries, localization, one stylesheet and one stream, then disposes them', async () => {
+  it('mounts both entries, localization, one stylesheet and no idle sockets, then disposes them', async () => {
     const { apply } = await import('../src/client/index')
     const styles: { dataset: Record<string, string>; textContent: string; remove(): void }[] = []
     const doc = {
@@ -351,8 +423,7 @@ describe('client activation', () => {
       },
     }
     vi.stubGlobal('document', doc)
-    const close = vi.fn()
-    vi.stubGlobal('EventSource', class extends EventTarget { close = close })
+    const openWebSocket = vi.fn()
     const cleanups: (() => void)[] = []
     const unmountSlot = vi.fn()
     const unmountTab = vi.fn()
@@ -360,6 +431,7 @@ describe('client activation', () => {
     const registerTab = vi.fn(() => unmountTab)
     const register = vi.fn(() => unmountSlot)
     const ctx: ClientContext = {
+      connection: { openWebSocket },
       effect: setup => cleanups.push(setup()),
       inject: (_deps, setup) => setup(ctx),
       betterSidebar: { registerTab },
@@ -376,7 +448,7 @@ describe('client activation', () => {
     expect(unmountSlot).toHaveBeenCalledTimes(2)
     expect(unmountTab).toHaveBeenCalledTimes(1)
     expect(unmountLocale).toHaveBeenCalledTimes(2)
-    expect(close).toHaveBeenCalledTimes(1)
+    expect(openWebSocket).not.toHaveBeenCalled()
   })
   it('uses theme tokens for functional colors and scopes hover rules to pointing devices', () => {
     const css = readFileSync(new URL('../src/client/styles.css', import.meta.url), 'utf8')

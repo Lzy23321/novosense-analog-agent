@@ -1,5 +1,5 @@
 import { PLUGIN_ID, SKILL_HUB_TAB_ID } from '../shared/constants'
-import { subscribeEvents } from './api'
+import { panelEvents } from './event-socket'
 import { service, type ClientContext } from './client-context'
 import { createSkill } from './composer-insert'
 import { mountLocale, t, useLocale } from './locales'
@@ -29,11 +29,10 @@ export function apply(ctx: ClientContext) {
   })
   const toasts = createToasts()
   ctx.effect(() => toasts.dispose)
-  const listeners = new Set<() => void>()
-  const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } }
+  let events: ReturnType<typeof panelEvents>
   ctx.effect(() => {
-    const stop = subscribeEvents(() => listeners.forEach(fn => fn()))
-    return () => { stop(); listeners.clear() }
+    events = panelEvents(service(ctx, 'connection'))
+    return events.dispose
   })
   ctx.effect(() => slots.inject('shell.overlay', () =>
     slots.register({ name: 'shell.overlay', id: PLUGIN_ID + '-toast' }, toasts.Host)))
@@ -50,7 +49,7 @@ export function apply(ctx: ClientContext) {
     const sidebar = service(scoped, 'betterSidebar')
     if (sidebar) scoped.effect(() => sidebar.registerTab({
       id: SKILL_HUB_TAB_ID, title: () => t('hub'), description: () => t('hubDescription'), icon: size => <Icon name="hub" size={size}/>,
-      order: 56, single: true, component: props => <SkillHubPanel {...props} ctx={ctx} subscribe={subscribe} toast={toasts.show}/>,
+      order: 56, single: true, component: props => <SkillHubPanel {...props} ctx={ctx} subscribe={events.subscribe} toast={toasts.show}/>,
     }))
   })
 }

@@ -1,3 +1,4 @@
+import type { Connection } from './event-socket.ts'
 import type { ComponentType, ReactNode } from 'react'
 
 type Dispose = () => void
@@ -25,6 +26,7 @@ export interface Draft {
   occurrences?: readonly { offset: number; length: number }[]
 }
 interface Services {
+  connection?: Connection
   locale: LocaleService
   slots: Slots
   betterSidebar: Sidebar

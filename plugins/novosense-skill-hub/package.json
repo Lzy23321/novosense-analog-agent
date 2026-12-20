@@ -16,6 +16,7 @@
     "client": {
       "platform": "web",
       "inject": [
+        "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-slots",
         "@deepseek-ai/dsh-client-ui-conversation"
@@ -52,9 +53,11 @@
     "@deepseek-ai/schemastery": "3.20.0-alpha.3",
     "@types/node": "24.19.4",
     "@types/react": "18.3.32",
+    "@types/ws": "8.18.1",
     "react": "18.3.1",
     "rolldown": "1.2.19",
     "typescript": "5.9.3",
-    "vitest": "4.1.12"
+    "vitest": "4.1.12",
+    "ws": "8.21.0"
   }
 }

@@ -56,6 +56,7 @@ export interface EditorInfo extends Omit<InstanceInfo, 'surface'> {
 }
 
 export type CanvasEvent = Pick<InstanceInfo, 'editorInstanceId' | 'sessionId' | 'title'> & { type: 'open' | 'focus' }
+export type CanvasNotice = CanvasEvent & { sequence: number }
 export interface OpenResult extends InstanceInfo { url?: string; expiresAt?: number; defaultLibraryPath?: string }
 export interface Root { path: string; kind: 'current' | 'registered' | 'home' | 'custom' }
 export interface DefaultLibraryInfo { path: string; exists: boolean }
@@ -79,7 +80,7 @@ type Target = Session & { editorInstanceId: string }
 
 export interface CanvasApi {
   open: [Session & { editorInstanceId?: string; newInstance?: boolean; theme?: Theme; locale?: LocaleCode; requestPairing?: boolean }, OpenResult]
-  status: [Session, { workspaceRoot: string; defaultLibraryPath: string; instances: InstanceInfo[]; editors: EditorInfo[] }]
+  status: [Session & { claim?: { editorInstanceId: string; sequence: number; mounted: boolean } }, { claimed?: boolean; workspaceRoot: string; defaultLibraryPath: string; instances: InstanceInfo[]; editors: EditorInfo[] }]
   theme: [Target & { theme: Theme; locale?: LocaleCode }, InstanceInfo]
   'handoff.start': [Target, OpenResult & { requestId: string }]
   'handoff.cancel': [Target & { requestId: string; reason?: 'open-failed' }, InstanceInfo]

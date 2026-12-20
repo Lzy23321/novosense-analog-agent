@@ -1,3 +1,4 @@
+import type { Connection } from './event-socket.ts'
 import type { ReactNode } from 'react'
 import type { Theme } from '../shared/types.ts'
 
@@ -65,6 +66,7 @@ type CanvasSlot =
   | { name: 'shell.overlay'; id: string; locale?: string }
 
 export interface ClientContext extends Effects {
+  connection?: Connection
   slots: {
     inject(name: CanvasSlot['name'], setup: () => () => void): void
     register(descriptor: CanvasSlot, component: (props: { size: number }) => ReactNode): () => void

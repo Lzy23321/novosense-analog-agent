@@ -17,25 +17,30 @@ const target = { sessionId: 'session-a', editorInstanceId: 'editor-a' }
 const other = { sessionId: 'session-b', editorInstanceId: 'editor-b' }
 const file = '/lab/ramp.icproj.json'
 
-class FakeEventSource extends EventTarget {
+class FakeSocket extends EventTarget {
   readonly url: URL
   readonly close = vi.fn()
   constructor(url: string | URL) {
     super()
     this.url = new URL(String(url), 'http://localhost')
   }
+  end(code = 1011) { this.dispatchEvent(Object.assign(new Event('close'), { code })) }
   emit(data: string) {
     this.dispatchEvent(new MessageEvent('message', { data }))
   }
 }
 
 function setup() {
-  const streams: FakeEventSource[] = []
-  vi.stubGlobal('EventSource', class extends FakeEventSource {
+  const streams: FakeSocket[] = []
+  vi.stubGlobal('WebSocket', class extends FakeSocket {
     constructor(url: string | URL) { super(url); streams.push(this) }
   })
-  const fetchMock = vi.fn<typeof fetch>(async input => {
+  const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
     const endpoint = String(input).split('/').at(-1)
+    if (endpoint === 'theme') return Response.json({ ok: true, data: JSON.parse(String(init?.body)) })
+    if (endpoint === 'status') return Response.json({ ok: true, data: {
+      workspaceRoot: '/lab', instances: [target, other], claimed: true,
+    } })
     if (endpoint === 'project.openExternal') return Response.json({ ok: true, data: { ...target, sessionId: String(input).includes('/standalone/') ? STANDALONE_SESSION_ID : target.sessionId, title: 'ramp' } })
     if (endpoint === 'open') return Response.json({ ok: true, data: { ...target, url: 'http://127.0.0.1:22000/auth/bootstrap?ticket=t1', defaultLibraryPath: '/lab/.analog-canvas' } })
     return Response.json({ ok: true, data: { ...target, title: 'canvas', surface: 'sidebar', connected: true, pairing: 'unpaired' } })
@@ -102,7 +107,7 @@ function setup() {
   }
 }
 
-afterEach(() => { vi.unstubAllGlobals() })
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
 
 test('soft registration waits for betterSidebar and unwinds without any sidebar service', () => {
   const { ctx, register, streams, cleanup } = setup()
@@ -221,25 +226,108 @@ test('multi-instance tab, locale changes, compound extension dispatch and non-pr
   expect(runtime.dispose).toHaveBeenCalledTimes(9)
 })
 
-test('one SSE stream routes only open and focus to their session, with no extra metadata, and stops on cleanup', () => {
+test('one WebSocket routes validated open and focus to their session, with no extra metadata, and stops on cleanup', async () => {
   const { ctx, streams, openTab, cleanup } = setup()
   apply(ctx)
   expect(streams).toHaveLength(1)
   const stream = streams[0]
-  expect(stream.url.pathname).toBe('/novosense-analog-canvas/api/events')
+  expect(stream.url.pathname).toBe('/novosense-analog-canvas/api/ws')
   stream.emit('not json')
   stream.emit(JSON.stringify({ type: 'theme', ...target, title: 'ignored' }))
   stream.emit(JSON.stringify({ type: 'open', ...target }))
-  for (const type of ['open', 'focus']) stream.emit(JSON.stringify({ ...other, type, title: 'canvas', url: 'private' }))
-  expect(openTab).toHaveBeenCalledTimes(2)
+  for (const [sequence, type] of [[1, 'open'], [1, 'open'], [2, 'focus']]) {
+    stream.emit(JSON.stringify({ ...other, type, sequence, title: 'canvas', url: 'private' }))
+  }
+  await vi.waitFor(() => expect(openTab).toHaveBeenCalledTimes(2))
   for (const [seed, scope] of openTab.mock.calls) {
     expect(scope).toEqual({ sessionId: other.sessionId })
     expect(seed).toEqual({ type: pluginId, id: `${pluginId}:${other.editorInstanceId}`, meta: { editorInstanceId: other.editorInstanceId }, title: 'canvas' })
   }
   cleanup()
   expect(stream.close).toHaveBeenCalledTimes(1)
-  stream.emit(JSON.stringify({ type: 'open', ...target, title: 'after' }))
+  stream.emit(JSON.stringify({ type: 'open', sequence: 3, ...target, title: 'after' }))
   expect(openTab).toHaveBeenCalledTimes(2)
+})
+
+test('two pages reconcile one replay through status and only the winning page opens the editor', async () => {
+  const { ctx, sidebar, openTab, streams, fetchMock } = setup()
+  const secondOpen = vi.fn()
+  const stop = new CanvasClient(ctx, sidebar).listen()
+  const stopSecond = new CanvasClient(ctx, { ...sidebar, openTab: secondOpen }).listen()
+  const event = JSON.stringify({ ...target, title: 'one', type: 'open', sequence: 42 })
+  for (const claimed of [true, false]) fetchMock.mockResolvedValueOnce(Response.json({
+    ok: true, data: { workspaceRoot: '/lab', claimed, instances: [target] },
+  }))
+  for (const stream of streams) {
+    stream.emit(event)
+    stream.emit(event)
+  }
+  await vi.waitFor(() => expect(openTab).toHaveBeenCalledTimes(1))
+  expect(secondOpen).not.toHaveBeenCalled()
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+  for (const [url, init] of fetchMock.mock.calls) {
+    expect(String(url)).toMatch(/\/status$/)
+    expect(JSON.parse(String(init?.body))).toEqual({
+      sessionId: target.sessionId, claim: { editorInstanceId: target.editorInstanceId, sequence: 42, mounted: false },
+    })
+  }
+  stop()
+  stopSecond()
+})
+
+test('background pages wait for visibility and ignore a claim already handled by another tab', async () => {
+  const doc = Object.assign(new EventTarget(), { hidden: true, baseURI: 'https://test.invalid/reverse/' })
+  vi.stubGlobal('document', doc)
+  const { ctx, sidebar, openTab, streams, fetchMock } = setup()
+  const stop = new CanvasClient(ctx, sidebar).listen()
+  expect(streams[0].url.href).toBe('wss://test.invalid/reverse/novosense-analog-canvas/api/ws')
+  streams[0].emit(JSON.stringify({ ...target, title: 'tab', sequence: 1, type: 'open' }))
+  expect(fetchMock).not.toHaveBeenCalled()
+  fetchMock.mockResolvedValueOnce(Response.json({
+    ok: true, data: { workspaceRoot: '/lab', claimed: false, instances: [target] },
+  }))
+  doc.hidden = false
+  doc.dispatchEvent(new Event('visibilitychange'))
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+  expect(openTab).not.toHaveBeenCalled()
+  stop()
+})
+
+test('injected sockets back off once, reconcile a missed open and stop on page exit', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('window', new EventTarget())
+  const { ctx, sidebar, openTab } = setup()
+  const sockets: FakeSocket[] = []
+  const openWebSocket = vi.fn((path: string) => {
+    const current = new FakeSocket(path)
+    sockets.push(current)
+    return current
+  })
+  ctx.connection = { openWebSocket }
+  const stop = new CanvasClient(ctx, sidebar).listen()
+  expect(openWebSocket).toHaveBeenCalledWith('/novosense-analog-canvas/api/ws')
+  for (const wait of [500, 1000]) {
+    const socket = sockets.at(-1)!
+    socket.dispatchEvent(new Event('error'))
+    socket.end(); socket.end()
+    expect(vi.getTimerCount()).toBe(1)
+    vi.advanceTimersByTime(wait - 1)
+    expect(sockets.at(-1)).toBe(socket)
+    vi.advanceTimersByTime(wait / 4 + 1)
+    expect(sockets.at(-1)).not.toBe(socket)
+  }
+  sockets[2].dispatchEvent(new Event('open'))
+  sockets[2].emit(JSON.stringify({ ...other, type: 'open', sequence: 99, title: 'late' }))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(openTab).toHaveBeenCalledTimes(1)
+  window.dispatchEvent(new Event('pagehide'))
+  expect(sockets[2].close).toHaveBeenCalledTimes(1)
+  window.dispatchEvent(new Event('pageshow'))
+  sockets[3].end(4403)
+  vi.advanceTimersByTime(30000)
+  expect(sockets).toHaveLength(4)
+  stop()
 })
 
 test('mounted editors receive theme and locale changes; focus never reclaims and only a matched open requests return', async () => {
@@ -258,17 +346,17 @@ test('mounted editors receive theme and locale changes; focus never reclaims and
     ['theme', { ...other, theme: 'light', locale: 'en' }],
   ])
   client.watch(target, recover)
-  streams[0].emit(JSON.stringify({ type: 'focus', ...target, title: 'one' }))
-  streams[0].emit(JSON.stringify({ type: 'open', ...target, sessionId: 'wrong', title: 'two' }))
+  streams[0].emit(JSON.stringify({ type: 'focus', sequence: 1, ...target, title: 'one' }))
+  streams[0].emit(JSON.stringify({ type: 'open', sequence: 2, ...target, sessionId: 'wrong', title: 'two' }))
   expect(recover).not.toHaveBeenCalled()
   fetchMock.mockResolvedValueOnce(Response.json({ ok: true, data: {
-    workspaceRoot: '/lab', defaultLibraryPath: '/lab/.analog-canvas', instances: [{ ...target, connected: true, surface: 'standalone' }],
+    workspaceRoot: '/lab', claimed: true, defaultLibraryPath: '/lab/.analog-canvas', instances: [{ ...target, connected: true, surface: 'standalone' }],
   } }))
-  streams[0].emit(JSON.stringify({ type: 'open', ...target, title: 'one' }))
+  streams[0].emit(JSON.stringify({ type: 'open', sequence: 3, ...target, title: 'one' }))
   await vi.waitFor(() => expect(recover).toHaveBeenCalledTimes(1))
   stop()
   setTheme('dark')
-  expect(fetchMock).toHaveBeenCalledTimes(4)
+  expect(fetchMock).toHaveBeenCalledTimes(5)
 })
 
 test('open events only focus an active sidebar and never trigger a busy return', async () => {
@@ -277,11 +365,12 @@ test('open events only focus an active sidebar and never trigger a busy return',
   const stop = client.listen()
   const recover = vi.fn()
   client.watch(target, recover)
+  let sequence = 0
   for (const state of [{ surface: 'sidebar' }, { surface: 'standalone', handoff: 'committing' }]) {
     fetchMock.mockResolvedValueOnce(Response.json({ ok: true, data: {
-      workspaceRoot: '/lab', defaultLibraryPath: '/lab/.analog-canvas', instances: [{ ...target, connected: true, ...state }],
+      workspaceRoot: '/lab', claimed: true, defaultLibraryPath: '/lab/.analog-canvas', instances: [{ ...target, connected: true, ...state }],
     } }))
-    streams[0].emit(JSON.stringify({ type: 'open', ...target, title: 'one' }))
+    streams[0].emit(JSON.stringify({ type: 'open', sequence: ++sequence, ...target, title: 'one' }))
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(recover).not.toHaveBeenCalled()
   }

@@ -20,7 +20,7 @@ type Tab = LibraryTab | 'reviews'
 type Selection = { view: 'skill' | 'submit'; id: string } | { view: 'review'; id: string; target: string } | { view: 'import' }
 interface PanelProps {
   ctx: ClientContext; scope: SessionScope; visible: boolean; toast: Toast
-  subscribe(listener: () => void): () => void
+  subscribe(listener: (baseline?: number) => void): () => void
 }
 
 function Group({ kind, label, count, children }: { kind: string; label: string; count: number; children: ReactNode }) {
@@ -88,8 +88,18 @@ function Hub({ ctx, scope, visible, subscribe, toast }: PanelProps) {
   const { sessionId, cwd } = scope
   const snapshotApi = useMemo(() => createApi({ sessionId, cwd }), [sessionId, cwd])
   const [revision, refresh] = useReducer((value: number) => value + 1, 0)
-  useEffect(() => subscribe(refresh), [subscribe])
-  const snapshot = useResource(snapshotApi.snapshot, revision)
+  const snapshot = useResource(snapshotApi.snapshot, revision, visible)
+  // The initial HTTP read may have completed before the socket was admitted.
+  const [baseline, setBaseline] = useState<number>()
+  useEffect(() => {
+    if (!visible) { setBaseline(undefined); return }
+    return subscribe(initial => initial === undefined ? refresh() : setBaseline(initial))
+  }, [visible, subscribe])
+  useEffect(() => {
+    if (!visible || baseline === undefined || snapshot.loading) return
+    setBaseline(undefined)
+    if (snapshot.data && snapshot.data.revision < baseline) refresh()
+  }, [baseline, visible, snapshot.loading, snapshot.data])
   const data = snapshot.data
   const effectiveCwd = data?.context.cwd || cwd
   const api = useMemo(() => createApi({ sessionId, cwd: effectiveCwd }), [sessionId, effectiveCwd])

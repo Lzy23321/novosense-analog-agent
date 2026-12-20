@@ -25,12 +25,12 @@
 
 ## 工作台接口
 
-只允许 DSH 本人的登录凭据从同源访问。会话接口前缀为 `/novosense-analog-canvas/api/`；独立工作台专用前缀为 `/novosense-analog-canvas/api/standalone/`，只接受保留作用域 `__novosense_standalone__`。两者不能互换。除事件流外，均用 `POST` 和 `Content-Type: application/json`，请求体必含 `sessionId`。下表中「目标」还需 `editorInstanceId`。
+只允许 DSH 本人的登录凭据从同源访问。会话接口前缀为 `/novosense-analog-canvas/api/`；独立工作台专用前缀为 `/novosense-analog-canvas/api/standalone/`，只接受保留作用域 `__novosense_standalone__`。两者不能互换。除 WebSocket 升级及同路径的短时认证检查外，均用 `POST` 和 `Content-Type: application/json`，请求体必含 `sessionId`。下表中「目标」还需 `editorInstanceId`。
 
 | 方法 | 除 `sessionId` 外的参数 | 返回数据 |
 | --- | --- | --- |
 | `open` | 可选 `editorInstanceId`、`newInstance`、`theme`、`requestPairing` | `OpenResult`。默认复用已有实例；单独传 `newInstance:true` 新建。独立主页面不接受配对请求。 |
-| `status` | 无 | `workspaceRoot`、兼容旧客户端的 `instances` 和便于选择的 `editors`。 |
+| `status` | 侧栏可选 `claim`，包含 `editorInstanceId`、`sequence` 和 `mounted` | `workspaceRoot`、兼容旧客户端的 `instances` 和便于选择的 `editors`。 |
 | `theme` | 目标和 `theme`（`light` / `dark`） | `InstanceInfo`。 |
 | `handoff.start` | 目标 | `OpenResult` 和 `requestId`，用 `url` 导航预先打开的标签页。 |
 | `handoff.return` | 目标 | `OpenResult` 和可选 `requestId`，用 `url` 重新载入原面板。 |
@@ -47,7 +47,7 @@
 
 ### 标签与交接
 
-会话侧栏仅订阅一次 `GET events`，通过 `EventSource` 接收 `{type:"open"|"focus",editorInstanceId,sessionId,title}`。按会话和实例定位标签；未挂载时携带实例 ID 调用 `open`。已在独立浏览器标签页连接的实例收到 `open` 时，可用 `handoff.return` 取回。卸载时关闭事件流，事件不落盘。独立主页面不接收或发送会话事件。
+每个 DSH 页面通过原生认证 WebSocket `/novosense-analog-canvas/api/ws` 接收 `{type:"open"|"focus",editorInstanceId,sessionId,title,sequence}`。Host 在内存中为最近 128 个实例各保留一条待处理通知，重连时按序重发。侧栏通过 `status` 核对会话、工作区与实例，只有收到 `claimed: true` 的页面才打开或聚焦标签。未挂载该实例的后台页面等到可见时再处理，已有侧栏连接的实例由原面板处理。已在独立浏览器标签页连接的实例收到 `open` 时，可用 `handoff.return` 取回。卸载时关闭连接。独立主页面不接收或发送会话事件。
 
 标签的 `meta` 只保存 `editorInstanceId`。跨工作区打开后，新面板用同一 ID 请求新票据，原票据随之失效。文件查看器使用低优先级的 `fsRead` 适配器识别复合后缀 `.icproj.json`；普通 JSON 交回代码查看器。文件树操作也只匹配工程文件。
 

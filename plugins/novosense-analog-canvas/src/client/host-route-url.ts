@@ -12,3 +12,10 @@ export function hostRouteUrl(path: string, baseUrl = hostHttpBase()): URL {
   if (!base.pathname.endsWith('/')) base.pathname += '/'
   return new URL(path.replace(/^\/+/, ''), base)
 }
+
+export function hostWebSocketUrl(path: string): URL {
+  const base = (globalThis as { __DSH_TRANSPORT__?: { streamBaseUrl?: string } }).__DSH_TRANSPORT__?.streamBaseUrl
+  const url = hostRouteUrl(path, base || globalThis.document?.baseURI)
+  url.protocol = url.protocol === 'https:' || url.protocol === 'wss:' ? 'wss:' : 'ws:'
+  return url
+}

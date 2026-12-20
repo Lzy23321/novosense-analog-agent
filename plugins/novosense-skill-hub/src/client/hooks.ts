@@ -2,12 +2,13 @@ import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { RequestError } from './api'
 import type { Key } from './locales'
 
-export function useResource<T>(load: (signal: AbortSignal) => Promise<T>, change: number) {
+export function useResource<T>(load: (signal: AbortSignal) => Promise<T>, change: number, enabled = true) {
   const [data, setData] = useState<T>()
   const [error, setError] = useState<Key>()
   const [loading, setLoading] = useState(true)
   const [attempt, retry] = useReducer((n: number) => n + 1, 0)
   useEffect(() => {
+    if (!enabled) return
     const ctrl = new AbortController()
     setLoading(true)
     setError(undefined)
@@ -17,7 +18,7 @@ export function useResource<T>(load: (signal: AbortSignal) => Promise<T>, change
       if (!ctrl.signal.aborted) setError(e instanceof RequestError ? e.key : 'loadError')
     }).finally(() => { if (!ctrl.signal.aborted) setLoading(false) })
     return () => ctrl.abort()
-  }, [load, change, attempt])
+  }, [load, change, attempt, enabled])
   return { data, error, loading, retry }
 }
 

@@ -138,7 +138,10 @@ function installPlugin(admit, server) {
     ...host, logger: { warn: report }, connection: { admit },
     get: key => host[key], effect: setup => cleanup.push(setup()), inject: (_services, register) => register(ctx),
     provide: (name, value) => { ctx[name] = value }, tools: { register: tool => { registered.add(tool.name); return () => registered.delete(tool.name) } },
-    webServer: { register: route => {
+    webServer: { registerUpgrade: route => {
+      registered.add(route.path)
+      return () => registered.delete(route.path)
+    }, register: route => {
       registered.add(route.path)
       server?.on('request', route.handler)
       return () => { registered.delete(route.path); server?.off('request', route.handler) }
@@ -286,7 +289,7 @@ test('status names files and createNew selects a fresh blank instance even with 
 
 test('Cordis unload unregisters routes, tools and live resources without waiting for the 8s deadline', async () => {
   const { registered, ctx, cleanup } = installPlugin(() => ({ peer: { principal: { kind: 'owner' } } }))
-  expect(registered.size).toBe(7)
+  expect(registered.size).toBe(8)
   const opened = await ctx.analogCanvas.open({ sessionId })
   const result = await bootstrap(opened.url)
   const socket = control(new URL(opened.url).origin, result.headers.get('set-cookie').split(';')[0], opened.editorInstanceId)
@@ -496,7 +499,16 @@ test('one grace deadline revokes disconnected sessions, cancels on F5, and unloa
 
 test('DSH rejects unauthenticated requests, broadcasts only safe metadata, and resolves current plus custom roots', async () => {
   const server = createServer()
-  const unregisterRoutes = registerRoutes({ register(route) {
+  let owner = new AbortController()
+  const unregisterRoutes = registerRoutes({ registerUpgrade(route) {
+    expect(route.path).toBe(apiPrefix + '/ws')
+    expect(route).not.toHaveProperty('auth')
+    server.on('upgrade', (req, socket, head) => {
+      const kind = req.headers.cookie
+      route.handler(req, socket, head, kind ? { principal: { kind }, signal: owner.signal } : undefined)
+    })
+    return () => server.removeAllListeners('upgrade')
+  }, register(route) {
     server.on('request', route.handler)
     return () => server.off('request', route.handler)
   } }, service, req => req.headers.cookie === 'admitted', report)
@@ -507,16 +519,42 @@ test('DSH rejects unauthenticated requests, broadcasts only safe metadata, and r
   const post = async (name, fields) => (await fetch(prefix + name, { method: 'POST', headers, body: JSON.stringify({ sessionId, ...fields }) })).json()
   try {
     expect((await fetch(prefix + 'events')).status).toBe(403)
-    const stream = (await fetch(prefix + 'events', { headers })).body.getReader()
-    const pending = stream.read()
+    expect((await fetch(prefix + 'events', { headers })).status).toBe(405)
+    const dial = cookie => new WebSocket(prefix + 'ws', { headers: cookie ? { cookie } : {} })
+    for (const kind of [undefined, 'guest']) {
+      const [error] = await once(dial(kind), 'error')
+      expect(error.message).toContain('403')
+    }
+    const first = dial('owner')
+    await once(first, 'open')
+    const pending = message(first)
     const result = await call('open')
-    const event = JSON.parse(Buffer.from((await pending).value).toString().slice(6))
-    expect(event).toEqual({ type: 'open', editorInstanceId: result.data.editorInstanceId, sessionId, title: 'Analog Canvas' })
+    const event = await pending
+    expect(event).toEqual({ type: 'open', editorInstanceId: result.data.editorInstanceId, sessionId, title: 'Analog Canvas', sequence: 1 })
+    const revoked = once(first, 'close')
+    owner.abort()
+    expect((await revoked)[0]).toBe(4403)
+    const [error] = await once(dial('owner'), 'error')
+    expect(error.message).toContain('403')
+    const claim = { editorInstanceId: event.editorInstanceId, sequence: event.sequence, mounted: false }
+    expect((await post('status', { claim: { ...claim, sequence: 2 } })).data.claimed).toBe(false)
+    const results = await Promise.all([post('status', { claim }), post('status', { claim })])
+    expect(results.filter(item => item.data.claimed)).toHaveLength(1)
     const opened = await post('open', { editorInstanceId: event.editorInstanceId })
     expect(opened.data.url).toContain('/auth/bootstrap')
     expect((await post('roots.browse', { path: sandbox, remember: true })).data.entries.map(entry => entry.name)).not.toContain('base')
     expect((await post('roots.list')).data.roots.map(item => item.kind)).toEqual(['current', 'registered', 'home', 'custom'])
-    await stream.cancel()
+    // A new event emitted without a connected page is replayed, even for an unseen session.
+    owner = new AbortController()
+    const next = await call('open', { createNew: true })
+    const clients = [dial('owner'), dial('owner')]
+    const replayed = await Promise.all(clients.map(message))
+    expect(replayed).toEqual([0, 1].map(() => ({
+      type: 'open', sessionId, title: 'Analog Canvas', editorInstanceId: next.data.editorInstanceId, sequence: 2,
+    })))
+    const closed = Promise.all(clients.map(ws => once(ws, 'close')))
+    unregisterRoutes()
+    await closed
   } finally {
     unregisterRoutes()
     server.closeAllConnections()
@@ -526,7 +564,7 @@ test('DSH rejects unauthenticated requests, broadcasts only safe metadata, and r
 
 async function hostApi(context) {
   const server = createServer()
-  const dispose = registerRoutes({ register(route) {
+  const dispose = registerRoutes({ registerUpgrade: () => () => {}, register(route) {
     server.on('request', route.handler)
     return () => server.off('request', route.handler)
   } }, service, () => true, report)
@@ -546,6 +584,17 @@ async function hostApi(context) {
 }
 
 const state = { projectTitle: '放大器', filePath: null, dirty: false, unsafe: false, busy: false, pendingEdits: false, bound: false, sequence: 1 }
+
+test('a live sidebar can only be focused by a page that already mounted its editor', async context => {
+  const post = await hostApi(context)
+  const page = await connect()
+  const { editorInstanceId } = page.target
+  await call('open', { editorInstanceId })
+  const claim = { editorInstanceId, sequence: 1, mounted: false }
+  expect((await post('status', { claim })).data.claimed).toBe(false)
+  expect((await post('status', { claim: { ...claim, mounted: true } })).data.claimed).toBe(true)
+  expect((await post('status', { claim: { ...claim, mounted: true } })).data.claimed).toBe(false)
+})
 
 test('owner language, monotonic live state, correlated inspect and native editor save through HTTP', async context => {
   const post = await hostApi(context)

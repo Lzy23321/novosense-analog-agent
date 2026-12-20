@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { once } from 'node:events'
+import { WebSocket } from 'ws'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
@@ -23,12 +24,22 @@ afterEach(async () => {
 })
 async function server(admit: (req: IncomingMessage) => Admission) {
   let handler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined
-  const unregister = registerRoutes({ register(route) {
+  const http = createServer((req,res) => handler ? void handler(req,res) : res.end())
+  const unregister = registerRoutes({ registerUpgrade(route) {
+    expect(route.path).toBe('/' + ROUTE_PREFIX + '/ws')
+    expect(route).not.toHaveProperty('auth')
+    http.on('upgrade', (req, socket, head) => {
+      const verdict = admit(req)
+      route.handler(req, socket, head, 'peer' in verdict ? {
+        principal: verdict.peer.principal, signal: verdict.peer.signal ?? new AbortController().signal,
+      } : undefined)
+    })
+    return () => { http.removeAllListeners('upgrade') }
+  }, register(route) {
     expect(route.path).toBe('/' + ROUTE_PREFIX)
     handler = route.handler
     return () => { handler = undefined }
   } }, hub, admit, err => { throw err })
-  const http = createServer((req,res) => handler ? void handler(req,res) : res.end())
   http.listen(0, '127.0.0.1')
   await once(http, 'listening')
   cleanups.push(async () => { unregister(); http.closeAllConnections(); await new Promise<void>(resolve => http.close(() => resolve())) })
@@ -36,10 +47,10 @@ async function server(admit: (req: IncomingMessage) => Admission) {
   if (!address || typeof address === 'string') throw Error()
   return { unregister, url: 'http://127.0.0.1:' + address.port + '/' + ROUTE_PREFIX + '/' }
 }
-it('全部读写端点及 SSE 均先调用原生鉴权', async () => {
+it('全部 HTTP 读写端点均先调用原生鉴权', async () => {
   const admit = vi.fn(() => ({ rejection: 401 }))
   const { url } = await server(admit)
-  const routes = ['snapshot','detail','file','submission','events','toggle','submit','review/approve','review/reject','admin/tier','admin/restore-prev','delete','admin/unpublish','export','import','project-binding','admin/publish-project']
+  const routes = ['snapshot','detail','file','submission','ws','toggle','submit','review/approve','review/reject','admin/tier','admin/restore-prev','delete','admin/unpublish','export','import','project-binding','admin/publish-project']
   for (const path of routes) {
     const res = await fetch(url + path, { method: routes.indexOf(path) < 5 ? 'GET' : 'POST' })
     expect(res.status).toBe(401)
@@ -106,21 +117,37 @@ it('项目绑定限原生 owner POST，返回可本地化的校验错误并通�
   expect(await (await post('/tmp')).json()).toMatchObject({ code: 'projectConflict' })
   expect(await (await post(skills)).json()).toEqual({ ok: true, path: skills, revision: 1 })
 })
-it('SSE 建连先发送当前版本，内部变更推送，断开与卸载释放连接', async () => {
-  const { url, unregister } = await server(() => ({ peer: { principal: { kind:'owner' } } }))
-  const abort = new AbortController()
-  const first = await fetch(url + 'events', { signal: abort.signal })
-  expect(first.headers.get('content-type')).toContain('text/event-stream')
-  const reader = first.body!.getReader()
-  const next = async () => new TextDecoder().decode((await reader.read()).value)
-  expect(await next()).toBe('event: change\ndata: {"revision":0}\n\n')
+it('WS 使用 DSH 默认认证，仅允许有效 owner，拒绝缺失、访客和过期身份', async () => {
+  let verdict: Admission = { rejection: 401 }
+  const { url } = await server(() => verdict)
+  for (const next of [verdict, { peer: { principal: { kind: 'guest' } } },
+    { peer: { principal: { kind: 'owner' }, signal: AbortSignal.abort() } }]) {
+    verdict = next
+    const socket = new WebSocket(url + 'ws')
+    const [error] = await once(socket, 'error')
+    expect(error.message).toContain('403')
+  }
+})
+it('WS 只发送版本号，身份撤销与卸载关闭现存连接并释放订阅', async () => {
+  let identity = new AbortController()
+  const { url, unregister } = await server(() => ({ peer: { principal: { kind: 'owner' }, signal: identity.signal } }))
+  expect((await fetch(url + 'events')).status).toBe(404)
+  expect((await fetch(url + 'ws')).status).toBe(204)
+  const first = new WebSocket(url + 'ws')
+  const next = async (ws: WebSocket) => JSON.parse(String((await once(ws, 'message'))[0]))
+  expect(await next(first)).toEqual({ revision: 0 })
+  const change = next(first)
   hub.notify()
-  expect(await next()).toContain('{"revision":1}')
-  abort.abort()
-  await vi.waitFor(() => expect(hub.changes.size).toBe(0))
-  const second = await fetch(url + 'events')
+  expect(await change).toEqual({ revision: 1 })
+  const revoked = once(first, 'close')
+  identity.abort()
+  expect((await revoked)[0]).toBe(4403)
+  identity = new AbortController()
+  const clients = [new WebSocket(url + 'ws'), new WebSocket(url + 'ws')]
+  expect(await Promise.all(clients.map(next))).toEqual([{ revision: 1 }, { revision: 1 }])
+  const closed = Promise.all(clients.map(ws => once(ws, 'close')))
   unregister()
-  expect(await second.text()).toContain('{"revision":1}')
+  await closed
   expect(hub.changes.size).toBe(0)
 })
 it('Provider 分层、按需调用策略、个人过滤、清单变更与卸载', async () => {
