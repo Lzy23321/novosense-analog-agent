@@ -1,0 +1,67 @@
+.npp-trigger, .npp-card button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  min-block-size: 28px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.npp-trigger {
+  flex: none;
+  padding: 3px 6px;
+  font-size: var(--dsw-font-size-sm, 13px);
+  line-height: 20px;
+}
+.npp-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  box-sizing: border-box;
+  inline-size: 100%;
+  min-inline-size: 0;
+  max-block-size: min(44dvh, 420px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font-size: var(--dsw-font-size-sm, 13px);
+  line-height: 20px;
+}
+.npp-row, .npp-switch, .npp-segment {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-inline-size: 0;
+}
+.npp-row > * { min-inline-size: 0; max-inline-size: 100%; }
+.npp-switch, .npp-card summary { cursor: pointer; color: var(--dsw-alias-label-secondary); }
+.npp-switch input, .npp-card progress { accent-color: var(--dsw-alias-brand-primary); }
+.npp-meta { margin-inline-start: auto; color: var(--dsw-alias-label-secondary); }
+.npp-segment { gap: 0; padding: 2px; background: var(--dsw-alias-bg-layer-2); border-radius: 9px; }
+.npp-card button[aria-pressed=true], .npp-card .npp-apply, .npp-trigger[data-lit=true] {
+  color: var(--dsw-alias-brand-primary);
+  background: var(--dsw-alias-interactive-bg-active);
+}
+.npp-text { white-space: pre-wrap; user-select: text; }
+.npp-card details .npp-text, .npp-specs { color: var(--dsw-alias-label-secondary); }
+.npp-specs { padding-inline-start: 10px; border-inline-start: 2px solid var(--dsw-alias-border-l3); }
+.npp-card [role=alert] { color: var(--dsw-alias-state-warn-label); }
+.npp-card button:disabled, .npp-trigger:disabled { cursor: default; opacity: .5; }
+.npp-card :focus-visible, .npp-trigger:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); }
+@media (hover: hover) {
+  .npp-trigger:enabled:hover, .npp-card button:enabled:hover { background: var(--dsw-alias-interactive-bg-hover); }
+}
+@media (max-width: 760px) {
+  .npp-trigger span { display: none; }
+  .npp-card { padding: 8px; }
+}
