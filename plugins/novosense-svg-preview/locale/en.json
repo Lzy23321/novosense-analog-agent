@@ -1,0 +1,6 @@
+{
+  "meta": {"title":"SVG preview","description":"View vector graphics in chat, copy source or download PNG and sanitized SVG files.","detail":"docs/DETAIL.md"},
+  "preview":"Preview","source":"Source","dark":"Dark paper","light":"Light paper","zoom":"Enlarge","close":"Close",
+  "copy":"Copy source","copied":"Source copied","png":"Download PNG","svg":"Download sanitized SVG","alt":"SVG graphic",
+  "invalid":"Check the SVG source to enable preview.","large":"Over 512 KiB. Showing source only.","failed":"Try again or copy the source manually."
+}

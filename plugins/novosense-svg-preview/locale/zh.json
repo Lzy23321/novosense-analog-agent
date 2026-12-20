@@ -1,0 +1,6 @@
+{
+  "meta": {"title":"SVG 预览","description":"在对话中查看矢量图，复制源码或下载 PNG 和净化 SVG。","detail":"docs/DETAIL.md"},
+  "preview":"预览","source":"源码","dark":"深色画纸","light":"浅色画纸","zoom":"放大","close":"关闭",
+  "copy":"复制源码","copied":"已复制源码","png":"下载 PNG","svg":"下载净化 SVG","alt":"SVG 图形",
+  "invalid":"无法预览，请检查 SVG 源码","large":"超过 512 KiB，仅显示源码","failed":"操作失败，请重试或手动复制源码"
+}
