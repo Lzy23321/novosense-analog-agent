@@ -30,7 +30,7 @@ async function manage<T>(p: Paths, actor: SkillHubIdentity, scope: SharedTargetS
   const root = p.shared(scope)
   if (!root) throw failMissing()
   if (scope === 'project') await verifyProjectTarget(p, root)
-  await dir(root, 0o775)
+  await p.sharedDir(scope, root)
   if (scope === 'project') {
     await pinnedDir(root, async () => {
       requireValue(await realpath(root) === root, '项目技能目录无效或包含符号链接', 403)
@@ -42,10 +42,11 @@ async function manage<T>(p: Paths, actor: SkillHubIdentity, scope: SharedTargetS
       requireValue((await info(root))?.isDirectory() && await realpath(root) === root, '项目技能目录无效或包含符号链接', 403)
       await verifyProjectTarget(p, root)
     }
-    await dir(p.current(scope)!, 0o775)
-    await dir(p.backup(scope)!, 0o775)
+    await p.sharedDir(scope, p.current(scope)!)
+    await p.sharedDir(scope, p.backup(scope)!)
     const rebuild = async () => { if (scope === 'corporate') await writeIndex(p) }
-    const tx = await Publication.begin(root, rebuild)
+    const coManaged = scope === 'corporate' && !!process.env.NOVOSENSE_ADMIN_GROUP
+    const tx = await Publication.begin(root, rebuild, coManaged ? 0o664 : 0o644)
     let result: T
     try {
       result = await action(tx)
@@ -67,7 +68,7 @@ async function manage<T>(p: Paths, actor: SkillHubIdentity, scope: SharedTargetS
 }
 async function saveDecision(tx: Publication, p: Paths, scope: SharedTargetScope, s: Proposal) {
   const path = receiptPath(p, scope, s.id)
-  await dir(dirname(path), 0o731, true)
+  await p.sharedDir(scope, dirname(path), 0o731)
   await tx.replaceText(path, JSON.stringify(s))
 }
 async function updateRegistry(tx: Publication, p: Paths, scope: SharedTargetScope, row: RegistryRow | string) {
@@ -105,14 +106,15 @@ async function publish(tx: Publication, p: Paths, actor: SkillHubIdentity, scope
     reviewedBy: actor.username, updatedAt: new Date().toISOString() }
   tree.set('SKILL.md', rewrite(raw, name, { category: row.category, tier, version, author: row.author }))
   const stage = join(tx.temp, 'next')
-  await writeTree(stage, tree, 0o775)
+  const treeMode = scope === 'corporate' && !process.env.NOVOSENSE_ADMIN_GROUP ? 0o755 : 0o775
+  await writeTree(stage, tree, treeMode)
   const live = join(p.current(scope)!, name)
   if (await info(live)) {
     requireValue(prev && !prev.builtin, '现有技能目录无效，请先核对', 409)
     await savePrevious(tx, p, scope, live, prev)
   } else if (prev?.builtin) {
     const baseline = join(tx.temp, 'baseline')
-    await writeTree(baseline, await skillTree(p, prev), 0o775)
+    await writeTree(baseline, await skillTree(p, prev), treeMode)
     await savePrevious(tx, p, scope, baseline, prev)
   }
   await tx.move(stage, live)

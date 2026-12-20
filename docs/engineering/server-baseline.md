@@ -22,7 +22,7 @@
 | 画布 | `analog-canvas` | M5 锁定 **0.9.2**（提交 `660e36cb`） | `upstream/analog-canvas` 只作源快照，补丁在 `patches/analog-canvas/` | 每用户独立鉴权，助手按会话与编辑器实例配对 |
 | 文件系统 | 家目录 / `/apps` / 临时目录 | `/home`（`/nashome/<user>` 指向 `/home/<user>`）为 **NFS v3**（`192.168.5.241:/nfs01/home`，130 TB）；`/apps` 为 **NFS v3**（`192.168.5.241:/nfs03/apps`）；`/tmp`、`/var/tmp` 为**本地 xfs**（86 GB，`1777`） | ext4 本地盘 | NFS 上 `inotify` 不可靠须轮询兜底；锁、PID、Socket 与高频缓存必须放本地 `/tmp/novalab-$USER/` |
 | 端口与监听 | 监听地址 / 端口段 / 防火墙 | 仅绑 `127.0.0.1`；系统临时端口为 **`32768–60999`**；`firewalld` 未运行（存在 `/etc/sysconfig/nftables.conf`，本机回环现有服务未见拦截） | ext4 本地盘 | **避开 `32768–60999` 系统临时端口段！** 三段按用户号派生，DSH `16000–21999`、Analog Canvas `22000–25999`、Virtuoso Bridge `26000–31999` |
-| 团队只读底座 | 公共只读目录候选 | `/apps/ai_studio/`（属主 `root`，全员只读，已有 `agents/skills/mcp/tools/knowledgeBase/memory`）；现行临时做法放 `/nashome/ns503/novalab/current` 设全员可读 | `/var/tmp/novosense-analog-agent-base` | 建议向管理员申请组可写目录 `/apps/ai_studio/dsh/`（组 `analog`，权限 `2775`） |
+| 团队只读底座 | 公共只读目录候选 | `/apps/ai_studio/`（属主 `root`，全员只读，已有 `agents/skills/mcp/tools/knowledgeBase/memory`）；现行临时做法放 `/nashome/ns503/novalab/current` 设全员可读 | `/var/tmp/novosense-analog-agent-base` | 建议向管理员申请组可写目录 `/apps/ai_studio/dsh/`（组使用独立的 `novalab-admin`，权限 `2775`） |
 | 账号命名 | Linux 用户名格式 | **`ns` + 数字**（如 `ns503`、`ns502`、`ns342`），账号描述字段为姓名拼音 | `mortal` / `colleague1` / `colleague2` | 严禁读取或公开 `/home/.cshrc/nsname.list` 等含员工个人信息的文件 |
 | 模型接入 | 内网中转网关与额度平台 | **速石 fastHub**：`http://192.168.6.44:8080`（纯 HTTP，无 HTTPS） | — | 见第 2 节详表；地址与密钥一律外置配置，零硬编码 |
 | EDA | Virtuoso / Spectre / PDK | `/apps/Cadence/`（Virtuoso `ic51..ic261`，Spectre `191..261` 默认 `201`）；PDK 根 `/home/libman/pdk/` | IC261 / Spectre 26.1 / `virtuoso-bridge-lite` v1.0.0+ | 见第 3 节详表；环境由 Environment Modules + `madd` 管理 |
@@ -119,7 +119,11 @@
 3. **NFS v3 家目录与挂载适配**：
    - `/home` 与 `/apps` 均为 NFS v3，文件监控必须支持轮询兜底；锁文件、PID、Socket、Firefox XDG 缓存与高频缓存必须放到本机 xfs 临时目录（`/tmp/novalab-$USER/`，`0700`），严禁在 NFS 家目录使用 SQLite WAL 或 `mmap` `dconf/user`（详见 [firefox-ime.md](firefox-ime.md)）。
    - **系统挂载软链（`/nashome -> /home`）**：`scripts/deploy-base.sh` 通过 `canonicalize_safe_shared_dir` 允许共享目录祖先路径中属主为 `root` 且父目录安全的系统挂载软链，但始终拒绝原始 `..` 穿越、用户自建软链及叶目录软链。
-   - **NFS v3 无 POSIX ACL 回退**：共享目录 `skills-submissions` 与 `telemetry` 默认尝试 `LC_ALL=C setfacl` 配置 `1777 + 管理员默认只读 ACL`；遇到 `ENOTSUP`（`Operation not supported` / `Not supported`）时，先通过全量 NSS `getent group` 与 `getent passwd` 校验目录属组不含非管理员同事（共享员工组直接 fail-closed 拒绝降级），确认属于发布者私有组或专用管理员组后才应用并校验 `chmod 3777`（失败不抹除已有 SGID）。注意：单层遥测文件 `telemetry/*.json` 可正常通过 SGID 给管理员读取；而 `skills-submissions/<user>/<id>/` 为多层子目录，非同组同事在无 POSIX ACL 的 NFS v3 上 `chmod` 时 Linux 会清除继承的 SGID，跨账号提报在 IT 开启 POSIX ACL 前应改用 `.novosense-skill.tgz` 离线导入。
+   - **站点管理员**。启动器只取只读底座 `config/site.env` 的 `NOVOSENSE_ADMIN_USERS` 和 `NOVOSENSE_ADMIN_GROUP`，清除调用者同名环境变量并忽略 `user.env` 对这两项的设置。组名留空时沿用单发布者模式。启用专用组前须确认 NSS 支持完整枚举，使用 `getent group <组名>` 和 `getent passwd` 检查所有附加成员和主 GID 成员都在名单内。拒绝 GID 0、普通员工公共组、账号映射异常和 NSS 失败。发布者和管理员必须同时在名单、NSS 成员及真实进程组中。原属主首次迁移和复核命令见[部署指南第 3.1 节](../ops/server-deploy-guide.md#31-多管理员共管和存量站点迁移)。
+   - **共管权限**。发布根、`releases/`、共享根、`shared-skills/`、其下的 `current/`、`backup/` 及技能目录使用专用组和 `2775`。共享站点配置、索引、普通文件用 `0664`，可执行脚本用 `0775`。`.reviews/` 使用 `2731`，`0664` 回执可由提交人按完整提报编号的哈希读取。跨管理员操作只认可名单 UID、匹配 GID 且无其他人写权限的对象，拒绝软链及多链接普通文件。单个 `releases/<id>` 保持目录及可执行文件 `0555`、普通文件 `0444`。`--keep` 只清理本人版本并列出保留、清理和跳过的版本。
+   - **NFS v3 无 POSIX ACL 回退**。共管站点的 `skills-submissions/` 和 `telemetry/` 是仅有的全员写入口，必须为专用组 `3777`（SGID 加粘滞位）。单发布者默认用 `1777` 和管理员读取 ACL。缺少 `setfacl` 或明确返回 ENOTSUP 时，仅对核验后的私有组或管理员组启用 `3777`。用量文件核验继承的 GID，无默认 ACL、缺少 `getfacl` 或 ENOTSUP 时补齐 `g+r`。拒绝权限错误、超时及其他异常。
+   - **在线提报**。SGID 公司队列使用 `flat-v2`，随机文件名不含账号、项目或技能名。元数据与受限 ustar/gzip 包封装为单文件，直接在队列中排他创建临时文件、核验 UID 和继承 GID、设置 `0640` 后同目录原子改名。管理员以不跟随链接的文件描述符检查类型、单链接、大小和真实提交 UID，重新解包、计算摘要和运行 lint，决定只信共享审核回执。项目及传统队列继续兼容 `nested-v1`，无需迁移同事的存量提报树。
+   - **部署互斥**。同机按规范化目标路径的 SHA-256 绑定 Linux 抽象套接字，跨 UID 覆盖发布、回滚、历史清理及共用同一共享根的部署。不同 NFS 客户端之间需另行错开发布时间。
 4. **鉴权边界清晰**：本机服务默认仅监听 `127.0.0.1`；个人模型密钥统一存各自 `$DSH_HOME/.credentials.yaml`（`0600`），零明文进命令行参数、日志或 Git；Canvas 本地工程接口校验每用户独立令牌。
 5. **离线自包含**：插件以含运行依赖的 `.tgz` 交付并支持 `--offline --ignore-scripts` 验证；绝不依赖外网 CDN、在线图标、外网价格表或系统自带的旧版 Python 3.6。
 6. **Cadence 环境变量与 `csh`/`tcsh` 终端惯例**：
@@ -144,7 +148,7 @@
 2. 限流统计窗口与触发 `429` 时的具体报错 JSON 格式（模型站点模板 `maxTokens` 已在 `shns186` 实机调至 `65536`）。
 3. 网关是否会记录请求体里的 `user` 字段，或是否有约定的员工审计字段？
 4. 速石门户是否开放部门/管理员视角的全员用量只读汇总接口？（已实测个人/公开定价/余额接口详见 [fasthub-and-project-dirs.md](fasthub-and-project-dirs.md)）
-5. 申请团队可写、全员只读的共享发布目录（建议 `/apps/ai_studio/dsh/`，组 `analog`，权限 `2775`）以及 NFS POSIX ACL 支持（未开启前临时发布在 `/nashome/ns503/novalab/`）。
+5. 申请团队可写、全员只读的共享发布目录（建议 `/apps/ai_studio/dsh/`，组使用独立的 `novalab-admin`，权限 `2775`）以及 NFS POSIX ACL 支持（未开启前临时发布在 `/nashome/ns503/novalab/`）。
 6. `/etc/sysconfig/nftables.conf` 规则是否对本机回环 `127.0.0.1` 端口存在限制。
 7. 生产机模拟团队默认 Virtuoso 版本以 `ic251` 还是 `ic618` 为准（需 `module avail` 实机确认）。
 
@@ -199,4 +203,4 @@
 ### 7.3 新增功能或脚本时的准入要求
 
 1. 任何新引入的用户可见命令须以 `novalab` 命名（或按上表在底座 `bin/` 暴露 `novalab-*` 入口），并在构建/发布断言中核验可执行权限与相对软链目标。
-2. 任何需要写入长期运行态目录的 Shell、Node/TypeScript 或 Python 模块，必须统一落到 `/tmp/novalab-<真实系统用户名>/` 下的独立子目录并执行属主、非软链与 `0700` 校验，且须补齐无环境变量覆盖时的跨语言默认路径回归测试（单次瞬时操作目录如 `/tmp/novosense-capture-*` 与部署互斥锁 `/tmp/novosense-deploy-lock-*` 除外，须独立做好 `0700`/`0600` 属主与反软链防护）。
+2. 任何需要写入长期运行态目录的 Shell、Node/TypeScript 或 Python 模块，必须统一落到 `/tmp/novalab-<真实系统用户名>/` 下的独立子目录并执行属主、非软链与 `0700` 校验，且须补齐无环境变量覆盖时的跨语言默认路径回归测试（单次瞬时操作目录如 `/tmp/novosense-capture-*` 除外，须独立做好 `0700`/`0600` 属主与反软链防护）。

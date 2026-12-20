@@ -91,19 +91,137 @@ valid_release_id() {
   LC_ALL=C bash -c '[[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]' _ "$1"
 }
 
+# A single coprocess owns every abstract socket for this deployment. The pipe
+# closes on shell exit, including abnormal exits. Never scope these locks by UID.
+lock_started=0
 acquire_local_lock() {
-  local target_dir=$1 lock_hash lock_file
-  lock_hash=$(printf '%s' "$target_dir" | sha256sum | cut -c1-16)
-  lock_file="/tmp/novosense-deploy-lock-$(id -u)-${lock_hash}.lock"
-  [[ ! -L $lock_file ]] || die "refusing symlink lock file: $lock_file"
-  if [[ -e $lock_file ]]; then
-    [[ -f $lock_file && $(stat -c %u -- "$lock_file") == "$(id -u)" ]] ||
-      die "unsafe lock file: $lock_file"
+  local target_dir=$1 lock_hash reply
+  target_dir=$(realpath -m -- "$target_dir")
+  lock_hash=$(printf '%s' "$target_dir" | sha256sum | cut -d ' ' -f 1)
+  if [[ $lock_started == 0 ]]; then
+    coproc LOCK_HOLDER {
+      exec "$lock_node" --input-type=commonjs -e '
+        const net = require("node:net");
+        const input = require("node:readline").createInterface({ input: process.stdin });
+        input.on("close", () => process.exit(0));
+        input.on("line", key => {
+          const server = net.createServer(s => s.destroy());
+          server.once("error", error => { console.error(error.message); process.exit(1); });
+          server.listen("\0novosense-deploy-" + key, () => console.log("locked"));
+        });
+      '
+    }
+    lock_started=1
+    lock_in=${LOCK_HOLDER[1]}
+    lock_out=${LOCK_HOLDER[0]}
   fi
-  ( umask 077; : >> "$lock_file" )
-  chmod 0600 -- "$lock_file"
-  exec {deploy_lock}<>"$lock_file"
-  flock -x -w 30 "$deploy_lock" || die "timed out waiting for deploy lock on $target_dir"
+  printf '%s\n' "$lock_hash" >&"$lock_in" &&
+    IFS= read -r -t 30 reply <&"$lock_out" && [[ $reply == locked ]] ||
+    die "unable to acquire deploy lock on $target_dir (another deployment may be running)"
+}
+
+admin_group=""
+admin_gid=""
+admin_uids=""
+current_user=$(id -un)
+declare -A site_vals=()
+
+parse_site() {
+  local site=$1 sline skey sval
+  site_vals=()
+  while IFS= read -r sline || [[ -n $sline ]]; do
+    sline=${sline%$'\r'}
+    sline="${sline#"${sline%%[![:space:]]*}"}"
+    [[ $sline != export\ * ]] || sline=${sline#export }
+    [[ $sline =~ ^([A-Z_][A-Z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
+    skey=${BASH_REMATCH[1]}; sval=${BASH_REMATCH[2]}
+    sval="${sval#"${sval%%[![:space:]]*}"}"
+    sval="${sval%"${sval##*[![:space:]]}"}"
+    if [[ $sval == \"*\" || $sval == \'*\' ]]; then sval=${sval:1:${#sval}-2}; else sval=${sval%%[[:space:]]#*}; fi
+    site_vals[$skey]=$sval
+  done < "$site"
+}
+
+# Resolve all administrators in the same NSS enumeration used to detect
+# primary members. A failed, empty or malformed enumeration cannot grant access.
+verify_admin_group() {
+  local requested=$1 admins=$2 group_line name gid members groups passwd_dump
+  [[ $admins =~ ^[a-zA-Z0-9_.,[:space:]\$-]+$ ]] || die 'invalid NOVOSENSE_ADMIN_USERS'
+  group_line=$(timeout 5s getent group "$requested") || die "NSS: unable to resolve group $requested"
+  [[ $group_line != *$'\n'* && $group_line =~ ^([^:]+):[^:]*:([0-9]+):([^:]*)$ ]] ||
+    die 'NSS: invalid group record'
+  name=${BASH_REMATCH[1]}; gid=${BASH_REMATCH[2]}; members=${BASH_REMATCH[3]}
+  [[ $gid =~ ^[1-9][0-9]{0,9}$ && $gid -lt 4294967295 && ( $requested == "$name" || $requested == "$gid" ) ]] ||
+    die "invalid or unsafe administrator GID: $gid"
+  [[ -z $members || $members =~ ^[a-zA-Z0-9_.,\$-]+$ ]] || die 'invalid NSS group membership'
+  passwd_dump=$(timeout 5s getent passwd) || die "unable to enumerate NSS passwd via 'getent passwd'"
+  groups=$(id -G) || die 'cannot obtain process groups'
+  admin_uids=$(awk -F: -v gid="$gid" -v list="$admins" -v members="$members" -v me="$current_user" -v uid="$EUID" '
+    function fail(msg) { print "deploy-base: " msg > "/dev/stderr"; bad = 1; exit 1 }
+    BEGIN {
+      n = split(list, a, /[ ,\t]+/)
+      for (i = 1; i <= n; i++) if (a[i] != "") {
+        if (a[i] !~ /^[a-zA-Z0-9_][a-zA-Z0-9._$-]*$/) fail("invalid administrator name")
+        allowed[a[i]] = 1
+      }
+      n = split(members, a, ",")
+      for (i = 1; i <= n; i++) {
+        if (!(a[i] in allowed)) fail("non-admin user \047" a[i] "\047 in supplementary members")
+        member[a[i]] = 1
+      }
+    }
+    NF != 7 || $1 == "" || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $3 >= 4294967295 || $4 >= 4294967295 { fail("malformed NSS passwd record") }
+    $4 == gid {
+      if (!($1 in allowed)) fail("non-admin user \047" $1 "\047 has primary GID " gid)
+      member[$1] = 1
+    }
+    $1 in allowed {
+      if ($1 in ids || $3 in seen) fail("ambiguous NSS administrator")
+      seen[$3] = 1
+      ids[$1] = $3
+      next
+    }
+    { other[$3] = 1 }
+    END {
+      if (bad) exit 1
+      if (!(me in member) || !(me in ids) || ids[me] != uid) fail("publisher must be in NOVOSENSE_ADMIN_USERS and the administrator group")
+      for (user in allowed) {
+        if (!(user in ids) || ids[user] in other) fail("unresolved or ambiguous administrator UID in NSS")
+        printf "%s%s", sep, ids[user]
+        sep = ","
+      }
+    }
+  ' <<< "$passwd_dump") || die "refusing unsafe administrator group '$name'"
+  [[ " $groups " == *" $gid "* ]] || die "current process is not in administrator group $name"
+  [[ $name != root && $name != users && $name != staff && $name != analog ]] ||
+    die "refusing public group $name"
+  admin_gid=$gid
+}
+
+configure_admin_group() {
+  admin_group=${site_vals[NOVOSENSE_ADMIN_GROUP]:-}
+  [[ -n $admin_group ]] || return 0
+  [[ $admin_group =~ ^[A-Za-z_][A-Za-z0-9._-]*$ ]] || die 'invalid NOVOSENSE_ADMIN_GROUP'
+  [[ $readonly_base == true ]] || die 'administrator group releases must be read-only'
+  verify_admin_group "$admin_group" "${site_vals[NOVOSENSE_ADMIN_USERS]:-}"
+}
+
+# On someone else's inode only verify. Even a no-op chmod/chgrp can return EPERM.
+admin_owned() {
+  local path=$1 uid gid mode
+  [[ -n $admin_group && ! -L $path ]] || return 1
+  read -r uid gid mode < <(stat -c '%u %g %a' -- "$path") || return 1
+  [[ ,$admin_uids, == *",$uid,"* && $gid == "$admin_gid" && $((8#$mode & 002)) == 0 ]]
+}
+
+shared_mode() {
+  local path=$1 expected=$2
+  if [[ -O $path ]]; then
+    if [[ $(stat -c %g -- "$path") != "$admin_gid" ]]; then chgrp -- "$admin_group" "$path"; fi
+    if [[ $(stat -c %a -- "$path") != "$expected" ]]; then chmod "0$expected" -- "$path"; fi
+  fi
+  admin_owned "$path" && [[ $(stat -c %a -- "$path") == "$expected" ]] ||
+    die "unsafe administrator ownership or mode (expected $admin_group $expected): $path"
 }
 
 has_marker() {
@@ -188,8 +306,6 @@ if [[ $rollback_mode == true ]]; then
   current_link="$releases_dir/current"
   [[ -d $releases_root && ! -L $releases_root ]] || die "invalid releases directory: $releases_root"
 
-  acquire_local_lock "$releases_dir"
-
   current_id=""
   if [[ -L $current_link ]]; then
     current_id=$(basename -- "$(readlink -- "$current_link")")
@@ -213,12 +329,38 @@ if [[ $rollback_mode == true ]]; then
   target_dir="$releases_root/$target_id"
   [[ -d $target_dir && ! -L $target_dir ]] || die "rollback target is not a real directory: $target_dir"
   has_marker "$target_dir" || die "target release is missing a valid BASE_MARKER: $target_dir"
+  target_inode=$(stat -c %d:%i -- "$target_dir")
   verify_links "$target_dir"
   verify_plugin_sums "$target_dir"
   verify_permissions "$target_dir"
   [[ -f $target_dir/manifest/SHA256SUMS && ! -L $target_dir/manifest/SHA256SUMS ]] ||
     die "target release is missing manifest/SHA256SUMS: $target_dir"
   (cd -- "$target_dir" && sha256sum --check --strict --quiet manifest/SHA256SUMS)
+  # Only run a verified bundled runtime. Validate the selection again under
+  # the same mutex as deploy/prune before changing the live symlink.
+  lock_node="$target_dir/runtime/node/bin/node"
+  acquire_local_lock "$releases_dir"
+  [[ ! -L $target_dir && $(stat -c %d:%i -- "$target_dir") == "$target_inode" ]] || die 'rollback target changed; retry'
+  [[ ( -z $current_id && ! -e $current_link && ! -L $current_link ) ||
+     ( -L $current_link && $(readlink -- "$current_link") == "releases/$current_id" ) ]] ||
+    die 'current changed during rollback selection; retry'
+  for candidate in "$current_id" "$target_id"; do
+    [[ -n $candidate ]] || continue
+    valid_release_id "$candidate" || die "invalid release id: $candidate"
+    policy="$releases_root/$candidate/config/site.env"
+    [[ ! -L $releases_root/$candidate && ! -L $releases_root/$candidate/config && ! -L $policy ]] ||
+      die 'invalid release configuration symlink'
+    if [[ -e $policy ]]; then
+      [[ -f $policy && $(stat -c %h -- "$policy") == 1 ]] || die 'unsafe site.env in release'
+      parse_site "$policy"
+      configure_admin_group
+      if [[ -n $admin_group ]]; then
+        for path in "$releases_dir" "$releases_root"; do
+          admin_owned "$path" && [[ $(stat -c %a -- "$path") == 2775 ]] || die "unsafe release root: $path"
+        done
+      fi
+    fi
+  done
   timeout --kill-after=5s 30s "$target_dir/runtime/node/bin/node" --version
   if [[ $check == true ]]; then
     [[ -x $target_dir/scripts/check-env.sh ]] || die '--check requires the bundled scripts/check-env.sh'
@@ -373,6 +515,7 @@ prefix="$parent/$(basename -- "$prefix")"
 
 lock_dir="$parent"
 if [[ -n $releases_dir ]]; then lock_dir="$releases_dir"; fi
+lock_node="$source_dir/runtime/node/bin/node"
 acquire_local_lock "$lock_dir"
 validate_prefix
 
@@ -381,12 +524,18 @@ owned_directory() {
   local path=$1 mode=$2
   [[ ! -L $path ]] || die "refusing symlink: $path"
   if [[ ! -e $path ]]; then mkdir -m 0700 -- "$path"; fi
-  [[ -d $path && -O $path ]] || die "not a publisher-owned directory: $path"
-  chmod "0$mode" -- "$path"
+  [[ -d $path ]] || die "not a directory: $path"
+  if [[ -n $admin_group && $mode == 2775 ]]; then
+    shared_mode "$path" "$mode"
+  else
+    [[ -O $path ]] || die "not a publisher-owned directory: $path"
+    chmod "0$mode" -- "$path"
+  fi
 }
 
 safe_file() {
-  [[ ! -L $1 && ( ! -e $1 || ( -f $1 && -O $1 && $(stat -c %h -- "$1") == 1 ) ) ]] ||
+  [[ ! -L $1 && ( ! -e $1 || ( -f $1 && $(stat -c %h -- "$1") == 1 ) ) ]] &&
+    { [[ ! -e $1 || -O $1 ]] || admin_owned "$1"; } ||
     die "refusing symlink, hard link or unsafe file: $1"
 }
 
@@ -449,6 +598,10 @@ canonicalize_safe_shared_dir() {
   printf '%s' "$path"
 }
 
+acl_unavailable() {
+  [[ $1 != *$'\n'* && $1 =~ :[[:space:]]*(Operation\ not\ supported|Not\ supported)[[:space:]]*$ ]]
+}
+
 prepare_shared() {
   local current_user path parent_dir mode template old_id old_base site migrate=no home_canon
   current_user=$(id -un)
@@ -468,21 +621,30 @@ prepare_shared() {
   acquire_local_lock "$shared_dir"
   parent_dir=$(dirname -- "$shared_dir")
   while [[ ! -e $parent_dir ]]; do parent_dir=$(dirname -- "$parent_dir"); done
-  mode=$(stat -c %a -- "$parent_dir")
-  [[ -d $parent_dir && ( -O $parent_dir || $(stat -c %u -- "$parent_dir") == 0 ) &&
-     ( $((8#$mode & 022)) == 0 || -k $parent_dir ) ]] || die "unsafe shared-dir parent: $parent_dir"
-  mkdir -p -- "$(dirname -- "$shared_dir")"
-  owned_directory "$shared_dir" 0755
-  owned_directory "$shared_dir/shared-skills" 0755
-  for path in "$shared_dir/skills-submissions" "$shared_dir/telemetry"; do
+  for path in "$shared_dir/shared-skills" "$shared_dir/skills-submissions" "$shared_dir/telemetry"; do
     [[ ! -L $path ]] || die "refusing symlink: $path"
-    if [[ -e $path ]]; then
-      [[ -d $path && -O $path ]] || die "path must be a directory owned by current user: $path"
-    fi
   done
-
   site="$shared_dir/site.env"
+  # Read only plain data first. Neither create nor change a foreign inode until
+  # the names, process groups, owner UIDs, GID and parent have all been checked.
+  [[ ! -L $shared_dir && ! -L $site && ( ! -e $site || ( -f $site && $(stat -c %h -- "$site") == 1 ) ) ]] ||
+    die "refusing symlink, hard link or unsafe file: $site"
+  if [[ -f $site ]]; then
+    mode=$(stat -c %a -- "$site")
+    (( (8#$mode & 002) == 0 )) || die "unsafe world-writable site.env: $site"
+    parse_site "$site"
+    configure_admin_group
+  fi
+  mode=$(stat -c %a -- "$parent_dir")
+  [[ -d $parent_dir ]] && {
+    [[ ( -O $parent_dir || $(stat -c %u -- "$parent_dir") == 0 ) && ( $((8#$mode & 022)) == 0 || -k $parent_dir ) ]] ||
+    admin_owned "$parent_dir"
+  } || die "unsafe shared-dir parent: $parent_dir"
+  mkdir -p -- "$(dirname -- "$shared_dir")"
   safe_file "$site"
+  if [[ -z $admin_group ]]; then owned_directory "$shared_dir" 0755
+  else owned_directory "$shared_dir" 2775
+  fi
   owned_directory "$copy/config" 0755
   safe_file "$copy/config/site.env"
   if [[ ! -e $site ]]; then
@@ -512,7 +674,7 @@ prepare_shared() {
         defaults["NOVOSENSE_SHARED_SKILLS_DIR"] = root "/shared-skills"
         defaults["NOVOSENSE_SKILL_SUBMISSIONS_DIR"] = root "/skills-submissions"
         defaults["NOVOSENSE_TELEMETRY_DIR"] = root "/telemetry"
-        n = split("NOVOSENSE_CANVAS_PORT_BASE NOVOSENSE_CANVAS_PORT_SPAN NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN NOVOSENSE_MANAGED_VIRTUOSO_MAX NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB NOVOSENSE_DEFAULT_LOCALE NOVOSENSE_ALLOW_NATIVE_PICKER NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_SHARED_DIR NOVOSENSE_CADENCE_INDEX_DIR NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SHARED_SKILLS_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN NOVOSENSE_BRIDGE_PORT_BASE NOVOSENSE_BRIDGE_PORT_SPAN NOVOSENSE_SIM_SCRATCH NOVOSENSE_EDA_ENV_SCRIPT NOVOSENSE_OCEAN_IDLE_TTL_SEC NOVOSENSE_SPECTRE_MAX_CONCURRENCY NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC NOVOSENSE_PORT NOVOSENSE_CANVAS_PORT NOVOSENSE_BRIDGE_PORT NOVOSENSE_DSH_PORT NOVOSENSE_DEFAULT_WORKSPACE NOVOSENSE_SITE_MODELS_PATCH NOVOSENSE_IME_DIR NOVOSENSE_FIREFOX_BIN", allowed_list, " ")
+        n = split("NOVOSENSE_CANVAS_PORT_BASE NOVOSENSE_CANVAS_PORT_SPAN NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN NOVOSENSE_MANAGED_VIRTUOSO_MAX NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB NOVOSENSE_DEFAULT_LOCALE NOVOSENSE_ALLOW_NATIVE_PICKER NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP NOVOSENSE_SHARED_DIR NOVOSENSE_CADENCE_INDEX_DIR NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SHARED_SKILLS_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN NOVOSENSE_BRIDGE_PORT_BASE NOVOSENSE_BRIDGE_PORT_SPAN NOVOSENSE_SIM_SCRATCH NOVOSENSE_EDA_ENV_SCRIPT NOVOSENSE_OCEAN_IDLE_TTL_SEC NOVOSENSE_SPECTRE_MAX_CONCURRENCY NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC NOVOSENSE_PORT NOVOSENSE_CANVAS_PORT NOVOSENSE_BRIDGE_PORT NOVOSENSE_DSH_PORT NOVOSENSE_DEFAULT_WORKSPACE NOVOSENSE_SITE_MODELS_PATCH NOVOSENSE_IME_DIR NOVOSENSE_FIREFOX_BIN", allowed_list, " ")
         for (i = 1; i <= n; i++) allowed[allowed_list[i]] = 1
       }
       {
@@ -576,23 +738,25 @@ prepare_shared() {
     new_site=""
     log "请核对 $site 中的 NOVOSENSE_FASTHUB_URL（公司内网速石地址）。修改后重新执行部署命令生效。"
   fi
-  chmod 0644 -- "$site"
+  if [[ -z $admin_group ]]; then
+    parse_site "$site"
+    configure_admin_group
+  fi
+  if [[ -n $admin_group ]]; then
+    for path in "$releases_dir" "$releases_root" "$shared_dir" "$shared_dir/shared-skills"; do
+      owned_directory "$path" 2775
+    done
+    shared_mode "$site" 664
+    if [[ -e $shared_dir/site-models.patch.yml || -L $shared_dir/site-models.patch.yml ]]; then
+      safe_file "$shared_dir/site-models.patch.yml"
+      shared_mode "$shared_dir/site-models.patch.yml" 664
+    fi
+  else
+    owned_directory "$shared_dir/shared-skills" 0755
+    chmod 0644 -- "$site"
+  fi
 
-  # Parse effective site.env values (same semantics as novosense-dsh) and verify alignment with --shared-dir.
-  local -A site_vals=()
-  local sline skey sval
-  while IFS= read -r sline || [[ -n $sline ]]; do
-    sline=${sline%$'\r'}
-    sline="${sline#"${sline%%[![:space:]]*}"}"
-    [[ $sline != export\ * ]] || sline=${sline#export }
-    [[ $sline =~ ^([A-Z_][A-Z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
-    skey=${BASH_REMATCH[1]}; sval=${BASH_REMATCH[2]}
-    sval="${sval#"${sval%%[![:space:]]*}"}"
-    sval="${sval%"${sval##*[![:space:]]}"}"
-    if [[ $sval == \"*\" || $sval == \'*\' ]]; then sval=${sval:1:${#sval}-2}; else sval=${sval%%[[:space:]]#*}; fi
-    site_vals[$skey]=$sval
-  done < "$site"
-
+  local skey
   local expected_key expected_sub actual_val actual_norm expected_norm
   for expected_key in NOVOSENSE_SHARED_SKILLS_DIR:shared-skills NOVOSENSE_SKILL_SUBMISSIONS_DIR:skills-submissions NOVOSENSE_TELEMETRY_DIR:telemetry; do
     skey=${expected_key%%:*}
@@ -631,27 +795,52 @@ prepare_shared() {
   local full_access_acl="u::rwx,g::rwx,o::rwx,${access_acl},m::rwx"
   local full_default_acl="u::rwx,${default_acl},g::---,o::---,m::r-x"
 
-  command -v setfacl >/dev/null && command -v getfacl >/dev/null ||
-    die "setfacl and getfacl are required to configure and verify default administrator read ACL on 1777 shared directories"
-  local setfacl_err="" acl_supported
+  local setfacl_err="" acl_supported facl_out expected_csv dir_gid
   for path in "$shared_dir/skills-submissions" "$shared_dir/telemetry"; do
-    # Verify ownership without stripping existing SGID before ACL/fallback checks succeed.
     [[ ! -L $path ]] || die "refusing symlink: $path"
     if [[ ! -e $path ]]; then mkdir -m 0700 -- "$path"; fi
-    [[ -d $path && -O $path ]] || die "not a publisher-owned directory: $path"
+    [[ -d $path ]] || die "not a directory: $path"
+    if [[ -n $admin_group ]]; then
+      # These are the only world-writable objects. Require sticky + SGID, and
+      # never change another publisher's ACL, owner, group or mode.
+      if [[ -O $path ]]; then
+        if command -v setfacl >/dev/null; then
+          if ! setfacl_err=$(LC_ALL=C setfacl -b -k -- "$path" 2>&1); then
+            acl_unavailable "$setfacl_err" || die "failed to clear administrator ACL on $path: $setfacl_err"
+          fi
+        fi
+        if [[ $(stat -c %g -- "$path") != "$admin_gid" ]]; then chgrp -- "$admin_group" "$path"; fi
+        chmod 3777 -- "$path"
+      fi
+      [[ ,$admin_uids, == *",$(stat -c %u -- "$path"),"* && $(stat -c %g -- "$path") == "$admin_gid" &&
+         $(stat -c %a -- "$path") == 3777 ]] || die "unsafe sticky administrator directory: $path"
+      if command -v getfacl >/dev/null; then
+        if facl_out=$(LC_ALL=C getfacl -cp -- "$path" 2>&1); then
+          if grep -Eq '^(default:|user:[^:]|group:[^:])' <<<"$facl_out"; then
+            die "unexpected inherited or named ACL on $path; ask its owner to migrate it"
+          fi
+        else
+          acl_unavailable "$facl_out" || die "failed to verify ACL on $path: $facl_out"
+        fi
+      fi
+      continue
+    fi
+    [[ -O $path ]] || die "not a publisher-owned directory: $path"
     acl_supported=yes
     # Atomically replace access and default ACLs so revoked admins never retain stale read rights.
     # On NFSv3 mounts without POSIX ACL support (ENOTSUP), allow SGID+sticky (3777) ONLY when the
     # directory group is verified to contain no non-admin peers, and verify mode 3777 sticks.
-    if ! setfacl_err=$(LC_ALL=C setfacl --set="$full_access_acl" -- "$path" 2>&1); then
-      if grep -Eq ':[[:space:]]*(Operation not supported|Not supported)[[:space:]]*$' <<<"$setfacl_err"; then
+    if ! command -v setfacl >/dev/null; then
+      acl_supported=no
+    elif ! setfacl_err=$(LC_ALL=C setfacl --set="$full_access_acl" -- "$path" 2>&1); then
+      if acl_unavailable "$setfacl_err"; then
         acl_supported=no
       else
         [[ -z $setfacl_err ]] || printf '%s\n' "$setfacl_err" >&2
         die "failed to configure administrator access ACL on $path"
       fi
     elif ! setfacl_err=$(LC_ALL=C setfacl -d --set="$full_default_acl" -- "$path" 2>&1); then
-      if grep -Eq ':[[:space:]]*(Operation not supported|Not supported)[[:space:]]*$' <<<"$setfacl_err"; then
+      if acl_unavailable "$setfacl_err"; then
         acl_supported=no
       else
         [[ -z $setfacl_err ]] || printf '%s\n' "$setfacl_err" >&2
@@ -660,42 +849,9 @@ prepare_shared() {
     fi
 
     if [[ $acl_supported == no ]]; then
-      local dir_gid grp_line grp_name grp_members member primary_non_admin=""
-      dir_gid=$(stat -c %g -- "$path") || die "failed to inspect group of $path"
-      grp_line=$(getent group "$dir_gid" 2>/dev/null) ||
-        die "refusing NFSv3 SGID fallback on $path: unable to resolve group GID $dir_gid"
-      IFS=: read -r grp_name _ _ grp_members <<<"$grp_line"
-      [[ -n $grp_name ]] || die "refusing NFSv3 SGID fallback on $path: empty group name for GID $dir_gid"
-      # Reject any supplementary group member outside the administrator list.
-      if [[ -n $grp_members ]]; then
-        local IFS_OLD=$IFS
-        IFS=,
-        for member in $grp_members; do
-          [[ -z $member || -n ${acl_seen[$member]:-} ]] ||
-            die "refusing NFSv3 SGID fallback on $path: group '$grp_name' (gid $dir_gid) includes non-admin user '$member', which would expose peer telemetry/submissions"
-        done
-        IFS=$IFS_OLD
-      elif [[ $grp_name != "$current_user" ]]; then
-        die "refusing NFSv3 SGID fallback on $path: group '$grp_name' (gid $dir_gid) is not a dedicated admin group or publisher private group '$current_user'"
-      fi
-      # Reject if any NSS (local/NIS/LDAP) non-admin user shares this primary GID; fail closed if passwd cannot be enumerated.
-      local passwd_dump admins_csv
-      passwd_dump=$(getent passwd 2>/dev/null) ||
-        die "refusing NFSv3 SGID fallback on $path: unable to enumerate NSS passwd via 'getent passwd' to verify group '$grp_name' (gid $dir_gid)"
-      admins_csv=$(IFS=,; printf '%s' "${acl_users[*]}")
-      primary_non_admin=$(awk -F: -v gid="$dir_gid" -v csv="$admins_csv" '
-        BEGIN { n = split(csv, a, ","); for (i = 1; i <= n; i++) ok[a[i]] = 1 }
-        $4 == gid && !($1 in ok) { print $1; exit }
-      ' <<<"$passwd_dump")
-      [[ -z $primary_non_admin ]] ||
-        die "refusing NFSv3 SGID fallback on $path: non-admin user '$primary_non_admin' has primary GID $dir_gid ('$grp_name')"
-      log "WARNING: filesystem at $path does not support POSIX ACL (typical on NFSv3); verified private/admin group '$grp_name' (gid $dir_gid), applying mode 3777 (SGID + sticky)."
-      if [[ $path == */skills-submissions ]]; then
-        log "WARNING: without POSIX ACL, nested submission subdirectories created by non-group colleagues lose SGID on chmod; use .novosense-skill.tgz offline import or enable POSIX ACL for cross-account submissions."
-      fi
-      if (( ${#acl_users[@]} > 1 )) && [[ $grp_name == "$current_user" && -z $grp_members ]]; then
-        log "WARNING: group '$grp_name' only covers publisher '$current_user'; other NOVOSENSE_ADMIN_USERS will need membership in a dedicated admin group to read files under $path."
-      fi
+      dir_gid=$(stat -c %g -- "$path")
+      verify_admin_group "$dir_gid" "$(IFS=,; printf '%s' "${acl_users[*]}")"
+      log "WARNING: filesystem at $path does not support POSIX ACL or setfacl is missing; verified private/admin group (gid $dir_gid), applying mode 3777 (SGID + sticky)."
       chmod 3777 -- "$path" ||
         die "failed to configure verified SGID+sticky (3777) fallback on $path"
       [[ $(stat -c %a -- "$path" 2>/dev/null) == 3777 && $(stat -c %g -- "$path" 2>/dev/null) == "$dir_gid" ]] ||
@@ -703,8 +859,8 @@ prepare_shared() {
       continue
     fi
 
-    chmod 1777 -- "$path"
-    local facl_out expected_csv
+    command -v getfacl >/dev/null || die 'setfacl and getfacl are required to verify default administrator ACL'
+    chmod 01777 -- "$path"
     facl_out=$(getfacl -p -- "$path" 2>/dev/null) || die "failed to verify ACL on $path"
     expected_csv=$(IFS=,; printf '%s' "${acl_users[*]}")
     for u in "${acl_users[@]}"; do
@@ -745,12 +901,13 @@ sync_builtin_skills() {
   fi
   printf -v retry '%q ' bash "$0" "${original_args[@]}" --sync-builtin-skills auto
   # fd 3 is the original stdin. The standalone offline installer supplies its program on fd 0.
-  "$prefix/runtime/node/bin/node" --input-type=commonjs - "$prefix" "$root" "$sync_mode" "$retry" 3<&0 <<'NODE'
+  "$prefix/runtime/node/bin/node" --input-type=commonjs - "$prefix" "$root" "$sync_mode" "$retry" "${admin_group:+$admin_gid}" "$admin_uids" 3<&0 <<'NODE'
 const fs = require('node:fs');
 const { join } = require('node:path');
 const { createHash } = require('node:crypto');
 const { spawnSync } = require('node:child_process');
-const [base, root, mode, retry] = process.argv.slice(2);
+const [base, root, mode, retry, gidArg, uidList] = process.argv.slice(2);
+const gid = Number(gidArg), admins = new Set(uidList.split(',').map(Number));
 const defaults = join(base, 'skills-default');
 const source = join(defaults, 'current'), current = join(root, 'current'), backup = join(root, 'backup');
 const registry = join(root, 'registry.json');
@@ -761,9 +918,34 @@ const log = message => console.error('deploy-base: ' + message);
 function check(file, directory, optional = false) {
   const s = stat(file);
   if (!s && optional) return false;
-  if (!s || !(directory ? s.isDirectory() : s.isFile()) || s.uid !== process.getuid())
-    throw Error('refusing symlink, foreign owner or invalid type: ' + file);
+  const shared = gid && (file === root || file.startsWith(root + '/'));
+  if (!s || !(directory ? s.isDirectory() : s.isFile() && s.nlink === 1) ||
+      (shared ? !admins.has(s.uid) || s.gid !== gid || (s.mode & 0o002) : s.uid !== process.getuid()))
+    throw Error('refusing symlink, hard link, foreign owner or invalid type: ' + file);
+  if (shared && directory && (s.mode & 0o7777) !== 0o2775)
+    throw Error('shared directory must be migrated to mode 2775: ' + file);
   return true;
+}
+// Only brand-new staging objects are writable here. Never chmod a live
+// object owned by a different publisher, including the previous backup.
+function prepareCreated(file) {
+  const s = stat(file);
+  if (s.uid !== process.getuid() || !(s.isDirectory() || (s.isFile() && s.nlink === 1)))
+    throw Error('invalid staged skill object: ' + file);
+  if (gid && s.gid !== gid) fs.chownSync(file, -1, gid);
+  const mode = s.isDirectory() ? (gid ? 0o2775 : 0o755)
+    : (s.mode & 0o111) ? (gid ? 0o775 : 0o755) : (gid ? 0o664 : 0o644);
+  fs.chmodSync(file, mode);
+  check(file, s.isDirectory());
+  if (s.isDirectory()) for (const name of fs.readdirSync(file)) prepareCreated(join(file, name));
+}
+function writeShared(file, value) {
+  fs.writeFileSync(file, value, { flag: 'wx' });
+  prepareCreated(file);
+}
+function createSharedDir(dir) {
+  fs.mkdirSync(dir);
+  prepareCreated(dir);
 }
 function walk(dir, rel = '', files = []) {
   check(join(dir, rel), true);
@@ -810,9 +992,7 @@ function confirm() {
 }
 function copySkill(from, to) {
   fs.cpSync(from, to, { recursive: true });
-  // Preserve executable scripts, even when copying from the read-only base.
-  const result = spawnSync('chmod', ['-R', 'u+w,go-w,a+rX', '--', to]);
-  if (result.status !== 0) throw Error('cannot set permissions: ' + to);
+  prepareCreated(to);
 }
 function writeIndex(dir, rows, names, stagedDir) {
   const description = '按模拟 IC 分类查找公司共享技能，使用 read() 读取条目中的绝对路径。';
@@ -825,8 +1005,8 @@ function writeIndex(dir, rows, names, stagedDir) {
     if (Object.hasOwn(categories, raw)) return raw;
     const candidates = stagedDir ? [join(stagedDir, name, 'SKILL.md'), join(current, name, 'SKILL.md')] : [join(current, name, 'SKILL.md')];
     for (const skillFile of candidates) {
+      if (!check(skillFile, false, true)) continue;
       try {
-        if (!fs.existsSync(skillFile)) continue;
         const text = fs.readFileSync(skillFile, 'utf8');
         const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] || '';
         const inlineMeta = /(?:^|\n)metadata:[ \t]*\{([^\n}]*)\}/.exec(fm)?.[1];
@@ -857,13 +1037,13 @@ function writeIndex(dir, rows, names, stagedDir) {
     }
     if (!group.length) body += '暂无\n';
   }
-  fs.mkdirSync(dir);
+  createSharedDir(dir);
   if (Array.from(body).length > 6000) {
-    fs.mkdirSync(join(dir, 'references'));
-    fs.writeFileSync(join(dir, 'references/catalog.md'), body);
+    createSharedDir(join(dir, 'references'));
+    writeShared(join(dir, 'references/catalog.md'), body);
     body = intro + '完整分类目录见 references/catalog.md。\n';
   }
-  fs.writeFileSync(join(dir, 'SKILL.md'), header + body);
+  writeShared(join(dir, 'SKILL.md'), header + body);
 }
 
 // GNU mv on Rocky 8 cannot exchange nonempty directories. Use the bundled Python
@@ -904,6 +1084,7 @@ function publish(added, modified, names, initial, managedHashes) {
       // File rename replaces atomically even on NFSv3.
       const saved = join(stage, 'old-' + undo.length);
       fs.copyFileSync(to, saved);
+      prepareCreated(saved);
       fs.renameSync(from, to);
       undo.push(() => fs.renameSync(saved, to));
       return;
@@ -930,17 +1111,17 @@ function publish(added, modified, names, initial, managedHashes) {
         move(aux, join(root, name));
       }
     } else {
-      fs.mkdirSync(next);
+      createSharedDir(next);
       for (const name of changed) copySkill(join(source, name), join(next, name));
     }
     if (!check(join(next, index), true, true)) writeIndex(join(next, index), rows, names, next);
     const manifest = join(stage, 'registry.json');
-    fs.writeFileSync(manifest, JSON.stringify([...rows.values()].sort((a,b) => a.name.localeCompare(b.name)), null, 2) + '\n');
+    writeShared(manifest, JSON.stringify([...rows.values()].sort((a,b) => a.name.localeCompare(b.name)), null, 2) + '\n');
     const provenanceFile = join(stage, '.builtin-manifest.json');
     const sortedSkills = {};
     for (const key of Object.keys(managedHashes).sort()) sortedSkills[key] = { sha256: managedHashes[key] };
-    fs.writeFileSync(provenanceFile, JSON.stringify({ version: 1, updatedAt, skills: sortedSkills }, null, 2) + '\n');
-    if (modified.length && !stat(backup)) fs.mkdirSync(backup);
+    writeShared(provenanceFile, JSON.stringify({ version: 1, updatedAt, skills: sortedSkills }, null, 2) + '\n');
+    if ((gid || modified.length) && !stat(backup)) createSharedDir(backup);
     for (const name of modified) {
       const prev = name + '.prev', dest = join(backup, prev), prevMeta = dest + '.json';
       if (check(dest, true, true)) walk(dest);
@@ -950,7 +1131,7 @@ function publish(added, modified, names, initial, managedHashes) {
       const prevRow = prevRows.get(name);
       if (prevRow) {
         const stagedMeta = join(stage, prev + '.json');
-        fs.writeFileSync(stagedMeta, JSON.stringify(prevRow, null, 2) + '\n');
+        writeShared(stagedMeta, JSON.stringify(prevRow, null, 2) + '\n');
         replace(stagedMeta, prevMeta);
       } else if (hasPrevMeta) {
         move(prevMeta, join(stage, 'stale-meta-' + undo.length));
@@ -972,6 +1153,7 @@ function publish(added, modified, names, initial, managedHashes) {
 }
 function sync() {
   if (stat(join(root, '.skill-hub-publication'))) throw Error('技能中心有未完成的发布，请先完成或恢复');
+  check(root, true);
   const initial = !check(current, true, true);
   check(backup, true, true);
   check(registry, false, true);
@@ -979,7 +1161,7 @@ function sync() {
   walk(defaults);
   const names = new Set(initial ? [] : fs.readdirSync(current));
   for (const name of names) {
-    if (!stat(join(current, name)).isDirectory()) throw Error('refusing symlink or non-directory skill: ' + name);
+    check(join(current, name), true);
   }
   if (names.delete(index)) walk(join(current, index));
   const added = [], modified = [], conflicts = [];
@@ -1023,7 +1205,7 @@ function sync() {
       const sortedSkills = {};
       for (const key of Object.keys(managedHashes).sort()) sortedSkills[key] = { sha256: managedHashes[key] };
       const tmpManifest = join(root, '.builtin-manifest.tmp.' + process.pid);
-      fs.writeFileSync(tmpManifest, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), skills: sortedSkills }, null, 2) + '\n');
+      writeShared(tmpManifest, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), skills: sortedSkills }, null, 2) + '\n');
       fs.renameSync(tmpManifest, builtinManifest);
     }
     return;
@@ -1057,10 +1239,31 @@ verify_plugin_sums "$copy"
 if [[ -n $releases_dir && $use_shared == true ]]; then
   chmod u+w -- "$copy"
   prepare_shared
+elif [[ -n $releases_dir ]]; then
+  # Do not let --no-shared-dir downgrade an existing group-managed site.
+  if [[ -L $releases_dir/current ]]; then
+    active=$(readlink -- "$releases_dir/current")
+    [[ $active == releases/* ]] && valid_release_id "${active#releases/}" || die 'invalid current link'
+    active_site="$releases_dir/$active/config/site.env"
+    if [[ -f $active_site ]]; then
+      safe_file "$active_site"
+      parse_site "$active_site"
+      [[ -z ${site_vals[NOVOSENSE_ADMIN_GROUP]:-} ]] || die 'cannot disable sharing on a group-managed site'
+    fi
+  fi
+  if [[ -f $copy/config/site.env ]]; then
+    safe_file "$copy/config/site.env"
+    parse_site "$copy/config/site.env"
+    configure_admin_group
+    if [[ -n $admin_group ]]; then
+      owned_directory "$releases_dir" 2775
+      owned_directory "$releases_root" 2775
+    fi
+  fi
 fi
 chmod -R a+rX -- "$copy"
 if [[ $readonly_base == true ]]; then
-  chmod -R a-w -- "$copy"
+  chmod -R a-w,ug-s,-t -- "$copy"
 else
   chmod -R u+w -- "$copy"
 fi
@@ -1094,20 +1297,34 @@ if [[ -n $releases_dir ]]; then
   mv -Tf -- "$tmp_link" "$current_link"
   log "updated symlink: $current_link -> releases/$release_id"
 
-  kept=0
+  kept=1
+  retained=("$release_id") cleaned=() skipped=()
   while IFS=$'\t' read -r -d '' _mtime rel_name; do
     [[ -n $rel_name ]] || continue
     valid_release_id "$rel_name" || continue
     rel="$releases_root/$rel_name"
     has_marker "$rel" || continue
-    if [[ $rel_name == "$release_id" ]] || (( kept < keep_count )); then
+    [[ $rel_name != "$release_id" ]] || continue
+    if (( kept < keep_count )); then
+      retained+=("$rel_name")
       ((kept += 1))
       continue
     fi
+    if [[ ! -O $rel ]]; then
+      log "WARNING: skipping read-only release owned by another publisher: $rel_name"
+      skipped+=("$rel_name")
+      continue
+    fi
     log "pruning old release beyond keep=$keep_count: $rel_name"
-    chmod -R u+w -- "$rel"
-    rm -rf -- "$rel"
+    # Retire from releases/ before opening directories for recursive removal.
+    retired="$releases_root/.prune-$$-$rel_name"
+    [[ ! -e $retired && ! -L $retired ]] || die "unsafe prune destination: $retired"
+    mv -T -- "$rel" "$retired"
+    find "$retired" -type d -exec chmod u+w -- {} +
+    rm -rf -- "$retired"
+    cleaned+=("$rel_name")
   done < <(find "$releases_root" -mindepth 1 -maxdepth 1 -type d ! -type l -printf '%T@\t%f\0' | sort -z -rn)
+  log "keep: ${retained[*]:-none}; cleaned: ${cleaned[*]:-none}; skipped: ${skipped[*]:-none}"
 fi
 
 if [[ $readonly_base == true ]]; then

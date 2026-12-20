@@ -238,12 +238,18 @@ read_env() {
     value="${value#"${value%%[![:space:]]*}"}"
     value="${value%"${value##*[![:space:]]}"}"
     if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:${#value}-2}; else value=${value%%[[:space:]]#*}; fi
+    # Site authority must never depend on the caller's HOME, shell or user.env.
+    case $key in
+      NOVOSENSE_ADMIN_USERS|NOVOSENSE_ADMIN_GROUP)
+        if [[ $prefix == SITE ]]; then file_env[$key]=$value; fi
+        continue ;;
+    esac
     value=$(expand_value "$value")
     case $key in
       NOVOSENSE_CANVAS_PORT_BASE|NOVOSENSE_CANVAS_PORT_SPAN|\
       NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE|NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN|\
       NOVOSENSE_MANAGED_VIRTUOSO_MAX|NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC|NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB|\
-      NOVOSENSE_DEFAULT_LOCALE|NOVOSENSE_ALLOW_NATIVE_PICKER|NOVOSENSE_FASTHUB_URL|NOVOSENSE_ADMIN_USERS|NOVOSENSE_SHARED_DIR|NOVOSENSE_CADENCE_INDEX_DIR|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_SHARED_SKILLS_DIR|NOVOSENSE_SKILL_SUBMISSIONS_DIR|NOVOSENSE_PROJECT_SKILLS_DIR|NOVOSENSE_NFS_POLLING|NOVOSENSE_CHOKIDAR_INTERVAL|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN|NOVOSENSE_BRIDGE_PORT_BASE|NOVOSENSE_BRIDGE_PORT_SPAN|NOVOSENSE_SIM_SCRATCH|NOVOSENSE_EDA_ENV_SCRIPT|NOVOSENSE_OCEAN_IDLE_TTL_SEC|NOVOSENSE_SPECTRE_MAX_CONCURRENCY|NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC)
+      NOVOSENSE_DEFAULT_LOCALE|NOVOSENSE_ALLOW_NATIVE_PICKER|NOVOSENSE_FASTHUB_URL|NOVOSENSE_SHARED_DIR|NOVOSENSE_CADENCE_INDEX_DIR|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_SHARED_SKILLS_DIR|NOVOSENSE_SKILL_SUBMISSIONS_DIR|NOVOSENSE_PROJECT_SKILLS_DIR|NOVOSENSE_NFS_POLLING|NOVOSENSE_CHOKIDAR_INTERVAL|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN|NOVOSENSE_BRIDGE_PORT_BASE|NOVOSENSE_BRIDGE_PORT_SPAN|NOVOSENSE_SIM_SCRATCH|NOVOSENSE_EDA_ENV_SCRIPT|NOVOSENSE_OCEAN_IDLE_TTL_SEC|NOVOSENSE_SPECTRE_MAX_CONCURRENCY|NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC)
         if [[ $prefix == SITE || -n $value || ! -v file_env[$key] ]]; then
           file_env[$key]=$value
         fi ;;
@@ -257,6 +263,14 @@ read_env() {
   done < "$file"
 }
 load_config() {
+  unset NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP
+  local site="$BASE_DIR/config/site.env" mode
+  if [[ -e $site || -L $site ]]; then
+    [[ -f $site && ! -L $site && ! -L $BASE_DIR/config && $(stat -c %h -- "$site") == 1 ]] ||
+      die 2 '站点配置必须是普通单链接文件'
+    mode=$(stat -c %a -- "$site") || die 2 '无法检查站点配置权限'
+    (( (8#$mode & 002) == 0 )) || die 2 '站点配置不能允许其他用户写入'
+  fi
   read_env "$BASE_DIR/config/site.env" SITE
   read_env "$PERSONAL_DIR/user.env" USER
   local key

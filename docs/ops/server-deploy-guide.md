@@ -11,7 +11,7 @@
 
 | 区域 | 服务器典型路径 | 谁能写 | 里面放什么 | 升级/回滚受影响吗？ |
 |---|---|---|---|---|
-| **① 共享只读底座** | `/nashome/ns503/novalab/novalab/current`（软链指向 `releases/<版本号>`） | 仅发布者（部署后设只读） | 程序本体、离线 Node/Python、绿色 Firefox + 便携中文输入法、9 个标配插件、默认 Cadence 文档索引 | 升级建新目录并原子切换软链，旧版本自动保留可一键回滚 |
+| **① 共享只读底座** | `/nashome/ns503/novalab/novalab/current`（软链指向 `releases/<版本号>`） | 发布者或专用管理员组切换版本，版本内容只读 | 程序本体、离线 Node/Python、绿色 Firefox + 便携中文输入法、9 个标配插件、默认 Cadence 文档索引 | 升级建新目录并原子切换软链，旧版本自动保留可一键回滚 |
 | **② 团队共享数据** | `/nashome/ns503/novalab/dsh-shared/` | 按子目录分权 | `site.env`（站点配置）、自定义模型补丁（如 `site-models.patch.yml`）、`shared-skills`（公司共享技能）、`skills-submissions`（全员提报箱）、`telemetry`（团队用量）、`cadence-index`（可选多 IC 版本索引） | **完全不受影响**（独立放在版本目录外，升级/回滚不丢数据） |
 | **③ 个人配置与聊天记录** | `~/.novalab/`（每个同事家目录下各一份） | 仅本人（`0700`） | `user.env`（个人覆盖配置）、`dsh/sessions/`（**全部聊天记录**）、`dsh/skills/`（个人私有技能）、`dsh/.credentials.yaml`（个人速石 Key，`0600`）、`dsh/storages/`（工作区与 `cds.lib` 绑定） | **完全不受影响** |
 | **④ 本机临时盘与热盘** | `/tmp/novalab-<账号>/` 与 `/simulation/<账号>/ai_sim` | 仅本人（`0700`） | Firefox 临时 Profile、XDG 本地缓存（避免 NFS 崩溃）、便携输入法运行态、Virtuoso 实例注册表；`/simulation` 放 Spectre 大波形 | 临时/运行态数据，迁移服务器时**不需要拷贝** |
@@ -62,14 +62,96 @@ unset LD_LIBRARY_PATH
 - `--releases-dir /nashome/ns503/novalab/novalab`：指定底座发布根目录。脚本会在里面自动创建 `releases/<版本号>/`（只读）和一个指向最新版的软链 `current`。以后所有人统一用 `/nashome/ns503/novalab/novalab/current/bin/novalab`，升级时不用改任何人的路径！
 - `--shared-dir /nashome/ns503/novalab/dsh-shared`：指定团队固定共享目录（如果不写，默认也会建在发布目录同级的 `../dsh-shared`）。脚本会自动初始化里面的 `site.env`、`shared-skills/`、`skills-submissions/`、`telemetry/` 并把权限和 ACL 配好；同时把 `site.env` 复制进本次只读版本的 `config/site.env`。
 - `--sync-builtin-skills auto`：首次部署自动把内置公司技能（`ns-analog-canvas`、`ns-spectre-run`、`ns-virtuoso-gui`、`ns-index`）初始化进共享技能目录；以后升级时也会自动按 SHA-256 同步新增或有官方更新的内置技能（并把旧版保留在 `.prev`，不会覆盖同事自己发布的公司技能）。如果不希望自动同步、想每次人工确认，可改成 `prompt`（默认）或 `skip`。
-- `--keep 5`：最多保留最近 5 个历史版本，方便随时一键回滚；超过 5 个会自动清理更老的旧版本。
+- `--keep 5`：保留最近 5 个版本并清理自己发布的更早版本。其他管理员的只读旧版本会告警跳过，核对日志中的 `keep`、`cleaned` 和 `skipped` 清单。
 - `--check`：部署完成后自动跑一遍内置体检（检查 `current` 软链、可执行文件、权限、共享目录结构是否全部正常）。
 
 > **权限与 `/nashome` 软链说明（常见疑问）**：
 > - 如果其他同事账号要能访问 `/nashome/ns503/novalab/novalab` 和 `/nashome/ns503/novalab/dsh-shared`，发布者家目录及其父目录至少要有遍历权限（例如 `chmod o+x /nashome/ns503 /nashome/ns503/novalab` 或同组 `chmod g+x`，否则同事进不去子目录）。
-> - `deploy-base.sh` 会自动把底座设为只读、把 `shared-skills` 设为仅发布者可写、把 `skills-submissions` 和 `telemetry` 设为 `1777`（带粘滞位，全员可提报/写自己遥测，但互相不能删改别人文件）并给管理员配置读写 ACL；若服务器 NFSv3 挂载不支持 POSIX ACL（`setfacl: Operation not supported`），最新版脚本会先通过 `getent group` / `getent passwd` 校验目录属组不含非管理员同事（共享员工组会直接拒绝降级以防互读泄露），确认是发布者私有组或专用管理员组后再降级为 **`3777`（SGID + 粘滞位）**。注意：单层遥测文件 `telemetry/*.json` 可正常通过 SGID 给管理员读取；而 `skills-submissions/<用户>/<ID>/` 为多层子目录，非同组同事在无 POSIX ACL 的 NFSv3 上执行 `chmod` 时 Linux 会清除继承的 SGID，跨账号提报在 IT 开启 POSIX ACL 前请优先用 `.novosense-skill.tgz` 离线包导入。
+> - 单发布者默认使用仅发布者可写的共享技能目录，提报与遥测目录使用 `1777` 和管理员默认读取 ACL。未安装 `setfacl` 或挂载明确不支持 POSIX ACL 时，脚本验证发布者私有组或专用管理员组后改用 `3777`。其他错误会中止部署。多人共管见下节。
 > - **关于 `/nashome -> /home` 系统软链**：部分公司服务器上 `/nashome` 是指向 `/home` 的系统级软链。最新版 `deploy-base.sh` 已自动兼容 root 属主的系统挂载软链（自动规范为真实路径 `/home/...` 写入 `site.env`，同时继续拦截普通用户自建软链）；如果手里是旧版脚本提示 `unsafe shared-dir`，只需把 `--shared-dir` 改成 `/home/...` 或直接省略 `--shared-dir` 即可。
 > - **关于解压速度**：压缩包有 648 MB 且包含数万个小文件，在 NFSv3 网盘上解压通常需要 **3～10 分钟**且期间不刷进度条，并非卡死；另开终端跑 `du -sh /home/ns503/novalab/novalab/.deploy-unpack.*` 看到体积在涨即正常。
+
+### 3.1 多管理员共管和存量站点迁移
+
+保留单发布者时将 `NOVOSENSE_ADMIN_GROUP` 留空。需要多人轮值发布时，先请 IT 建专用 Linux 组，例如 `novalab-admin`。成员变更后各管理员重新登录 SSH 或 VNC，在实际部署终端运行以下命令。全程使用普通账号，无须 `sudo`。
+
+```bash
+id -un
+id -G
+getent group novalab-admin
+getent passwd | awk -F: -v gid="$(getent group novalab-admin | cut -d: -f3)" '$4 == gid {print $1}'
+```
+
+核对组记录末列的附加成员和最后一条命令列出的主组成员。两类成员都必须在站点管理员名单内，当前进程也必须持有该 GID。禁止 GID 0、`analog`、`users`、`staff` 等公共组。NIS/LDAP 必须支持完整的 `getent passwd` 枚举。查询失败、名单账号无法解析或混入普通员工时应先修复账号服务或专用组。不要把员工补进管理员名单来通过检查。
+
+**首次启用和已有站点均由原发布者执行一次**。新站点可先按第 3 节生成共享目录。如果服务器没有 ACL 且默认组为公共组，先按下方命令预建站点配置。暂停其他发布、审核和提报，确认公共父目录是原发布者持有且可供另一管理员遍历的真实目录。使用以下 Bash 命令。把 `archive` 改成已校验的实际归档路径，编辑 `site.env` 中原有的管理员配置，每个键只留一行。
+
+```bash
+unset LD_LIBRARY_PATH
+cd /nashome/ns503/novalab/incoming
+archive="$PWD/novalab-base-v20261220.tar.gz"
+parent=$(realpath -e /nashome/ns503/novalab)
+releases="$parent/novalab"
+shared="$parent/dsh-shared"
+group=novalab-admin
+# 仅限全新站点。保留任何已有的站点文件
+if [[ ! -e $shared && ! -L $shared ]]; then
+  (
+    set -euo pipefail
+    mkdir -m 0755 "$shared"
+    mkdir -m 0755 "$shared/shared-skills"
+    cat > "$shared/site.env" <<EOF
+NOVOSENSE_SHARED_DIR="$shared"
+NOVOSENSE_SHARED_SKILLS_DIR="$shared/shared-skills"
+NOVOSENSE_SKILL_SUBMISSIONS_DIR="$shared/skills-submissions"
+NOVOSENSE_TELEMETRY_DIR="$shared/telemetry"
+NOVOSENSE_ADMIN_USERS="ns503,ns502"
+NOVOSENSE_ADMIN_GROUP="$group"
+EOF
+  )
+fi
+vim "$shared/site.env"
+```
+
+```dotenv
+NOVOSENSE_ADMIN_USERS="ns503,ns502"
+NOVOSENSE_ADMIN_GROUP="novalab-admin"
+```
+
+先用部署脚本验证专用组并初始化权限，包括可选的 `site-models.patch.yml`。暂缓同步内置技能，下一步只迁移原发布者拥有的共享技能树。遇到软链、硬链接、特殊文件、他属数据或未完成的发布请先核查。不要递归修改 `releases/<id>`、`skills-submissions` 或 `telemetry` 中的内容。
+
+```bash
+(
+  set -euo pipefail
+  skills="$shared/shared-skills"
+  test ! -e "$skills/.skill-hub-publication"
+  test -d "$skills" && test ! -L "$skills" || exit 1
+  unsafe=$(find "$skills" \( ! -uid "$(id -u)" -o ! \( -type d -o \( -type f -links 1 \) \) \) -print -quit)
+  test -z "$unsafe"
+  deploy=(./deploy-base.sh --archive "$archive" --releases-dir "$releases" --shared-dir "$shared" --keep 5 --check)
+  stamp=$(date +%Y%m%d-%H%M%S)
+  "${deploy[@]}" --release-id "v$stamp-group" --sync-builtin-skills skip
+  test "$(stat -c %G "$shared")" = "$group"
+  # 另一位管理员也需要通过发布脚本对公共父目录的 UID、GID 和权限检查
+  test -O "$parent"
+  chgrp "$group" "$parent"
+  chmod 2755 "$parent"
+  find "$skills" -type d ! -path "$skills/.reviews" -exec chgrp "$group" {} + -exec chmod 2775 {} +
+  find "$skills" -type f -links 1 -exec chgrp "$group" {} + -exec chmod ug+rw,o+r,o-w,ug-s,-t,a+X {} +
+  if test -d "$skills/.reviews"; then chgrp "$group" "$skills/.reviews"; chmod 2731 "$skills/.reviews"; fi
+  "${deploy[@]}" --release-id "v$stamp-sync" --sync-builtin-skills auto
+  stat -c '%a %U:%G %n' "$releases" "$releases/releases" "$shared" "$skills" "$shared/site.env" \
+    "$shared/telemetry" "$shared/skills-submissions" "$releases/current/config/site.env"
+)
+```
+
+确认输出中发布根、`releases/`、共享根和共享技能目录为 `2775`，站点文件为 `0664`，两处收件目录为 `3777`，版本内站点快照为 `0444`。如需撤销成员权限，先由 IT 移除组成员，结束其旧登录会话，再更新站点名单并重新部署。保留版本各自携带当时的配置，回滚前核对目标版本的管理员名单和组名。同机的部署、回滚和清理由抽象套接字互斥，同一 NFS 站点从不同主机操作时请安排串行执行。
+
+### 3.2 NFSv3 无 ACL 时在线提报
+
+同事执行 `novalab sync-plugins && novalab restart` 后，仍从技能中心选择“提报”并提交到公司。系统在 `3777` 队列直接生成一个随机命名的 `flat-v2` 文件，权限为 `0640`，目录列表不显示技能名和项目名。提交人可查看自己的状态，管理员审核时重新解包、计算摘要并运行 lint。审批结果以 `shared-skills/.reviews/` 内按完整编号哈希保存的回执为准。项目队列与旧版 `nested-v1` 记录继续可读，存量目录保留原权限。如果旧提报一直缺少跨账号读取权限，请原提交人用新版重新提报。
+
+用量快照同样继承收件目录的管理员组。缺少 `getfacl` 或文件系统明确不支持 ACL 时，程序核对 SGID 和文件实际属组后补齐组读权限。遇到权限拒绝、超时或其他 I/O 错误需检查挂载和目录权限，原快照会保留。
 
 ---
 
@@ -99,6 +181,8 @@ NOVOSENSE_SITE_MODELS_PATCH=""
 
 # 管理员账号列表（逗号分隔，仅列表内账号在界面可见“团队用量总览”和公司 Skill 审核权限）
 NOVOSENSE_ADMIN_USERS="ns503,ns502"
+# 可选。多人共管按第 3.1 节配置专用组名
+NOVOSENSE_ADMIN_GROUP=""
 
 # 团队用量统计由 NOVOSENSE_TELEMETRY_DIR 控制（首次部署已自动填入 <shared>/telemetry 即开启）
 ```
@@ -119,6 +203,7 @@ NOVOSENSE_ADMIN_USERS="ns503,ns502"
 cp /nashome/ns503/novalab/novalab/current/config/site-models.patch.yml.example \
    /nashome/ns503/novalab/dsh-shared/site-models.patch.yml
 chmod 644 /nashome/ns503/novalab/dsh-shared/site-models.patch.yml
+# 启用多人共管时改用 chmod 664，确认属组继承了专用管理员组
 ```
 
 **第 2 步：编辑 `/nashome/ns503/novalab/dsh-shared/site-models.patch.yml`**
@@ -272,7 +357,7 @@ unset FH_KEY
 
 ### 5.1 配置生效优先级（从高到低）
 
-遇到“改了配置怎么没生效”时，看这个优先级顺序就秒懂：
+管理员名单和管理员组只从部署到只读底座的 `config/site.env` 加载，终端环境和个人 `user.env` 均不可覆盖。其他常规配置按下图选择。
 
 ```text
 1. 启动命令行里临时传的环境变量（最高，例如 NOVOSENSE_PORT=17005 novalab start）
@@ -301,7 +386,8 @@ unset FH_KEY
 | `NOVOSENSE_SHARED_SKILLS_DIR` | `site.env` | `<shared>/shared-skills` | 公司共享技能目录，放版本目录外升级不丢沉淀。共享部署模式（`--shared-dir`）下**必填且须等于 `<shared>/shared-skills`**；仅 `--no-shared-dir` 独立模式可留空（回退底座内置技能） |
 | `NOVOSENSE_SKILL_SUBMISSIONS_DIR` | `site.env` | `<shared>/skills-submissions` | 同事提报个人 Skill 的收件箱。共享部署模式下**必填且须等于 `<shared>/skills-submissions`**；仅 `--no-shared-dir` 模式可留空关闭 |
 | `NOVOSENSE_PROJECT_SKILLS_DIR` | `site.env` / `user.env` | 留空（自动识别） | 强制指定项目共享 Skill 目录。留空时会自动向上识别 `.../user/<账号>` 对应的 `<项目>/skills` |
-| `NOVOSENSE_ADMIN_USERS` | `site.env` | 部署时默认填发布者 | 管理员 Linux 账号列表，逗号分隔（如 `"ns503,ns502"`）。列表内账号可见团队用量总览与公司 Skill 审核按钮 |
+| `NOVOSENSE_ADMIN_USERS` | `site.env` | 部署时默认填发布者 | 管理员 Linux 账号列表，逗号分隔（如 `"ns503,ns502"`）。启用专用组时还必须是实际组成员，公司技能审核还需要共享目录写权限 |
+| `NOVOSENSE_ADMIN_GROUP` | 仅 `site.env` | 留空 | 填写管理员专用 Linux 组名以启用多人共管，迁移步骤见第 3.1 节 |
 | `NOVOSENSE_TELEMETRY_DIR` | `site.env` | `<shared>/telemetry` | 团队用量统计目录（每人只写自己的 `<账号>.json`）。共享部署模式下**必填且须等于 `<shared>/telemetry`**；仅 `--no-shared-dir` 独立模式留空时关闭团队汇总 |
 
 #### C. 端口与个人目录

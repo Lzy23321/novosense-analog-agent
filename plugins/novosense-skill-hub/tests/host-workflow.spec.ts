@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { pack, unpack } from '../src/host/tarball'
 import { createHash } from 'node:crypto'
 import { tmpdir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -375,3 +377,92 @@ describe('分层目录和审核发布', () => {
   })
 })
 
+
+describe('SGID 公司队列 flat-v2', () => {
+  const mode = async (path: string) => (await lstat(path)).mode & 0o7777
+  async function enableGroup() {
+    const group = execFileSync('id', ['-gn'], { encoding: 'utf8', timeout: 3000 }).trim()
+    vi.stubEnv('NOVOSENSE_ADMIN_GROUP', group)
+    await mkdir(company, { recursive: true })
+    await chmod(company, 0o2775)
+    await mkdir(queue, { recursive: true })
+    await chmod(queue, 0o3777)
+  }
+  it('随机单文件、旧目录共存，审核重算脚本并忽略伪造的状态和回执字段', async () => {
+    const personal = await source(raw())
+    const legacy = (await submit()).submission
+    await enableGroup()
+    await writeFile(join(personal, 'scripts/check.py'), '#!/usr/bin/env python3\nprint(123)')
+    const s = (await submit()).submission
+    const names = await readdir(queue)
+    const file = names.find(name => name.endsWith('.json'))!
+    expect(names).toHaveLength(2)
+    expect(file).toMatch(/^[a-f0-9]{32}\.submission\.json$/)
+    const path = join(queue, file)
+    expect(await mode(path)).toBe(0o640)
+    expect((await lstat(path)).gid).toBe((await lstat(queue)).gid)
+    const record = JSON.parse(await readFile(path, 'utf8'))
+    expect(record).toMatchObject({ version: 'flat-v2', submitterUid: userInfo().uid })
+    Object.assign(record.proposal, { status: 'approved', reviewer: 'fake', rejectionNote: 'fake', lint: {}, hasScripts: false })
+    await writeFile(path, JSON.stringify(record))
+    expect((await hub.snapshot(cwd)).pendingReviews.map(x => x.id)).toEqual(expect.arrayContaining([legacy.id, s.id]))
+    const detail = await hub.submission('corporate', s.id, cwd)
+    expect(detail.submission).toMatchObject({ status: 'pending', reviewer: undefined, rejectionNote: undefined, hasScripts: true })
+    expect(detail.scripts[0].content).toContain('print(123)')
+    await approve(s)
+    await expect(approve(s)).rejects.toMatchObject({ status: 409 })
+    await hub.reject({ targetScope: 'corporate', id: legacy.id, reason: '使用新版', cwd })
+    expect((await hub.submission('corporate', legacy.id, cwd)).submission.status).toBe('rejected')
+    expect((await hub.submission('corporate', s.id, cwd)).submission.reviewer).toBe(userInfo().username)
+    const hash = createHash('sha256').update(s.id).digest('hex')
+    expect(await mode(join(company, '.reviews'))).toBe(0o2731)
+    for (const name of ['.reviews/' + hash + '.json', 'registry.json', 'current/ns-index/SKILL.md', 'current/ns-bandgap/SKILL.md'])
+      expect(await mode(join(company, name))).toBe(0o664)
+    for (const name of ['current', 'backup', 'current/ns-bandgap', 'current/ns-bandgap/scripts', 'current/ns-index'])
+      expect(await mode(join(company, name))).toBe(0o2775)
+    expect(await mode(join(company, 'current/ns-bandgap/scripts/check.py'))).toBe(0o775)
+    expect(JSON.parse(await readFile(path, 'utf8')).proposal.reviewer).toBe('fake')
+  })
+  it('审阅后再校验属主、大小、链接和压缩包，阻止替换文件或复用原编号', async () => {
+    await enableGroup()
+    await source(raw())
+    const s = (await submit()).submission
+    const path = join(queue, (await readdir(queue))[0])
+    const original = await readFile(path, 'utf8')
+    const record = JSON.parse(original)
+    await hub.submission('corporate', s.id, cwd)
+    const tree = unpack(record.payload)
+    tree.set('scripts/check.py', 'print(2)')
+    await writeFile(path, JSON.stringify({ ...record, payload: pack(tree).toString('base64') }))
+    await expect(approve(s)).rejects.toMatchObject({ status: 409 })
+    for (const patch of [{ version: 1 }, { submitterUid: userInfo().uid + 1 }, { payload: 'invalid!' },
+      { proposal: { ...record.proposal, note: '伪造说明' } }, { proposal: { ...record.proposal, submitter: 'root' } }]) {
+      await writeFile(path, JSON.stringify({ ...record, ...patch }))
+      await expect(approve(s)).rejects.toThrow()
+    }
+    await truncate(path, 6 * 1024 * 1024)
+    await expect(approve(s)).rejects.toMatchObject({ status: 413 })
+    await writeFile(path, original)
+    const other = join(queue, 'other')
+    await link(path, other)
+    await expect(approve(s)).rejects.toMatchObject({ status: 403 })
+    await rm(other)
+    await rename(path, other)
+    await symlink(other, path)
+    await expect(approve(s)).rejects.toMatchObject({ status: 403 })
+    expect((await hub.snapshot(cwd)).pendingReviews).toHaveLength(0)
+    await expect(lstat(join(company, 'current/ns-bandgap'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+  it('名单内但未加入进程组的账号不能审核，组查询异常不退回单管理员', async () => {
+    await enableGroup()
+    const bin = join(root, 'bin')
+    await mkdir(bin)
+    vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+    vi.stubEnv('NOVOSENSE_ADMIN_GROUP', 'team')
+    const cmd = join(bin, 'getent')
+    await writeFile(cmd, '#!/bin/sh\nif [ "$1" = group ]; then echo "team:x:4000000:' + userInfo().username + '"; else exec /usr/bin/getent "$@"; fi\n', { mode: 0o755 })
+    expect((await hub.snapshot(cwd)).identity.isCorporateAdmin).toBe(false)
+    await writeFile(cmd, '#!/bin/sh\nexit 2\n')
+    await expect(hub.snapshot(cwd)).rejects.toThrow(/NSS/)
+  })
+})

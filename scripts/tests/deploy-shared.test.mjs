@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -17,7 +19,7 @@ const write = (file, data, mode = 0o644) => {
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'novalab-deploy-'));
   t.after(() => {
-    execFileSync('chmod', ['-R', 'u+w', '--', root]);
+    execFileSync('find', [root, '-uid', String(process.getuid()), '-type', 'd', '-exec', 'chmod', 'u+w', '--', '{}', '+']);
     rmSync(root, { recursive: true });
   });
   const base = join(root, 'base'), releases = join(root, 'novalab'), shared = join(root, 'dsh-shared');
@@ -34,9 +36,12 @@ function fixture(t) {
   write(join(defaults, 'current/ns-existing/SKILL.md'), 'existing');
   write(join(defaults, 'current', reference), 'v1');
   write(join(defaults, 'registry.json'), JSON.stringify([{ name: 'ns-existing', tier: 'catalog', title: 'Existing' }]));
-  function run(...args) {
+  function prepare() {
     execFileSync('bash', ['-ec', '(cd plugins-offline && sha256sum package.tgz > SHA256SUMS); ' +
       'find . -type f ! -path ./manifest/SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > manifest/SHA256SUMS'], { cwd: base });
+  }
+  function run(...args) {
+    prepare();
     return spawnSync('bash', [script, ...args], { encoding: 'utf8', timeout: 10000, input: 'y\n' });
   }
   const release = (id, ...args) => run('--source', base, '--releases-dir', releases, '--release-id', id, ...args);
@@ -45,7 +50,7 @@ function fixture(t) {
     assert.equal(result.status, 0, result.stderr);
     return result.stderr;
   }
-  return { root, base, releases, shared, defaults, skills, live, site, current, snapshot, reference, run, deploy, release };
+  return { root, base, releases, shared, defaults, skills, live, site, current, snapshot, reference, prepare, run, deploy, release };
 }
 
 test('versioned deploy provisions sticky shared directories, site snapshot before --check and initial skills', t => {
@@ -310,7 +315,7 @@ test('R2 hardening: ACL revocation & missing getfacl fail-closed, commented secr
   }
   write(site, origSite);
 
-  // 6) Missing getfacl/setfacl must fail closed
+  // 6) Successful setfacl still requires getfacl to verify the installed ACL.
   const binNoFacl = join(root, 'bin-no-facl');
   mkdirSync(binNoFacl, { recursive: true });
   for (const cmd of ['bash', 'sh', 'awk', 'sed', 'grep', 'stat', 'realpath', 'dirname', 'basename', 'mkdir', 'chmod', 'cp', 'mv', 'rm', 'ln', 'mktemp', 'install', 'sha256sum', 'find', 'sort', 'xargs', 'id', 'flock', 'readlink', 'cat', 'timeout', 'date', 'tr', 'cut', 'head', 'tail', 'wc', 'setfacl']) {
@@ -324,6 +329,16 @@ test('R2 hardening: ACL revocation & missing getfacl fail-closed, commented secr
   });
   assert.notEqual(noFacl.status, 0);
   assert.match(noFacl.stderr, /setfacl and getfacl are required/);
+
+  // A system without ACL tools may use a verified private SGID group.
+  rmSync(join(binNoFacl, 'setfacl'));
+  symlinkSync('/usr/bin/getent', join(binNoFacl, 'getent'));
+  const missingTools = spawnSync('bash', [script, '--source', base, '--releases-dir', join(root, 'novalab'), '--release-id', 'v-sgid'], {
+    encoding: 'utf8', timeout: 10000, env: { PATH: binNoFacl, HOME: process.env.HOME },
+  });
+  assert.equal(missingTools.status, 0, missingTools.stderr);
+  assert.equal(mode(subDir), 0o3777);
+  assert.equal(mode(join(shared, 'telemetry')), 0o3777);
 
   // 7) Minor 2: writeIndex falls back to staged SKILL.md inline YAML metadata.category when registry.json omits category
   write(join(defaults, 'current', 'ns-inline-cat', 'SKILL.md'), '---\nname: ns-inline-cat\ndescription: inline\nmetadata: {category: eda-tool, title: 内联分类测试}\n---\nbody\n');
@@ -404,4 +419,202 @@ test('NFSv3 ACL fallback verifies private/admin group for 3777 and fails closed 
   });
   assert.notEqual(failPerm.status, 0);
   assert.match(failPerm.stderr, /failed to configure administrator access ACL/);
+});
+
+test('independently built offline plugins enforce the same administrator and NSS policy', () => {
+  const source = file => read(new URL('../../plugins/novosense-' + file, import.meta.url));
+  const policy = text => text.match(/\/\/ BEGIN standalone NSS policy\n[\s\S]+?\/\/ END standalone NSS policy/)?.[0];
+  const canonical = policy(source('skill-hub/src/shared/admin-group.ts'));
+  assert.ok(canonical);
+  assert.equal(policy(source('account-admin/src/host/telemetry.ts')), canonical);
+});
+
+function managed(t) {
+  const f = fixture(t);
+  const { root, site, shared, base, releases } = f;
+  const group = execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim();
+  const { username, gid } = userInfo();
+  const bin = join(root, 'bin');
+  const env = { ...process.env, PATH: bin + ':' + process.env.PATH };
+  const deployArgs = id => ['--source', base, '--releases-dir', releases, '--release-id', id, '--sync-builtin-skills', 'auto'];
+  const run = (...args) => {
+    f.prepare();
+    return spawnSync('bash', [script, ...args], { env, timeout: 10000, encoding: 'utf8' });
+  };
+  write(site, [
+    'NOVOSENSE_ADMIN_USERS="' + username + '"',
+    'NOVOSENSE_ADMIN_GROUP="' + group + '"',
+    'NOVOSENSE_SHARED_SKILLS_DIR="' + join(shared, 'shared-skills') + '"',
+    'NOVOSENSE_SKILL_SUBMISSIONS_DIR="' + join(shared, 'skills-submissions') + '"',
+    'NOVOSENSE_TELEMETRY_DIR="' + join(shared, 'telemetry') + '"',
+  ].join('\n') + '\n');
+  write(join(bin, 'setfacl'), '#!/bin/sh\necho "setfacl: target: Operation not supported" >&2\nexit 1\n', 0o755);
+  return { ...f, bin, username, gid, group, env, deployArgs, run };
+}
+
+test('original owner can migrate an ACL site, including shared patch files, without making a release writable', t => {
+  const { root, site, shared, releases, snapshot, current, deploy, release } = fixture(t);
+  deploy('v1');
+  const group = execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim();
+  write(site, read(site) + 'NOVOSENSE_ADMIN_GROUP="' + group + '"\n');
+  const patch = join(shared, 'site-models.patch.yml');
+  write(patch, '[]\n');
+  deploy('migrated', '--sync-builtin-skills', 'skip');
+  assert.equal(mode(patch), 0o664);
+  assert.equal(mode(site), 0o664);
+  assert.equal(mode(snapshot), 0o444);
+  assert.equal(mode(join(releases, 'releases/v1')), 0o555);
+  for (const name of ['skills-submissions', 'telemetry']) {
+    const path = join(shared, name);
+    assert.equal(mode(path), 0o3777);
+    assert.doesNotMatch(execFileSync('getfacl', ['-cp', '--', path], { encoding: 'utf8' }), /^(default:|user:[^:]|group:[^:])/m);
+  }
+  assert.notEqual(release('bad', '--no-shared-dir').status, 0);
+  assert.equal(readlinkSync(current), 'releases/migrated');
+  assert.equal(mode(root), 0o700);
+});
+
+test('dedicated admin group rejects supplementary/primary peers, NSS errors, gid 0 and a missing process group', t => {
+  const { username, group, gid, bin, run, deployArgs, site, current } = managed(t);
+  const groupLine = group + ':x:' + gid + ':';
+  const lookup = join(bin, 'getent');
+  const stub = (row, passwd = 'exec /usr/bin/getent "$@"') => write(lookup,
+    '#!/bin/sh\nif [ "$1" = group ]; then echo "' + row + '"; exit 0; fi\n' + passwd + '\n', 0o755);
+  for (const [row, passwd, expected] of [
+    [groupLine + 'peer', undefined, /non-admin user 'peer'/],
+    [groupLine, '/usr/bin/getent passwd; echo "peer:x:9999:' + gid + '::/:/bin/sh"', /primary GID/],
+    [groupLine, 'exit 1', /unable to enumerate NSS/],
+    [groupLine, 'echo "bad-record"', /malformed NSS/],
+    [groupLine, 'exit 0', /malformed NSS/],
+    [group + ':x:0:' + username, undefined, /unsafe administrator GID/],
+    [group + ':x:4000000:' + username, undefined, /current process/],
+  ]) {
+    stub(row, passwd);
+    const result = run(...deployArgs('bad'));
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, expected);
+    assert.ok(!existsSync(current));
+  }
+  write(lookup, '#!/bin/sh\nexit 2\n');
+  assert.match(run(...deployArgs('no-nss')).stderr, /unable to resolve group/);
+  rmSync(lookup);
+  const original = read(site);
+  write(site, original.replace('USERS="' + username + '"', 'USERS="colleague1"'));
+  assert.notEqual(run(...deployArgs('unlisted')).status, 0);
+  write(site, original);
+  assert.match(run(...deployArgs('writable'), '--writable').stderr, /read-only/);
+});
+
+test('group deployment verifies SGID, executable bits, immutable releases, and rejects extra links', async t => {
+  const { root, base, shared, releases, site, skills, live, current, snapshot, deployArgs, run, bin } = managed(t);
+  write(join(base, 'skills-default/current/ns-existing/scripts/run.sh'), '#!/bin/bash\n', 0o755);
+  const result = run(...deployArgs('v1'));
+  assert.equal(result.status, 0, result.stderr);
+  for (const dir of [releases, join(releases, 'releases'), shared, skills, live, join(skills, 'backup'), join(live, 'ns-existing/scripts')])
+    assert.equal(mode(dir), 0o2775, dir);
+  for (const file of [site, join(skills, 'registry.json'), join(skills, '.builtin-manifest.json'), join(live, 'ns-index/SKILL.md')])
+    assert.equal(mode(file), 0o664, file);
+  for (const dir of ['telemetry', 'skills-submissions']) assert.equal(mode(join(shared, dir)), 0o3777);
+  assert.equal(mode(join(live, 'ns-existing/scripts/run.sh')), 0o775);
+  assert.equal(mode(current), 0o555);
+  assert.equal(mode(snapshot), 0o444);
+  assert.equal(mode(join(current, 'runtime/node/bin/node')), 0o555);
+  const lock = createServer();
+  const key = createHash('sha256').update(releases).digest('hex');
+  await new Promise((resolve, reject) => lock.once('error', reject).listen('\0novosense-deploy-' + key, resolve));
+  try {
+    for (const args of [deployArgs('v2'), ['--releases-dir', join(releases, '..', 'novalab'), '--rollback', 'v1']]) {
+      const blocked = run(...args);
+      assert.notEqual(blocked.status, 0);
+      assert.match(blocked.stderr, /deploy lock/);
+    }
+  } finally { await new Promise(resolve => lock.close(resolve)); }
+  const hard = join(root, 'hard');
+  for (const file of [site, join(live, 'ns-existing/SKILL.md')]) {
+    linkSync(file, hard);
+    const retry = run(...deployArgs('v2'));
+    assert.notEqual(retry.status, 0);
+    assert.match(retry.stderr, /hard link/);
+    rmSync(hard);
+  }
+  write(join(bin, 'setfacl'), '#!/bin/sh\necho "setfacl: target: Permission denied" >&2\nexit 1\n');
+  assert.match(run(...deployArgs('v2')).stderr, /Permission denied/);
+  assert.equal(readlinkSync(current), 'releases/v1');
+});
+
+// Run B with a real, unprivileged subordinate UID. The namespace maps the
+// fixture owner and its group to themselves. No account or group is modified.
+const asSecondPublisher = String.raw`
+import ctypes, os, subprocess, sys
+uid, gid, peer, subordinate = map(int, sys.argv[1:5])
+ready, notify = os.pipe()
+resume, release = os.pipe()
+pid = os.fork()
+if not pid:
+    os.close(ready)
+    os.close(release)
+    if ctypes.CDLL(None).unshare(0x10000000) != 0: sys.exit(1)
+    os.write(notify, b'1')
+    if not os.read(resume, 1): sys.exit(1)
+    os.setgid(gid)
+    os.setuid(int(sys.argv[5]))
+    os.execvp(sys.argv[6], sys.argv[6:])
+os.close(notify)
+os.close(resume)
+if not os.read(ready, 1): sys.exit(1)
+try:
+    subprocess.run(['newuidmap', str(pid), str(uid), str(uid), '1', str(peer), str(subordinate), '1'], check=True, timeout=3)
+    subprocess.run(['newgidmap', str(pid), str(gid), str(gid), '1'], check=True, timeout=3)
+    os.write(release, b'1')
+finally:
+    os.close(release)
+    status = os.waitpid(pid, 0)[1]
+sys.exit(os.waitstatus_to_exitcode(status))
+`;
+
+test('two Linux UIDs can deploy, sync, skip foreign read-only history and roll back without sudo', t => {
+  const f = managed(t);
+  const { root, username, group, gid, site, live, current, releases, skills, reference, env, bin, defaults } = f;
+  const subordinate = existsSync('/etc/subuid') && read('/etc/subuid').split('\n').find(line => line.startsWith(username + ':'))?.split(':')[1];
+  const peer = spawnSync('id', ['-u', 'colleague1'], { encoding: 'utf8' });
+  assert.ok(subordinate && !peer.status && existsSync('/usr/bin/newuidmap') && existsSync('/usr/bin/newgidmap'),
+    'The Rocky multi-account fixture needs colleague1, a subordinate UID and newuidmap/newgidmap');
+  const deploy = join(root, 'deploy-base.sh');
+  const node = join(root, 'node');
+  copyFileSync(script, deploy);
+  copyFileSync(process.execPath, node);
+  write(join(f.base, 'runtime/node/bin/node'), '#!/bin/sh\nexec "' + node + '" "$@"\n');
+  chmodSync(root, 0o2775);
+  write(site, read(site).replace('USERS="' + username + '"', 'USERS="' + username + ',colleague1"'));
+  write(join(bin, 'getent'), '#!/bin/sh\nif [ "$1" = group ]; then echo "' + group + ':x:' + gid + ':colleague1"; else exec /usr/bin/getent "$@"; fi\n', 0o755);
+  const namespace = (...args) => spawnSync('python3.11', ['-I', '-c', asSecondPublisher, String(process.getuid()), String(gid),
+    peer.stdout.trim(), subordinate, ...args], { cwd: root, encoding: 'utf8', env, timeout: 15000 });
+  const asB = (...args) => namespace(peer.stdout.trim(), ...args);
+  const first = f.run(...f.deployArgs('v1'));
+  assert.equal(first.status, 0, first.stderr);
+  try {
+    write(join(defaults, 'current', reference), 'v2');
+    f.prepare();
+    const second = asB('bash', deploy, ...f.deployArgs('v2'), '--keep', '1', '--check');
+    assert.equal(second.status, 0, second.stderr);
+    assert.match(second.stderr, /skipped: v1/);
+    assert.equal(statSync(join(releases, 'releases/v2')).uid, Number(subordinate));
+    assert.equal(mode(join(releases, 'releases/v1')), 0o555);
+    assert.equal(read(join(live, reference)), 'v2');
+    assert.equal(read(join(skills, 'backup/ns-existing.prev/references/data.txt')), 'v1');
+    assert.equal(mode(join(skills, 'backup/ns-existing.prev.json')), 0o664);
+    const rollback = asB('bash', deploy, '--releases-dir', releases, '--rollback', 'v1', '--check');
+    assert.equal(rollback.status, 0, rollback.stderr);
+    assert.equal(readlinkSync(current), 'releases/v1');
+    write(join(defaults, 'current', reference), 'v3');
+    f.prepare();
+    const next = namespace(String(process.getuid()), 'bash', deploy, ...f.deployArgs('v3'), '--keep', '1');
+    assert.equal(next.status, 0, next.stderr);
+    assert.match(next.stderr, /cleaned: v1; skipped: v2/);
+    assert.equal(read(join(live, reference)), 'v3');
+    assert.equal(read(join(skills, 'backup/ns-existing.prev/references/data.txt')), 'v2');
+  } finally {
+    const cleanup = asB('find', root, '-uid', peer.stdout.trim(), '-type', 'd', '-exec', 'chmod', 'ug+w', '--', '{}', '+');
+    assert.equal(cleanup.status, 0, cleanup.stderr);
+  }
 });

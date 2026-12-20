@@ -453,6 +453,27 @@ test('launcher prefers shared Cadence indexes, falls back to bundled versions an
   assert.equal(launch(), env.NOVOSENSE_CADENCE_INDEX_DIR);
 });
 
+test('only the deployed site can set admin users and the administrator group', t => {
+  const { home, base, env } = launcherFixture(t);
+  prepareDsh(base);
+  write(path.join(home, '.novalab/user.env'), 'NOVOSENSE_ADMIN_USERS=intruder\nNOVOSENSE_ADMIN_GROUP=staff\n');
+  const launch = () => {
+    run(script('novalab'), ['--base', base, 'start', '--foreground', '--workspace', home], {
+      ...env, NOVOSENSE_SIM_SCRATCH: path.join(home, 'scratch'), NOVOSENSE_ADMIN_USERS: 'fake', NOVOSENSE_ADMIN_GROUP: 'fake',
+    });
+    return fs.readFileSync(path.join(home, 'child.env'), 'utf8').split('\n').filter(line => line.startsWith('NOVOSENSE_ADMIN_')).sort();
+  };
+  assert.deepEqual(launch(), []);
+  write(path.join(base, 'config/site.env'), 'NOVOSENSE_ADMIN_USERS="alice,bob"\nNOVOSENSE_ADMIN_GROUP="publishers"\n');
+  assert.deepEqual(launch(), ['NOVOSENSE_ADMIN_GROUP=publishers', 'NOVOSENSE_ADMIN_USERS=alice,bob']);
+  const site = path.join(base, 'config/site.env');
+  fs.chmodSync(site, 0o666);
+  assert.throws(launch, /站点配置/);
+  fs.unlinkSync(site);
+  fs.symlinkSync(path.join(home, '.novalab/user.env'), site);
+  assert.throws(launch, /站点配置/);
+});
+
 test('launcher exports dynamic Bridge and managed Virtuoso settings with user and environment precedence', t => {
   const { home, base, env } = launcherFixture(t);
   prepareDsh(base);
@@ -645,11 +666,17 @@ cp -- "$PACK_FIXTURE" "\${@: -1}/${name}"
 });
 
 test('launcher flock releases on SIGKILL, rejects a concurrent stop and refuses symlinks', async t => {
-  const { base, home, env, runtime } = launcherFixture(t);
+  const { base, home, env, runtime, bin } = launcherFixture(t);
   prepareDsh(base);
   const site = path.join(base, 'config/site.env');
   run('mkfifo', [site], env);
   const cli = script('novalab');
+  assert.match(run(cli, ['--base', base, 'init'], env, 2).stderr, /站点配置/);
+  fs.unlinkSync(site);
+  // Hold the launcher itself after lock acquisition, without relying on a
+  // non-regular site.env being accepted or leaving a blocked child behind.
+  const mkdir = path.join(bin, 'mkdir');
+  write(mkdir, '#!/bin/bash\nif [[ $3 == "$HOME/.novalab" ]]; then kill -STOP "$PPID"; fi\nexec /usr/bin/mkdir "$@"\n', 0o700);
   const lock = path.join(runtime, 'launcher.lock');
   const first = spawn(cli, ['--base', base, 'init'], { env, stdio: 'ignore' });
   const exit = once(first, 'exit');
@@ -664,7 +691,7 @@ test('launcher flock releases on SIGKILL, rejects a concurrent stop and refuses 
     first.kill('SIGKILL');
     await exit;
   }
-  fs.unlinkSync(site);
+  fs.unlinkSync(mkdir);
   run(cli, ['--base', base, 'init'], env);
   run(cli, ['--base', base, 'stop'], env);
   assert.equal(fs.statSync(lock).mode & 0o777, 0o600);

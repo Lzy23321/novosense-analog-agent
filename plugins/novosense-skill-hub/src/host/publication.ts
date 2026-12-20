@@ -28,7 +28,7 @@ const journalDir = '.skill-hub-publication'
 const manifest = 'transaction.json'
 export class Publication {
   readonly temp: string
-  private constructor(private root: string, private journal: Journal) {
+  private constructor(private root: string, private journal: Journal, private fileMode: number) {
     this.temp = join(root, journalDir)
   }
   private persist() { return atomicText(join(this.temp, manifest), JSON.stringify(this.journal), 0o664) }
@@ -39,12 +39,12 @@ export class Publication {
     requireValue(parent === root || parent.startsWith(root + '/'), '发布记录的目标目录越界', 403)
     return path
   }
-  static async begin(root: string, rebuild: () => Promise<void>) {
+  static async begin(root: string, rebuild: () => Promise<void>, fileMode = 0o644) {
     const existing = join(root, journalDir)
     if (await info(existing)) {
       const saved = await readJson<Journal>(join(existing, manifest))
       requireValue(saved.host === hostname(), '另一台服务器正在发布，须先在该服务器完成或恢复操作', 409)
-      const previous = new Publication(root, saved)
+      const previous = new Publication(root, saved, fileMode)
       if (!saved.committed) {
         await previous.rollback()
         await rebuild()
@@ -52,7 +52,7 @@ export class Publication {
       await previous.clean()
     }
     const journal = { host: hostname(), committed: false, actions: [] }
-    const tx = new Publication(root, journal)
+    const tx = new Publication(root, journal, fileMode)
     const staging = temporary(root)
     await dir(staging, 0o775)
     try {
@@ -82,7 +82,7 @@ export class Publication {
     }
     this.journal.actions.push({ file: this.key(path), saved })
     await this.persist()
-    await atomicText(path, value, 0o644)
+    await atomicText(path, value, this.fileMode)
   }
   get changed() { return this.journal.actions.length > 0 }
   async rollback() {
@@ -96,7 +96,7 @@ export class Publication {
         }
       } else {
         const path = await this.path(undo.file)
-        if (undo.saved) await atomicText(path, await readText(await this.path(undo.saved)), 0o644)
+        if (undo.saved) await atomicText(path, await readText(await this.path(undo.saved)), this.fileMode)
         else await rm(path, { force: true })
       }
       this.journal.actions.pop()

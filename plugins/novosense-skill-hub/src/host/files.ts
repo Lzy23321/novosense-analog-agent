@@ -1,4 +1,4 @@
-import { constants as F } from 'node:fs'
+import { constants as F, type Stats } from 'node:fs'
 import { chmod, lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -71,6 +71,7 @@ export async function dir(path: string, mode = 0o700, enforceMode = false) {
   requireValue(st.isDirectory(), '目录无效或包含符号链接')
   const uid = process.getuid?.()
   const owned = uid === undefined || st.uid === uid
+  if (enforceMode && !owned) requireValue((st.mode & 0o777) === mode, '共享目录权限不符，请由原属主迁移', 403)
   if ((enforceMode || (createdLeaf && mode !== 0o700)) && (st.mode & 0o777) !== mode && (createdLeaf || owned)) {
     await setDirMode(path, mode)
   }
@@ -88,11 +89,12 @@ export async function pinnedDir<T>(path: string, fn: (anchored: string, uid: num
   try { return await fn('/proc/self/fd/' + handle.fd, (await handle.stat()).uid) }
   finally { await handle.close() }
 }
-export async function readText(path: string, limit = MAX_PACKAGE_BYTES, uid?: number) {
+export async function readText(path: string, limit = MAX_PACKAGE_BYTES, uid?: number, check?: (st: Stats) => void) {
   const h = await open(path, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK)
   try {
     const st = await h.stat()
     requireValue(st.isFile() && (uid === undefined || (uid === st.uid && st.nlink === 1)), '文件类型或属主无效', 403)
+    check?.(st)
     requireValue(st.size <= limit, '文件超出大小限制', 413)
     const bytes = Buffer.alloc(st.size + 1)
     let offset = 0
@@ -156,9 +158,9 @@ export async function readTree(root: string, expectedUid?: number, report?: (fil
   await walk(root, '')
   return files
 }
-export async function writeTree(root: string, tree: Tree, mode: 0o700 | 0o750 | 0o775) {
+export async function writeTree(root: string, tree: Tree, mode: 0o700 | 0o750 | 0o755 | 0o775) {
   const shared = mode !== 0o700
-  const fileMode = mode & 0o644
+  const fileMode = mode & 0o664
   await mkdir(root, { mode })
   for (const [path, content] of tree) {
     const target = join(root, relativeFile(path))
@@ -170,7 +172,7 @@ export async function writeTree(root: string, tree: Tree, mode: 0o700 | 0o750 | 
       if (shared) await chmod(parent, ((await lstat(parent)).mode & 0o2000) | mode)
     }
     await writeFile(target, content, { flag: 'wx', mode: fileMode })
-    if (shared) await chmod(target, fileMode)
+    if (shared) await chmod(target, mode === 0o775 && content.startsWith('#!') ? 0o775 : fileMode)
   }
   if (shared) await chmod(root, ((await lstat(root)).mode & 0o2000) | mode)
 }

@@ -1,13 +1,14 @@
-import { createHash, randomInt } from 'node:crypto'
-import { chmod, mkdir, rename, rm } from 'node:fs/promises'
+import { createHash, randomBytes, randomInt } from 'node:crypto'
+import { chmod, mkdir, open, rename, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { CATEGORY_SET, MAX_NOTE_CHARS } from '../shared/constants'
+import { CATEGORY_SET, MAX_NOTE_CHARS, MAX_PACKAGE_BYTES } from '../shared/constants'
 import type { PersonalScope, SharedTargetScope, SkillHubIdentity, SubmissionDetail, SubmissionSummary } from '../shared/types'
 import { atomicText, codeIs, dir, entries, failMissing, HubError, info, pinnedDir, readJson, readText, readTree, requireValue, temporary, validName, writeTree, type Tree } from './files'
 import { accountName, accountUid, admin, canSubmit } from './identity'
 import { fileEntries, lengthOf, lintTree, requireClean } from './linter'
 import { parseFrontmatter, rewrite, scalar } from './frontmatter'
-import { category, sharedCatalog } from './catalog'
+import { pack, unpack } from './tarball'
+import { personalScope, sharedCatalog } from './catalog'
 import type { Paths } from './paths'
 
 export interface Proposal extends SubmissionSummary {
@@ -39,7 +40,7 @@ function location(id: string) {
 }
 async function assertQueueDir(root: string) {
   const st = await info(root)
-  requireValue(st?.isDirectory(), '提报目录无效或包含符号链接', 403)
+  requireValue(st && st.isDirectory(), '提报目录无效或包含符号链接', 403)
 }
 async function atProposal<T>(p: Paths, scope: SharedTargetScope, id: string, fn: (path: string, uid: number) => Promise<T>) {
   const loc = location(id)
@@ -60,6 +61,116 @@ export function receiptPath(p: Paths, scope: SharedTargetScope, id: string) {
   if (!root) throw failMissing()
   return join(root, '.reviews', createHash('sha256').update(id).digest('hex') + '.json')
 }
+const flatFile = /^([0-9a-f]{32})\.submission\.json$/
+const flatId = /^flat-v2\/([0-9a-f]{32})#[0-9a-f]{64}$/
+const maxEnvelope = Math.ceil(MAX_PACKAGE_BYTES / 3) * 4 + MAX_PACKAGE_BYTES
+interface FlatEnvelope {
+  version: 'flat-v2'
+  submitterUid: number
+  proposal: Proposal
+  payload: string
+}
+function snapshotId(key: string, uid: number, proposal: Proposal, tree: Tree) {
+  const snapshot = [key, uid, proposal.submitter, proposal.submittedAt, digest(tree, proposal)]
+  return 'flat-v2/' + key + '#' + createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')
+}
+
+// Keep the random filename independent of the digest. Only a reader of the
+// private envelope knows the complete ID needed to locate a public receipt.
+export class SubmissionStore {
+  constructor(private p: Paths, private actor: SkillHubIdentity, private scope: SharedTargetScope) {}
+  private async queue() {
+    const root = this.p.queues[this.scope]
+    if (!root) throw failMissing()
+    const st = await info(root)
+    requireValue(st && st.isDirectory(), '提报目录无效或包含符号链接', 403)
+    return { root, st }
+  }
+  async create(s: Proposal, tree: Tree, folder: string) {
+    const { root, st } = await this.queue()
+    if (this.scope === 'corporate' && ((st.mode & 0o2000) || process.env.NOVOSENSE_ADMIN_GROUP)) {
+      const group = await this.p.adminGroup()
+      requireValue((st.mode & 0o7777) === 0o3777 && st.gid !== 0 &&
+        (!group || (st.gid === group.gid && [...group.users.values()].includes(st.uid))), '提报目录未配置专用管理员组', 403)
+      const key = randomBytes(16).toString('hex')
+      s.id = snapshotId(key, this.actor.uid, s, tree)
+      const envelope: FlatEnvelope = { version: 'flat-v2', submitterUid: this.actor.uid, proposal: s, payload: pack(tree).toString('base64') }
+      const data = Buffer.from(JSON.stringify(envelope))
+      requireValue(data.length <= maxEnvelope, '提报文件超过大小限制', 413)
+      await pinnedDir(root, async base => {
+        const tmp = temporary(base)
+        const file = await open(tmp, 'wx', 0o600)
+        let published = false
+        try {
+          try {
+            const original = await file.stat()
+            requireValue(original.gid === st.gid && original.uid === this.actor.uid, '提报文件未继承管理员组', 403)
+            await file.writeFile(data)
+            await file.chmod(0o640)
+            await file.sync()
+            const saved = await file.stat()
+            requireValue(saved.isFile() && saved.nlink === 1 && saved.gid === st.gid && saved.size === data.length &&
+              (saved.mode & 0o7777) === 0o640, '提报文件权限无效', 403)
+          } finally { await file.close() }
+          await rename(tmp, join(base, key + '.submission.json'))
+          published = true
+        } finally { if (!published) await rm(tmp, { force: true }) }
+      })
+      return
+    }
+    await writeNested(root, this.actor, s, tree, folder)
+  }
+
+  async readFlat(key: string, expectedId?: string) {
+    requireValue(this.scope === 'corporate' && /^[0-9a-f]{32}$/.test(key), '提报编号无效')
+    const { root, st } = await this.queue()
+    const { actor } = this
+    const { proposal: raw, submitterUid, payload } = await pinnedDir(root, async base => {
+      const path = join(base, key + '.submission.json')
+      const entry = await info(path)
+      requireValue(entry && entry.isFile() && entry.nlink === 1, '提报须为普通单链接文件', 403)
+      if (actor.uid !== entry.uid) admin(actor, this.scope)
+      const text = await readText(path, maxEnvelope, entry.uid, opened => {
+        requireValue(opened.gid === st.gid && (opened.mode & 0o7777) === 0o640 && opened.ino === entry.ino &&
+          opened.dev === entry.dev, '提报文件权限或属组无效', 403)
+      })
+      let envelope: FlatEnvelope
+      try { envelope = JSON.parse(text) }
+      catch { throw new HubError('提报文件格式错误') }
+      requireValue(envelope?.version === 'flat-v2' && envelope.submitterUid === entry.uid, '提报文件属主不匹配', 403)
+      return envelope
+    })
+    requireValue(raw && typeof raw.submitter === 'string' && accountName.test(raw.submitter) &&
+      await accountUid(raw.submitter) === submitterUid && raw.targetScope === this.scope &&
+      CATEGORY_SET.has(raw.category) && typeof raw.submittedAt === 'string' && Number.isFinite(Date.parse(raw.submittedAt)) &&
+      new Date(raw.submittedAt).toISOString() === raw.submittedAt, '提报信息与属主或队列不符', 403)
+    validName(raw.sourceName)
+    validName(raw.targetName)
+    noteText(raw.note)
+    requireValue(raw.targetName !== 'ns-index' && (raw.sourceScope === undefined || personalScope(raw.sourceScope)) &&
+      (raw.workspace === undefined || (typeof raw.workspace === 'string' && raw.workspace.length <= 4096)), '提报来源无效', 403)
+    const tree = unpack(payload)
+    const id = snapshotId(key, submitterUid, raw, tree)
+    requireValue(raw.id === id && (!expectedId || expectedId === id), '提报快照已改变，请重新提交后审核', 409)
+    const lint = lintTree(tree, this.scope, raw.targetName)
+    const { data, metadata } = parseFrontmatter(tree.get('SKILL.md')!)
+    const decision = await readJson<Proposal | null>(receiptPath(this.p, this.scope, id), null)
+    if (decision) requireValue(decision.id === id && decision.submitter === raw.submitter &&
+      decision.targetScope === this.scope && (decision.status === 'approved' || decision.status === 'rejected'), '审核回执无效', 403)
+    // Do not allow the submitter to provide reviewer, decision, lint results or
+    // any other authoritative fields. Reconstruct the summary from the snapshot.
+    const { sourceName, sourceScope, targetName, category, note, workspace, submitter, submittedAt } = raw
+    const submission: Proposal = {
+      id, sourceName, sourceScope, targetName, targetScope: this.scope, category, note, workspace, submitter, submittedAt,
+      title: scalar(metadata.title) || undefined, description: typeof data.description === 'string' ? data.description : '',
+      lint, hasScripts: lint.hasScripts, scriptFiles: lint.scriptFiles, isUpgrade: false,
+      status: decision?.status ?? 'pending', reviewer: decision?.reviewer, reviewedAt: decision?.reviewedAt,
+      rejectionNote: decision?.rejectionNote,
+    }
+    return { submission, tree }
+  }
+}
+
 export async function createProposal(p: Paths, actor: SkillHubIdentity, original: Tree, input: ProposalInput) {
   const { targetName, targetScope, sourceName, sourceScope } = input
   sharedScope(targetScope)
@@ -85,7 +196,10 @@ export async function createProposal(p: Paths, actor: SkillHubIdentity, original
     description: String(data.description), submittedAt: new Date(Number(stamp.slice(0, 13))).toISOString(), status: 'pending', lint,
     isUpgrade: !!current, currentVersion: current?.version, hasScripts: lint.hasScripts, scriptFiles: lint.scriptFiles }
   await dir(root, 0o775)
-  await assertQueueDir(root)
+  await new SubmissionStore(p, actor, targetScope).create(s, tree, folder)
+  return s
+}
+async function writeNested(root: string, actor: SkillHubIdentity, s: Proposal, tree: Tree, folder: string) {
   const user = join(root, actor.username)
   await dir(user, 0o750, true)
   await pinnedDir(user, async (base, owner) => {
@@ -99,10 +213,11 @@ export async function createProposal(p: Paths, actor: SkillHubIdentity, original
       await rename(tmp, join(base, folder))
     } finally { await rm(tmp, { recursive: true, force: true }) }
   })
-  return s
 }
 export async function readProposal(p: Paths, actor: SkillHubIdentity, scope: SharedTargetScope, id: string, full = true) {
   sharedScope(scope)
+  const flat = typeof id === 'string' && flatId.exec(id)
+  if (flat) return new SubmissionStore(p, actor, scope).readFlat(flat[1], id)
   const loc = location(id)
   if (actor.username !== loc.user) admin(actor, scope)
   return atProposal(p, scope, id, async (path, uid) => {
@@ -142,7 +257,7 @@ export async function readProposal(p: Paths, actor: SkillHubIdentity, scope: Sha
 // Only the submitter writes their inbox, including older group-writable queues.
 // For cross-account reviews readProposal syncs the receipt on the next read.
 export async function mirrorReview(p: Paths, scope: SharedTargetScope, s: Proposal) {
-  if (s.reviewer !== s.submitter) return
+  if (flatId.test(s.id) || s.reviewer !== s.submitter) return
   try {
     await atProposal(p, scope, s.id, path => atomicText(join(path, 'submission.json'), JSON.stringify(s), 0o640))
   } catch (e) {
@@ -155,8 +270,27 @@ export async function proposals(p: Paths, actor: SkillHubIdentity, scope: Shared
   const queue = p.queues[scope]
   if (!queue) return []
   const all = scope === 'corporate' ? actor.isCorporateAdmin : actor.isProjectAdmin
-  const users = all ? (await entries(queue)).filter(e => e.isDirectory() && accountName.test(e.name)).map(e => e.name) : [actor.username]
+  const items = all || scope === 'corporate' ? await entries(queue) : []
+  const users = all ? items.filter(e => e.isDirectory() && accountName.test(e.name)).map(e => e.name) : [actor.username]
   const rows: Proposal[] = []
+  if (scope === 'corporate') {
+    const store = new SubmissionStore(p, actor, scope)
+    for (const item of items) {
+      const match = item.isFile() && flatFile.exec(item.name)
+      if (!match) continue
+      try { rows.push((await store.readFlat(match[1])).submission) }
+      catch (e) {
+        if (!(e instanceof HubError) && !codeIs(e, 'ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'ELOOP')) throw e
+      }
+    }
+    if (rows.length) {
+      const catalog = new Map((await sharedCatalog(p, scope, { disabled: [] }, false)).map(skill => [skill.name, skill]))
+      for (const row of rows) {
+        row.currentVersion = catalog.get(row.targetName)?.version
+        row.isUpgrade = catalog.has(row.targetName)
+      }
+    }
+  }
   for (const user of users) {
     for (const item of await entries(join(queue, user))) {
       if (!item.isDirectory() || !/^[a-z0-9-]+@\d{13,20}$/.test(item.name)) continue

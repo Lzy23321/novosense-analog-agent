@@ -169,3 +169,31 @@ describe('atomic publication and company aggregation', () => {
     })).toBe(false)
   })
 })
+
+it('uses inherited SGID for missing getfacl and ENOTSUP only, including the launcher private umask', async () => {
+  const dir = await mkdtemp(join(process.cwd(), '.acceptance-'))
+  const prog = join(dir, 'getfacl')
+  const prev = process.umask(0o077)
+  vi.stubEnv('PATH', dir)
+  try {
+    await chmod(dir, 0o3777)
+    await writeSnapshot(dir, row('missing'))
+    const out = await stat(join(dir, 'missing.json'))
+    expect(out.mode & 0o777).toBe(0o640)
+    expect(out.gid).toBe((await stat(dir)).gid)
+    await writeFile(prog, '#!/bin/sh\necho "getfacl: $3: Operation not supported" >&2\nexit 1\n', { mode: 0o755 })
+    await writeSnapshot(dir, row('unsupported'))
+    expect((await stat(join(dir, 'unsupported.json'))).mode & 0o777).toBe(0o640)
+    for (const error of ['Permission denied', 'Connection timed out', 'Input/output error']) {
+      await writeFile(prog, '#!/bin/sh\necho "getfacl: /tmp/Not supported: ' + error + '" >&2\nexit 1\n')
+      await expect(writeSnapshot(dir, row('blocked'))).rejects.toThrow()
+    }
+    await writeFile(prog, '#!/bin/sh\nexec /usr/bin/sleep 5\n')
+    await expect(writeSnapshot(dir, row('timeout'))).rejects.toThrow()
+    expect((await readdir(dir)).sort()).toEqual(['getfacl', 'missing.json', 'unsupported.json'])
+  } finally {
+    process.umask(prev)
+    vi.unstubAllEnvs()
+    await rm(dir, { recursive: true, force: true })
+  }
+}, 10000)

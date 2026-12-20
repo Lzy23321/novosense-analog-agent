@@ -2,7 +2,7 @@ import type { Binding, Identity, OverviewQuery, Snapshot, Status } from '../type
 import { PricingStore } from './pricing'
 import { range } from './overview'
 import { AccountError, Gateway } from './gateway'
-import { bindingOf, overview, readMembers, type ReadUsage, writeSnapshot } from './telemetry'
+import { bindingOf, siteAdminGroup, overview, readMembers, type ReadUsage, writeSnapshot } from './telemetry'
 
 export interface Options {
   fastHubUrl: string; credentialRef: string; telemetryDir: string; adminUsers: string[]; onboardingEnabled: boolean
@@ -23,10 +23,14 @@ export class AccountService {
     private usage: ReadUsage, private warn: (message: string) => void,
     private gateway = new Gateway(options.fastHubUrl),
     private pricing = new PricingStore(gateway, process.env.DSH_HOME, warn)) {}
-  private get isAdmin() { return this.options.adminUsers.includes(this.identity.userId) }
+  private async isAdmin() {
+    const group = await siteAdminGroup()
+    if (!group) return this.options.adminUsers.includes(this.identity.userId)
+    return group.authorized && group.users.get(this.identity.userId) === this.identity.uid && this.identity.uid === process.getuid?.()
+  }
   private async key() { return (await this.credentials.resolve(this.options.credentialRef))?.value }
   async getStatus(): Promise<Status> {
-    return { ...this.identity, ...bindingOf(await this.key()), isAdmin: this.isAdmin,
+    return { ...this.identity, ...bindingOf(await this.key()), isAdmin: await this.isAdmin(),
       fastHubUrl: this.gateway.base, balancePortalUrl: this.gateway.base + '/balance', onboardingEnabled: this.options.onboardingEnabled }
   }
   private serial<T>(work: () => Promise<T>) {
@@ -98,7 +102,7 @@ export class AccountService {
     })
   }
   async getCompanyOverview(query: OverviewQuery = {}) {
-    if (!this.isAdmin) throw new AccountError('forbidden', '仅管理员可查看全公司用量', 403)
+    if (!await this.isAdmin()) throw new AccountError('forbidden', '仅管理员可查看全公司用量', 403)
     const now = Date.now()
     const selection = range(query,now)
     const pricing = await this.pricing.get(query.refreshPricing)

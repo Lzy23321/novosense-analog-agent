@@ -1,7 +1,7 @@
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Gateway } from '../src/host/gateway'
 import { AccountService, type Credentials } from '../src/host/service'
@@ -148,5 +148,35 @@ it('forwards the owner-admin date selection, refresh flag and safe pricing throu
     await service.dispose()
     web.closeAllConnections()
     await new Promise<void>(resolve => web.close(() => resolve()))
+  }
+})
+
+it('requires the live administrator group and rejects non-admin NSS members or a failed passwd lookup', async () => {
+  const dir = await mkdtemp(join(process.cwd(), '.acceptance-'))
+  const getent = join(dir, 'getent')
+  const gid = process.getgid!()
+  const { service } = fixture()
+  vi.stubEnv('NOVOSENSE_ADMIN_GROUP', 'team')
+  vi.stubEnv('NOVOSENSE_ADMIN_USERS', identity.userId)
+  vi.stubEnv('PATH', dir + ':' + process.env.PATH)
+  const nss = (group: number, extra = '', passwd = 'exec /usr/bin/getent "$@"') => writeFile(getent,
+    '#!/bin/sh\nif [ "$1" = group ]; then echo "team:x:' + group + ':' + identity.userId + extra + '"; exit 0; fi\n' + passwd + '\n',
+    { mode: 0o755 })
+  try {
+    await nss(gid)
+    expect((await service.getStatus()).isAdmin).toBe(true)
+    await nss(4000000)
+    expect((await service.getStatus()).isAdmin).toBe(false)
+    await expect(service.getCompanyOverview()).rejects.toMatchObject({ status: 403 })
+    await nss(gid, ',peer')
+    await expect(service.getCompanyOverview()).rejects.toThrow(/管理员/)
+    await nss(gid, '', '/usr/bin/getent passwd; echo "peer:x:9999:' + gid + '::/:/bin/sh"')
+    await expect(service.getCompanyOverview()).rejects.toThrow(/管理员/)
+    await nss(gid, '', 'exit 1')
+    await expect(service.getCompanyOverview()).rejects.toThrow(/NSS/)
+  } finally {
+    vi.unstubAllEnvs()
+    await service.dispose()
+    await rm(dir, { recursive: true, force: true })
   }
 })

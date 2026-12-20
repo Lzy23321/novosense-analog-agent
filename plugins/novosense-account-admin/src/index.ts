@@ -1,3 +1,4 @@
+import { siteAdmins } from './host/telemetry'
 import Schema from '@deepseek-ai/schemastery'
 import type { IncomingMessage } from 'node:http'
 import { currentIdentity } from './host/identity'
@@ -14,7 +15,6 @@ export const Config = Schema.object({
   fastHubUrl: Schema.string().default(process.env.NOVOSENSE_FASTHUB_URL || 'http://192.168.6.44:8080'),
   credentialRef: Schema.string().pattern(/^[A-Za-z_][A-Za-z0-9_]*$/).default('NOVOSENSE_GATEWAY_KEY'),
   telemetryDir: Schema.string().default(process.env.NOVOSENSE_TELEMETRY_DIR || ''),
-  adminUsers: Schema.array(Schema.string()).default((process.env.NOVOSENSE_ADMIN_USERS || '').split(',').map(s => s.trim()).filter(Boolean)),
   onboardingEnabled: Schema.boolean().default(true),
 })
 interface Session { id: string }
@@ -43,7 +43,7 @@ export async function apply(ctx: Host, options: Options) {
     const live = ctx.sessions.get(id)
     return live ? handle.stateOf(live).usage : undefined
   }, applyUsage)
-  const service = new AccountService(options, identity, ctx.credentials, signal => usage.read(signal), warn, gateway, pricing)
+  const service = new AccountService({ ...options, adminUsers: siteAdmins() }, identity, ctx.credentials, signal => usage.read(signal), warn, gateway, pricing)
   ctx.provide('novosenseAccount', {
     getStatus: () => service.getStatus(),
     verifyAndBind: key => service.verifyAndBind(key),

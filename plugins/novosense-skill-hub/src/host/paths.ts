@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url'
 import type { PersonalScope, SharedTargetScope } from '../shared/types'
 import { resolveProject } from './project-binding'
 import { normalizeHome } from './project-discovery'
-import { codeIs, info, requireValue } from './files'
+import { siteAdminGroup } from '../shared/admin-group'
+import { codeIs, dir, info, requireValue } from './files'
 
 export interface Options {
   sharedSkillsDir?: string
@@ -46,7 +47,19 @@ export async function resolvePaths(options: Options, cwd = process.cwd()) {
   const project = resolved.hasProjectSkillsDir ? resolved.project : undefined
   const shared = (scope: SharedTargetScope) => scope === 'project' ? project : companyRoot
   const queues = { corporate: corporateQueue, project: resolved.projectQueue }
-  return { ...ctx, ...resolved, queues, personal, shared,
+  // Resolve NSS once per operation, never across requests or membership changes.
+  let group: ReturnType<typeof siteAdminGroup> | undefined
+  const adminGroup = () => group ??= siteAdminGroup()
+  async function sharedDir(scope: SharedTargetScope, path: string, mode = 0o775) {
+    const policy = scope === 'corporate' && await adminGroup()
+    await dir(path, mode, mode === 0o731 && !policy)
+    if (policy) {
+      const st = await info(path)
+      requireValue(st && st.isDirectory() && st.gid === policy.gid && [...policy.users.values()].includes(st.uid) &&
+        (st.mode & 0o7777) === (0o2000 | mode), '共享目录权限或属组不符，请由原属主迁移', 403)
+    }
+  }
+  return { ...ctx, ...resolved, queues, personal, shared, adminGroup, sharedDir,
     prefs: join(home, 'novosense-skill-prefs.json'),
     current: (scope: SharedTargetScope) => scope === 'corporate' && companyRoot ? join(companyRoot, 'current') : shared(scope),
     backup: (scope: SharedTargetScope) => { const root = shared(scope); return root && join(root, scope === 'project' ? '.backup' : 'backup') },
