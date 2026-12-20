@@ -660,7 +660,7 @@ test('Studio v2 体验护栏：SVG/MathML 命名空间完好、无 blur 卡顿�
 })
 
 test('自定义组合模式：透传自选 Skill/Tool/沙箱环境、拒绝非法输入并输出中文下拉简注', async context => {
-  const { get, request, runs } = await startService(context)
+  const { get, request, idle, runs } = await startService(context)
 
   // 1. metrics-spec provides custom mode, Chinese suite/tier hints, skills & toolGroups
   const spec = await get('/api/metrics-spec')
@@ -697,10 +697,8 @@ test('自定义组合模式：透传自选 Skill/Tool/沙箱环境、拒绝非�
     customFixture: 'pdk_spectre',
     pdk: 'smic18mmrf', repeats: 1, dryRun: true,
   }, 202)
-  const finalRun = await waitFor(async () => {
-    const det = await get(`/api/runs/${created.runId}`)
-    return det.run.status !== 'running' ? det.run : null
-  })
+  await idle()
+  const finalRun = (await get(`/api/runs/${created.runId}`)).run
   assert.equal(finalRun.mode, 'custom')
   assert.deepEqual(finalRun.customConfig, {
     skills: ['ns-spectre-run'],
@@ -712,7 +710,7 @@ test('自定义组合模式：透传自选 Skill/Tool/沙箱环境、拒绝非�
 })
 
 test('题目内置 runConfig 保存与 per-case 按题配置模式正常启动', async context => {
-  const { get, request } = await startService(context)
+  const { get, request, idle } = await startService(context)
 
   // Save per-case runConfig on example case
   const updated = await request('PUT', `/api/cases/${example.id}`, {
@@ -738,10 +736,8 @@ test('题目内置 runConfig 保存与 per-case 按题配置模式正常启动',
     mode: 'per-case', caseIds: [example.id], models: [{ modelKey: 'demo/alpha' }],
     repeats: 1, dryRun: true,
   }, 202)
-  const done = await waitFor(async () => {
-    const det = await get(`/api/runs/${created.runId}`)
-    return det.run.status !== 'running' ? det.run : null
-  })
+  await idle()
+  const done = (await get(`/api/runs/${created.runId}`)).run
   assert.equal(done.mode, 'per-case')
   assert.equal(done.status, 'completed')
 })
