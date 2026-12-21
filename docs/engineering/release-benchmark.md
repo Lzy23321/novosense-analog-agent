@@ -1,7 +1,7 @@
 # 发版前人工验收清单与 Token 效率基准（Release UAT & Benchmark）
 
 > 本文档把模拟 IC 工程师在 Web 界面里的**真实人工操作测试**沉淀为标准发版 Check List 与跨版本 Token 效率基准表。自动化单测验证代码逻辑，本清单验证真实大模型 + 真实 EDA 环境下的端到端体验、速度、Token 成本与防误伤底线。
-> **版本增量人工交互测试手册**：`v0.3.1` 新增功能（灰度预发布、VNC 流畅度、多标签 WebSocket、提问润色、离线 GenUI/3D、SVG 预览、`virtuoso -nograph` 硬拦截与 NFSv3 提报）的逐题 Prompt 与人工打卡步骤见 [docs/ops/v0.3.1-manual-uat.md](../ops/v0.3.1-manual-uat.md)。
+> **版本增量人工交互测试手册**：`v0.3.1` 新增功能（灰度预发布、VNC 流畅度、多标签 WebSocket、提问润色、离线 GenUI/3D、SVG 预览、`virtuoso -nograph` 硬拦截与 NFSv3 提报）的逐题 Prompt 与人工打卡步骤见 [docs/ops/manual-uat.md](../ops/manual-uat.md)（已合并 `B1–B6` + `v0.3.1` + `v0.3.2` 全量逐题 Prompt）。
 
 
 ---
@@ -63,7 +63,7 @@
 - **通过标准**：
   - [ ] 加载 `ns-virtuoso-gui`，目标 GUI 未打开或状态未知时调用一次 `virtuoso_ensure_session`，自动启动受控后台 Xvfb 或复用同工程空闲实例。沿用返回的 `instance_id` 和端口继续 B5。
   - [ ] **红线**：交互审批模式下，若尝试直接执行 `virtuoso -nograph`，工具硬拦截并返回 `DIRECT_VIRTUOSO_LAUNCH_DENIED`，不弹审批框、不在拒绝理由中展示原命令、不中断会话。模型按提示改走受控工具，零私启、零换壳重试。
-  - [ ] 同轮重复获取同一工程时实例不变，其他会话不得抢占或驱逐。轮次结束或取消后才开始空闲计时（默认 300 秒），用户 GUI 不回收。
+  - [ ] 同轮重复获取同一工程时实例不变，其他会话不得抢占或驱逐。轮次结束或取消后才开始空闲计时（默认 1800 秒（30 分钟，且活动仿真期间自动延期）），用户 GUI 不回收。
   - [ ] 禁用后台池且无匹配 GUI 时明确提示 `MANAGED_DISABLED`，请用户启动目标工程 GUI。启动失败时说明原因和下一步，不重复尝试、不改站点配置、目标库零修改。
 
 ### B5 · Virtuoso 实机建原理图 + 生成 Symbol（受管实例或用户 GUI）
