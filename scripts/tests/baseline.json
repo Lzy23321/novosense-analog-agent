@@ -188,6 +188,10 @@
       "tests": 8,
       "assertions": 29
     },
+    "plugins/novosense-svg-preview/tests/host.test.ts": {
+      "tests": 1,
+      "assertions": 7
+    },
     "plugins/novosense-svg-preview/tests/preview.test.tsx": {
       "tests": 13,
       "assertions": 41

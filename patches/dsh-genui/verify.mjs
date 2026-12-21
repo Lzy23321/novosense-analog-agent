@@ -59,6 +59,8 @@ try {
   assert.equal(section.interpolate,false)
   assert(events.has('agent/turn-stopping'))
   assert.equal(tool.name,'validate_dsh_ui')
+  assert(tool.description.includes('纯校验不渲染') && !tool.description.includes('separate calls'))
+  assert(section.text.includes('其他适合用交互图表或可视化卡片辅助解释的场景'))
   assert.equal((await provider.list())[0].name,'genui')
   assert((await provider.get()).content.includes('scene3d'))
   assert.equal(route.kind,'prefix')

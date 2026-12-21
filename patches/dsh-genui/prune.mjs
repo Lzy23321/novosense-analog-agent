@@ -57,7 +57,10 @@ drop('client/achievements.ts client/achievement-store.ts client/achievement-toas
 drop('client/blocks/map.tsx client/blocks/social-post.tsx client/blocks/carousel.tsx client/blocks/schedule.tsx client/blocks/date-picker.tsx')
 for (const file of ['map','social-post','schedule','date-picker']) drop('client/blocks/'+file+'.module.css')
 
-edit('src/plugin/tool.ts', '32-33 205-276 279-285 461-462', s => s.replace(/  'Validate the JSON body.*/, "  '复杂 dsh-ui 围栏输出前将完整 JSON 字符串传给 spec。按诊断修正并重新验证，通过后逐字使用 validated_json。'"))
+edit('src/plugin/tool.ts', '32-33 205-276 279-285 461-462', s => s
+  .replace(/  'Validate the JSON body.*/, "  '校验交互图表、表格、表单或 3D 视图的 dsh-ui JSON 规范（纯校验不渲染）。复杂 dsh-ui 围栏输出前将完整 JSON 字符串传给 spec，按诊断修正通过后逐字使用 validated_json。'")
+  .replace("const SPEC_SIZE_GUIDANCE = ' Keep table cells short. Put long explanations in prose and split large independent sections into separate calls. Keep linked controls together.'",
+           "const SPEC_SIZE_GUIDANCE = '单元格保持简短，长解释写在正文，大型独立模块拆成多个围栏，联动控件放在同一块内。'"))
 edit('src/plugin/index.ts', '33-34 129-193 221-254', s => {
   const start = s.indexOf('  installDshGoNative(')
   const end = s.indexOf('  installFenceFeedback(')
@@ -66,7 +69,7 @@ edit('src/plugin/index.ts', '33-34 129-193 221-254', s => {
   const { fenceSection = 'minimal', fenceFeedback = true } = config ?? {}
   if (fenceSection !== false) ctx.systemPrompt.section({
     name: 'genui:fence', order: ctx.systemPrompt.getSectionOrder('STRUCTURED_OUTPUT'),
-    interpolate: false, text: '需要交互图表、三维示意或表单时，按需读取 genui 技能，用 dsh-ui 围栏输出 JSON。'
+    interpolate: false, text: '涉及多组数据对比、工程指标表、参数调节趋势（滑块）、流程图、3D 器件/版图示意、交互表单，以及其他适合用交互图表或可视化卡片辅助解释的场景时，即便用户未明说“画图”，只要比纯文字更直观，均可主动按需读取 genui 技能并用 dsh-ui 围栏呈现；简单问答或只需源码时跳过。'
   })
   installFenceFeedback(ctx, fenceFeedback, false)
   ctx.inject(['tools'], scope => {
