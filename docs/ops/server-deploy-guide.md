@@ -357,7 +357,7 @@ unset FH_KEY
 
 ### 5.1 配置生效优先级（从高到低）
 
-管理员名单和管理员组只从部署到只读底座的 `config/site.env` 加载，终端环境和个人 `user.env` 均不可覆盖。其他常规配置按下图选择。
+管理员名单（`NOVOSENSE_ADMIN_USERS`）、管理员组（`NOVOSENSE_ADMIN_GROUP`）和多版本 EDA 环境映射（`NOVOSENSE_EDA_PROFILES`）属于站点信任边界，**只**从部署到只读底座的 `config/site.env` 加载，终端环境和个人 `user.env` 均不可覆盖（且不做 `$HOME` 或命令替换展开）。修改 `site.env`（重新部署后）或个人 `user.env` 后，须执行 `novalab restart` 重启个人 DSH 服务方可生效。其他常规配置按下图选择。
 
 ```text
 1. 启动命令行里临时传的环境变量（最高，例如 NOVOSENSE_PORT=17005 novalab start）
@@ -402,12 +402,15 @@ unset FH_KEY
 #### D. EDA、Spectre 仿真、Virtuoso 与文档索引
 | 变量名 | 一般写在哪 | 默认值 | 人话解释与什么时候要改 |
 |---|---|---|---|
-| `NOVOSENSE_EDA_ENV_SCRIPT` | `site.env` / `user.env` | 留空（自动探测或继承当前终端） | 可选：指向初始化 Cadence/Spectre 的 `.sh` 或 `.csh` 脚本。如果工程师进终端时已经自动 `source` 了 EDA 环境，留空即可 |
+| `NOVOSENSE_EDA_PROFILES` | **仅 `site.env`** | 留空 | 多版本 EDA 环境映射表，格式 `ic618=/apps/eda/env/ic618.csh,ic251=/apps/eda/env/ic251.csh,ic261=/apps/eda/env/ic261.csh`。属于站点只读信任边界，`user.env` 与终端环境不可覆盖，不做 `$HOME` 展开；脚本须为绝对路径、普通可读且非全局可写文件。变更后须重新部署并 `novalab restart` |
+| `NOVOSENSE_EDA_PROFILE` | `site.env` / `user.env` / 终端环境 | 留空 | 默认选用的命名 EDA 环境名称（仅名称，须在 `NOVOSENSE_EDA_PROFILES` 中已声明）。优先级：`eda_profile` 工具参数 > 工作区 `.novalab/eda-profile`（仅可填名称，拒软链） > `NOVOSENSE_EDA_PROFILE`。若名称未知或对应脚本不可读会立即报错（不静默回退到旧脚本或默认 PATH）。修改 `site.env`/`user.env` 后须 `novalab restart` |
+| `NOVOSENSE_EDA_ENV_SCRIPT` | `site.env` / `user.env` | 留空（自动探测或继承当前终端） | 可选（旧版单脚本兼容）：指向初始化 Cadence/Spectre 的 `.sh` 或 `.csh` 脚本。仅在未指定命名 Profile 时生效；如果工程师进终端时已经自动 `source` 了 EDA 环境，留空即可 |
 | `NOVOSENSE_SIM_SCRATCH` | `site.env` / `user.env` | `/simulation/$USER/ai_sim`（无则回退 `/var/tmp/novalab-$USER/sim`） | Spectre 仿真大波形外置热盘路径（须为个人子目录，避免把 NFS 家目录写爆） |
 | `NOVOSENSE_SPECTRE_MAX_CONCURRENCY` | `site.env` / `user.env` | `8` | 单个账号同时最多跑几个 Spectre 进程 |
 | `NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC` | `site.env` / `user.env` | `0`（不限时长） | 单次 Spectre 仿真最长允许跑多少秒；`0` 表示不限制（支持跑几天的长瞬态） |
 | `NOVOSENSE_OCEAN_IDLE_TTL_SEC` | `site.env` / `user.env` | `3600`（1 小时） | `pdk_netlist_gen` 后台 OCEAN 常驻池空闲多久后自动退出释放 License；设 `0` 表示每次用完立刻退出 |
 | `NOVOSENSE_MANAGED_VIRTUOSO_MAX` | `site.env` / `user.env` | `2` | 后台 Xvfb 托管 Virtuoso 最多同时开几个；设 `0` 表示禁止自动起后台 Virtuoso |
+| `NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC` | `site.env` / `user.env` | `1800`（30 分钟） | 后台托管 Virtuoso 空闲自动回收时间（秒）。修改 `site.env`（重新部署后）或 `user.env` 后须执行 `novalab restart` 生效 |
 | `NOVOSENSE_CADENCE_INDEX_DIR` | `site.env` / `user.env` / 终端环境 | 自动优先 `<shared>/cadence-index`，其次 `<base>/cadence-index` | Cadence 离线文档索引目录（支持单版本 `search.sqlite` 或多版本 `<IC版本>/search.sqlite`） |
 
 #### E. 浏览器、NFS 稳定性与界面偏好

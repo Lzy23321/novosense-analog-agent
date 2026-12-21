@@ -222,9 +222,23 @@ test('authenticated hello verifies the response MAC and PID without sending SKIL
   }
 });
 
-test('routing respects explicit ID, real cds.lib, GUI preference, workspace containment and ambiguity', context => {
-  const { root, evaluate } = fixture(context);
+test('discovery allows local GUI ports up to 65535 (e.g. 65003) while allocation and managed_xvfb stay within 1024-32767', context => {
+  const { root, prepare, cli, python } = fixture(context);
+  // Publish an existing local GUI on port 65003
+  const highGui = prepare('--kind', 'gui', '--port', '65003');
+  assert.equal(highGui.port, 65003);
+  assert.deepEqual(cli('list', '--no-handshake', '--json'), [highGui]);
+  // managed_xvfb must still reject ports outside its dynamic pool (29000-31999)
+  python([helper, 'prepare', '--pid', String(process.pid), '--cwd', root, '--kind', 'managed_xvfb', '--port', '65003'], 2);
+  python([helper, 'prepare', '--pid', String(process.pid), '--cwd', root, '--kind', 'managed_xvfb', '--port', '32768'], 2);
+  // Allocation preferred-port still enforces CONTRACT-01 (1024-32767)
+  python([helper, 'prepare', '--pid', String(process.pid), '--cwd', root, '--kind', 'gui', '--preferred-port', '65003'], 2);
+});
+
+test('routing respects explicit ID, real cds.lib, workspace containment, and refuses implicit GUI-first or unrelated fallback', async context => {
+  const { root, options, env, prepare, evaluate } = fixture(context);
   fs.mkdirSync(path.join(root, 'work'));
+  fs.mkdirSync(path.join(root, 'elsewhere'));
   fs.symlinkSync(path.join(root, 'work'), path.join(root, 'alias'));
   const results = evaluate(`
 gui = dict(instance_id='gui-a', kind='gui', cwd='work', cds_lib_path='work/cds.lib')
@@ -238,13 +252,27 @@ print(json.dumps([
     select(all_records, instance_id='xvfb-a', cds_lib_path='second/sub/cds.lib', cwd='work'),
     select([gui], instance_id='absent'),
     select(all_records, cds_lib_path='alias/cds.lib', cwd='second'),
+    select([gui, other], cds_lib_path='alias/cds.lib', cwd='second'),
     select(all_records + [dict(gui, instance_id='gui-c')], cds_lib_path='work/cds.lib', cwd='second'),
     select([gui, other], cwd='alias'), select([gui, other], cwd='work/nested'),
     select([gui, other], cwd='second'), select([gui, other], cwd='second/sub/project'),
     select([gui, other], cwd='work-other'), select([other], cwd='elsewhere'),
     select(all_records), select([])
 ]))`);
-  assert.deepEqual(results, ['xvfb-a', 'none', 'gui-a', 'ambiguous', 'gui-a', 'gui-a', 'gui-b', 'gui-b', 'ambiguous', 'gui-b', 'ambiguous', 'none']);
+  assert.deepEqual(results, ['xvfb-a', 'none', 'ambiguous', 'gui-a', 'ambiguous', 'gui-a', 'gui-a', 'gui-b', 'gui-b', 'none', 'none', 'ambiguous', 'none']);
+
+  // Verify select_live_instance does NOT handshake an unrelated GUI before filtering by cwd!
+  const token = randomBytes(32).toString('hex');
+  fs.writeFileSync(env.VB_BRIDGE_TOKEN, token, { mode: 0o600 });
+  const record = prepare();
+  let connections = 0;
+  await listen(context, record.port, socket => {
+    connections++;
+    socket.end();
+  });
+  const res = JSON.parse((await runPython('python3.11', [helper, 'select', '--json', '--cwd', path.join(root, 'elsewhere')], options)).stdout);
+  assert.equal(res.status, 'none');
+  assert.equal(connections, 0);
 });
 
 test('SKILL autoload is balanced, relocatable, idempotent and registers cleanup', () => {
@@ -262,4 +290,6 @@ test('SKILL autoload is balanced, relocatable, idempotent and registers cleanup'
   assert.match(source, /prepare --skill/);
   assert.match(source, /unregister --pid/);
   assert.match(source, /unless\(nsBridgeRunning\(\) RBStart\(\)\)/);
+  assert.match(source, /nsBridgeRefreshRegistry\(\)/);
+  assert.match(source, /--port %d/);
 });

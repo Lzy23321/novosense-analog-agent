@@ -97,9 +97,18 @@ def _number(value, name: str) -> int:
 
 
 def _port(value) -> int:
+    """Validate an allocation port strictly within CONTRACT-01 (1024-32767)."""
     port = _number(value, "port")
     if not 1024 <= port <= 32767:
         raise ValueError("Bridge port must be within 1024-32767")
+    return port
+
+
+def _discovery_port(value) -> int:
+    """Validate an existing local GUI discovery port (1024-65535)."""
+    port = _number(value, "port")
+    if not 1024 <= port <= 65535:
+        raise ValueError("Discovered GUI bridge port must be within 1024-65535")
     return port
 
 
@@ -153,7 +162,8 @@ def _live_records(prune_stale: bool) -> list[dict]:
                     continue
             continue
         port, kind = record.get("port"), record.get("kind")
-        if (record.get("host") == HOST and type(port) is int and 1024 <= port <= 32767
+        max_port = 65535 if kind == "gui" else 32767
+        if (record.get("host") == HOST and type(port) is int and 1024 <= port <= max_port
                 and kind in KINDS and record.get("instance_id") == f"{kind}-{pid}-{ticks}"
                 and isinstance(record.get("cwd"), str) and isinstance(record.get("cds_lib_path"), str)):
             records.append(record)
@@ -198,37 +208,48 @@ def pick_free_port(kind="gui", preferred_port=None) -> int:
 
 
 def register_instance(pid: int, cwd, port=None, *, kind="gui", cds_lib_path=None,
-                      display=None, cds_log_path=None, preferred_port=None) -> dict:
+                      display=None, cds_log_path=None, preferred_port=None,
+                      identity_path=None) -> dict:
     """Publish a known daemon port, or reserve a free port before daemon launch."""
     directory = Path(cwd).resolve(strict=True)
     if not directory.is_dir() or kind not in KINDS:
-        raise ValueError("Invalid working directory or instance kind")
-    library = directory / (cds_lib_path or "cds.lib")
-    library = str(library.resolve()) if cds_lib_path or os.access(library, os.R_OK) else ""
-    log = Path(cds_log_path or os.getenv("CDS_LOG") or "~/CDS.log").expanduser()
+        raise ValueError("Invalid cwd or instance kind")
+    ticks = read_proc_start_ticks(pid)
+    if ticks is None:
+        raise ValueError(f"Process {pid} is not running")
+    if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+        raise PermissionError(f"Process {pid} is not owned by the current user")
+    library = ""
+    if cds_lib_path:
+        library = str((directory / cds_lib_path).resolve())
+    elif (directory / "cds.lib").is_file():
+        library = str((directory / "cds.lib").resolve())
+    log = Path(cds_log_path or "~/CDS.log").expanduser()
     with _locked():
-        ticks = read_proc_start_ticks(pid)
-        if ticks is None or (Path("/proc") / str(pid)).stat().st_uid != os.getuid():
-            raise ValueError(f"Not a live process of this user: {pid}")
         live = _live_records(True)
-        reserved = {item["port"] for item in live if item["pid"] != pid}
         previous = next((item for item in live if item["pid"] == pid), None)
+        reserved = {item["port"] for item in live if item["pid"] != pid}
         if port is None:
             chosen = _allocate(kind, preferred_port, reserved)
         else:
-            chosen = _port(port)
+            chosen = _discovery_port(port) if kind == "gui" else _port(port)
             if chosen in reserved or preferred_port is not None:
                 raise ValueError("Conflicting bridge port reservation")
             if kind == "managed_xvfb" and chosen not in _pool(os.environ, "NOVOSENSE_BRIDGE_DYNAMIC_PORT", 29000, 3000):
                 raise ValueError("Managed bridge port outside dynamic pool")
         runtime = bridge_pid_dir(pid)
+        resolved_identity = str(runtime / "identity.txt")
+        if identity_path:
+            if "\0" in str(identity_path) or "\n" in str(identity_path) or "\r" in str(identity_path):
+                raise ValueError("Invalid identity_path")
+            resolved_identity = str(Path(identity_path).expanduser().resolve())
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         record = {
             "schema_version": 1, "instance_id": f"{kind}-{pid}-{ticks}", "kind": kind,
             "pid": pid, "start_ticks": ticks, "boot_id": current_boot_id(), "host": HOST,
             "port": chosen, "cwd": str(directory), "cds_lib_path": library,
             "display": os.getenv("DISPLAY", "") if display is None else display,
-            "cds_log_path": str(directory / log), "identity_path": str(runtime / "identity.txt"),
+            "cds_log_path": str(directory / log), "identity_path": resolved_identity,
             "log_path": str(runtime / "bridge.log"),
             "started_at": previous.get("started_at", now) if previous else now, "updated_at": now,
         }
@@ -304,6 +325,13 @@ def _handshake(record: dict, timeout: float) -> bool:
         return False
 
 
+def verify_instance(record: dict, timeout: float = 1.5) -> bool:
+    """Authenticate a single selected local Virtuoso instance via hello handshake."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Handshake timeout must be positive and finite")
+    return _handshake(record, timeout)
+
+
 def list_live_instances(verify_handshake=True, prune_stale=True, timeout=1.5) -> list[dict]:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Handshake timeout must be positive and finite")
@@ -313,19 +341,24 @@ def list_live_instances(verify_handshake=True, prune_stale=True, timeout=1.5) ->
 
 
 def select_instance(instances, instance_id=None, cds_lib_path=None, cwd=None) -> dict:
-    def result(matches):
+    def result(matches, match_reason=None):
         if len(matches) == 1:
-            return {"status": "matched", "instance": matches[0], "candidates": matches}
-        return {"status": "ambiguous" if matches else "none", "instance": None, "candidates": matches}
+            out = {"status": "matched", "instance": matches[0], "candidates": matches}
+        else:
+            out = {"status": "ambiguous" if matches else "none", "instance": None, "candidates": matches}
+        if match_reason is not None:
+            out["match_reason"] = match_reason
+        return out
 
     records = sorted(instances, key=lambda item: item["instance_id"])
     if instance_id is not None:
-        return result([item for item in records if item["instance_id"] == instance_id])
+        return result([item for item in records if item["instance_id"] == instance_id], "instance_id")
     if cds_lib_path:
         library = Path(cds_lib_path).resolve()
         matches = [item for item in records if item.get("cds_lib_path") and Path(item["cds_lib_path"]).resolve() == library]
         if matches:
-            return result([item for item in matches if item["kind"] == "gui"] or matches)
+            return result(matches, "cds_lib_path")
+        return result([], "not_found")
     if cwd:
         directory = Path(cwd).resolve()
         matches = []
@@ -337,8 +370,27 @@ def select_instance(instances, instance_id=None, cds_lib_path=None, cwd=None) ->
                 if directory.is_relative_to(parent) or parent.is_relative_to(directory):
                     matches.append(item)
         if matches:
-            return result(matches)
-    return result(records)
+            return result(matches, "workspace")
+    if cds_lib_path is not None or cwd is not None:
+        return result([], "not_found")
+    return result(records, "single" if len(records) == 1 else ("unmatched" if records else "none"))
+
+
+def select_live_instance(instance_id=None, cds_lib_path=None, cwd=None, *,
+                         prune_stale=True, timeout=1.5) -> dict:
+    """Filter registry metadata first; only handshake the matched candidate(s)."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Handshake timeout must be positive and finite")
+    records = list_live_instances(verify_handshake=False, prune_stale=prune_stale, timeout=timeout)
+    selection = select_instance(records, instance_id=instance_id, cds_lib_path=cds_lib_path, cwd=cwd)
+    if selection["status"] == "none":
+        return selection
+    verified = [item for item in selection["candidates"] if _handshake(item, timeout)]
+    if len(verified) == 1:
+        return {"status": "matched", "instance": verified[0], "candidates": verified,
+                "match_reason": selection.get("match_reason", "matched")}
+    return {"status": "ambiguous" if verified else "none", "instance": None, "candidates": verified,
+            "match_reason": selection.get("match_reason", "none") if verified else "handshake_failed"}
 
 
 def _skill_output(record):
@@ -361,11 +413,13 @@ def main() -> None:
     prepare = commands.add_parser("prepare")
     prepare.add_argument("--pid", required=True, type=int)
     prepare.add_argument("--cwd", required=True)
+    prepare.add_argument("--port")
     prepare.add_argument("--cds-lib", dest="cds_lib_path")
     prepare.add_argument("--kind", choices=KINDS, default="gui")
     prepare.add_argument("--display")
     prepare.add_argument("--cds-log", dest="cds_log_path")
     prepare.add_argument("--preferred-port")
+    prepare.add_argument("--identity-path", dest="identity_path")
     output = prepare.add_mutually_exclusive_group()
     output.add_argument("--skill", action="store_true")
     output.add_argument("--json", action="store_true")
@@ -393,7 +447,7 @@ def main() -> None:
         elif command == "list":
             result = list_live_instances(not args["no_handshake"], not args["no_prune"])
         else:
-            result = select_instance(list_live_instances(), **args)
+            result = select_live_instance(**args)
         print(json.dumps(result))
     except (ValueError, OSError, RuntimeError) as error:
         parser.error(str(error))

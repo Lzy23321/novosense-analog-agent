@@ -62,12 +62,16 @@ export function readProcStartTicks(pid: number): number | null {
 function isRecord(value: unknown, name: string): value is VirtuosoInstanceRecord {
   if (!value || typeof value !== 'object') return false
   const record = value as Partial<VirtuosoInstanceRecord>
-  return record.schema_version === 1 && (record.kind === 'gui' || record.kind === 'managed_xvfb')
+  if (record.kind !== 'gui' && record.kind !== 'managed_xvfb') return false
+  // Allocation contract stays 1024..32767 (managed_xvfb dynamic pool), while
+  // discovery of an existing local user GUI allows unprivileged ports up to 65535.
+  const maxPort = record.kind === 'gui' ? 65535 : 32767
+  return record.schema_version === 1
     && typeof record.pid === 'number' && Number.isSafeInteger(record.pid) && record.pid > 0 && name === `${record.pid}.json`
     && typeof record.start_ticks === 'number' && Number.isSafeInteger(record.start_ticks) && record.start_ticks >= 0
     && record.instance_id === `${record.kind}-${record.pid}-${record.start_ticks}`
     && record.host === '127.0.0.1' && typeof record.port === 'number' && Number.isInteger(record.port)
-    && record.port >= 1024 && record.port <= 32767
+    && record.port >= 1024 && record.port <= maxPort
     && typeof record.boot_id === 'string' && !!record.boot_id
     && typeof record.display === 'string' && !record.display.includes('\0')
     && typeof record.cwd === 'string' && isAbsolute(record.cwd) && !record.cwd.includes('\0')
@@ -203,8 +207,10 @@ export function selectVirtuosoInstance(
   if (cdsLib) {
     const path = canonical(cdsLib)
     const exact = instances.filter(record => record.cds_lib_path && canonical(record.cds_lib_path) === path)
-    const gui = exact.filter(record => record.kind === 'gui')
-    if (exact.length) return select(gui.length ? gui : exact, 'cds_lib_path')
+    if (exact.length) return select(exact, 'cds_lib_path')
+    if (criteria.cdsLibPath !== undefined) {
+      return { status: 'none', candidates: [], matchReason: 'not_found' }
+    }
   }
   if (workspace) {
     const exact = instances.filter(record => canonical(record.cwd) === workspace)
@@ -215,6 +221,11 @@ export function selectVirtuosoInstance(
       return contains(dir, workspace) || contains(workspace, dir)
     })
     if (matches.length) return select(matches, 'workspace')
+  }
+  // When a caller scoped the lookup by workspace or cds.lib and nothing matched,
+  // never silently fall back to an unrelated project's GUI/instance.
+  if (criteria.cdsLibPath !== undefined || criteria.workspaceDir !== undefined) {
+    return { status: 'none', candidates: [], matchReason: 'not_found' }
   }
   return select([...instances], instances.length === 1 ? 'single' : 'unmatched')
 }

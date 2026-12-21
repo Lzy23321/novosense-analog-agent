@@ -15,7 +15,10 @@ vi.mock('react', () => ({
   }),
   useState: <T,>(initial: T | (() => T)) => [typeof initial === 'function' ? (initial as () => T)() : initial, vi.fn()],
 }))
+import { hostname } from 'node:os'
+import { join } from 'node:path'
 import {
+  createVirtuosoCheckLocksTool,
   createVirtuosoCheckTool,
   createVirtuosoDismissDialogTool,
   createVirtuosoListInstancesTool,
@@ -331,6 +334,23 @@ def dismiss_window(*args, pid, display, **kwargs):
       const ambiguous = await dismissVirtuosoDialog({ env, windowId: args.window_id, expectedTitle: args.expected_title, pythonBin: '/must/not/run' })
       expect(ambiguous.dismissed).toBe(false)
       expect(ambiguous.detail).toContain('instance_id')
+    })
+
+    it('fails closed when explicit cdsLibPath does not match any registered GUI instance instead of probing default port', async () => {
+      const { first, env } = fixture()
+      const otherDir = join(first.cwd, '..', 'other-project')
+      mkdirSync(otherDir, { recursive: true })
+      const otherCdsLib = join(otherDir, 'cds.lib')
+      writeFileSync(otherCdsLib, 'DEFINE analog ./analog\n')
+      const res = await probeVirtuosoConnection({
+        env,
+        cdsLibPath: otherCdsLib,
+        pythonBin: '/must/not/run',
+      })
+      expect(res.connected).toBe(false)
+      expect(res.status).toBe('runtime_error')
+      expect(res.detail).toContain('cds.lib')
+      expect(res.detail).toContain('已拒绝回退到默认端口')
     })
 
     it('offers a one-time hook command and retains the manual fallback on disconnected cards', async () => {
@@ -719,5 +739,275 @@ describe('probeVirtuosoConnection (live socket checks)', () => {
     expect(out.dismissed).toBe(true)
     expect(out.ciw_recovered).toBe(true)
     expect(String(out.message)).toContain('CIW 已恢复响应')
+  })
+})
+
+
+describe('virtuoso_check_locks and bash .cdslck guardrails', () => {
+  let root: string
+  afterEach(() => {
+    if (root) rmSync(root, { recursive: true, force: true })
+  })
+
+  function lockStakeContent(opts: { host: string; user?: string; pid: number; creationUtc?: number }) {
+    return [
+      'LockStakeVersion               1.1',
+      `HostName                       ${opts.host}`,
+      `UserName                       ${opts.user ?? 'mortal'}`,
+      `ProcessIdentifier              ${opts.pid}`,
+      `ProcessCreationTime_UTC        ${opts.creationUtc ?? 1700000000}`,
+      'AppIdentifier                  /eda/cadence/virtuoso',
+      'OSType                         lnx86',
+      'ReasonForPlacingEditLock       Locking file for editing',
+      'FilePathUsedToEditLock         /work/lib/cell/schematic/sch.oa',
+      'TimeEditLocked                 Mon Dec 21 10:00:00 2026 CST',
+      '',
+    ].join('\n')
+  }
+
+  function makeExec(workspaceDir?: string) {
+    return {
+      signal: new AbortController().signal,
+      callId: 'call-locks',
+      rootCallId: 'call-locks',
+      name: 'virtuoso_check_locks',
+      arguments: {},
+      deferContext: vi.fn(),
+      concludeTurn: vi.fn(),
+      agent: { session: { id: 'sess-locks', ...(workspaceDir ? { workingDirectory: { get: () => workspaceDir } } : {}) } },
+    } as unknown as ToolRunContext
+  }
+
+  it('virtuoso_check_locks classifies alive, stale, remote_host and unknown locks and blocks workspace escapes', async () => {
+    root = mkdtempSync('/tmp/novosense-locks-')
+    const ws = join(root, 'ws')
+    const sub = join(ws, 'lib', 'cell', 'schematic')
+    mkdirSync(sub, { recursive: true })
+    const host = hostname()
+
+    const aliveLock = join(sub, 'alive.oa.cdslck')
+    const staleLock = join(sub, 'stale.oa.cdslck')
+    const remoteLock = join(sub, 'remote.oa.cdslck')
+    const unknownLock = join(sub, 'corrupt.oa.cdslck')
+    const outsideLock = join(root, 'outside.oa.cdslck')
+
+    // Alive lock: current PID with creation time matching current boot/process (use short format so no UTC skew)
+    writeFileSync(aliveLock, `${host}:mortal:${process.pid}:virtuoso\n`)
+    writeFileSync(staleLock, `${host}:mortal:9999999:virtuoso\n`)
+    writeFileSync(remoteLock, lockStakeContent({ host: 'other-eda-server.internal', pid: 4242 }))
+    writeFileSync(unknownLock, 'not a valid cadence lock file\n')
+    writeFileSync(outsideLock, `${host}:mortal:9999999:virtuoso\n`)
+
+    const tool = createVirtuosoCheckLocksTool({ getWorkspaceDir: () => ws })
+    expect(tool.name).toBe('virtuoso_check_locks')
+    expect(tool.isConcurrencySafe?.({})).toBe(true)
+
+    const scan = await tool.execute({}, makeExec(ws)) as {
+      counts: { alive: number; stale: number; remote_host: number; unknown: number }
+      locks: Array<{ path: string; status: string }>
+      message: string
+    }
+    expect(scan.counts).toEqual({ alive: 1, stale: 1, remote_host: 1, unknown: 1 })
+    expect(scan.locks).toHaveLength(4)
+    expect(scan.message).toContain('alive: 1')
+    expect(scan.message).toContain('stale: 1')
+    expect(scan.message).toContain('remote_host: 1')
+    expect(scan.message).toContain('unknown: 1')
+
+    const single = await tool.execute({ path: 'lib/cell/schematic/stale.oa.cdslck' }, makeExec(ws)) as {
+      counts: { alive: number; stale: number; remote_host: number; unknown: number }
+      locks: Array<{ status: string }>
+    }
+    expect(single.counts).toEqual({ alive: 0, stale: 1, remote_host: 0, unknown: 0 })
+    expect(single.locks[0].status).toBe('stale')
+
+    await expect(tool.execute({ path: '../outside.oa.cdslck' }, makeExec(ws))).rejects.toThrow(/超出当前工作区边界/)
+    await expect(tool.execute({ path: '/etc/passwd' }, makeExec(ws))).rejects.toThrow(/超出当前工作区边界/)
+    await expect(tool.execute({ max_depth: 99 }, makeExec(ws))).rejects.toThrow(/max_depth/)
+  })
+
+  it('installVirtuosoBashApprovalHook blocks live/remote/unknown .cdslck mutations before approval, allows proven local stale locks, and never caches lock state', async () => {
+    root = mkdtempSync('/tmp/novosense-lock-guard-')
+    const ws = join(root, 'ws')
+    const sub = join(ws, 'sub')
+    const aliveDir = join(ws, 'alive-dir')
+    mkdirSync(sub, { recursive: true })
+    mkdirSync(aliveDir, { recursive: true })
+    const host = hostname()
+
+    const aliveFile = join(ws, 'alive.oa.cdslck')
+    const staleFile = join(ws, 'stale.oa.cdslck')
+    const remoteFile = join(ws, 'remote.oa.cdslck')
+    const subStaleFile = join(sub, 'local.oa.cdslck')
+    writeFileSync(aliveFile, `${host}:mortal:${process.pid}:virtuoso\n`)
+    writeFileSync(join(aliveDir, 'nested.oa.cdslck'), `${host}:mortal:${process.pid}:virtuoso\n`)
+    writeFileSync(staleFile, `${host}:mortal:9999999:virtuoso\n`)
+    writeFileSync(remoteFile, `remote-box.corp:mortal:9999999:virtuoso\n`)
+    writeFileSync(subStaleFile, `${host}:mortal:9999999:virtuoso\n`)
+
+    let pre!: Parameters<BashApprovalHookContext['on']>[1]
+    let guard!: ToolGuard
+    const hook = installVirtuosoBashApprovalHook(
+      {
+        on(_event, listener) { pre = listener; return () => {} },
+        tools: { guard(fn) { guard = fn; return () => {} } },
+      },
+      { getWorkspaceDir: () => ws },
+    )
+
+    const bashExec = (command: string, workdir?: string) => ({
+      name: 'bash',
+      arguments: workdir ? { command, workdir } : { command },
+      signal: new AbortController().signal,
+      agent: { session: { id: 's1' } },
+    }) as unknown as ToolExecution
+    const next = vi.fn(async (): Promise<PreToolDecision> => ({ kind: 'ask', reason: 'approval' }))
+
+    // Alive and remote locks are DENIED before interactive approval!
+    for (const cmd of ['rm alive.oa.cdslck', 'rm -f remote.oa.cdslck', 'rm -rf alive-dir']) {
+      next.mockClear()
+      const decision = await pre(bashExec(cmd), next)
+      expect(next).not.toHaveBeenCalled()
+      expect(decision).toMatchObject({ kind: 'deny', info: { code: 'CDSLCK_MUTATION_DENIED' } })
+    }
+
+    // Proven local stale lock is ALLOWED (both from workspace root and via arguments.workdir inside workspace).
+    next.mockClear()
+    expect((await pre(bashExec('rm -f stale.oa.cdslck'), next)).kind).toBe('ask')
+    expect(next).toHaveBeenCalledOnce()
+
+    next.mockClear()
+    expect((await pre(bashExec('rm -f local.oa.cdslck', 'sub'), next)).kind).toBe('ask')
+    expect(next).toHaveBeenCalledOnce()
+
+    // NEVER cache stale lock allowance across commands: if the same file becomes alive, the next command is DENIED!
+    writeFileSync(staleFile, `${host}:mortal:${process.pid}:virtuoso\n`)
+    next.mockClear()
+    const recheck = await pre(bashExec('rm -f stale.oa.cdslck'), next)
+    expect(next).not.toHaveBeenCalled()
+    expect(recheck).toMatchObject({ kind: 'deny', info: { code: 'CDSLCK_MUTATION_DENIED' } })
+
+    // Sync guard catches high-risk/unresolved lock mutations (glob / dynamic / recursive).
+    expect(guard(bashExec('rm -f *.cdslck'))).toMatchObject({ info: { code: 'CDSLCK_MUTATION_DENIED' } })
+    expect(guard(bashExec('find . -name "*.cdslck" -delete'))).toMatchObject({ info: { code: 'CDSLCK_MUTATION_DENIED' } })
+    expect(guard(bashExec('echo hello'))).toBeUndefined()
+
+    hook.dispose()
+  })
+})
+
+describe('virtuoso_check_connection port 65003 discovery, conflict rejection and strict PID verification', () => {
+  let root: string
+  afterEach(() => {
+    if (root) rmSync(root, { recursive: true, force: true })
+  })
+
+  function setupStub(pidToReturn: string) {
+    root = mkdtempSync('/tmp/novosense-guard-strict-')
+    const cwd = resolve(root, 'proj')
+    mkdirSync(cwd)
+    const ticks = readProcStartTicks(process.pid)!
+    const gui: VirtuosoInstanceRecord = {
+      schema_version: 1,
+      instance_id: `gui-${process.pid}-${ticks}`,
+      kind: 'gui',
+      pid: process.pid,
+      start_ticks: ticks,
+      boot_id: readCurrentBootId(),
+      host: '127.0.0.1',
+      port: 65003,
+      display: ':0',
+      cwd,
+      cds_lib_path: resolve(cwd, 'cds.lib'),
+      cds_log_path: resolve(cwd, 'CDS.log'),
+      identity_path: resolve(cwd, 'identity.txt'),
+      log_path: resolve(cwd, 'bridge.log'),
+      started_at: '2026-12-08T12:00:00Z',
+      updated_at: '2026-12-08T12:01:00Z',
+    }
+    const managedTicks = readProcStartTicks(process.ppid)!
+    const managed: VirtuosoInstanceRecord = {
+      ...gui,
+      instance_id: `managed_xvfb-${process.ppid}-${managedTicks}`,
+      kind: 'managed_xvfb',
+      pid: process.ppid,
+      start_ticks: managedTicks,
+      port: 29450,
+    }
+    writeFileSync(gui.cds_lib_path, '')
+    writeFileSync(resolve(root, `${gui.pid}.json`), JSON.stringify(gui), { mode: 0o600 })
+    writeFileSync(resolve(root, `${managed.pid}.json`), JSON.stringify(managed), { mode: 0o600 })
+
+    const bridge = resolve(root, 'virtuoso_bridge')
+    mkdirSync(bridge, { recursive: true })
+    writeFileSync(resolve(bridge, '__init__.py'), `
+import os
+from types import SimpleNamespace
+class daemon_auth:
+    DaemonAuthError = PermissionError
+class VirtuosoClient:
+    def __init__(self, host, port):
+        self.host = host
+        self.port = port
+    @classmethod
+    def local(cls, host, port, timeout):
+        return cls(host, port)
+    @classmethod
+    def from_env(cls, timeout):
+        return cls('127.0.0.1', int(os.environ.get('RB_PORT', '0')))
+    def _ensure_daemon_capabilities(self, deadline):
+        raw = os.environ.get('STUB_VPID', '')
+        if raw == 'NONE':
+            return {}
+        return {'virtuoso_pid': int(raw)}
+    def execute_skill(self, skill, timeout=2.0, retry_connect=False):
+        return SimpleNamespace(status='SUCCESS', output='2', errors=[])
+`)
+    writeFileSync(resolve(bridge, 'models.py'), `
+class ExecutionStatus:
+    SUCCESS = 'SUCCESS'
+`)
+    const env: NodeJS.ProcessEnv = {
+      NOVOSENSE_VIRTUOSO_REGISTRY_DIR: root,
+      PYTHONPATH: root,
+      STUB_VPID: pidToReturn,
+    }
+    return { gui, managed, env, pythonBin: 'python3.11' }
+  }
+
+  it('discovers and connects to local GUI on port 65003, rejects conflicting port vs instance_id, and enforces verified handshake PID', async () => {
+    const { gui, managed, env, pythonBin } = setupStub(String(process.pid))
+
+    // 1. Discovered GUI on port 65003 connects cleanly with verified PID.
+    const ok = await probeVirtuosoConnection({ env, pythonBin, instanceId: gui.instance_id })
+    expect(ok).toMatchObject({ connected: true, status: 'connected', port: 65003, virtuoso_pid: process.pid })
+
+    // 2. Explicit matching port 65003 + instanceId succeeds; explicit port 65003 alone succeeds.
+    const matching = await probeVirtuosoConnection({ env, pythonBin, instanceId: gui.instance_id, targetPort: 65003 })
+    expect(matching).toMatchObject({ connected: true, port: 65003 })
+    const portOnly = await probeVirtuosoConnection({ env, pythonBin, targetPort: 65003 })
+    expect(portOnly).toMatchObject({ connected: true, port: 65003, virtuoso_pid: process.pid })
+
+    // 3. Conflicting explicit port vs instance_id is rejected (never silently switches!).
+    const conflict = await probeVirtuosoConnection({ env, pythonBin: '/must/not/run', instanceId: gui.instance_id, targetPort: 27000 })
+    expect(conflict).toMatchObject({ connected: false, status: 'runtime_error', detail: expect.stringContaining('冲突') })
+
+    // 4. Managed worker internal probe binds its own port even when user pinned RB_PORT_OVERRIDE / NOVOSENSE_BRIDGE_PORT.
+    const managedOk = await probeVirtuosoConnection({
+      env: { ...env, STUB_VPID: String(managed.pid), NOVOSENSE_BRIDGE_PORT: '27777', RB_PORT_OVERRIDE: '27777' },
+      pythonBin,
+      instanceId: managed.instance_id,
+    })
+    expect(managedOk).toMatchObject({ connected: true, port: 29450, virtuoso_pid: managed.pid })
+
+    // 5. Tightened handshake PID verification: missing (None) or wrong PID must FAIL (never blindly continue!).
+    const missingPid = await probeVirtuosoConnection({ env: { ...env, STUB_VPID: 'NONE' }, pythonBin, instanceId: gui.instance_id })
+    expect(missingPid).toMatchObject({ connected: false, status: 'runtime_error', detail: expect.stringContaining('PID') })
+
+    const missingPidDirect = await probeVirtuosoConnection({ env: { ...env, STUB_VPID: 'NONE' }, pythonBin, targetPort: 65003 })
+    expect(missingPidDirect).toMatchObject({ connected: false, status: 'runtime_error', detail: expect.stringContaining('virtuoso_pid') })
+
+    const wrongPid = await probeVirtuosoConnection({ env: { ...env, STUB_VPID: '1' }, pythonBin, instanceId: gui.instance_id })
+    expect(wrongPid).toMatchObject({ connected: false, status: 'runtime_error', detail: expect.stringContaining('PID') })
   })
 })

@@ -649,14 +649,16 @@ def apply_patches(pkg_root: Path) -> list[str]:
         """Connect only to a uniquely identified, authenticated local Virtuoso."""
         from virtuoso_bridge import novosense_registry
 
-        instances = novosense_registry.list_live_instances(timeout=min(timeout, 1.5))
-        selection = novosense_registry.select_instance(instances, instance_id, cds_lib_path, cwd)
+        records = novosense_registry.list_live_instances(verify_handshake=False)
+        selection = novosense_registry.select_instance(records, instance_id, cds_lib_path, cwd)
         if selection["status"] == "none":
             raise LookupError("No matching live Virtuoso instance")
         if selection["status"] == "ambiguous":
             ids = ", ".join(item["instance_id"] for item in selection["candidates"])
             raise RuntimeError(f"Ambiguous Virtuoso instances: {ids}; specify instance_id")
         record = selection["instance"]
+        if not novosense_registry.verify_instance(record, timeout=min(timeout, 1.5)):
+            raise LookupError(f"Matched Virtuoso instance failed handshake: {record['instance_id']}")
         return cls(host=record["host"], port=record["port"], timeout=timeout,
                    daemon_token=daemon_auth.local_token_or_raise(), **kwargs)
 
@@ -672,15 +674,15 @@ def apply_patches(pkg_root: Path) -> list[str]:
 
         roles = remote_host_roles_from_os(profile, load=False)
         suffix = f"_{profile}" if profile else ""
-        explicit = os.getenv("NOVOSENSE_BRIDGE_PORT_SOURCE") != "derived" and any(os.getenv(key) or os.getenv(key + suffix) for key in novosense_registry.PORT_KEYS)
-        if not explicit and (cls._is_local_host_name(roles.daemon_host) or (not profile and not roles.daemon_host)):
-            try:
-                return cls.from_registry(cds_lib_path=Path.cwd() / "cds.lib", cwd=Path.cwd(),
-                                         timeout=timeout, log_to_ciw=log_to_ciw)
-            except LookupError:
-                if not roles.daemon_host:
-                    return cls(port=novosense_registry.resolve_primary_port(), timeout=timeout,
-                               log_to_ciw=log_to_ciw, daemon_token=daemon_auth.local_token_or_raise())
+        explicit_instance = (os.getenv("RB_INSTANCE_ID") or "").strip() or None
+        is_derived = os.getenv("NOVOSENSE_BRIDGE_PORT_SOURCE") == "derived"
+        explicit = not is_derived and any(os.getenv(key) or os.getenv(key + suffix) for key in novosense_registry.PORT_KEYS)
+        is_local = cls._is_local_host_name(roles.daemon_host) or (not profile and not roles.daemon_host)
+        if not explicit and is_local:
+            if explicit_instance:
+                return cls.from_registry(instance_id=explicit_instance, timeout=timeout, log_to_ciw=log_to_ciw)
+            if is_derived:
+                raise LookupError("No explicit Virtuoso port or RB_INSTANCE_ID configured; refusing implicit fallback to derived port")
 
 ''' + fallback,
         "basic/bridge.py:from_env_registry",

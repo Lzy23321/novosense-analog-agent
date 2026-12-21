@@ -9,7 +9,7 @@ analogCanvasCommit: "660e36cb2d6877b1c8afc0c8877fe413c0907a03"
 dshContextUpstreamSha256: "cb4ad4f4695df6dc56e8ad2992883638d94fc2ad7a511a368ca487d6fe02d355"
 dshGenuiCommit: "23b5a282e8b3a7cedbd459eb71bba4efdf1976b6"
 dshGenuiPatchDir: "patches/dsh-genui"
-dshGenuiOfflineSha256: "df68b717a7f70a31b3afc49f20580160cc60af976ad37ad96d49e4e551922ed9"
+dshGenuiOfflineSha256: "8b57b63caa2e7ba4109062d01d03781bfab6ab277eddcda3c1b64c80b9b86564"
 plugins:
   dsh-better-sidebar: "0.34.0-alpha.3"
   dshmarket: "1.86.0"

@@ -1,6 +1,7 @@
 import { accessSync, constants } from 'node:fs'
+import { lstat } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import {
   defineTool,
   type PreToolDecision,
@@ -10,6 +11,18 @@ import {
   type ToolGuardDenial,
   type ToolRunContext,
 } from '@deepseek-ai/dsh-tools'
+import {
+  inspectCdslckFile,
+  isPathWithinRoots,
+  scanDirectoryCdslcks,
+  type CdslckInspection,
+} from './cdslck.ts'
+import {
+  analyzeCdslckBashCommand,
+  evaluateCdslckBashCommand,
+  evaluateCdslckBashCommandSync,
+  toCdslckGuardDenial,
+} from './cdslck-command.ts'
 import { spawnManaged } from './process.ts'
 import { detectDirectVirtuosoCommand } from './virtuoso-command.ts'
 import {
@@ -56,6 +69,7 @@ export interface VirtuosoProbeResult {
 export type VirtuosoDialogAction = 'escape' | 'enter' | 'ok' | 'yes' | 'no'
 
 export interface VirtuosoDismissOptions extends VirtuosoSelectionCriteria {
+  readonly allowedManagedIds?: ReadonlySet<string>
   readonly windowId: string
   readonly expectedTitle: string
   readonly action?: VirtuosoDialogAction
@@ -81,6 +95,7 @@ export interface VirtuosoDismissResult {
 }
 
 export interface VirtuosoProbeOptions extends VirtuosoSelectionCriteria {
+  readonly allowedManagedIds?: ReadonlySet<string>
   readonly targetPort?: number
   readonly targetDisplay?: string
   readonly targetCdsLogPath?: string
@@ -129,16 +144,60 @@ function formatInstances(instances: readonly VirtuosoInstanceSummary[]): string 
 function resolveBridgeTarget(options: VirtuosoProbeOptions) {
   const env = options.env ?? process.env
   const source = env.NOVOSENSE_BRIDGE_PORT_SOURCE
-  const forced = options.targetPort !== undefined || (Boolean(env.RB_PORT_OVERRIDE) && (source !== 'derived'
-    || env.RB_PORT_OVERRIDE !== env.NOVOSENSE_BRIDGE_PORT))
-  const discover = !forced && isLocalBridge(env)
-  const instances = discover ? listRegisteredVirtuosoInstances({ env }) : []
-  const selection = selectVirtuosoInstance(instances, options)
-  const instance = selection.instance
+  const local = isLocalBridge(env)
+  const forcedEnvOverride = Boolean(env.RB_PORT_OVERRIDE)
+    && (source !== 'derived' || env.RB_PORT_OVERRIDE !== env.NOVOSENSE_BRIDGE_PORT)
+  const explicitTargetPort = options.targetPort !== undefined
+    ? bridgeNumber(String(options.targetPort), 1024, 65535)
+    : undefined
+
+  let instance: VirtuosoInstanceRecord | undefined
+  let candidates: VirtuosoInstanceSummary[] | undefined
+  let error: string | undefined
+
+  if (options.instanceId !== undefined) {
+    if (!local) {
+      error = '当前远程主机已固定，无法按 instance_id 选择本机实例。'
+    } else {
+      const instances = listRegisteredVirtuosoInstances({ env })
+      const selection = selectVirtuosoInstance(instances, { instanceId: options.instanceId })
+      instance = selection.instance
+      if (!instance) {
+        error = `未找到运行中的实例 ${options.instanceId}，请调用 virtuoso_list_instances 重新选择。`
+      } else if (explicitTargetPort !== undefined && explicitTargetPort !== instance.port) {
+        error = `显式指定的端口 ${explicitTargetPort} 与实例 ${instance.instance_id} 监听端口 ${instance.port} 冲突，已拒绝静默切换。请只指定其中一个，或确认两者一致。`
+        instance = undefined
+      } else if (forcedEnvOverride && explicitTargetPort === undefined && instance.kind === 'gui' && Number(env.RB_PORT_OVERRIDE) !== instance.port) {
+        error = `环境变量 RB_PORT_OVERRIDE=${env.RB_PORT_OVERRIDE} 与实例 ${instance.instance_id} 监听端口 ${instance.port} 冲突，已拒绝静默切换。`
+        instance = undefined
+      }
+    }
+  } else if (explicitTargetPort === undefined && !forcedEnvOverride && local) {
+    const instances = listRegisteredVirtuosoInstances({ env })
+    const selection = selectVirtuosoInstance(instances, options)
+    instance = selection.instance
+    if (selection.status === 'ambiguous') {
+      candidates = selection.candidates.map(instanceSummary)
+      error = `检测到多个 Virtuoso 实例，请指定 instance_id：\n${formatInstances(candidates)}`
+    } else if (selection.status === 'none' && options.cdsLibPath !== undefined) {
+      error = `未找到与指定 cds.lib（${options.cdsLibPath}）匹配的运行中 Virtuoso 实例，已拒绝回退到默认端口。请调用 virtuoso_list_instances 查看运行中的实例。`
+    }
+  }
+
   const host = instance?.host ?? (env.VB_DAEMON_HOST?.trim() || env.VB_REMOTE_HOST?.trim() || 'localhost')
-  const port = instance?.port ?? (options.targetPort !== undefined
-    ? bridgeNumber(String(options.targetPort), 1024, 32767) : resolveBridgePortFromEnv(env))
+  const port = instance?.port ?? (explicitTargetPort !== undefined ? explicitTargetPort : resolveBridgePortFromEnv(env))
   const child = bridgeChildEnv(env, port)
+  if (!error && options.allowedManagedIds !== undefined && local) {
+    let managedTarget = instance?.kind === 'managed_xvfb' ? instance : undefined
+    if (!managedTarget) {
+      const registeredAll = listRegisteredVirtuosoInstances({ env })
+      managedTarget = registeredAll.find(record => record.kind === 'managed_xvfb' && record.port === port)
+    }
+    if (managedTarget && !options.allowedManagedIds.has(managedTarget.instance_id)) {
+      error = `托管 Virtuoso 实例 ${managedTarget.instance_id}（端口 ${managedTarget.port}）未由当前会话租用，已拒绝跨会话访问。`
+      instance = undefined
+    }
+  }
   if (instance) {
     child.VB_DAEMON_HOST = child.VB_REMOTE_HOST = instance.host
     child.RB_VIRTUOSO_PID = String(instance.pid)
@@ -149,11 +208,6 @@ function resolveBridgeTarget(options: VirtuosoProbeOptions) {
   const log = instance?.cds_log_path ?? options.targetCdsLogPath
   if (display !== undefined) child.DISPLAY = display
   if (log !== undefined) child.CDS_LOG = log
-  const candidates = selection.status === 'ambiguous' ? instances.map(instanceSummary) : undefined
-  const error = candidates ? `检测到多个 Virtuoso 实例，请指定 instance_id：\n${formatInstances(candidates)}`
-    : options.instanceId !== undefined && !instance ? (discover
-      ? `未找到运行中的实例 ${options.instanceId}，请调用 virtuoso_list_instances 重新选择。`
-      : '当前端口或远程主机已固定，无法按 instance_id 选择实例。') : undefined
   return { host, port, child, instance, candidates, error }
 }
 
@@ -318,9 +372,13 @@ const PY_PROBE_SCRIPT = [
   '        try:',
   '            caps = client._ensure_daemon_capabilities(time.monotonic() + timeout)',
   '            pid = caps.get("virtuoso_pid") if isinstance(caps, dict) else None',
-  '            if target_pid and pid is not None and pid != target_pid:',
-  '                raise RuntimeError("Bridge PID does not match the selected instance")',
-  '            if isinstance(pid, int): out["virtuoso_pid"] = pid',
+  '            valid_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0',
+  '            if target_pid:',
+  '                if not valid_pid or pid != target_pid:',
+  '                    raise RuntimeError(f"Bridge PID does not match the selected instance: expected {target_pid}, got {pid!r}")',
+  '            elif str(client.host) in ("127.0.0.1", "localhost", "::1") and not valid_pid:',
+  '                raise RuntimeError(f"Local Bridge handshake did not report a valid virtuoso_pid (got {pid!r})")',
+  '            if valid_pid: out["virtuoso_pid"] = pid',
   '        except daemon_auth.DaemonAuthError as exc:',
   '            out["status"] = "auth_error"',
   '            out["detail"] = str(exc)',
@@ -626,6 +684,7 @@ export function createVirtuosoCheckTool(
   options: WorkspaceOptions & {
     probeFn?: (options: VirtuosoProbeOptions) => Promise<VirtuosoProbeResult>
     resolveLaunchDir?: (sessionId: string, signal: AbortSignal, session?: { id: string }) => Promise<string | undefined>
+    getSessionInstanceIds?: (sessionId: string) => readonly string[]
   } = {},
 ): ToolDefinition {
   const probeFn = options.probeFn ?? probeVirtuosoConnection
@@ -637,6 +696,7 @@ export function createVirtuosoCheckTool(
     isConcurrencySafe: () => true,
     parameters: {
       instance_id: { type: 'string', description: '已选定的 instance_id。多实例无法区分时先用 virtuoso_list_instances 请用户选择。' },
+      port: { type: 'integer', description: '可选：显式指定本机 Virtuoso GUI Bridge 端口（1024 至 65535，例如 65003），不得与 instance_id 冲突。' },
       cds_lib_path: { type: 'string', description: '用于匹配实例的 cds.lib 绝对路径。' },
       timeout_sec: {
         type: 'number',
@@ -705,8 +765,10 @@ export function createVirtuosoCheckTool(
       exec.signal.throwIfAborted()
       const rawProbe = await probeFn({
         instanceId: args.instance_id,
+        targetPort: args.port,
         cdsLibPath: args.cds_lib_path,
         workspaceDir: sessionWorkspace(options, exec),
+        ...(options.getSessionInstanceIds ? { allowedManagedIds: new Set(options.getSessionInstanceIds(exec.agent?.session?.id ?? 'default')) } : {}),
         timeoutSec: args.timeout_sec ?? 2,
         signal: exec.signal,
       })
@@ -962,7 +1024,10 @@ export async function dismissVirtuosoDialog(
 }
 
 export function createVirtuosoDismissDialogTool(
-  options: WorkspaceOptions & { dismissFn?: (options: VirtuosoDismissOptions) => Promise<VirtuosoDismissResult> } = {},
+  options: WorkspaceOptions & {
+    dismissFn?: (options: VirtuosoDismissOptions) => Promise<VirtuosoDismissResult>
+    getSessionInstanceIds?: (sessionId: string) => readonly string[]
+  } = {},
 ): ToolDefinition {
   const dismissFn = options.dismissFn ?? dismissVirtuosoDialog
   return defineTool({
@@ -1015,6 +1080,7 @@ export function createVirtuosoDismissDialogTool(
       exec.signal.throwIfAborted()
       const res = await dismissFn({
         instanceId: args.instance_id, workspaceDir: sessionWorkspace(options, exec),
+        ...(options.getSessionInstanceIds ? { allowedManagedIds: new Set(options.getSessionInstanceIds(exec.agent?.session?.id ?? 'default')) } : {}),
         windowId: args.window_id, expectedTitle: args.expected_title,
         action: args.action as VirtuosoDialogAction | undefined, timeoutSec: args.timeout_sec, signal: exec.signal,
       })
@@ -1055,6 +1121,165 @@ export function createVirtuosoDismissDialogTool(
   })
 }
 
+function formatLockEntry(item: CdslckInspection) {
+  return {
+    path: item.path,
+    status: item.status,
+    reason: item.reason,
+    local_host: item.localHost,
+    ...(item.parsed.host ? { host: item.parsed.host } : {}),
+    ...(item.parsed.user ? { user: item.parsed.user } : {}),
+    ...(item.parsed.pid !== undefined ? { pid: item.parsed.pid } : {}),
+    ...(item.parsed.appIdentifier ? { app_identifier: item.parsed.appIdentifier } : {}),
+    ...(item.parsed.filePath ? { file_path: item.parsed.filePath } : {}),
+    ...(item.parsed.timeEditLocked ? { time_edit_locked: item.parsed.timeEditLocked } : {}),
+    ...(item.procState ? { proc_state: item.procState } : {}),
+  }
+}
+
+function formatLocksMessage(
+  root: string,
+  locks: readonly CdslckInspection[],
+  counts: { alive: number; stale: number; remote_host: number; unknown: number },
+  truncated: boolean,
+  truncatedReason?: string,
+): string {
+  if (locks.length === 0) {
+    return `在 ${root} 下未发现 .cdslck 锁文件。`
+  }
+  const lines = [
+    `宿主机 .cdslck 锁检查结果（${root}）：共 ${locks.length} 个`
+      + `（活动 alive: ${counts.alive}，本机陈旧 stale: ${counts.stale}，远程主机 remote_host: ${counts.remote_host}，状态不明 unknown: ${counts.unknown}）。`,
+  ]
+  for (const item of locks.slice(0, 20)) {
+    const owner = [item.parsed.host, item.parsed.user, item.parsed.pid !== undefined ? `PID=${item.parsed.pid}` : undefined]
+      .filter(Boolean)
+      .join(' / ')
+    lines.push(`- [${item.status}] ${item.path}${owner ? ` (${owner})` : ''}：${item.reason}`)
+  }
+  if (locks.length > 20) {
+    lines.push(`… 其余 ${locks.length - 20} 条已省略。`)
+  }
+  if (truncated) {
+    lines.push(`注意：扫描已截断（${truncatedReason || '达到安全上限'}），可能存在未检查的锁文件。`)
+  }
+  if (counts.alive > 0 || counts.remote_host > 0 || counts.unknown > 0) {
+    lines.push('安全提示：仅状态为 stale 的本机死锁允许清理；alive、remote_host 和 unknown 状态的锁禁止手工删除，应交由 Cadence CLS 恢复或由用户确认。')
+  }
+  return lines.join('\n')
+}
+
+export function createVirtuosoCheckLocksTool(options: WorkspaceOptions = {}): ToolDefinition {
+  return defineTool({
+    name: 'virtuoso_check_locks',
+    description: '在宿主机只读核验工作区内的 Cadence .cdslck 锁文件归属与存活状态（alive / stale / remote_host / unknown），避免在沙盒中误用 ps 判断宿主机锁。',
+    isConcurrencySafe: () => true,
+    parameters: {
+      path: { type: 'string', description: '可选：工作区内的目录或单个 .cdslck 文件路径（相对或绝对路径），省略时扫描当前工作区根目录。' },
+      max_depth: { type: 'integer', description: '可选：扫描目录的最大递归深度（0 至 12，默认 6）。' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          root: { type: 'string', required: true },
+          locks: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                path: { type: 'string', required: true },
+                status: { type: 'string', enum: ['alive', 'stale', 'remote_host', 'unknown'], required: true },
+                reason: { type: 'string', required: true },
+                local_host: { type: 'string', required: true },
+                host: { type: 'string' },
+                user: { type: 'string' },
+                pid: { type: 'integer' },
+                app_identifier: { type: 'string' },
+                file_path: { type: 'string' },
+                time_edit_locked: { type: 'string' },
+                proc_state: { type: 'string' },
+              },
+            },
+          },
+          counts: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              alive: { type: 'integer', required: true },
+              stale: { type: 'integer', required: true },
+              remote_host: { type: 'integer', required: true },
+              unknown: { type: 'integer', required: true },
+            },
+          },
+          truncated: { type: 'boolean', required: true },
+          truncated_reason: { type: 'string' },
+          message: { type: 'string', required: true },
+        },
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: value.message }]
+      },
+    },
+    async execute(args, exec: ToolRunContext) {
+      exec.signal.throwIfAborted()
+      const workspaceDir = sessionWorkspace(options, exec)
+      if (!workspaceDir) {
+        throw new Error('无法解析当前会话的工作区路径，无法执行 .cdslck 锁核验。')
+      }
+      const maxDepth = args.max_depth ?? 6
+      if (!Number.isSafeInteger(maxDepth) || maxDepth < 0 || maxDepth > 12) {
+        throw new Error('max_depth 必须为 0 至 12 之间的整数。')
+      }
+      const requested = args.path?.trim() ? resolve(workspaceDir, args.path.trim()) : workspaceDir
+      const boundary = await isPathWithinRoots(requested, [workspaceDir])
+      if (!boundary.allowed || !boundary.canonicalPath) {
+        throw new Error(`路径超出当前工作区边界，已拒绝读取：${boundary.reason ?? requested}`)
+      }
+      const target = boundary.canonicalPath
+      const st = await lstat(target)
+      if (st.isDirectory()) {
+        const scan = await scanDirectoryCdslcks(target, {
+          allowedRoots: [workspaceDir],
+          maxDepth,
+          signal: exec.signal,
+        })
+        const counts = { ...scan.counts }
+        return {
+          root: scan.rootDir,
+          locks: scan.locks.map(formatLockEntry),
+          counts,
+          truncated: scan.truncated,
+          ...(scan.truncatedReason ? { truncated_reason: scan.truncatedReason } : {}),
+          message: formatLocksMessage(scan.rootDir, scan.locks, counts, scan.truncated, scan.truncatedReason),
+        }
+      }
+      const inspection = await inspectCdslckFile(target, {
+        allowedRoots: [workspaceDir],
+        signal: exec.signal,
+      })
+      const locks = inspection.exists ? [inspection] : []
+      const counts = {
+        alive: locks.filter(item => item.status === 'alive').length,
+        stale: locks.filter(item => item.status === 'stale').length,
+        remote_host: locks.filter(item => item.status === 'remote_host').length,
+        unknown: locks.filter(item => item.status === 'unknown').length,
+      }
+      return {
+        root: target,
+        locks: locks.map(formatLockEntry),
+        counts,
+        truncated: false,
+        message: formatLocksMessage(target, locks, counts, false),
+      }
+    },
+  })
+}
+
 export interface BashApprovalHookContext {
   tools: { guard(guard: ToolGuard): () => void }
   on(
@@ -1062,6 +1287,17 @@ export interface BashApprovalHookContext {
     listener: (exec: ToolExecution, next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>,
     options: { prepend: true },
   ): () => void
+}
+
+export interface BashApprovalHookOptions {
+  readonly getWorkspaceDir?: (
+    sessionId: string,
+    session?: { id: string; workingDirectory?: { get(): string } },
+  ) => string | undefined
+  readonly getAllowedRoots?: (
+    sessionId: string,
+    session?: { id: string; workingDirectory?: { get(): string } },
+  ) => readonly string[]
 }
 
 const directLaunchCache = new WeakMap<object, { command: string; denial: ToolGuardDenial | null }>()
@@ -1080,21 +1316,123 @@ function directLaunchDenial(exec: Readonly<ToolExecution>): ToolGuardDenial | un
     info: { name: 'VirtuosoGuardError', code: 'DIRECT_VIRTUOSO_LAUNCH_DENIED' },
     reason: '已阻止直接启动 Virtuoso。不要重试原命令，也不要改用其他 Shell、Python 或临时脚本启动。'
       + '独立 PDK 器件网表用 pdk_netlist_gen，独立仿真用 spectre_run。'
-      + '明确操作用户已打开的 GUI 时，首次调用 virtuoso_check_connection。'
-      + '需要设计操作且目标 GUI 未打开或状态未知时，调用一次 virtuoso_ensure_session，优先复用空闲 GUI，否则自动启动受控后台 Xvfb。沿用返回的 instance_id 和端口。'
+      + '明确操作用户已打开的桌面 GUI 时，首次调用 virtuoso_check_connection。'
+      + '默认需要 Virtuoso 会话时，调用一次 virtuoso_ensure_session 在独立后台 Xvfb 中启动或复用托管实例（绝不打扰用户桌面 GUI），沿用返回的 instance_id 和端口。'
       + '若后台池已禁用或启动失败，向用户说明具体原因和下一步，停止重复尝试。',
   }
   directLaunchCache.set(exec, { command, denial })
   return denial
 }
 
+function resolveSessionWorkspaceForHook(
+  exec: Readonly<ToolExecution>,
+  options: BashApprovalHookOptions,
+): { workspaceDir?: string; allowedRoots: readonly string[] } {
+  const session = exec.agent?.session as { id: string; workingDirectory?: { get(): string } } | undefined
+  const sessionId = session?.id ?? 'default'
+  let workspaceDir: string | undefined
+  if (options.getWorkspaceDir) {
+    try {
+      workspaceDir = options.getWorkspaceDir(sessionId, session)
+    } catch (error) {
+      console.warn('[novosense-sim] Failed to resolve workspace for bash guard:', error instanceof Error ? error.message : String(error))
+      workspaceDir = undefined
+    }
+  } else {
+    const direct = session?.workingDirectory?.get()
+    if (direct) workspaceDir = direct
+  }
+  let allowedRoots: readonly string[]
+  if (options.getAllowedRoots) {
+    try {
+      allowedRoots = options.getAllowedRoots(sessionId, session)
+    } catch (error) {
+      console.warn('[novosense-sim] Failed to resolve allowedRoots for bash guard:', error instanceof Error ? error.message : String(error))
+      allowedRoots = workspaceDir ? [workspaceDir] : []
+    }
+  } else {
+    allowedRoots = workspaceDir ? [workspaceDir] : []
+  }
+  return { workspaceDir, allowedRoots }
+}
+
+async function resolveEffectiveWorkdirAsync(
+  exec: Readonly<ToolExecution>,
+  workspaceDir: string | undefined,
+  allowedRoots: readonly string[],
+): Promise<string> {
+  const rawWorkdir = (exec.arguments as { workdir?: unknown } | undefined)?.workdir
+  const base = workspaceDir ?? process.cwd()
+  if (typeof rawWorkdir !== 'string' || !rawWorkdir.trim() || allowedRoots.length === 0) {
+    return base
+  }
+  const candidate = resolve(base, rawWorkdir.trim())
+  const boundary = await isPathWithinRoots(candidate, allowedRoots)
+  return boundary.allowed && boundary.canonicalPath ? boundary.canonicalPath : base
+}
+
+function resolveEffectiveWorkdirSync(
+  exec: Readonly<ToolExecution>,
+  workspaceDir: string | undefined,
+): string {
+  const rawWorkdir = (exec.arguments as { workdir?: unknown } | undefined)?.workdir
+  const base = workspaceDir ?? process.cwd()
+  if (typeof rawWorkdir !== 'string' || !rawWorkdir.trim() || !workspaceDir) {
+    return base
+  }
+  return resolve(base, rawWorkdir.trim())
+}
+
 // DSH resolves an ask before running the monotonic guards. Short-circuit before any approval listener.
-export function installVirtuosoBashApprovalHook(ctx: BashApprovalHookContext): { dispose(): void } {
+export function installVirtuosoBashApprovalHook(
+  ctx: BashApprovalHookContext,
+  options: BashApprovalHookOptions = {},
+): { dispose(): void } {
   const offPre = ctx.on('tools/pre-execute', async (exec, next) => {
-    const denial = directLaunchDenial(exec)
-    return denial ? { kind: 'deny', ...denial } : next()
+    const directDenial = directLaunchDenial(exec)
+    if (directDenial) return { kind: 'deny', info: directDenial.info, reason: directDenial.reason ?? '已阻止直接启动 Virtuoso。' }
+
+    if (exec.name === 'bash') {
+      const command = (exec.arguments as { command?: unknown } | undefined)?.command
+      if (typeof command === 'string' && analyzeCdslckBashCommand(command).risk !== 'none') {
+        // Never cache .cdslck liveness across commands; evaluate fresh on every bash invocation.
+        const { workspaceDir, allowedRoots } = resolveSessionWorkspaceForHook(exec, options)
+        const effectiveWorkdir = await resolveEffectiveWorkdirAsync(exec, workspaceDir, allowedRoots)
+        const decision = await evaluateCdslckBashCommand(command, {
+          effectiveWorkdir,
+          allowedRoots,
+          signal: exec.signal,
+        })
+        if (!decision.allowed) {
+          const lockDenial = toCdslckGuardDenial(decision)
+          return { kind: 'deny', info: lockDenial?.info, reason: lockDenial?.reason ?? decision.reason }
+        }
+      }
+    }
+    return next()
   }, { prepend: true })
-  const offGuard = ctx.tools.guard(directLaunchDenial)
+
+  const offGuard = ctx.tools.guard(exec => {
+    const directDenial = directLaunchDenial(exec)
+    if (directDenial) return directDenial
+
+    if (exec.name === 'bash') {
+      const command = (exec.arguments as { command?: unknown } | undefined)?.command
+      if (typeof command === 'string' && analyzeCdslckBashCommand(command).risk !== 'none') {
+        const { workspaceDir, allowedRoots } = resolveSessionWorkspaceForHook(exec, options)
+        const effectiveWorkdir = resolveEffectiveWorkdirSync(exec, workspaceDir)
+        const syncDecision = evaluateCdslckBashCommandSync(command, {
+          effectiveWorkdir,
+          allowedRoots,
+        })
+        if (!syncDecision.allowed) {
+          return toCdslckGuardDenial(syncDecision)
+        }
+      }
+    }
+    return undefined
+  })
+
   return {
     dispose() {
       offPre()

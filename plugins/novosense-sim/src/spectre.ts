@@ -5,7 +5,8 @@ import { hostname } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { allocateRunDir, buildEdaCommand, buildScrubbedEdaEnv, projectKey, resolveEdaEnvScript, withRunDirectory } from './paths.ts'
+import { resolveEdaProfile } from './eda-profile.ts'
+import { allocateRunDir, buildEdaCommand, buildScrubbedEdaEnv, projectKey, withRunDirectory } from './paths.ts'
 import { Semaphore, spawnManaged } from './process.ts'
 
 export type SimMode = 'scratch' | 'experiment'
@@ -44,6 +45,7 @@ export interface RunRecord {
   output_format: string
   simulator_version: string
   extra_args: string[]
+  eda_profile?: string
   eda_env_script?: string
   spectre_args: string[]
   dependencies: Dependency[]
@@ -77,6 +79,7 @@ export interface SpectreRunInput {
   solver_mode?: SolverMode
   output_format?: string
   extra_args?: string[]
+  eda_profile?: string
   stall_timeout_sec?: number
   timeout_sec?: number
   retry_of?: string
@@ -92,6 +95,7 @@ export interface SpectreRunResult {
   exit_code?: number
   elapsed_ms: number
   simulator_version: string
+  eda_profile?: string
   heavy_dir: string
   record_dir: string
   raw_dir: string
@@ -382,6 +386,7 @@ export function resolveSpectreLimits(env: NodeJS.ProcessEnv = process.env) {
 
 export interface SpectreServiceOptions {
   userSimDir: string
+  edaProfile?: string
   edaEnvScript?: string
   maxTimeoutSec?: number
   maxConcurrent?: number
@@ -467,7 +472,12 @@ export class SpectreService {
     }
     const srcPath = hasPath ? resolve(ctx.workspaceDir, input.netlist_path!) : undefined
     if (srcPath) checkNetlistFile(await stat(srcPath), srcPath)
-    const edaEnvScript = resolveEdaEnvScript(this.opts.edaEnvScript)
+    const edaProfile = resolveEdaProfile({
+      profileName: input.eda_profile ?? this.opts.edaProfile,
+      explicitScript: this.opts.edaEnvScript,
+      workspaceDir: ctx.workspaceDir,
+    })
+    const edaEnvScript = edaProfile.scriptPath
     const heavyParent = mode === 'scratch'
       ? join(this.opts.userSimDir, 'scratch')
       : join(this.opts.userSimDir, projectKey(ctx.workspaceDir))
@@ -533,6 +543,7 @@ export class SpectreService {
       source_netlist: srcPath,
       input_sha256: inputSha,
       extra_args: [...(input.extra_args ?? [])],
+      ...(edaProfile.name ? { eda_profile: edaProfile.name } : {}),
       eda_env_script: edaEnvScript,
       spectre_args: spectreArgs,
       dependencies: provenance.dependencies,
@@ -631,6 +642,7 @@ export class SpectreService {
         ...(exitCode === null ? {} : { exit_code: exitCode }),
         elapsed_ms: elapsedMs,
         simulator_version: scan.simulatorVersion,
+        ...(edaProfile.name ? { eda_profile: edaProfile.name } : {}),
         heavy_dir: heavyDir,
         record_dir: recordDir,
         raw_dir: rawDir,
@@ -772,6 +784,10 @@ export function createSpectreTool(
         items: { type: 'string' },
         description: '传给 spectre 的额外命令行参数，禁止覆盖输出路径。',
       },
+      eda_profile: {
+        type: 'string',
+        description: '可选：指定站点 NOVOSENSE_EDA_PROFILES 中已配置的命名 EDA 环境（如 ic618、ic251），优先于项目 .novalab/eda-profile 与默认环境。',
+      },
       stall_timeout_sec: {
         type: 'number',
         default: 600,
@@ -814,6 +830,7 @@ export function createSpectreTool(
           exit_code: { type: 'integer' },
           elapsed_ms: { type: 'integer', required: true },
           simulator_version: { type: 'string', required: true },
+          eda_profile: { type: 'string' },
           heavy_dir: { type: 'string', required: true },
           record_dir: { type: 'string', required: true },
           raw_dir: { type: 'string', required: true },
@@ -831,7 +848,7 @@ export function createSpectreTool(
       render(_args, value) {
         const lines = [
           `run_id: ${value.run_id}  mode: ${value.mode}  status: ${value.status}  exit: ${value.exit_code ?? 'null'}  elapsed: ${value.elapsed_ms}ms`,
-          `simulator: ${value.simulator_version}`,
+          `simulator: ${value.simulator_version}${value.eda_profile ? `  eda_profile: ${value.eda_profile}` : ''}`,
           `raw_dir: ${value.raw_dir}`,
           `log_path: ${value.log_path}`,
           `run_json: ${value.run_json_path}`,

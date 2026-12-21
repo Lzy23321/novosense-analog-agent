@@ -36,6 +36,7 @@ const rules = {
   E_UI_LIB: ['FE-02', frontend + ' §1.3', '第三方 UI 框架绕过宿主主题并增加离线包体积。', '使用插件自有控件和 --dsw-alias-* 语义变量。'],
   E_DOM_MOUNT: ['FE-03', frontend + ' §1.1–1.2', '独立挂载会脱离宿主主题和组件生命周期。', '通过 ctx.slots.inject/register 注册组件。临时 DOM 需清理并用 // allow-dom-mount: 说明理由。'],
   E_UI_CSS: ['FE-04', frontend + ' §2.1、§3.2', '硬编码色值会破坏明暗主题，触屏上悬停状态可能残留。', '颜色引用 var(--dsw-alias-*)，将 :hover 放进 @media (hover: hover)。'],
+  E_CLIENT_INJECT: ['FE-05', frontend + ' §1.6', 'Cordis 客户端上下文 Proxy 会对未在 inject 中声明的服务属性直接抛错，导致整个副作用 fiber 回滚。', '必需服务写入顶层 export const inject，按需服务放进 ctx.inject([...], scope => ...) 并在回调内读取，可选服务改用 ctx.get(...)。'],
   E_MANIFEST: ['BE-01', backend + ' §1', '离线包可能缺少入口或文案，市场和宿主也可能拒绝加载。', '修正报错字段并核对包内文件，补齐中英文对应的键。'],
   E_CONFIG_IO: ['BE-02', backend + ' §3.1', '直接访问用户配置会绕过宿主，可能破坏其他插件和注释。', '使用 configEditor.edit(ctx.fiber.entry, ...) 更新当前插件。'],
   E_SESSION_POLL: ['BE-03', backend + ' §2.2', '轮询会增加会话开销并遗漏生命周期变化。', '订阅生命周期事件，通过 ctx.sessionProjections 派生状态。'],
@@ -800,12 +801,426 @@ for (const file of walk('scripts')) {
   if (/^scripts\/(?:[^/]+\.sh|novosense-(?:dsh|firefox))$/.test(file) && file !== 'scripts/version-lock.sh') checkShell(file)
 }
 for (const file of walk('patches')) if (file.endsWith('.mjs')) sources.set(file, read(file))
+
+const clientFilePattern = /^plugins\/(novosense-[^/]+)\/src\/(?:client\.tsx?|client\/.+\.tsx?)$/
+const clientEntryPattern = /^plugins\/(novosense-[^/]+)\/src\/(?:client\.tsx?|client\/index\.tsx?)$/
+const cordisContextTypePattern = /(?:ClientContext|ContextLike|^Context$)/
+const cordisBuiltins = new Set([
+  'effect', 'inject', 'get', 'set', 'provide', 'accessor', 'mixin',
+  'on', 'once', 'off', 'emit', 'parallel', 'serial', 'bail', 'waterfall',
+  'logger', 'reflect', 'fiber', 'registry', 'events', 'extend', 'isolate',
+  'plugin', 'dispose', 'runtime',
+])
+
+function unwrapExpr(node) {
+  while (node && (
+    ts.isParenthesizedExpression(node) ||
+    ts.isNonNullExpression(node) ||
+    ts.isAsExpression(node) ||
+    ts.isTypeAssertionExpression(node) ||
+    ts.isSatisfiesExpression(node)
+  )) node = node.expression
+  return node
+}
+
+function extractInjectNames(node, checker, depth = 0) {
+  if (!node || depth > 6) return []
+  node = unwrapExpr(node)
+  if (ts.isIdentifier(node)) return extractInjectNames(initializer(node, checker), checker, depth + 1)
+  if (ts.isStringLiteralLike(node)) return [node.text]
+  if (ts.isArrayLiteralExpression(node)) {
+    const names = []
+    for (const el of node.elements) {
+      const item = unwrapExpr(el)
+      const value = constant(item, checker)
+      if (typeof value === 'string') names.push(value)
+    }
+    return names
+  }
+  if (ts.isObjectLiteralExpression(node)) {
+    const names = []
+    for (const prop of node.properties) {
+      if (!ts.isPropertyAssignment(prop)) continue
+      const key = ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name) ? prop.name.text : undefined
+      if (!key) continue
+      const val = unwrapExpr(prop.initializer)
+      if ((key === 'required' || key === 'optional') && ts.isArrayLiteralExpression(val)) {
+        names.push(...extractInjectNames(val, checker, depth + 1))
+      } else {
+        names.push(key)
+      }
+    }
+    return names
+  }
+  return []
+}
+
+function isCordisContextType(typeNode) {
+  if (!typeNode) return false
+  if (ts.isParenthesizedTypeNode(typeNode)) return isCordisContextType(typeNode.type)
+  if (ts.isUnionTypeNode(typeNode) || ts.isIntersectionTypeNode(typeNode)) {
+    return typeNode.types.some(isCordisContextType)
+  }
+  if (ts.isTypeReferenceNode(typeNode)) {
+    const name = ts.isIdentifier(typeNode.typeName)
+      ? typeNode.typeName.text
+      : ts.isQualifiedName(typeNode.typeName) ? typeNode.typeName.right.text : ''
+    if (cordisContextTypePattern.test(name)) return true
+    if (['Pick', 'Omit', 'Partial', 'Required', 'Readonly'].includes(name) && typeNode.typeArguments?.length) {
+      return isCordisContextType(typeNode.typeArguments[0])
+    }
+  }
+  return false
+}
+
+function collectPluginClientInjects(program, checker) {
+  const injects = new Map()
+  for (const file of sources.keys()) {
+    const match = file.match(clientEntryPattern)
+    if (!match || file.endsWith('.d.ts')) continue
+    const tree = program.getSourceFile(path.join(root, file))
+    if (!tree) continue
+    const set = injects.get(match[1]) ?? new Set()
+    for (const stmt of tree.statements) {
+      if (!ts.isVariableStatement(stmt)) continue
+      if (!stmt.modifiers?.some(mod => mod.kind === ts.SyntaxKind.ExportKeyword)) continue
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.name.text === 'inject' && decl.initializer) {
+          for (const name of extractInjectNames(decl.initializer, checker)) set.add(name)
+        }
+      }
+    }
+    injects.set(match[1], set)
+  }
+  return injects
+}
+
+function checkClientInject(tree, checker, file, baseInjects) {
+  const line = pos => 1 + tree.getLineAndCharacterOfPosition(pos).line
+  const at = node => line(node.getStart(tree))
+  const localTypeProps = new Map()
+  const localTypeAliases = new Map()
+  const importedCordisAliases = new Set()
+  for (const stmt of tree.statements) {
+    if (ts.isInterfaceDeclaration(stmt)) {
+      const props = new Map()
+      for (const member of stmt.members) {
+        if (ts.isPropertySignature(member) && (ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name)) && member.type) {
+          props.set(member.name.text, member.type)
+        }
+      }
+      localTypeProps.set(stmt.name.text, props)
+    } else if (ts.isTypeAliasDeclaration(stmt)) {
+      localTypeAliases.set(stmt.name.text, stmt.type)
+      if (ts.isTypeLiteralNode(stmt.type)) {
+        const props = new Map()
+        for (const member of stmt.type.members) {
+          if (ts.isPropertySignature(member) && (ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name)) && member.type) {
+            props.set(member.name.text, member.type)
+          }
+        }
+        localTypeProps.set(stmt.name.text, props)
+      }
+    } else if (ts.isImportDeclaration(stmt) && stmt.importClause?.namedBindings && ts.isNamedImports(stmt.importClause.namedBindings)) {
+      for (const spec of stmt.importClause.namedBindings.elements) {
+        const importedName = spec.propertyName ? spec.propertyName.text : spec.name.text
+        if (cordisContextTypePattern.test(importedName)) importedCordisAliases.add(spec.name.text)
+      }
+    }
+  }
+  function isContextType(typeNode, depth = 0) {
+    if (!typeNode || depth > 6) return false
+    if (isCordisContextType(typeNode)) return true
+    if (ts.isParenthesizedTypeNode(typeNode)) return isContextType(typeNode.type, depth + 1)
+    if (ts.isUnionTypeNode(typeNode) || ts.isIntersectionTypeNode(typeNode)) {
+      return typeNode.types.some(t => isContextType(t, depth + 1))
+    }
+    if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
+      const name = typeNode.typeName.text
+      if (importedCordisAliases.has(name)) return true
+      if (['Pick', 'Omit', 'Partial', 'Required', 'Readonly'].includes(name) && typeNode.typeArguments?.length) {
+        return isContextType(typeNode.typeArguments[0], depth + 1)
+      }
+      const alias = localTypeAliases.get(name)
+      if (alias) return isContextType(alias, depth + 1)
+    }
+    return false
+  }
+  function objectPropType(typeNode, propName) {
+    if (!typeNode) return undefined
+    if (ts.isParenthesizedTypeNode(typeNode)) return objectPropType(typeNode.type, propName)
+    if (ts.isTypeLiteralNode(typeNode)) {
+      for (const member of typeNode.members) {
+        if (ts.isPropertySignature(member) && (ts.isIdentifier(member.name) || ts.isStringLiteralLike(member.name)) && member.name.text === propName) {
+          return member.type
+        }
+      }
+    }
+    if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
+      return localTypeProps.get(typeNode.typeName.text)?.get(propName)
+    }
+    return undefined
+  }
+  function propNameOf(nameNode) {
+    if (!nameNode) return undefined
+    if (ts.isIdentifier(nameNode) || ts.isStringLiteralLike(nameNode)) return nameNode.text
+    if (ts.isComputedPropertyName(nameNode)) {
+      const val = constant(unwrapExpr(nameNode.expression), checker)
+      return typeof val === 'string' ? val : undefined
+    }
+    return undefined
+  }
+  function intersectSets(a, b) {
+    return new Set([...a].filter(item => b.has(item)))
+  }
+
+  const bindings = new Map()
+  const namedCallbackInjects = new Map()
+  const classThisStack = []
+  function bindSymbol(ident, injectSet, isReassign = false) {
+    const sym = checker.getSymbolAtLocation(ident)
+    if (!sym) return
+    if (isReassign && bindings.has(sym)) {
+      bindings.set(sym, intersectSets(bindings.get(sym), injectSet))
+    } else {
+      bindings.set(sym, injectSet)
+    }
+  }
+  function resolveLocalCallbackFn(expr) {
+    const unwrapped = unwrapExpr(expr)
+    if (!unwrapped) return undefined
+    if (ts.isArrowFunction(unwrapped) || ts.isFunctionExpression(unwrapped)) return unwrapped
+    if (ts.isIdentifier(unwrapped)) {
+      const sym = checker.getSymbolAtLocation(unwrapped)
+      const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
+      if (!decl) return undefined
+      if (ts.isFunctionDeclaration(decl)) return decl
+      if (ts.isVariableDeclaration(decl) && decl.initializer) {
+        const init = unwrapExpr(decl.initializer)
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return init
+      }
+    }
+    return undefined
+  }
+  function registerNamedCallback(fnNode, injectSet) {
+    const prev = namedCallbackInjects.get(fnNode)
+    namedCallbackInjects.set(fnNode, prev ? intersectSets(prev, injectSet) : injectSet)
+  }
+  function resolveContext(expr) {
+    const node = unwrapExpr(expr)
+    if (!node) return undefined
+    if (ts.isIdentifier(node)) {
+      const sym = checker.getSymbolAtLocation(node)
+      return sym ? bindings.get(sym) : undefined
+    }
+    if (ts.isPropertyAccessExpression(node) && unwrapExpr(node.expression)?.kind === ts.SyntaxKind.ThisKeyword) {
+      return classThisStack.at(-1)?.get(node.name.text)
+    }
+    if (ts.isElementAccessExpression(node) && unwrapExpr(node.expression)?.kind === ts.SyntaxKind.ThisKeyword &&
+        ts.isStringLiteralLike(node.argumentExpression)) {
+      return classThisStack.at(-1)?.get(node.argumentExpression.text)
+    }
+    return undefined
+  }
+  function checkAccess(activeSet, propName, errorNode) {
+    if (!propName || activeSet.has(propName) || cordisBuiltins.has(propName)) return
+    report('E_CLIENT_INJECT', file, at(errorNode), `未声明 inject 却直接读取客户端服务 ${propName}`)
+  }
+  function checkDestructuring(pattern, activeSet) {
+    for (const el of pattern.elements) {
+      if (el.dotDotDotToken) continue
+      const propName = el.propertyName
+        ? propNameOf(el.propertyName)
+        : (ts.isIdentifier(el.name) ? el.name.text : undefined)
+      checkAccess(activeSet, propName, el.propertyName ?? el.name)
+    }
+  }
+  function isExportedApply(fn) {
+    if (ts.isFunctionDeclaration(fn) && fn.name?.text === 'apply' &&
+        fn.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)) return true
+    const parent = fn.parent
+    if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name) && parent.name.text === 'apply') {
+      const stmt = parent.parent?.parent
+      if (stmt && ts.isVariableStatement(stmt) && stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)) return true
+    }
+    return false
+  }
+  function bindFunctionParams(fn, skipFirst = false) {
+    const exportedApply = !skipFirst && isExportedApply(fn)
+    const callbackSet = !skipFirst ? namedCallbackInjects.get(fn) : undefined
+    fn.parameters.forEach((param, index) => {
+      if (skipFirst && index === 0) return
+      if (callbackSet && index === 0) {
+        if (ts.isIdentifier(param.name)) bindSymbol(param.name, callbackSet)
+        else if (ts.isObjectBindingPattern(param.name)) checkDestructuring(param.name, callbackSet)
+        return
+      }
+      if ((exportedApply && index === 0) || isContextType(param.type)) {
+        if (ts.isIdentifier(param.name)) bindSymbol(param.name, baseInjects)
+        else if (ts.isObjectBindingPattern(param.name)) checkDestructuring(param.name, baseInjects)
+      } else if (ts.isObjectBindingPattern(param.name) && param.type) {
+        for (const el of param.name.elements) {
+          if (el.dotDotDotToken || !ts.isIdentifier(el.name)) continue
+          const propName = el.propertyName ? propNameOf(el.propertyName) : el.name.text
+          if (propName && isContextType(objectPropType(param.type, propName))) {
+            bindSymbol(el.name, baseInjects)
+          }
+        }
+      }
+    })
+  }
+  function visit(node) {
+    if (!node) return
+    if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || ts.isTypeNode(node) || ts.isImportDeclaration(node)) return
+
+    if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+      const thisProps = new Map()
+      for (const member of node.members) {
+        if (ts.isPropertyDeclaration(member) && isContextType(member.type)) {
+          const propName = propNameOf(member.name)
+          if (propName) thisProps.set(propName, baseInjects)
+        }
+        if (ts.isConstructorDeclaration(member)) {
+          for (const param of member.parameters) {
+            if (ts.isParameterPropertyDeclaration(param, member) && ts.isIdentifier(param.name) && isContextType(param.type)) {
+              thisProps.set(param.name.text, baseInjects)
+            }
+          }
+        }
+      }
+      classThisStack.push(thisProps)
+      ts.forEachChild(node, visit)
+      classThisStack.pop()
+      return
+    }
+
+    if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node) || ts.isConstructorDeclaration(node)) {
+      bindFunctionParams(node)
+      ts.forEachChild(node, visit)
+      return
+    }
+
+    if (ts.isVariableDeclaration(node)) {
+      if (node.initializer) {
+        visit(node.initializer)
+        const ctxSet = resolveContext(node.initializer)
+        if (ctxSet) {
+          if (ts.isIdentifier(node.name)) bindSymbol(node.name, ctxSet)
+          else if (ts.isObjectBindingPattern(node.name)) checkDestructuring(node.name, ctxSet)
+        } else if (ts.isIdentifier(node.name) && isContextType(node.type)) {
+          bindSymbol(node.name, baseInjects)
+        }
+      } else if (ts.isIdentifier(node.name) && isContextType(node.type)) {
+        bindSymbol(node.name, baseInjects)
+      }
+      if (ts.isObjectBindingPattern(node.name) || ts.isArrayBindingPattern(node.name)) {
+        for (const el of node.name.elements) {
+          if (ts.isBindingElement(el) && el.initializer) visit(el.initializer)
+        }
+      }
+      return
+    }
+
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      visit(node.right)
+      const rhsSet = resolveContext(node.right)
+      if (rhsSet) {
+        if (ts.isObjectLiteralExpression(node.left)) {
+          for (const prop of node.left.properties) {
+            if (ts.isShorthandPropertyAssignment(prop)) checkAccess(rhsSet, prop.name.text, prop.name)
+            else if (ts.isPropertyAssignment(prop)) {
+              checkAccess(rhsSet, propNameOf(prop.name), prop.name)
+            }
+          }
+        } else if (ts.isPropertyAccessExpression(node.left) && unwrapExpr(node.left.expression)?.kind === ts.SyntaxKind.ThisKeyword && classThisStack.length) {
+          const map = classThisStack.at(-1)
+          const key = node.left.name.text
+          map.set(key, map.has(key) ? intersectSets(map.get(key), rhsSet) : rhsSet)
+        } else if (ts.isIdentifier(node.left)) {
+          bindSymbol(node.left, rhsSet, true)
+        }
+      }
+      visit(node.left)
+      return
+    }
+
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapExpr(node.expression)
+      const isInjectMethod = (ts.isPropertyAccessExpression(callee) && callee.name.text === 'inject') ||
+        (ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression) && callee.argumentExpression.text === 'inject')
+      const parentSet = isInjectMethod ? resolveContext(callee.expression) : undefined
+      if (parentSet) {
+        visit(node.expression)
+        if (node.arguments[0]) visit(node.arguments[0])
+        const added = node.arguments[0] ? extractInjectNames(node.arguments[0], checker) : []
+        const childSet = new Set([...parentSet, ...added])
+        const cb = node.arguments[1] ? unwrapExpr(node.arguments[1]) : undefined
+        if (cb && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb))) {
+          const first = cb.parameters[0]
+          if (first) {
+            if (ts.isIdentifier(first.name)) bindSymbol(first.name, childSet)
+            else if (ts.isObjectBindingPattern(first.name)) checkDestructuring(first.name, childSet)
+          }
+          bindFunctionParams(cb, true)
+          for (const p of cb.parameters.slice(1)) visit(p)
+          visit(cb.body)
+          for (const extra of node.arguments.slice(2)) visit(extra)
+          return
+        }
+        for (const extra of node.arguments.slice(1)) visit(extra)
+        return
+      }
+    }
+
+    if (ts.isPropertyAccessExpression(node)) {
+      const activeSet = resolveContext(node.expression)
+      if (activeSet) checkAccess(activeSet, node.name.text, node.name)
+    } else if (ts.isElementAccessExpression(node)) {
+      const activeSet = resolveContext(node.expression)
+      if (activeSet) {
+        const key = constant(unwrapExpr(node.argumentExpression), checker)
+        if (typeof key === 'string') checkAccess(activeSet, key, node.argumentExpression)
+      }
+    }
+
+    ts.forEachChild(node, visit)
+  }
+
+  function precollectNamedCallbacks(node) {
+    if (!node) return
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapExpr(node.expression)
+      const isInjectMethod = (ts.isPropertyAccessExpression(callee) && callee.name.text === 'inject') ||
+        (ts.isElementAccessExpression(callee) && constant(unwrapExpr(callee.argumentExpression), checker) === 'inject')
+      if (isInjectMethod && node.arguments.length >= 2) {
+        const arg1 = unwrapExpr(node.arguments[1])
+        if (arg1 && ts.isIdentifier(arg1)) {
+          const fnNode = resolveLocalCallbackFn(arg1)
+          if (fnNode) {
+            const added = extractInjectNames(node.arguments[0], checker)
+            registerNamedCallback(fnNode, new Set([...baseInjects, ...added]))
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, precollectNamedCallbacks)
+  }
+  precollectNamedCallbacks(tree)
+  visit(tree)
+}
+
 const program = makeProgram(sources)
 const checker = program.getTypeChecker()
+const pluginClientInjects = collectPluginClientInjects(program, checker)
 for (const file of sources.keys()) {
   const tree = program.getSourceFile(path.join(root, file))
   if (!tree) throw new Error('无法解析受控源码：' + file)
   checkSource(tree, checker, file)
+  const clientMatch = file.match(clientFilePattern)
+  if (clientMatch && !file.endsWith('.d.ts')) {
+    checkClientInject(tree, checker, file, pluginClientInjects.get(clientMatch[1]) ?? new Set())
+  }
 }
 const allowances = checkAllowances()
 issues.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.code.localeCompare(b.code))

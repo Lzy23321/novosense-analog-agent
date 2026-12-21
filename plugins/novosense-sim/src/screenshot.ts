@@ -42,6 +42,7 @@ type ImageRef = InferValue<typeof imageSchema>
 interface CaptureOptions {
   userSimDir: string
   getWorkspaceDir(sessionId: string, session?: { id: string }): string
+  getSessionInstanceIds?: (sessionId: string, session?: { id: string }) => readonly string[]
   env?: NodeJS.ProcessEnv
   svgLibrary?: string
 }
@@ -352,31 +353,79 @@ function invalid(message: string): never {
   throw new CaptureError('INVALID_ARGUMENT', message)
 }
 
-function resolveVirtuoso(args: CaptureArgs, workspaceDir: string, env: NodeJS.ProcessEnv) {
+function resolveVirtuoso(
+  args: CaptureArgs,
+  workspaceDir: string,
+  env: NodeJS.ProcessEnv,
+  sessionInstanceIds: readonly string[],
+) {
   const target = args.target ?? 'ciw'
   if (typeof target === 'number' ? !Number.isSafeInteger(target) || target < 0 : !targets.includes(target)) {
     invalid('target 应为 Virtuoso 视图名或非负整数窗口号。')
   }
   if (args.instance_id !== undefined && !args.instance_id.trim()) invalid('instance_id 不能为空。')
-  const forced = env.RB_PORT_OVERRIDE && (env.NOVOSENSE_BRIDGE_PORT_SOURCE !== 'derived' || env.RB_PORT_OVERRIDE !== env.NOVOSENSE_BRIDGE_PORT)
+  const forcedRaw = env.RB_PORT_OVERRIDE
+    && (env.NOVOSENSE_BRIDGE_PORT_SOURCE !== 'derived' || env.RB_PORT_OVERRIDE !== env.NOVOSENSE_BRIDGE_PORT)
+    ? env.RB_PORT_OVERRIDE
+    : undefined
   const local = ['localhost', '127.0.0.1', '::1'].includes(env.VB_DAEMON_HOST || env.VB_REMOTE_HOST || 'localhost')
   if (!local) throw new CaptureError('INSTANCE_UNAVAILABLE', '离线截图只支持本机 Virtuoso 实例。')
-  const selection = selectVirtuosoInstance(forced ? [] : listRegisteredVirtuosoInstances({ env }), {
-    workspaceDir, instanceId: args.instance_id,
-  })
-  const instance = selection.instance
-  if (selection.status === 'ambiguous' || (args.instance_id && !instance)) {
-    throw new CaptureError('INSTANCE_UNAVAILABLE', '无法唯一确定运行中的 Virtuoso 实例，请调用 virtuoso_list_instances 并指定 instance_id。')
-  }
-  if (instance) {
+  const registered = listRegisteredVirtuosoInstances({ env })
+  const ownedIds = new Set(sessionInstanceIds)
+
+  if (args.instance_id !== undefined) {
+    const requestedId = args.instance_id.trim()
+    const selection = selectVirtuosoInstance(registered, { instanceId: requestedId })
+    const instance = selection.instance
+    if (!instance) {
+      throw new CaptureError('INSTANCE_UNAVAILABLE', `无法找到运行中的 Virtuoso 实例 ${requestedId}，请调用 virtuoso_list_instances 并指定正确的 instance_id。`)
+    }
+    if (instance.kind === 'managed_xvfb' && !ownedIds.has(instance.instance_id)) {
+      throw new CaptureError('INSTANCE_UNAVAILABLE', `托管 Virtuoso 实例 ${instance.instance_id} 未由当前会话租用，已拒绝跨会话截图。`)
+    }
+    if (forcedRaw && instance.kind === 'gui' && Number(forcedRaw) !== instance.port) {
+      throw new CaptureError('INSTANCE_UNAVAILABLE', `显式指定的 instance_id（${instance.instance_id}，端口 ${instance.port}）与环境变量 RB_PORT_OVERRIDE=${forcedRaw} 冲突，已拒绝静默切换。`)
+    }
     env.DISPLAY = instance.display
     env.RB_IDENTITY_PATH = instance.identity_path
     applyManagedXAuthority(env, instance)
     env.RB_VIRTUOSO_PID = String(instance.pid)
+    env.VB_LOCAL_PORT = env.VB_REMOTE_PORT = env.RB_PORT = env.RB_PORT_OVERRIDE = env.NOVOSENSE_BRIDGE_PORT = String(instance.port)
+    return { source: args.source, target, port: instance.port, pid: instance.pid }
   }
-  const port = instance?.port ?? resolveBridgePortFromEnv(env)
-  env.VB_LOCAL_PORT = env.VB_REMOTE_PORT = env.RB_PORT = env.RB_PORT_OVERRIDE = env.NOVOSENSE_BRIDGE_PORT = String(port)
-  return { source: args.source, target, port, pid: instance?.pid }
+
+  if (forcedRaw) {
+    const port = resolveBridgePortFromEnv(env)
+    const managedOnPort = registered.find(record => record.kind === 'managed_xvfb' && record.port === port)
+    if (managedOnPort && !ownedIds.has(managedOnPort.instance_id)) {
+      throw new CaptureError('INSTANCE_UNAVAILABLE', `端口 ${port} 对应的托管 Virtuoso 实例 ${managedOnPort.instance_id} 未由当前会话租用，已拒绝跨会话截图。`)
+    }
+    env.VB_LOCAL_PORT = env.VB_REMOTE_PORT = env.RB_PORT = env.RB_PORT_OVERRIDE = env.NOVOSENSE_BRIDGE_PORT = String(port)
+    return { source: args.source, target, port, pid: undefined }
+  }
+
+  // Without an explicit instance_id, restrict strictly to managed_xvfb workers leased by this session.
+  // Never silently fall back to an unsolicited desktop GUI or a cross-session managed worker.
+  const owned = ownedIds.size > 0
+    ? registered.filter(record => record.kind === 'managed_xvfb' && ownedIds.has(record.instance_id))
+    : []
+  if (owned.length === 0) {
+    throw new CaptureError(
+      'INSTANCE_UNAVAILABLE',
+      '未指定 instance_id 且当前会话未持有托管 Virtuoso 实例。为避免打扰用户桌面 GUI 或跨会话串扰，请先调用 virtuoso_ensure_session，或调用 virtuoso_list_instances 后显式指定 instance_id。',
+    )
+  }
+  const selection = selectVirtuosoInstance(owned, { workspaceDir })
+  const instance = selection.instance ?? (owned.length === 1 ? owned[0] : undefined)
+  if (!instance) {
+    throw new CaptureError('INSTANCE_UNAVAILABLE', '当前会话持有多个托管 Virtuoso 实例，请显式指定 instance_id。')
+  }
+  env.DISPLAY = instance.display
+  env.RB_IDENTITY_PATH = instance.identity_path
+  applyManagedXAuthority(env, instance)
+  env.RB_VIRTUOSO_PID = String(instance.pid)
+  env.VB_LOCAL_PORT = env.VB_REMOTE_PORT = env.RB_PORT = env.RB_PORT_OVERRIDE = env.NOVOSENSE_BRIDGE_PORT = String(instance.port)
+  return { source: args.source, target, port: instance.port, pid: instance.pid }
 }
 
 function resolveSvgLibrary(env: NodeJS.ProcessEnv, explicit?: string): string {
@@ -393,7 +442,13 @@ function xmlEscape(value: string): string {
   return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;')
 }
 
-function renderOptions(args: CaptureArgs, workspace: string, env: NodeJS.ProcessEnv, library = resolveSvgLibrary(env)) {
+function renderOptions(
+  args: CaptureArgs,
+  workspace: string,
+  env: NodeJS.ProcessEnv,
+  sessionInstanceIds: readonly string[],
+  library = resolveSvgLibrary(env),
+) {
   const groups = {
     svg: [args.svg_path, args.width, args.height, args.scale, args.background],
     virtuoso: [args.target, args.instance_id], window: [args.window_title, args.window_id], screen: [],
@@ -409,7 +464,12 @@ function renderOptions(args: CaptureArgs, workspace: string, env: NodeJS.Process
     const localDisplay = args.display.replace(/\.\d+$/, '')
     const managed = listRegisteredVirtuosoInstances({ env, pruneStale: false })
       .find(record => record.kind === 'managed_xvfb' && record.display === localDisplay)
-    if (managed) applyManagedXAuthority(env, managed)
+    if (managed) {
+      if (!new Set(sessionInstanceIds).has(managed.instance_id)) {
+        throw new CaptureError('INSTANCE_UNAVAILABLE', `显示器 ${args.display} 属于其他会话的托管 Virtuoso 实例（${managed.instance_id}），已拒绝跨会话截图。`)
+      }
+      applyManagedXAuthority(env, managed)
+    }
   }
   if (args.source === 'svg') {
     const { width, height, scale } = args
@@ -422,7 +482,7 @@ function renderOptions(args: CaptureArgs, workspace: string, env: NodeJS.Process
     if (!/^#[\da-f]{6}$/.test(background)) invalid('background 应为 white、black、#RGB 或 #RRGGBB。')
     return { width, height, scale, background, library }
   }
-  if (args.source === 'virtuoso') return resolveVirtuoso(args, workspace, env)
+  if (args.source === 'virtuoso') return resolveVirtuoso(args, workspace, env, sessionInstanceIds)
   if (args.source === 'screen') return { source: args.source }
   if (args.source !== 'window') invalid('未知截图来源。')
   if ((args.window_title === undefined) === (args.window_id === undefined)) invalid('window_title 与 window_id 必须且只能指定一个。')
@@ -438,11 +498,18 @@ function renderOptions(args: CaptureArgs, workspace: string, env: NodeJS.Process
   return { source: args.source, window_id: id }
 }
 
-async function renderScreenshot(args: CaptureArgs, workspace: string, sim: string, options: CaptureOptions, signal: AbortSignal) {
+async function renderScreenshot(
+  args: CaptureArgs,
+  workspace: string,
+  sim: string,
+  options: CaptureOptions,
+  sessionInstanceIds: readonly string[],
+  signal: AbortSignal,
+) {
   const env = buildScrubbedEdaEnv(options.env)
   delete env.LD_LIBRARY_PATH
   delete env.LD_PRELOAD
-  const config = renderOptions(args, workspace, env, options.svgLibrary)
+  const config = renderOptions(args, workspace, env, sessionInstanceIds, options.svgLibrary)
   const base = env.NOVOSENSE_BASE_DIR
   const python = base ? join(base, 'runtime/python/bin/python3.11') : 'python3.11'
   const temp = await mkdtemp('/tmp/novosense-capture-')
@@ -573,11 +640,13 @@ export function createScreenshotTool(ctx: CaptureContext, options: CaptureOption
       const source = args.source
       try {
         const session = exec.agent?.session
-        const workspace = await realpath(options.getWorkspaceDir(session?.id ?? 'default', session))
+        const sessionId = session?.id ?? 'default'
+        const workspace = await realpath(options.getWorkspaceDir(sessionId, session))
         const sim = await realpath(options.userSimDir)
         if (sim !== resolve(options.userSimDir)) throw new CaptureError('INVALID_PATH', '仿真热盘根目录已被替换。')
         const { root, path } = outputLocation(args, workspace, sim)
-        const data = await renderScreenshot(args, workspace, sim, options, exec.signal)
+        const sessionInstanceIds = options.getSessionInstanceIds?.(sessionId, session) ?? []
+        const data = await renderScreenshot(args, workspace, sim, options, sessionInstanceIds, exec.signal)
         await publishPng(root, path, data, exec.signal)
         exec.signal.throwIfAborted()
         const attachment = args.attach_image === false ? { imageAttached: false } : await attach(ctx, exec, path, data)

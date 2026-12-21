@@ -452,6 +452,15 @@ test('status lists only owned live Virtuoso identities without changing DSH stat
   assert.deepEqual(report().virtuoso_instances, []);
   env.NOVOSENSE_VIRTUOSO_REGISTRY_DIR = custom;
   assert.deepEqual(report().virtuoso_instances, [managed]);
+  const highPort = { ...live, port: 65003 };
+  write(other, JSON.stringify(highPort));
+  assert.deepEqual(report().virtuoso_instances, [highPort]);
+  write(other, JSON.stringify({ ...live, port: 65536 }));
+  assert.deepEqual(report().virtuoso_instances, []);
+  write(other, JSON.stringify({ ...live, port: 1023 }));
+  assert.deepEqual(report().virtuoso_instances, []);
+  // Allocation contract CONTRACT-01 stays strictly 1024..32767
+  run(script('novalab'), ['--base', base, 'status', '--json'], { ...env, NOVOSENSE_BRIDGE_PORT: '65003' }, 2);
 });
 
 test('launcher prefers shared Cadence indexes, falls back to bundled versions and respects explicit overrides', t => {
@@ -493,6 +502,47 @@ test('only the deployed site can set admin users and the administrator group', t
   assert.throws(launch, /站点配置/);
 });
 
+test('NOVOSENSE_EDA_PROFILES is site-only without $HOME expansion while NOVOSENSE_EDA_PROFILE allows user/env override', t => {
+  const { home, base, env } = launcherFixture(t);
+  prepareDsh(base);
+  write(path.join(home, '.novalab/user.env'), [
+    'NOVOSENSE_EDA_PROFILES="evil=/tmp/evil.sh"',
+    'NOVOSENSE_EDA_PROFILE="ic251"',
+    '',
+  ].join('\n'));
+  const launch = (extra = {}) => {
+    run(script('novalab'), ['--base', base, 'start', '--foreground', '--workspace', home], {
+      ...env,
+      NOVOSENSE_SIM_SCRATCH: path.join(home, 'scratch'),
+      NOVOSENSE_EDA_PROFILES: 'injected=/tmp/injected.sh',
+      ...extra,
+    });
+    return fs.readFileSync(path.join(home, 'child.env'), 'utf8')
+      .split('\n')
+      .filter(line => line.startsWith('NOVOSENSE_EDA_'))
+      .sort();
+  };
+  // Without site.env, process env & user.env NOVOSENSE_EDA_PROFILES are stripped/ignored, while NOVOSENSE_EDA_PROFILE passes through
+  assert.deepEqual(launch(), ['NOVOSENSE_EDA_PROFILE=ic251']);
+
+  // Site config sets NOVOSENSE_EDA_PROFILES (and must NOT expand $HOME) + default NOVOSENSE_EDA_PROFILE
+  write(path.join(base, 'config/site.env'), [
+    'NOVOSENSE_EDA_PROFILES="ic618=/apps/eda/env/ic618.csh,ic251=$HOME/must-not-expand.csh"',
+    'NOVOSENSE_EDA_PROFILE="ic618"',
+    '',
+  ].join('\n'));
+  // user.env overrides NOVOSENSE_EDA_PROFILE -> ic251, but CANNOT override NOVOSENSE_EDA_PROFILES
+  assert.deepEqual(launch(), [
+    'NOVOSENSE_EDA_PROFILE=ic251',
+    'NOVOSENSE_EDA_PROFILES=ic618=/apps/eda/env/ic618.csh,ic251=$HOME/must-not-expand.csh',
+  ]);
+  // Process env overrides NOVOSENSE_EDA_PROFILE -> ic261, still CANNOT override NOVOSENSE_EDA_PROFILES
+  assert.deepEqual(launch({ NOVOSENSE_EDA_PROFILE: 'ic261' }), [
+    'NOVOSENSE_EDA_PROFILE=ic261',
+    'NOVOSENSE_EDA_PROFILES=ic618=/apps/eda/env/ic618.csh,ic251=$HOME/must-not-expand.csh',
+  ]);
+});
+
 test('launcher exports dynamic Bridge and managed Virtuoso settings with user and environment precedence', t => {
   const { home, base, env } = launcherFixture(t);
   prepareDsh(base);
@@ -504,7 +554,7 @@ test('launcher exports dynamic Bridge and managed Virtuoso settings with user an
   };
   const defaults = launch();
   assert.ok(defaults.includes('NOVOSENSE_MANAGED_VIRTUOSO_MAX=2'));
-  assert.ok(defaults.includes('NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC=300'));
+  assert.ok(defaults.includes('NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC=1800'));
   assert.ok(defaults.includes('NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB=8192'));
   write(path.join(base, 'config/site.env'), [
     'NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE=29000', 'NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN=400',

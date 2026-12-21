@@ -210,14 +210,8 @@ export interface ClientContextLike {
 /** Read a Cordis service safely without throwing when optional services are absent. */
 export function getService<T>(ctx: ClientContextLike | undefined, name: string): T | undefined {
   if (!ctx) return undefined
-  try {
-    if (typeof ctx.get === 'function') {
-      const value = ctx.get(name)
-      if (value !== undefined) return value as T
-    }
-  } catch {
-    // allow-silent-catch: Cordis can guard uninjected getters. Read the optional service from the context property below.
+  if (typeof ctx.get === 'function') {
+    return ctx.get(name) as T | undefined
   }
-  const direct = (ctx as Record<string, unknown>)[name]
-  return direct as T | undefined
+  return (ctx as Record<string, unknown>)[name] as T | undefined
 }

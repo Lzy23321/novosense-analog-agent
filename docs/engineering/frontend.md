@@ -19,6 +19,10 @@
    - 新增右侧边栏页面（如电路库浏览、设计面板）或自定义文件预览器时，优先遵循 `upstream/DSH-better-sidebar/docs/external-plugin-guide.md` 接入现有侧栏，不重复造第二套侧边栏外壳。
 5. **数据与界面严格分层**
    - 业务逻辑、网络请求、会话聚合放在 Host（`ctx.sessionProjections` + `wire.view`）或独立数据层；前端组件只订阅最小数据切片，不在组件里重算整条会话事件流。
+6. **Cordis 客户端服务须显式声明 `inject` 或走 `ctx.get()`**
+   - DSH 客户端的 Cordis `ctx` Proxy 会拦截所有未在当前 fiber `inject` 中声明的服务属性并抛出 `cannot get property "<name>" without inject`，从而回滚同一 `ctx.inject([...], scope => ...)` 块里已注册的全部副作用（例如整条右侧栏标签、文件预览器与文件操作一起消失）。
+   - **正确做法**：必需服务写入顶层 `export const inject = [...]`；按需服务放进 `ctx.inject(['betterSidebar'], scope => ...)` 并只在回调内读 `scope.betterSidebar`；可选服务统一经 `ctx.get?.('connection')` 读取（`typeof ctx.get === 'function'` 时返回 `undefined` 不得再回退读取 `ctx[name]`）。
+   - **反例**：`novosense-analog-canvas` 曾仅在顶层声明 `export const inject = ['slots', 'locale', 'theme']`，却在辅助类中直接读取 `this.ctx.connection`，在真实宿主中触发 Proxy 抛错并回滚右侧边栏注册。
 
 ## 2. 视觉、主题与样式规则
 

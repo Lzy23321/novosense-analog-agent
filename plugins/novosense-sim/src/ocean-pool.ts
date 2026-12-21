@@ -5,6 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
+import type { ResolvedEdaProfile } from './eda-profile.ts'
 import { buildEdaCommand, buildScrubbedEdaEnv, removeScratchDirectory, resolvePdkHostDir } from './paths.ts'
 import { BoundedTail, killProcessGroup, Semaphore } from './process.ts'
 
@@ -108,6 +109,7 @@ export class OceanPool {
     sessionId: string
     cdsLibPath: string
     edaEnvScript?: string
+    edaProfile?: ResolvedEdaProfile
     timeoutMs: number
     signal?: AbortSignal
     buildJobSkill: (ctx: OceanJobContext, token: string) => Promise<{ jobIlPath: string }>
@@ -121,7 +123,28 @@ export class OceanPool {
     } catch {
       // allow-silent-catch: Canonicalization is optional for worker reuse. The overlay can reference the supplied cds.lib path.
     }
-    const key = `${canonicalCds}::${params.edaEnvScript ?? ''}`
+    let profileKey: string
+    let edaEnvScript: string | undefined
+    if (params.edaProfile) {
+      profileKey = params.edaProfile.key
+      edaEnvScript = params.edaProfile.scriptPath
+    } else if (params.edaEnvScript) {
+      let canonicalScript = params.edaEnvScript
+      try {
+        canonicalScript = realpathSync(params.edaEnvScript)
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code
+        if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'EACCES') {
+          console.warn('[novosense-sim] OceanPool script canonicalization failed:', err)
+        }
+      }
+      profileKey = `script:${canonicalScript}`
+      edaEnvScript = params.edaEnvScript
+    } else {
+      profileKey = 'default'
+      edaEnvScript = undefined
+    }
+    const key = JSON.stringify([canonicalCds, profileKey])
 
     const deadlineMs = performance.now() + params.timeoutMs
     const timeoutSignal = AbortSignal.timeout(Math.ceil(params.timeoutMs))
@@ -149,7 +172,7 @@ export class OceanPool {
 
     try {
       releaseOcean = await this.oceanSlots.acquire(jobSignal)
-      worker = await this.checkoutWorker(key, canonicalCds, params.edaEnvScript, deadlineMs, jobSignal)
+      worker = await this.checkoutWorker(key, canonicalCds, edaEnvScript, deadlineMs, jobSignal)
       const jobCtx: OceanJobContext = {
         workerDir: worker.workerDir,
         cdsLibPath: worker.cdsLibPath,

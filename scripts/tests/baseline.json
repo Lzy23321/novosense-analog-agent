@@ -49,8 +49,8 @@
       "assertions": 21
     },
     "plugins/novosense-analog-canvas/tests/client-sidebar.spec.tsx": {
-      "tests": 16,
-      "assertions": 106
+      "tests": 20,
+      "assertions": 141
     },
     "plugins/novosense-brand/tests/brand.test.ts": {
       "tests": 9,
@@ -69,8 +69,8 @@
       "assertions": 12
     },
     "plugins/novosense-design-library/tests/client-helpers.spec.ts": {
-      "tests": 12,
-      "assertions": 42
+      "tests": 14,
+      "assertions": 47
     },
     "plugins/novosense-design-library/tests/clv-index.spec.ts": {
       "tests": 4,
@@ -108,45 +108,53 @@
       "tests": 15,
       "assertions": 32
     },
+    "plugins/novosense-sim/tests/cdslck.spec.ts": {
+      "tests": 17,
+      "assertions": 93
+    },
     "plugins/novosense-sim/tests/cellview-preflight.spec.ts": {
-      "tests": 14,
-      "assertions": 49
+      "tests": 18,
+      "assertions": 64
+    },
+    "plugins/novosense-sim/tests/eda-profile.spec.ts": {
+      "tests": 9,
+      "assertions": 37
     },
     "plugins/novosense-sim/tests/paths-and-plugin.spec.ts": {
       "tests": 6,
-      "assertions": 62
+      "assertions": 65
     },
     "plugins/novosense-sim/tests/pdk-netlist.spec.ts": {
-      "tests": 11,
-      "assertions": 47
+      "tests": 12,
+      "assertions": 59
     },
     "plugins/novosense-sim/tests/screenshot.spec.ts": {
-      "tests": 10,
-      "assertions": 57
+      "tests": 11,
+      "assertions": 68
     },
     "plugins/novosense-sim/tests/spectre.spec.ts": {
-      "tests": 16,
-      "assertions": 75
+      "tests": 17,
+      "assertions": 87
     },
     "plugins/novosense-sim/tests/virtuoso-guard.spec.ts": {
-      "tests": 25,
-      "assertions": 122
+      "tests": 29,
+      "assertions": 158
     },
     "plugins/novosense-sim/tests/virtuoso-pool.spec.ts": {
-      "tests": 12,
-      "assertions": 80
+      "tests": 17,
+      "assertions": 126
     },
     "plugins/novosense-sim/tests/virtuoso-registry.spec.ts": {
       "tests": 5,
-      "assertions": 30
+      "assertions": 33
     },
     "plugins/novosense-skill-hub/tests/client-detail.spec.ts": {
       "tests": 3,
       "assertions": 17
     },
     "plugins/novosense-skill-hub/tests/client-helpers.spec.ts": {
-      "tests": 32,
-      "assertions": 123
+      "tests": 34,
+      "assertions": 127
     },
     "plugins/novosense-skill-hub/tests/client-project.spec.ts": {
       "tests": 3,
@@ -193,8 +201,8 @@
       "assertions": 49
     },
     "scripts/tests/check-architecture.test.mjs": {
-      "tests": 10,
-      "assertions": 44
+      "tests": 12,
+      "assertions": 58
     },
     "scripts/tests/check-test-integrity.test.mjs": {
       "tests": 8,
@@ -202,7 +210,7 @@
     },
     "scripts/tests/deploy-shared.test.mjs": {
       "tests": 17,
-      "assertions": 241
+      "assertions": 249
     },
     "scripts/tests/eval-agent.test.mjs": {
       "tests": 15,
@@ -229,16 +237,16 @@
       "assertions": 226
     },
     "scripts/tests/firefox-acceptance.test.mjs": {
-      "tests": 4,
-      "assertions": 16
+      "tests": 6,
+      "assertions": 36
     },
     "scripts/tests/firefox-vnc.test.mjs": {
       "tests": 7,
       "assertions": 42
     },
     "scripts/tests/launcher-and-skills.test.mjs": {
-      "tests": 25,
-      "assertions": 193
+      "tests": 26,
+      "assertions": 199
     },
     "scripts/tests/mock-fasthub.test.mjs": {
       "tests": 9,
@@ -262,11 +270,11 @@
     },
     "scripts/tests/versions.test.mjs": {
       "tests": 7,
-      "assertions": 30
+      "assertions": 31
     },
     "scripts/tests/virtuoso-registry.test.mjs": {
-      "tests": 10,
-      "assertions": 63
+      "tests": 11,
+      "assertions": 69
     }
   },
   "allowedSkips": {

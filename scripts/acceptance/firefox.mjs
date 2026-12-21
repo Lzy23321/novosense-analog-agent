@@ -1,12 +1,36 @@
 // Run inside the acceptance worker, with its fresh HOME, mock and authenticated DSH.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { constants, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { once } from 'node:events'
 import { join } from 'node:path'
 import { userInfo } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+
+export const CANVAS_RIGHT_GUIDE_ENTRY_SELECTOR =
+  '[data-sidebar-right-guide] [data-sidebar-right-guide-entry="novosense-analog-canvas"] > button'
+export const GUIDE_MORE_SELECTOR = '[data-sidebar-right-guide] [data-guide-more]'
+export const SIDEBAR_SETTINGS_SELECTOR = '[data-sidebar-settings]'
+export const CANVAS_SETTINGS_TAB_ROW_SELECTOR = '[data-sidebar-settings] [data-settings-row="tab:novosense-analog-canvas"]'
+export const SIDEBAR_SETTINGS_TABS_SELECTOR = '[data-sidebar-settings] [role="tab"], [data-sidebar-settings] button'
+export const SIDEBAR_SETTINGS_GROUP_SELECT_SELECTOR = '[data-sidebar-settings] button[aria-label="设置分组"]'
+
+export function selectCanvasRightGuideButton(root) {
+  const target = root?.querySelector?.(CANVAS_RIGHT_GUIDE_ENTRY_SELECTOR) ?? null
+  if (!target || !target.offsetWidth || target.disabled) return null
+  return target
+}
+
+export function hasRegisteredCanvasTab(root) {
+  if (!root || typeof root.querySelector !== 'function') return false
+  const row = root.querySelector(CANVAS_SETTINGS_TAB_ROW_SELECTOR)
+    ?? root.querySelector('[data-settings-row="tab:novosense-analog-canvas"]')
+  if (!row || !row.offsetWidth) return false
+  const text = row.innerText ?? row.textContent ?? ''
+  return text.includes('模拟电路画布')
+}
 
 async function archive(staging, destination, gitSha, exitCode, ...accounts) {
   const sessions = []
@@ -36,6 +60,7 @@ async function archive(staging, destination, gitSha, exitCode, ...accounts) {
   await writeFile(join(destination, 'report.json'), JSON.stringify(summary, null, 2) + '\n', { flag: 'wx', mode: 0o644 })
 }
 
+async function main() {
 if (process.argv[2] === '--archive') {
   await archive(...process.argv.slice(3))
   process.exit(0)
@@ -201,12 +226,42 @@ async function verifyBrowser() {
   const cli = existsSync(join(base, 'bin/novalab')) ? join(base, 'bin/novalab') : join(base, 'bin/novosense-dsh')
   const login = execFileSync(cli, ['url'], { encoding: 'utf8' }).trim()
   const skillHub = '技能中心\n管理公司、项目与个人 Skill，支持单条启停、提报审核与一键引用'
+  async function openRightSidebarGuide() {
+    const hasGuide = await evaluate(`!!document.querySelector(${JSON.stringify(CANVAS_RIGHT_GUIDE_ENTRY_SELECTOR)})?.offsetWidth`)
+    if (hasGuide) return
+    const hasStartTab = await evaluate(`[...document.querySelectorAll('[role="tab"]')].some(el => el.offsetWidth && el.innerText.trim() === '开始')`)
+    if (hasStartTab) {
+      await click('[role="tab"]', '开始')
+    } else {
+      await click('button[aria-label="新标签页"]')
+    }
+  }
   async function canvasSmoke(theme) {
     await viewport(1440, 900)
-    await click('button[aria-label="新标签页"]')
-    const entry = await until('模拟电路画布侧栏入口', () => evaluate(`
-      [...document.querySelectorAll('button')].find(el => el.offsetWidth && el.innerText.split('\\n')[0].trim() === '模拟电路画布')?.innerText.trim()`))
-    await button(entry)
+    await openRightSidebarGuide()
+    await until('右侧边栏开始页的模拟电路画布卡片', () => evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(CANVAS_RIGHT_GUIDE_ENTRY_SELECTOR)})
+      return !!(el && el.offsetWidth && !el.disabled)
+    })()`))
+    await click(GUIDE_MORE_SELECTOR)
+    await click('[role="menuitem"]', '侧边栏设置')
+    await until('侧边栏设置面板', () => evaluate(`!!document.querySelector(${JSON.stringify(SIDEBAR_SETTINGS_SELECTOR)})?.offsetWidth`))
+    const hasTabsRail = await evaluate(`
+      [...document.querySelectorAll(${JSON.stringify(SIDEBAR_SETTINGS_TABS_SELECTOR)})]
+        .some(el => el.offsetWidth && !el.disabled && el.innerText.trim() === '标签页')
+    `)
+    if (hasTabsRail) {
+      await click(SIDEBAR_SETTINGS_TABS_SELECTOR, '标签页')
+    } else {
+      await click(SIDEBAR_SETTINGS_GROUP_SELECT_SELECTOR)
+      await click('[role="menuitem"]', '标签页')
+    }
+    await until('侧边栏设置「标签页」包含模拟电路画布（tab:novosense-analog-canvas）', () => evaluate(`(() => {
+      const row = document.querySelector(${JSON.stringify(CANVAS_SETTINGS_TAB_ROW_SELECTOR)})
+      return !!(row && row.offsetWidth && (row.innerText || '').includes('模拟电路画布'))
+    })()`))
+    await openRightSidebarGuide()
+    await click(CANVAS_RIGHT_GUIDE_ENTRY_SELECTOR)
     const editor = await until('Analog Canvas 离线编辑器', async () => {
       const origin = await evaluate(`(() => {
         const frame = document.querySelector('.ns-canvas-panel iframe.ns-canvas-frame')
@@ -445,3 +500,8 @@ async function verifyBrowser() {
   await canvasSmoke('dark')
   await call('session.end', {})
 }
+}
+
+const isMain = Boolean(process.argv[1]) && existsSync(process.argv[1]) &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+if (isMain) await main()

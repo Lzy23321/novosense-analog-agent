@@ -11,6 +11,7 @@ import { createScreenshotTool } from './screenshot.ts'
 import { createSpectreTool, resolveSpectreLimits, SpectreService } from './spectre.ts'
 import {
   type BashApprovalHookContext,
+  createVirtuosoCheckLocksTool,
   createVirtuosoCheckTool,
   createVirtuosoDismissDialogTool,
   createVirtuosoListInstancesTool,
@@ -99,22 +100,29 @@ export function apply(context: Context): void {
   const grants = new WeakMap<SessionLike, () => void>()
   const sessionsById = new Map<string, SessionLike>()
   const pendingCleanups = new Set<Promise<void>>()
-  const bashApprovalHook = installVirtuosoBashApprovalHook(ctx)
+
+  const tryGetWorkspaceDir = (sessionId: string, live?: SessionLike): string | undefined => {
+    const direct = live?.workingDirectory?.get()
+    if (direct && isAbsolute(direct)) return direct
+    const session = sessionsById.get(sessionId) ?? live
+    if (!session) return undefined
+    const workspace = ctx.workingDirectory.get(session)
+    return workspace && isAbsolute(workspace) ? workspace : undefined
+  }
 
   const getWorkspaceDir = (sessionId: string, live?: SessionLike): string => {
     try {
-      const direct = live?.workingDirectory?.get()
-      if (direct && isAbsolute(direct)) return direct
-      const session = sessionsById.get(sessionId) ?? live
-      if (session) {
-        const workspace = ctx.workingDirectory.get(session)
-        if (workspace && isAbsolute(workspace)) return workspace
-      }
+      const workspace = tryGetWorkspaceDir(sessionId, live)
+      if (workspace) return workspace
     } catch (cause) {
       throw new Error('Could not resolve workspace for session ' + sessionId, { cause })
     }
     throw new Error('No workspace directory available for session ' + sessionId)
   }
+
+  const bashApprovalHook = installVirtuosoBashApprovalHook(ctx, {
+    getWorkspaceDir: tryGetWorkspaceDir,
+  })
 
   const grantSession = (session: SessionLike): void => {
     sessionsById.set(session.id, session)
@@ -172,8 +180,10 @@ export function apply(context: Context): void {
     workspaceDir: getWorkspaceDir(sessionId, session),
     clvCatalog: ctx.get('clvCatalog') as ClvCatalogLike | undefined,
   }))))
+  const getSessionInstanceIds = (sessionId: string) => virtuosoPool.getSessionInstanceIds(sessionId)
   ctx.effect(() => ctx.tools.register(createVirtuosoCheckTool({
     getWorkspaceDir,
+    getSessionInstanceIds,
     resolveLaunchDir: async (sessionId, signal, session) => {
       const workspaceDir = getWorkspaceDir(sessionId, session)
       const clvCatalog = ctx.get('clvCatalog') as ClvCatalogLike | undefined
@@ -185,8 +195,9 @@ export function apply(context: Context): void {
       }
     },
   })))
-  ctx.effect(() => ctx.tools.register(createVirtuosoDismissDialogTool({ getWorkspaceDir })))
+  ctx.effect(() => ctx.tools.register(createVirtuosoDismissDialogTool({ getWorkspaceDir, getSessionInstanceIds })))
   ctx.effect(() => ctx.tools.register(createVirtuosoListInstancesTool({ getWorkspaceDir })))
+  ctx.effect(() => ctx.tools.register(createVirtuosoCheckLocksTool({ getWorkspaceDir })))
   ctx.effect(() => ctx.tools.register(createVirtuosoEnsureSessionTool({
     pool: virtuosoPool,
     getWorkspaceDir,
@@ -198,8 +209,12 @@ export function apply(context: Context): void {
       return status.binding?.cdsLibPath
     },
   })))
-  ctx.effect(() => ctx.tools.register(createVirtuosoPreflightTool({ getWorkspaceDir })))
-  ctx.effect(() => ctx.tools.register(createScreenshotTool(ctx, { userSimDir, getWorkspaceDir })))
+  ctx.effect(() => ctx.tools.register(createVirtuosoPreflightTool({ getWorkspaceDir, getSessionInstanceIds })))
+  ctx.effect(() => ctx.tools.register(createScreenshotTool(ctx, {
+    userSimDir,
+    getWorkspaceDir,
+    getSessionInstanceIds: sessionId => virtuosoPool.getSessionInstanceIds(sessionId),
+  })))
 
   ctx.effect(() => ctx.systemPrompt.section({
     name,
@@ -212,11 +227,11 @@ export function apply(context: Context): void {
         `## 仿真运行环境（novosense-sim）`,
         ...(hideSpectreSkillHint ? [] : [`- 编写独立 Spectre 网表或调用 \`spectre_run\` 前先加载 \`ns-spectre-run\` 技能。探索性仿真用单点 \`scratch\` 模式，不往工作区写入临时文件。`]),
         `- 需要实例化工艺 PDK 器件（MOS、BJT、电阻、电容、二极管、电感等）时，先调用 \`pdk_netlist_gen\` 触发完整 CDF 回调、检查参数钳位并导出真实 Spectre 网表行。凭记忆手写简化实例行容易漏掉 \`as/ad/ps/pd\`、分段、寄生参数或工艺最小尺寸钳位。`,
-        `- 在 \`workspace-write\`、\`read-only\` 等受限沙盒模式下，\`bash\` 运行在 \`bwrap\` 内，每条命令使用独立的临时 \`/tmp\`（\`--tmpfs /tmp\`）并隔离宿主机 \`/proc\`（\`--unshare-pid\`）。「自动审查」和「完全权限」模式不经过 \`bwrap\`。`,
-        `- 所有权限模式下，跨命令传递或与宿主机 Virtuoso 共享的文件一律放在当前工作区或 \`$VB_REMOTE_SCRATCH_ROOT\`（\`${vbIpcTmpDir}\`），切勿依赖 \`/tmp\`。排查宿主机弹窗一律使用 \`virtuoso_check_connection\`。`,
+        `- 在 \`workspace-write\`、\`read-only\` 等受限沙盒模式下，启用 \`bwrap\` 后端时 \`bash\` 运行在独立 PID 命名空间内（\`workspace-write\` 为 \`--unshare-pid\` + 独立 \`--tmpfs /tmp\`，\`read-only\` 为 \`--unshare-pid\` + 只读根 \`/tmp\`；若回退为 Landlock 后端则不隔离 PID），此时 \`ps\`/\`pgrep\` 看不到宿主机 Virtuoso 进程，严禁用 \`ps\` 判断宿主机 Virtuoso 存活或 \`.cdslck\` 是否陈旧。「自动审查」（\`auto-review\`）和「完全权限」（\`full-access\`）模式不经过 \`bwrap\`。`,
+        `- 所有权限模式下，跨命令传递或与宿主机 Virtuoso 共享的文件一律放在当前工作区或 \`$VB_REMOTE_SCRATCH_ROOT\`（\`${vbIpcTmpDir}\`），切勿依赖 \`/tmp\`。查 Bridge 实例一律用 \`virtuoso_list_instances\` / \`virtuoso_check_connection\`，查 \`.cdslck\` 归属一律用 \`virtuoso_check_locks\`，排查宿主机弹窗一律使用 \`virtuoso_check_connection\`。`,
         `- 外置可写热盘为 \`${userSimDir}\`。已配置 \`VB_CACHE_DIR\` 和 \`VB_REMOTE_SCRATCH_ROOT\`。默认 \`python3\` 含 \`numpy\`、\`matplotlib\`、\`Pillow\`、\`virtuoso_bridge\`。`,
-        `- 首次操作用户已打开的 Cadence Virtuoso GUI（原理图、符号、版图、Maestro、SOS）前调用一次 \`virtuoso_check_connection\`。同一实例后续正常时无需重复检查。Bridge 断开时严禁用 \`virtuoso -nograph\` 绕过。`,
-        `- 若用户未打开目标 \`cds.lib\` 对应的 Virtuoso GUI、状态未知或明确允许后台执行，调用一次 \`virtuoso_ensure_session\`。优先复用匹配的空闲 GUI，否则在独立 Xvfb 中启动托管实例。本轮沿用返回的实例 ID 和端口，轮次结束后才开始空闲回收。禁用或启动失败时说明原因和下一步，不要重试或自行启动。`,
+        `- 仅当用户明确指名/要求操作用户已打开的桌面 Cadence Virtuoso GUI（原理图、符号、版图、Maestro、SOS）时，首次操作前调用一次 \`virtuoso_check_connection\`；用户未明确要求操作桌面 GUI 时绝不主动探测、打扰或附着桌面 GUI。同一实例后续正常时无需重复检查。Bridge 断开时严禁用 \`virtuoso -nograph\` 绕过。`,
+        `- 默认走静默托管 Xvfb：无论桌面 GUI 未打开、状态未知（即使桌面已打开未挂 Bridge 的 Virtuoso）还是用户明确允许后台执行，一律直接调用一次 \`virtuoso_ensure_session\` 在独立 Xvfb 中启动或复用托管实例（绝不打扰或附着用户桌面 GUI）。本轮沿用返回的 \`instance_id\` 和端口，轮次结束后按空闲 TTL 与活跃仿真保护机制回收；多版本工艺可通过 \`eda_profile\` 切换。禁用或启动失败时说明原因和下一步，不要重试或自行启动。`,
         `- 多个实例无法区分时，调用 \`virtuoso_list_instances\` 请用户选择 \`instance_id\`，后续操作沿用同一 ID。`,
         `- CIW 超时或报 \`IPC lane is busy\` 时，调用 \`virtuoso_check_connection\` 在宿主机读取阻塞的 X11 弹窗和对应的 \`CDS.log\`。确认弹窗后用 \`virtuoso_dismiss_dialog(window_id, expected_title, action, instance_id)\` 精准关窗，修复根因后继续。`,
         `- 编辑已有 CellView 前先调用 \`virtuoso_preflight_cellview\`。若已锁定或已在用户界面打开，只编辑自动创建的并排草稿，合并回原件前请工程师确认。`,
@@ -244,6 +259,7 @@ export { SpectreService, scanSpectreLog, writeJsonAtomic } from './spectre.ts'
 export { OceanPool, resolveIdleTtlSec } from './ocean-pool.ts'
 export { PdkNetlistService, parseSpiceNumber, detectClampedParams, extractInstanceLines } from './pdk-netlist.ts'
 export {
+  createVirtuosoCheckLocksTool,
   createVirtuosoCheckTool,
   createVirtuosoDismissDialogTool,
   createVirtuosoListInstancesTool,
@@ -266,7 +282,10 @@ export {
 } from './virtuoso-registry.ts'
 export {
   createVirtuosoEnsureSessionTool,
+  DEFAULT_IDLE_TTL_SEC,
   hasActiveSimulationChild,
+  inspectSimulationChildren,
+  probeWorkerActivity,
   resolveVirtualDisplayServer,
   VirtuosoPool,
 } from './virtuoso-pool.ts'

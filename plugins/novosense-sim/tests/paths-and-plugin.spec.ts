@@ -107,11 +107,13 @@ describe('paths and plugin lifecycle', () => {
   it('builds argv-safe EDA wrapper commands for sh and csh scripts', () => {
     const sh = buildEdaCommand('spectre', ['-format', 'psfascii', 'a.scs'], '/opt/env.sh')
     expect(sh.cmd).toBe('bash')
+    expect(sh.args[1]).toContain('_novosense_rc=$?; if [ "$_novosense_rc" -ne 0 ]; then exit "$_novosense_rc"; fi')
     expect(sh.args).toContain('/opt/env.sh')
     expect(sh.args.at(-1)).toBe('a.scs')
 
     const csh = buildEdaCommand('ocean', ['-nograph'], '/opt/env.csh')
     expect(csh.cmd).toBe('csh')
+    expect(csh.args[2]).toContain('&& shift && exec $argv:q')
     expect(csh.args).toContain('/opt/env.csh')
     expect(csh.args.at(-1)).toBe('-nograph')
   })
@@ -167,7 +169,7 @@ describe('paths and plugin lifecycle', () => {
       }
 
       apply(fakeCtx as never)
-      expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances', 'virtuoso_ensure_session', 'virtuoso_preflight_cellview', 'capture_screenshot'])
+      expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances', 'virtuoso_check_locks', 'virtuoso_ensure_session', 'virtuoso_preflight_cellview', 'capture_screenshot'])
       for (const tool of registeredTools) {
         expect(tool.description, tool.name).toMatch(/\p{Script=Han}/u)
         checkParameterDescriptions(tool.name, tool.parameters)
@@ -176,7 +178,7 @@ describe('paths and plugin lifecycle', () => {
       expect(promptSections[0]).toMatch(/workspace-write.*read-only.*受限沙盒.*bwrap/)
       expect(promptSections[0]).toMatch(/自动审查.*完全权限.*不经过 `bwrap`/)
       expect(promptSections[0]).toMatch(/用户已打开.*virtuoso_check_connection/)
-      expect(promptSections[0]).toMatch(/未打开.*明确允许后台执行.*virtuoso_ensure_session/)
+      expect(promptSections[0]).toMatch(/默认.*virtuoso_ensure_session/)
       expect(promptSections[0]).toMatch(/virtuoso_list_instances.*用户选择.*instance_id/)
       expect(promptSections[0]).toContain('仿真运行环境（novosense-sim）')
       expect(promptSections[0]).toContain('探索性仿真用单点 `scratch`')
@@ -210,6 +212,7 @@ describe('paths and plugin lifecycle', () => {
       )
       for (const tool of registeredTools.slice(0, 2)) {
         expect(tool.parameters.properties).not.toHaveProperty('eda_env_script')
+        expect(tool.parameters.properties).toHaveProperty('eda_profile')
         const args = { eda_env_script: 'ignored.sh', devices: [{ instance_name: 'M1', lib: 'lib', cell: 'mos' }] }
         await expect(tool.execute(args, { signal: new AbortController().signal } as ToolRunContext))
           .rejects.toThrow(/configured by the host/)

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+﻿import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -83,23 +83,45 @@ describe('lock-safe preflight', () => {
     expect(readdirSync(libDir)).toEqual(['amp'])
   })
 
-  it('parses Cadence lock stakes, preserves binary bytes, filters recursively and tracks the saved source', async () => {
+  it('parses Cadence lock stakes via shared cdslck parser, separates ProcessCreationTime_UTC from TimeEditLocked, and tracks the saved source', async () => {
     writeFileSync(join(cellDir, 'data.dm'), binary)
     writeFileSync(join(cellDir, 'data.dm.lck'), 'Host: local\nUser=me\nPid 42\nTime yesterday')
-    writeFileSync(join(viewDir, 'sch.oa.cdslck'), 'HostName cad\nLoginName dev\nProcessIdentifier 101\nTimeEditLocked today')
+    writeFileSync(
+      join(viewDir, 'sch.oa.cdslck'),
+      [
+        'LockStakeVersion 1.1',
+        'HostName cad',
+        'LoginName dev',
+        'ProcessIdentifier 101',
+        'ProcessCreationTime_UTC 1700001234',
+        'TimeEditLocked today',
+        '',
+        '# Previous Edit Lock Owner',
+        'LockStakeVersion 1.1',
+        'HostName oldhost',
+        'LoginName olduser',
+        'ProcessIdentifier 888',
+      ].join('\n'),
+    )
     writeFileSync(join(viewDir, 'sch.oa.cdslck.host.101'), binary)
     mkdirSync(join(viewDir, 'sub'))
     writeFileSync(join(viewDir, 'sub/keep'), 'keep')
     writeFileSync(join(viewDir, 'sub/drop.lck'), 'host:user:99:session')
     symlinkSync(join(root, 'cds.lib'), join(viewDir, 'sub/link'))
-    const result = await preflightCellViewMutation({ ...original, cdsLibPath })
+    const result = await preflightCellViewMutation(
+      { ...original, cdsLibPath },
+      { cdslckOptions: { localHostname: 'myhost', procReader: { readProcStat: () => ({ kind: 'not_found' }), readBootTimeSec: () => 1_700_000_000 } } },
+    )
     expect(result).toMatchObject({ action: 'draft_fork', conflict: true, original, gui_state: 'closed', source_oa_sha256: sha })
     expect(result.lock_files).toHaveLength(4)
     expect(result.lock_files).toEqual(expect.arrayContaining([
-      expect.objectContaining({ host: 'local', user: 'me', pid: 42, time: 'yesterday' }),
-      expect.objectContaining({ host: 'cad', user: 'dev', pid: 101, time: 'today' }),
-      expect.objectContaining({ host: 'host', user: 'user', pid: 99 }),
-      { path: join(viewDir, 'sch.oa.cdslck.host.101') },
+      expect.objectContaining({ host: 'local', user: 'me', pid: 42, time: 'yesterday', status: 'remote_host' }),
+      expect.objectContaining({
+        host: 'cad', user: 'dev', pid: 101, time: 'today',
+        process_creation_time_utc: 1700001234, status: 'remote_host',
+      }),
+      expect.objectContaining({ host: 'host', user: 'user', pid: 99, status: 'remote_host' }),
+      expect.objectContaining({ path: join(viewDir, 'sch.oa.cdslck.host.101'), status: 'unknown' }),
     ]))
     expect(result.target.cell).toMatch(/^amp__ai_draft_[a-f0-9]{6}$/)
     expect(result.engineer_notice).toContain(`analog/${result.target.cell}/schematic`)
@@ -117,6 +139,17 @@ describe('lock-safe preflight', () => {
     writeFileSync(join(viewDir, 'sch.oa'), 'new save')
     expect(await verifyOriginalUnchanged(viewDir, sha)).toBe(false)
     expect(readFileSync(join(draft, 'schematic/sch.oa'))).toEqual(binary)
+  })
+
+  it('conservatively chooses draft_fork on uncertain, conflicting, or remote locks', async () => {
+    writeFileSync(
+      join(viewDir, 'sch.oa.cdslck'),
+      'LockStakeVersion 1.1\nHostName h1\nHostName h2\nProcessIdentifier 101\n',
+    )
+    const result = await preflightCellViewMutation({ ...original, cdsLibPath })
+    expect(result.action).toBe('draft_fork')
+    expect(result.conflict).toBe(true)
+    expect(result.lock_files[0]?.status).toBe('unknown')
   })
 
   it('detects an isolated cell-level binary lock and hashes every OA in nonstandard views', async () => {
@@ -164,49 +197,107 @@ describe('lock-safe preflight', () => {
   })
 })
 
-describe('live GUI preflight', () => {
-  it('respects cancellation without turning it into a draft', async () => {
-    register()
-    const controller = new AbortController()
-    const probeGui = async () => {
-      controller.abort(new Error('cancelled'))
-      return 'unknown_busy' as const
-    }
-    await expect(preflightCellViewMutation({ ...original, cdsLibPath }, { signal: controller.signal, probeGui })).rejects.toThrow('cancelled')
-    expect(readdirSync(libDir)).toEqual(['amp'])
-  })
-
-  it.each(['open_readonly', 'open_edit', 'open_unsaved', 'ciw_busy', 'unknown_busy'] as const)('forks for %s even without disk locks', async state => {
+describe('GUI preflight policy (no unsolicited desktop GUI probing)', () => {
+  it('never executes SKILL on an unsolicited user desktop GUI and conservatively forks a draft', async () => {
     const alias = join(root, 'alias.lib')
     symlinkSync(cdsLibPath, alias)
-    const gui = register(process.pid, 'gui', alias)
-    register(process.ppid, 'managed_xvfb')
-    const probeGui = vi.fn(async () => state)
+    register(process.pid, 'gui', alias)
+    register(process.ppid, 'managed_xvfb', cdsLibPath)
+    const probeGui = vi.fn(async () => 'closed' as const)
+
     const result = await preflightCellViewMutation({ ...original, cdsLibPath }, { probeGui })
-    expect(probeGui).toHaveBeenCalledExactlyOnceWith(gui, original, expect.any(AbortSignal))
-    expect(result).toMatchObject({ conflict: true, action: 'draft_fork', lock_files: [], gui_state: state === 'ciw_busy' ? 'unknown_busy' : state })
+    expect(probeGui).not.toHaveBeenCalled()
+    expect(result).toMatchObject({
+      conflict: true,
+      action: 'draft_fork',
+      lock_files: [],
+      gui_state: 'unknown_busy',
+    })
+    expect(result.conflict_reasons[0]).toContain('不主动探测')
     expect(result.target.cell).not.toBe(original.cell)
   })
 
-  it('checks every matching GUI and treats an unreachable one as unsafe', async () => {
-    register()
-    register(process.ppid)
-    const probeGui = vi.fn(async (record: VirtuosoInstanceRecord) => {
-      if (record.pid === process.pid) throw new Error('unreachable')
-      return 'closed' as const
+  it('allows direct edit when only a managed_xvfb instance is registered and no disk locks exist', async () => {
+    register(process.pid, 'managed_xvfb', cdsLibPath)
+    const probeGui = vi.fn(async () => 'open_edit' as const)
+    const result = await preflightCellViewMutation({ ...original, cdsLibPath }, { probeGui })
+    expect(probeGui).not.toHaveBeenCalled()
+    expect(result).toMatchObject({
+      conflict: false,
+      action: 'direct',
+      target: original,
+      gui_state: 'closed',
     })
-    expect(await queryGuiCellViewState({ ...original, cdsLibPath }, { probeGui })).toBe('unknown_busy')
-    expect(probeGui).toHaveBeenCalledTimes(2)
   })
 
-  it('does not probe an unrelated GUI even if it is the only instance', async () => {
+  it('does not probe an unrelated desktop GUI on a different cds.lib', async () => {
     register(process.pid, 'gui', join(root, 'other.lib'))
     const probeGui = vi.fn(async () => 'open_edit' as const)
     expect(await queryGuiCellViewState({ ...original, cdsLibPath }, { probeGui })).toBe('closed')
     expect(probeGui).not.toHaveBeenCalled()
   })
 
-  it('uses the registered endpoint, checks PID and rejects unknown responses in the Python probe', async () => {
+  it('probes an explicitly requested instanceId and respects cancellation without creating a draft', async () => {
+    const gui = register()
+    const controller = new AbortController()
+    const probeGui = async () => {
+      controller.abort(new Error('cancelled'))
+      return 'unknown_busy' as const
+    }
+    await expect(
+      preflightCellViewMutation({ ...original, cdsLibPath, instanceId: gui.instance_id }, { signal: controller.signal, probeGui }),
+    ).rejects.toThrow('cancelled')
+    expect(readdirSync(libDir)).toEqual(['amp'])
+  })
+
+  it.each(['open_readonly', 'open_edit', 'open_unsaved', 'ciw_busy', 'unknown_busy'] as const)(
+    'forks for explicit instanceId state %s even without disk locks',
+    async state => {
+      const alias = join(root, 'alias.lib')
+      symlinkSync(cdsLibPath, alias)
+      const gui = register(process.pid, 'gui', alias)
+      register(process.ppid, 'managed_xvfb')
+      const probeGui = vi.fn(async () => state)
+      const result = await preflightCellViewMutation({ ...original, cdsLibPath, instanceId: gui.instance_id }, { probeGui })
+      expect(probeGui).toHaveBeenCalledExactlyOnceWith(gui, original, expect.any(AbortSignal))
+      expect(result).toMatchObject({
+        conflict: true,
+        action: 'draft_fork',
+        lock_files: [],
+        gui_state: state === 'ciw_busy' ? 'unknown_busy' : state,
+      })
+      expect(result.target.cell).not.toBe(original.cell)
+    },
+  )
+
+  it('returns unknown_busy (never closed) when an explicit instanceId is missing or unreachable', async () => {
+    const gui = register()
+    const probeGui = vi.fn(async () => {
+      throw new Error('unreachable')
+    })
+    expect(await queryGuiCellViewState({ ...original, cdsLibPath, instanceId: gui.instance_id }, { probeGui })).toBe('unknown_busy')
+    expect(probeGui).toHaveBeenCalledTimes(1)
+
+    expect(await queryGuiCellViewState({ ...original, cdsLibPath, instanceId: 'gui-999999-1' }, { probeGui })).toBe('unknown_busy')
+    expect(probeGui).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects a foreign session managed_xvfb instanceId before probing SKILL', async () => {
+    const foreign = register(process.pid, 'managed_xvfb', cdsLibPath)
+    const probeGui = vi.fn(async () => 'closed' as const)
+    expect(await queryGuiCellViewState(
+      { ...original, cdsLibPath, instanceId: foreign.instance_id },
+      { probeGui, allowedManagedIds: new Set(['managed-other-session']) },
+    )).toBe('unknown_busy')
+    expect(probeGui).not.toHaveBeenCalled()
+    expect(await queryGuiCellViewState(
+      { ...original, cdsLibPath, instanceId: foreign.instance_id },
+      { probeGui, allowedManagedIds: new Set([foreign.instance_id]) },
+    )).toBe('closed')
+    expect(probeGui).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses the registered endpoint, checks PID and rejects unknown responses in the Python probe when instanceId is explicit', async () => {
     const gui = register()
     writeFileSync(join(root, 'virtuoso_bridge.py'), `
 from types import SimpleNamespace
@@ -224,7 +315,7 @@ class VirtuosoClient:
         return SimpleNamespace(ok=True, output=os.environ['TEST_OUTPUT'])
 `)
     const env = { ...process.env, NOVOSENSE_BASE_DIR: '', PYTHONPATH: root, TEST_PID: String(gui.pid), TEST_OUTPUT: '"open_unsaved"' }
-    const input = { ...original, cdsLibPath }
+    const input = { ...original, cdsLibPath, instanceId: gui.instance_id }
     expect(await queryGuiCellViewState(input, { env })).toBe('open_unsaved')
     env.TEST_OUTPUT = 'nil'
     expect(await queryGuiCellViewState(input, { env })).toBe('unknown_busy')

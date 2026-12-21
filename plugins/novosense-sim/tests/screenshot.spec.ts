@@ -43,7 +43,12 @@ function execution(signal = new AbortController().signal, routed = true) {
 
 const svgArgs = { source: 'svg', svg_path: '图 #1.svg' }
 
-function fixture(modalities = ['text'], svgLibrary?: string, store = true) {
+function fixture(
+  modalities = ['text'],
+  svgLibrary?: string,
+  store = true,
+  getSessionInstanceIds?: (sessionId: string) => readonly string[],
+) {
   const resolveModelInfo = vi.fn(async () => ({ inputModalities: modalities }))
   const ref = {
     attachmentId: 'a'.repeat(64), mediaType: 'image/png' as const, bytes: 123, name: 'shot.png',
@@ -53,19 +58,26 @@ function fixture(modalities = ['text'], svgLibrary?: string, store = true) {
   function get(name: 'llm'): { resolveModelInfo: typeof resolveModelInfo }
   function get(name: 'attachments'): { saveImage: typeof saveImage } | undefined
   function get(name: string) { return name === 'llm' ? { resolveModelInfo } : store ? { saveImage } : undefined }
-  const tool = createScreenshotTool({ get }, { userSimDir: sim, getWorkspaceDir: () => workspace, svgLibrary, env })
+  const tool = createScreenshotTool({ get }, {
+    userSimDir: sim, getWorkspaceDir: () => workspace, getSessionInstanceIds, svgLibrary, env,
+  })
   return { tool, resolveModelInfo, saveImage, ref }
 }
 
-function registerInstance(display: string, log = '') {
-  const kind = log ? 'managed_xvfb' : 'gui'
-  const pid = process.pid
+function registerInstance(
+  display: string,
+  log = '',
+  opts: { kind?: 'gui' | 'managed_xvfb'; pid?: number; port?: number } = {},
+) {
+  const kind = opts.kind ?? (log ? 'managed_xvfb' : 'gui')
+  const pid = opts.pid ?? process.pid
+  const port = opts.port ?? 29282
   const start = readProcStartTicks(pid)
   const instance_id = `${kind}-${pid}-${start}`
   const now = new Date().toISOString()
   writeFileSync(join(root, `${pid}.json`), JSON.stringify({
     schema_version: 1, instance_id, kind, pid, start_ticks: start, boot_id: readCurrentBootId(),
-    host: '127.0.0.1', port: 29282, display, cwd: workspace, cds_lib_path: join(workspace, 'cds.lib'),
+    host: '127.0.0.1', port, display, cwd: workspace, cds_lib_path: join(workspace, 'cds.lib'),
     cds_log_path: log, identity_path: join(root, 'identity'), log_path: '', started_at: now, updated_at: now,
   }), { mode: 0o600 })
   return instance_id
@@ -236,18 +248,25 @@ describe('capture_screenshot', () => {
     expect(existsSync(opts.cwd)).toBe(false)
   })
 
-  it('selects the private Xauthority for managed screenshots only', async () => {
-    const { tool } = fixture()
+  it('selects the private Xauthority for managed screenshots only and blocks cross-session managed access', async () => {
     const dir = join(root, 'managed-virtuoso', 'worker-test')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const auth = join(dir, 'Xauthority')
     writeFileSync(auth, '', { mode: 0o600 })
     const instance_id = registerInstance(':108', join(dir, 'CDS.log'))
+    const { tool: otherTool } = fixture(['text'], undefined, true, () => [])
+    const { tool } = fixture(['text'], undefined, true, () => [instance_id])
     const spy = vi.spyOn(processes, 'spawnManaged').mockReturnValue({
       pid: undefined, cancel: vi.fn(), promise: Promise.resolve({
         exitCode: 1, exitSignal: null, stdoutTail: '', stderrTail: 'offline', elapsedMs: 1,
       }),
     })
+    // Cross-session explicit instance_id targeting another session's managed worker MUST be blocked.
+    const crossSession = await otherTool.execute({ source: 'virtuoso', instance_id }, execution())
+    expect(crossSession).toMatchObject({ ok: false, code: 'INSTANCE_UNAVAILABLE' })
+    const crossDisplay = await otherTool.execute({ source: 'screen', display: ':108.0' }, execution())
+    expect(crossDisplay).toMatchObject({ ok: false, code: 'INSTANCE_UNAVAILABLE' })
+    expect(spy).not.toHaveBeenCalled()
     await tool.execute({ source: 'virtuoso', instance_id }, execution())
     await tool.execute({ source: 'screen', display: ':108.0' }, execution())
     await tool.execute({ source: 'screen', display: ':109' }, execution())
@@ -310,5 +329,41 @@ VirtuosoClient.local = lambda **kwargs: SimpleNamespace(
     await expect(tool.execute(svgArgs, execution(controller.signal))).rejects.toThrow('cancelled by test')
     expect(existsSync(spy.mock.calls[0][2].cwd)).toBe(false)
     expect(readdirSync(sim)).toEqual([])
+  })
+
+  it('enforces session isolation and refuses unsolicited user GUI or cross-session managed fallback without explicit instance_id', async () => {
+    const guiId = registerInstance(':0', '', { kind: 'gui', pid: process.pid, port: 65003 })
+    const managedId = registerInstance(':108', '', { kind: 'managed_xvfb', pid: process.ppid, port: 29282 })
+    const spy = vi.spyOn(processes, 'spawnManaged').mockReturnValue({
+      pid: undefined, cancel: vi.fn(), promise: Promise.resolve({
+        exitCode: 1, exitSignal: null, stdoutTail: '{"code":"BRIDGE_ERROR","error":"offline"}', stderrTail: '', elapsedMs: 1,
+      }),
+    })
+
+    // 1. Without instance_id and with no leased worker for this session -> MUST fail closed (never touch GUI or other session's worker!).
+    const unleased = fixture(['text'], undefined, true, () => [])
+    await expect(unleased.tool.execute({ source: 'virtuoso' }, execution())).resolves.toMatchObject({
+      ok: false, code: 'INSTANCE_UNAVAILABLE',
+    })
+    expect(spy).not.toHaveBeenCalled()
+
+    // 2. Without instance_id when this session owns managedId -> routes strictly to managedId!
+    const leased = fixture(['text'], undefined, true, () => [managedId])
+    await leased.tool.execute({ source: 'virtuoso' }, execution())
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(spy.mock.calls[0][1][4])).toMatchObject({ port: 29282, pid: process.ppid })
+
+    // 3. Explicit instance_id targeting desktop GUI on port 65003 is honored!
+    await unleased.tool.execute({ source: 'virtuoso', instance_id: guiId }, execution())
+    expect(spy).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(spy.mock.calls[1][1][4])).toMatchObject({ port: 65003, pid: process.pid })
+
+    // 4. Conflicting explicit instance_id + forced RB_PORT_OVERRIDE is rejected before spawning!
+    env.RB_PORT_OVERRIDE = '27000'
+    const conflict = fixture(['text'], undefined, true, () => [])
+    await expect(conflict.tool.execute({ source: 'virtuoso', instance_id: guiId }, execution())).resolves.toMatchObject({
+      ok: false, code: 'INSTANCE_UNAVAILABLE', error: expect.stringContaining('冲突'),
+    })
+    expect(spy).toHaveBeenCalledTimes(2)
   })
 })

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ClientContextLike, ClientLocaleServiceLike, ReferenceInsertLike, TokenSpanLike } from '../src/client/client-context.ts'
+import { getService, type ClientContextLike, type ClientLocaleServiceLike, type ReferenceInsertLike, type TokenSpanLike } from '../src/client/client-context.ts'
 import {
   appendOffset,
   appendText,
@@ -308,5 +308,33 @@ describe('mention rule and @ trigger source', () => {
     expect(await source.codec.serialize('@clv[test_prj/bg_core/schematic]')).toBe('@clv[test_prj/bg_core/schematic]')
     expect(source.openReference?.({ sessionId: 's1' }, { ref: '@clv[test_prj/bg_core/schematic]' })).toBe(true)
     expect(onReveal).toHaveBeenCalledWith('s1', { library: 'test_prj', cell: 'bg_core', view: 'schematic' })
+  })
+})
+
+describe('getService strict Cordis proxy safety', () => {
+  it('returns undefined from ctx.get() without falling back to uninjected property access on a strict Cordis Proxy', () => {
+    const accessed: string[] = []
+    const strictCtx = new Proxy<ClientContextLike>(
+      {
+        get: (name: string) => (name === 'locale' ? { getSnapshot: () => ({ active: 'zh' }), subscribe: () => () => {} } : undefined),
+      },
+      {
+        get(target, prop, receiver) {
+          if (prop === 'get') return Reflect.get(target, prop, receiver)
+          accessed.push(String(prop))
+          throw new Error(`cannot get property "${String(prop)}" without inject`)
+        },
+      },
+    )
+
+    expect(getService(strictCtx, 'betterSidebar')).toBeUndefined()
+    expect(getService<ClientLocaleServiceLike>(strictCtx, 'locale')?.getSnapshot().active).toBe('zh')
+    expect(accessed).toEqual([])
+  })
+
+  it('falls back to direct property read only for plain legacy mocks without ctx.get', () => {
+    const locale: ClientLocaleServiceLike = { getSnapshot: () => ({ active: 'en' }), subscribe: () => () => {} }
+    expect(getService<ClientLocaleServiceLike>({ locale }, 'locale')).toBe(locale)
+    expect(getService(undefined, 'locale')).toBeUndefined()
   })
 })

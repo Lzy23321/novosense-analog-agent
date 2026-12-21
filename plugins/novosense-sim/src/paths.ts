@@ -4,9 +4,9 @@ import { lstat, mkdir, open, realpath, rm } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 
-const DEFAULT_EDA_SCRIPTS = [
+export const DEFAULT_EDA_SCRIPTS = [
   '/opt/virtuoso-bridge-lite/cadence-env.sh',
-]
+] as const
 
 function sanitizeUserKey(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_.-]/g, '_')
@@ -242,11 +242,11 @@ export function buildEdaCommand(
   if (/\.(?:c|tc)sh$/i.test(envScript)) {
     return {
       cmd: 'csh',
-      args: ['-f', '-c', 'source "$1"; shift; exec $argv:q', envScript, binary, ...args],
+      args: ['-f', '-c', 'source $1:q >/dev/null && shift && exec $argv:q', envScript, binary, ...args],
     }
   }
   return {
     cmd: 'bash',
-    args: ['-c', 'source "$1" >/dev/null && shift && exec "$@"', '_', envScript, binary, ...args],
+    args: ['-c', 'source "$1" >/dev/null; _novosense_rc=$?; if [ "$_novosense_rc" -ne 0 ]; then exit "$_novosense_rc"; fi; shift; exec "$@"', '_', envScript, binary, ...args],
   }
 }

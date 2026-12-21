@@ -49,12 +49,8 @@ export interface ClientContext extends Partial<Services> {
   bail?(scope: ClientContext, event: string, data: unknown): unknown
 }
 export function service<K extends keyof Services>(ctx: ClientContext, key: K): Services[K] | undefined {
-  let injected: unknown
-  try {
-    injected = ctx.get?.(key)
-  } catch {
-    // allow-silent-catch: The host may expose this optional service only through the direct context property below.
+  if (typeof ctx.get === 'function') {
+    return ctx.get(key) as Services[K] | undefined
   }
-  if (injected !== undefined) return injected as Services[K]
-  try { return (ctx as Partial<Services>)[key] } catch { return undefined }
+  return (ctx as Partial<Services>)[key]
 }

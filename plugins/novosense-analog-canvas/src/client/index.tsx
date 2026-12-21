@@ -5,7 +5,7 @@ import { CanvasClient } from './canvas-client.ts'
 import { CanvasOverlay } from './CanvasOverlay.tsx'
 import { CanvasPanel } from './CanvasPanel.tsx'
 import { CanvasSessionManager } from './canvas-session-manager.ts'
-import type { ClientContext, LayoutService, Sidebar, ViewerProps } from './client-context.ts'
+import { getOptionalService, type ClientContext, type LayoutService, type Sidebar, type ViewerProps } from './client-context.ts'
 import { CloseCoordinator } from './close-coordinator.ts'
 import { errorKey, messages, pluginId, registerLocale, useMessages, type Message } from './locales.ts'
 import { StandaloneCanvasPage } from './StandaloneCanvasPage.tsx'
@@ -113,12 +113,13 @@ export function apply(ctx: ClientContext): void {
   }, () => <CanvasOverlay sessions={sessions} coordinator={coordinator} getClient={getClient} locale={ctx.locale} />))
 
   ctx.inject(['layout'], scope => {
-    if (!scope?.layout?.panelInfo) return
-    layoutService = scope.layout
-    let previous = scope.layout.panelInfo.getSnapshot().activePanelId
+    const layout = scope?.layout
+    if (!layout?.panelInfo) return
+    layoutService = layout
+    let previous = layout.panelInfo.getSnapshot().activePanelId
     scope.effect(() => {
-      const unsub = scope.layout.panelInfo.subscribe(() => {
-        const next = scope.layout.panelInfo.getSnapshot().activePanelId
+      const unsub = layout.panelInfo.subscribe(() => {
+        const next = layout.panelInfo.getSnapshot().activePanelId
         if (previous === pluginId && next !== pluginId) {
           void coordinator.handleMainPanelLeave()
         }
@@ -126,24 +127,30 @@ export function apply(ctx: ClientContext): void {
       })
       return () => {
         unsub()
-        if (layoutService === scope.layout) layoutService = undefined
+        if (layoutService === layout) layoutService = undefined
       }
     }, `${pluginId}: layout-watch`)
   })
 
   ctx.inject(['sidebarRight'], scope => {
-    if (!scope?.sidebarRight?.registerCloseHandler) return
-    scope.effect(() => scope.sidebarRight.registerCloseHandler(pluginId, (sessionId, record) => {
+    const sidebarRight = scope?.sidebarRight
+    if (!sidebarRight?.registerCloseHandler) return
+    scope.effect(() => sidebarRight.registerCloseHandler(pluginId, (sessionId, record) => {
       void coordinator.requestCloseByTab(sessionId, record.id, 'sidebar')
     }), `${pluginId}: sidebar-close-handler`)
   })
 
   ctx.inject(['betterSidebar'], scope => {
-    if (!scope?.betterSidebar) return
-    const sidebar = scope.betterSidebar
-    const client = new CanvasClient(ctx, sidebar, sessions, coordinator)
+    const sidebar = scope?.betterSidebar
+    if (!sidebar) return
+    const connection = getOptionalService(ctx, 'connection')
+    const client = new CanvasClient(ctx, sidebar, sessions, coordinator, connection)
     sidebarService = sidebar
     sidebarClient = client
+    scope.effect(() => () => {
+      if (sidebarService === sidebar) sidebarService = undefined
+      if (sidebarClient === client) sidebarClient = undefined
+    }, `${pluginId}: sidebar-cleanup`)
     const title = () => messages(ctx.locale).title
     const label = () => messages(ctx.locale).openInCanvas
 
@@ -188,9 +195,5 @@ export function apply(ctx: ClientContext): void {
       }), `${pluginId}: action`)
     }
     scope.effect(() => client.listen(), `${pluginId}: events`)
-    scope.effect(() => () => {
-      if (sidebarService === sidebar) sidebarService = undefined
-      if (sidebarClient === client) sidebarClient = undefined
-    }, `${pluginId}: sidebar-cleanup`)
   })
 }

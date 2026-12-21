@@ -65,8 +65,12 @@ type CanvasSlot =
   | { name: 'main'; key: string; locale: string }
   | { name: 'shell.overlay'; id: string; locale?: string }
 
+export interface OptionalServices {
+  connection: Connection
+}
+
 export interface ClientContext extends Effects {
-  connection?: Connection
+  get?<K extends keyof OptionalServices>(name: K): OptionalServices[K] | undefined
   slots: {
     inject(name: CanvasSlot['name'], setup: () => () => void): void
     register(descriptor: CanvasSlot, component: (props: { size: number }) => ReactNode): () => void
@@ -77,4 +81,12 @@ export interface ClientContext extends Effects {
   inject(services: ['betterSidebar'], setup: (scope: Effects & { betterSidebar: Sidebar }) => void): void
   inject(services: ['layout'], setup: (scope: Effects & { layout: LayoutService }) => void): void
   inject(services: ['sidebarRight'], setup: (scope: Effects & { sidebarRight: SidebarRightService }) => void): void
+}
+
+export function getOptionalService<K extends keyof OptionalServices>(
+  ctx: Pick<ClientContext, 'get'> | undefined,
+  name: K,
+): OptionalServices[K] | undefined {
+  if (!ctx || typeof ctx.get !== 'function') return undefined
+  return ctx.get(name)
 }

@@ -3,7 +3,7 @@ import { ApiError, post, type Target } from './api.ts'
 import type { CanvasSessionManager } from './canvas-session-manager.ts'
 import type { ClientContext, Sidebar } from './client-context.ts'
 import type { CloseCoordinator, ExportDialogRequest, ImportDialogRequest } from './close-coordinator.ts'
-import { eventSocket } from './event-socket.ts'
+import { eventSocket, type Connection } from './event-socket.ts'
 import { localeCode, pluginId } from './locales.ts'
 
 function parseEvent(data: string): CanvasNotice | undefined {
@@ -28,6 +28,7 @@ export class CanvasClient {
     readonly sidebar: Pick<Sidebar, 'openTab' | 'updateTab' | 'isTabEnabled'>,
     readonly sessions?: CanvasSessionManager,
     readonly coordinator?: CloseCoordinator,
+    private readonly connection?: Connection,
   ) {}
 
   get theme() { return this.ctx.theme.getTheme().active.colorScheme }
@@ -66,26 +67,36 @@ export class CanvasClient {
       for (const value of deferred.values()) void reconcile(value)
       deferred.clear()
     }
-    globalThis.document?.addEventListener?.('visibilitychange', flush, { signal })
-    const stopSocket = eventSocket(this.ctx.connection, apiPrefix + '/ws', text => {
-      const value = parseEvent(text)
-      if (!value || value.sequence <= sequence || value.sessionId === STANDALONE_SESSION_ID ||
-          this.sidebar.isTabEnabled?.(pluginId) === false) return
-      sequence = value.sequence
-      void reconcile(value)
-    }, () => {
-      // A fresh Host can restart numbering. It replays unclaimed events in sequence order.
-      sequence = 0
-      deferred.clear()
-    })
-    const stopTheme = this.listenTheme()
-    return () => {
+    let stopSocket: (() => void) | undefined
+    let stopTheme: (() => void) | undefined
+    const stop = () => {
       controller.abort()
-      stopSocket()
+      stopSocket?.()
+      stopSocket = undefined
       deferred.clear()
-      stopTheme()
+      stopTheme?.()
+      stopTheme = undefined
       this.requested.clear()
     }
+    try {
+      globalThis.document?.addEventListener?.('visibilitychange', flush, { signal })
+      stopSocket = eventSocket(this.connection, apiPrefix + '/ws', text => {
+        const value = parseEvent(text)
+        if (!value || value.sequence <= sequence || value.sessionId === STANDALONE_SESSION_ID ||
+            this.sidebar.isTabEnabled?.(pluginId) === false) return
+        sequence = value.sequence
+        void reconcile(value)
+      }, () => {
+        // A fresh Host can restart numbering. It replays unclaimed events in sequence order.
+        sequence = 0
+        deferred.clear()
+      })
+      stopTheme = this.listenTheme()
+    } catch (error) {
+      stop()
+      throw error
+    }
+    return stop
   }
 
   listenTheme() {
@@ -98,12 +109,21 @@ export class CanvasClient {
         })
       }
     }
-    const unsubscribeTheme = this.ctx.on('theme/change', syncAll)
-    const unsubscribeLocale = this.ctx.locale.subscribe(syncAll)
+    let unsubscribeTheme: (() => void) | undefined
+    let unsubscribeLocale: (() => void) | undefined
+    try {
+      unsubscribeTheme = this.ctx.on('theme/change', syncAll)
+      unsubscribeLocale = this.ctx.locale.subscribe(syncAll)
+    } catch (error) {
+      controller.abort()
+      unsubscribeTheme?.()
+      unsubscribeLocale?.()
+      throw error
+    }
     return () => {
       controller.abort()
-      unsubscribeTheme()
-      unsubscribeLocale()
+      unsubscribeTheme?.()
+      unsubscribeLocale?.()
       this.mounted.clear()
     }
   }

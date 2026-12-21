@@ -401,4 +401,47 @@ done > spectre.out
     expect(scan.errors).toHaveLength(1)
     expect(scan.pdkWarnings).toHaveLength(1)
   })
+
+  it('resolves named eda_profile, records eda_profile in run.json/result, and fails fast on unknown profile before allocation', async () => {
+    const dir = makeTemp()
+    const simDir = join(dir, 'sim')
+    const ws = join(dir, 'ws')
+    mkdirSync(join(ws, '.novalab'), { recursive: true, mode: 0o700 })
+    const ic618 = join(dir, 'ic618.sh')
+    const ic251 = join(dir, 'ic251.sh')
+    writeFileSync(ic618, 'export SPECTRE_PROFILE_VER=21.1.0.618\n', { mode: 0o644 })
+    writeFileSync(ic251, 'export SPECTRE_PROFILE_VER=25.1.0.100\n', { mode: 0o644 })
+    writeFileSync(join(ws, '.novalab', 'eda-profile'), 'ic618\n', { mode: 0o644 })
+    vi.stubEnv('NOVOSENSE_EDA_PROFILES', `ic618=${ic618},ic251=${ic251}`)
+
+    const bin = makeFakeSpectre(dir, `
+echo "Version $SPECTRE_PROFILE_VER" > spectre.out
+mkdir -p spectre.raw
+echo data > spectre.raw/dc
+`)
+    const svc = new SpectreService({ userSimDir: simDir, spectreBin: bin })
+    const ctx = { sessionId: 's-prof', workspaceDir: ws }
+
+    // Unknown profile fails fast BEFORE allocating simDir
+    await expect(svc.run({ netlist_content: 'test', eda_profile: 'ic999' }, ctx)).rejects.toThrow(/Unknown EDA profile "ic999"/)
+    expect(existsSync(simDir)).toBe(false)
+
+    // Project file picks ic618
+    const rProj = await svc.run({ mode: 'experiment', netlist_content: 'test' }, ctx)
+    expect(rProj.ok).toBe(true)
+    expect(rProj.eda_profile).toBe('ic618')
+    expect(rProj.simulator_version).toBe('21.1.0.618')
+    const recProj = JSON.parse(readFileSync(rProj.run_json_path, 'utf8'))
+    expect(recProj.eda_profile).toBe('ic618')
+    expect(recProj.eda_env_script).toBe(ic618)
+
+    // Explicit eda_profile param overrides project file
+    const rParam = await svc.run({ mode: 'scratch', netlist_content: 'test', eda_profile: 'ic251' }, ctx)
+    expect(rParam.ok).toBe(true)
+    expect(rParam.eda_profile).toBe('ic251')
+    expect(rParam.simulator_version).toBe('25.1.0.100')
+    const recParam = JSON.parse(readFileSync(rParam.run_json_path, 'utf8'))
+    expect(recParam.eda_profile).toBe('ic251')
+    expect(recParam.eda_env_script).toBe(ic251)
+  })
 })

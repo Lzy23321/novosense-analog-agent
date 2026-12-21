@@ -138,7 +138,7 @@ test('non-TTY prompt ignores piped yes, auto merges nested content and registry,
 
 test('classic prefix and opted-out deployment stay independent, migration fills gaps and preserves administrator values', t => {
   const { root, base, shared, snapshot, run, deploy } = fixture(t);
-  const legacy = 'NOVOSENSE_FASTHUB_URL="http://legacy"\nNOVOSENSE_ADMIN_USERS="admin,admin2"\nNOVOSENSE_TELEMETRY_DIR=""\n';
+  const legacy = 'NOVOSENSE_FASTHUB_URL="http://legacy"\nNOVOSENSE_ADMIN_USERS="admin,admin2"\nNOVOSENSE_TELEMETRY_DIR=""\nNOVOSENSE_EDA_PROFILES="ic618=/apps/eda/ic618.csh,ic251=/apps/eda/ic251.csh"\nNOVOSENSE_EDA_PROFILE="ic618"\n';
   write(join(base, 'config/site.env'), legacy);
   const classic = run('--source', base, '--prefix', join(root, 'classic'));
   assert.equal(classic.status, 0, classic.stderr);
@@ -149,6 +149,8 @@ test('classic prefix and opted-out deployment stay independent, migration fills 
   deploy('v2', '--shared-dir', other, '--sync-builtin-skills', 'skip');
   assert.match(read(snapshot), /http:\/\/legacy/);
   assert.match(read(snapshot), /"admin,admin2"/);
+  assert.ok(read(snapshot).includes('NOVOSENSE_EDA_PROFILES="ic618=/apps/eda/ic618.csh,ic251=/apps/eda/ic251.csh"'));
+  assert.ok(read(snapshot).includes('NOVOSENSE_EDA_PROFILE="ic618"'));
   assert.ok(read(snapshot).includes('NOVOSENSE_TELEMETRY_DIR="' + join(other, 'telemetry') + '"'));
   assert.equal(existsSync(join(other, 'shared-skills/current')), false);
   assert.equal(read(snapshot), read(join(other, 'site.env')));
@@ -782,6 +784,18 @@ test('--stage and --promote enforce safety rails, consecutive-stage rollback saf
   const driftPromote = run('--releases-dir', releases, '--promote', 'v4', '--sync-builtin-skills', 'skip');
   assert.notEqual(driftPromote.status, 0);
   assert.match(driftPromote.stderr, /security-sensitive site\.env drift/);
+  assert.equal(readlinkSync(current), 'releases/v1');
+
+  write(site, origSite + '\nNOVOSENSE_EDA_PROFILES="ic618=/apps/eda/ic618.csh"\n', 0o664);
+  const edaProfilesDrift = run('--releases-dir', releases, '--promote', 'v4', '--sync-builtin-skills', 'skip');
+  assert.notEqual(edaProfilesDrift.status, 0);
+  assert.match(edaProfilesDrift.stderr, /security-sensitive site\.env drift for NOVOSENSE_EDA_PROFILES/);
+  assert.equal(readlinkSync(current), 'releases/v1');
+
+  write(site, origSite + '\nNOVOSENSE_EDA_PROFILE="ic618"\n', 0o664);
+  const edaProfileDrift = run('--releases-dir', releases, '--promote', 'v4', '--sync-builtin-skills', 'skip');
+  assert.notEqual(edaProfileDrift.status, 0);
+  assert.match(edaProfileDrift.stderr, /security-sensitive site\.env drift for NOVOSENSE_EDA_PROFILE/);
   assert.equal(readlinkSync(current), 'releases/v1');
   write(site, origSite, 0o664);
 

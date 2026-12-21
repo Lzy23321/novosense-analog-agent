@@ -89,6 +89,8 @@ if (process.env.NOVOSENSE_TEST_MODE === 'release') {
       if (name === '@changfenhuang/dsh-genui') {
         const sha = createHash('sha256').update(readFileSync(join(offline, tarball))).digest('hex');
         assert.equal(sha, lockedValue('dshGenuiOfflineSha256'));
+        const zhLocale = JSON.parse(execFileSync('tar', ['-xzOf', join(offline, tarball), 'package/locale/zh.json'], { timeout: 10000, encoding: 'utf8' }));
+        assert.equal(zhLocale.meta?.title, '动态图表与 3D 视图');
         continue;
       }
       for (const file of ['lib/index.js', 'lib/client.js']) {

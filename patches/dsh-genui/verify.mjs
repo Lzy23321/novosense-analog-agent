@@ -19,6 +19,7 @@ try {
   assert(read(pkg.dsh.bundle.patch).includes(pkg.name))
   assert.equal(pkg.dsh.client.platform,'web')
   for (const lang of ['zh','en']) assert(JSON.parse(read('locale/'+lang+'.json')).meta.title)
+  assert.equal(JSON.parse(read('locale/zh.json')).meta.title,'动态图表与 3D 视图')
   const files = readdirSync(root,{recursive:true}).filter(path=>statSync(join(root,path)).isFile())
   const banned = /maplibre|qr-scan|qrcode|achievements?|social-post|linkedin-post|x-post|dsh-go|poster-studio|\bquiz\b|carousel|date-picker|['"` ]schedule['"`:]|jsdelivr|unpkg\.com|fonts\.google|cdnjs\.|raw\.githubusercontent/i
   for(const file of files) {

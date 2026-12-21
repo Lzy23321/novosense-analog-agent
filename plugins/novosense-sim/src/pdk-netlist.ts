@@ -3,7 +3,8 @@ import { constants } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { OceanPool } from './ocean-pool.ts'
-import { buildEdaCommand, buildScrubbedEdaEnv, generateRunId, projectKey, removeScratchDirectory, resolveEdaEnvScript, withRunDirectory } from './paths.ts'
+import { resolveEdaProfile } from './eda-profile.ts'
+import { buildEdaCommand, buildScrubbedEdaEnv, generateRunId, projectKey, removeScratchDirectory, withRunDirectory } from './paths.ts'
 import { spawnManaged } from './process.ts'
 
 export interface PdkDeviceInput {
@@ -17,6 +18,7 @@ export interface PdkDeviceInput {
 
 export interface PdkNetlistInput {
   cds_lib?: string
+  eda_profile?: string
   devices: PdkDeviceInput[]
   timeout_sec?: number
   keep_scratch_lib?: boolean
@@ -44,6 +46,7 @@ export interface PdkNetlistResult {
   ok: boolean
   run_id: string
   cds_lib: string
+  eda_profile?: string
   netlist_path: string
   report_path: string
   elapsed_ms: number
@@ -271,6 +274,7 @@ export interface PdkNetlistServiceOptions {
   userSimDir: string
   oceanPool: OceanPool
   siBin?: string
+  edaProfile?: string
   edaEnvScript?: string
   defaultTimeoutSec?: number
 }
@@ -340,7 +344,12 @@ export class PdkNetlistService {
     }
 
     const cdsLibPath = await this.resolveCdsLib(input.cds_lib, ctx)
-    const edaEnvScript = resolveEdaEnvScript(this.opts.edaEnvScript)
+    const edaProfile = resolveEdaProfile({
+      profileName: input.eda_profile ?? this.opts.edaProfile,
+      explicitScript: this.opts.edaEnvScript,
+      workspaceDir: ctx.workspaceDir,
+    })
+    const edaEnvScript = edaProfile.scriptPath
     const runId = generateRunId()
     const project = projectKey(ctx.workspaceDir)
     const resultDir = join(this.opts.userSimDir, project, runId)
@@ -351,6 +360,7 @@ export class PdkNetlistService {
     const { netlist, reportText } = await this.opts.oceanPool.runJob({
       sessionId: ctx.sessionId,
       cdsLibPath,
+      edaProfile,
       edaEnvScript,
       timeoutMs: timeoutSec * 1000,
       signal: ctx.signal,
@@ -466,6 +476,7 @@ export class PdkNetlistService {
       ok: true,
       run_id: runId,
       cds_lib: cdsLibPath,
+      ...(edaProfile.name ? { eda_profile: edaProfile.name } : {}),
       netlist_path: outNetlistPath,
       report_path: reportPath,
       elapsed_ms: Math.round(performance.now() - startMs),
@@ -499,6 +510,10 @@ export function createPdkNetlistTool(
       cds_lib: {
         type: 'string',
         description: 'cds.lib 路径，默认使用会话绑定的设计库配置，未绑定时使用工作区的 ./cds.lib。',
+      },
+      eda_profile: {
+        type: 'string',
+        description: '可选：指定站点 NOVOSENSE_EDA_PROFILES 中已配置的命名 EDA 环境（如 ic618、ic251），优先于项目 .novalab/eda-profile 与默认环境。',
       },
       devices: {
         type: 'array',
@@ -544,6 +559,7 @@ export function createPdkNetlistTool(
           ok: { type: 'boolean', required: true },
           run_id: { type: 'string', required: true },
           cds_lib: { type: 'string', required: true },
+          eda_profile: { type: 'string' },
           netlist_path: { type: 'string', required: true },
           report_path: { type: 'string', required: true },
           elapsed_ms: { type: 'integer', required: true },
@@ -589,7 +605,7 @@ export function createPdkNetlistTool(
         const lines = [
           `netlist_path: ${value.netlist_path}`,
           `report_path: ${value.report_path}`,
-          `run_id: ${value.run_id}  elapsed: ${value.elapsed_ms}ms  cds_lib: ${value.cds_lib}`,
+          `run_id: ${value.run_id}  elapsed: ${value.elapsed_ms}ms  cds_lib: ${value.cds_lib}${value.eda_profile ? `  eda_profile: ${value.eda_profile}` : ''}`,
           `instances (${value.device_count ?? value.devices.length}):`,
           ...value.devices.map(d => `  ${d.netlist_line}`),
         ]

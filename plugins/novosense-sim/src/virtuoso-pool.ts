@@ -10,14 +10,25 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { buildEdaCommand, buildScrubbedEdaEnv, resolveEdaEnvScript } from './paths.ts'
+import { resolveEdaProfile, type EdaProfileSource, type ResolvedEdaProfile } from './eda-profile.ts'
+import { buildEdaCommand, buildScrubbedEdaEnv } from './paths.ts'
 import { probeVirtuosoConnection } from './virtuoso-guard.ts'
 import {
   findCdsLibNear, listRegisteredVirtuosoInstances, readProcStartTicks, resolveVirtuosoRegistryDir,
   type VirtuosoInstanceRecord,
 } from './virtuoso-registry.ts'
 
+export const DEFAULT_IDLE_TTL_SEC = 1800
+
 type StopReason = 'idle' | 'evicted' | 'memory_limit' | 'disposed' | 'startup_failed' | 'exited' | 'lease_timeout'
+type WorkerState = 'starting' | 'leased' | 'idle' | 'probing' | 'stopping'
+
+export type WorkerActivityState = 'idle' | 'busy' | 'unknown'
+
+export interface WorkerActivityProbeResult {
+  readonly state: WorkerActivityState
+  readonly reason?: string
+}
 
 interface Launch {
   cmd: string
@@ -34,20 +45,19 @@ export interface VirtuosoPoolOptions {
   memMaxMb?: number
   acquireTimeoutMs?: number
   startupTimeoutMs?: number
+  edaProfile?: string
   edaEnvScript?: string
   autoloadIlPath?: string
   spawnProcess?: (launch: Launch) => ChildProcess
-  displayReady?: (display: string) => boolean
+  displayReady?: (display: string, pid: number) => boolean
   probe?: (instance: VirtuosoInstanceRecord, signal: AbortSignal) => Promise<boolean>
-  checkGuiBusy?: (instance: VirtuosoInstanceRecord, signal: AbortSignal) => Promise<GuiBusyCheck>
+  probeActivity?: (instance: VirtuosoInstanceRecord, signal: AbortSignal) => Promise<WorkerActivityProbeResult>
+  activityProbeTimeoutMs?: number
+  busyBackoffInitialMs?: number
+  busyBackoffMaxMs?: number
   useSystemd?: boolean
   readRssMb?: (pid: number) => number
   rssIntervalMs?: number
-}
-
-export interface GuiBusyCheck {
-  readonly busy: boolean
-  readonly reason?: string
 }
 
 export interface VirtuosoAcquireOptions {
@@ -56,13 +66,18 @@ export interface VirtuosoAcquireOptions {
   workspaceDir?: string
   cdsLibPath?: string
   boundCdsLibPath?: string
+  edaProfile?: string
   edaEnvScript?: string
   signal?: AbortSignal
 }
 
 export interface VirtuosoLease {
   readonly instance: VirtuosoInstanceRecord
-  readonly source: 'user_gui' | 'managed_reused' | 'managed_spawned'
+  readonly source: 'managed_reused' | 'managed_spawned'
+  readonly edaProfile?: {
+    readonly name?: string
+    readonly source: EdaProfileSource
+  }
   readonly notice?: string
   readonly terminationReason?: StopReason
   release(): Promise<void>
@@ -77,6 +92,9 @@ interface TurnReservation {
 
 // A lost turn/end must not hold a license forever. This is independent of the idle clock.
 const TURN_LEASE_LIMIT_MS = 6 * 60 * 60 * 1000
+const DEFAULT_ACTIVITY_PROBE_TIMEOUT_MS = 10_000
+const DEFAULT_BUSY_BACKOFF_INITIAL_MS = 60_000
+const DEFAULT_BUSY_BACKOFF_MAX_MS = 300_000
 
 interface OwnedProcess {
   pid: number
@@ -85,15 +103,24 @@ interface OwnedProcess {
 }
 
 interface Worker {
-  dir: string
-  display: string
-  cdsLibPath: string
+  readonly dir: string
+  readonly display: string
+  readonly cdsLibPath: string
+  readonly profileKey: string
+  readonly slotKey: string
+  readonly edaProfile: ResolvedEdaProfile
+  state: WorkerState
+  generation: number
+  busyBackoffMs: number
+  nextProbeAt?: number
   server?: OwnedProcess
   virtuoso?: OwnedProcess
   instance?: VirtuosoInstanceRecord
   idleSince?: number
   timer?: NodeJS.Timeout
   monitor?: NodeJS.Timeout
+  probeAbort?: AbortController
+  probePromise?: Promise<string>
   reason?: StopReason
   closing?: Promise<void>
 }
@@ -126,116 +153,250 @@ function canonicalLibrary(path: string | undefined): string | undefined {
 }
 
 const execFileAsync = promisify(execFile)
-const simChildPattern = /^(?:spectre|aps|xrun|icrp|mmsim)/i
+const simChildPattern = /^(?:spectre|aps|xrun|icrp|mmsim|ultrasim|amsd|hspice|ocean)/i
 
-export function hasActiveSimulationChild(rootPid: number): boolean {
-  if (!Number.isSafeInteger(rootPid) || rootPid <= 0) return false
-  let entries: string[]
-  try {
-    entries = readdirSync('/proc')
-  } catch (error) {
-    if (error instanceof Error && 'code' in error) return false
-    throw error
+export interface ProcEntry {
+  readonly pid: number
+  readonly ppid: number
+  readonly comm: string
+  readonly state: string
+}
+
+export function inspectSimulationChildren(
+  rootPid: number,
+  readProcEntries?: () => ProcEntry[],
+): WorkerActivityProbeResult {
+  if (!Number.isSafeInteger(rootPid) || rootPid <= 0) {
+    return { state: 'unknown', reason: '缺少有效的 Virtuoso PID' }
   }
-  const children = new Map<number, Array<{ pid: number; comm: string; state: string }>>()
-  for (const name of entries) {
-    if (!/^\d+$/.test(name)) continue
-    const pid = Number(name)
+  let entries: ProcEntry[]
+  if (readProcEntries) {
     try {
-      const raw = readFileSync(`/proc/${pid}/stat`, 'utf8')
-      const open = raw.indexOf('(')
-      const close = raw.lastIndexOf(')')
-      if (open < 0 || close <= open) continue
-      const comm = raw.slice(open + 1, close)
-      const rest = raw.slice(close + 2).split(' ')
-      const state = rest[0] ?? ''
-      const ppid = Number(rest[1])
-      if (!Number.isSafeInteger(ppid) || ppid <= 0) continue
-      const list = children.get(ppid) ?? []
-      list.push({ pid, comm, state })
-      children.set(ppid, list)
+      entries = readProcEntries()
     } catch (error) {
-      if (!(error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ESRCH' || error.code === 'EACCES'))) throw error
+      const msg = error instanceof Error ? error.message : String(error)
+      return { state: 'unknown', reason: `读取进程树失败：${msg}` }
+    }
+  } else {
+    try {
+      readFileSync(`/proc/${rootPid}/stat`, 'utf8')
+    } catch (error) {
+      const code = error instanceof Error && 'code' in error ? String(error.code) : 'ERR'
+      return { state: 'unknown', reason: `无法读取目标 Virtuoso 进程状态（/proc/${rootPid}/stat: ${code}）` }
+    }
+    let names: string[]
+    try {
+      names = readdirSync('/proc')
+    } catch (error) {
+      const code = error instanceof Error && 'code' in error ? String(error.code) : 'ERR'
+      return { state: 'unknown', reason: `无法读取 /proc 进程表（${code}）` }
+    }
+    entries = []
+    for (const name of names) {
+      if (!/^\d+$/.test(name)) continue
+      const pid = Number(name)
+      try {
+        const raw = readFileSync(`/proc/${pid}/stat`, 'utf8')
+        const open = raw.indexOf('(')
+        const close = raw.lastIndexOf(')')
+        if (open < 0 || close <= open) continue
+        const comm = raw.slice(open + 1, close)
+        const rest = raw.slice(close + 2).split(' ')
+        const state = rest[0] ?? ''
+        const ppid = Number(rest[1])
+        if (!Number.isSafeInteger(ppid) || ppid <= 0) continue
+        entries.push({ pid, ppid, comm, state })
+      } catch (error) {
+        const code = error instanceof Error && 'code' in error ? String(error.code) : ''
+        if (code === 'ENOENT' || code === 'ESRCH') continue
+        return { state: 'unknown', reason: `无法读取 /proc/${pid}/stat（${code || 'ERR'}），保守跳过回收` }
+      }
     }
   }
-  const queue: Array<{ pid: number; depth: number }> = [{ pid: rootPid, depth: 0 }]
+
+  const children = new Map<number, ProcEntry[]>()
+  for (const item of entries) {
+    const list = children.get(item.ppid) ?? []
+    list.push(item)
+    children.set(item.ppid, list)
+  }
+
+  // Deep BFS across the entire descendant subtree with cycle protection (no fixed depth cutoff).
+  const queue: number[] = [rootPid]
   const visited = new Set<number>([rootPid])
-  while (queue.length) {
-    const current = queue.shift()!
-    if (current.depth >= 6) continue
-    for (const child of children.get(current.pid) ?? []) {
+  while (queue.length > 0) {
+    const currentPid = queue.shift()!
+    for (const child of children.get(currentPid) ?? []) {
       if (visited.has(child.pid)) continue
       visited.add(child.pid)
-      if (child.state !== 'Z' && simChildPattern.test(child.comm)) return true
-      queue.push({ pid: child.pid, depth: current.depth + 1 })
+      if (child.state !== 'Z' && child.state !== 'X' && simChildPattern.test(child.comm)) {
+        return { state: 'busy', reason: `存在正在运行的仿真子进程（${child.comm}，PID=${child.pid}）` }
+      }
+      queue.push(child.pid)
     }
   }
-  return false
+  return { state: 'idle' }
+}
+
+export function hasActiveSimulationChild(rootPid: number): boolean {
+  return inspectSimulationChildren(rootPid).state === 'busy'
 }
 
 const adeBusyProbeScript = `
 import json, sys
 from virtuoso_bridge import VirtuosoClient
-host, port = sys.argv[1], int(sys.argv[2])
-skill = """(let ((busy nil))
-  (when (and (isCallable 'hiGetWindowList) (isCallable 'axlGetWindowSession) (isCallable 'axlGetRunStatus))
-    (foreach win (hiGetWindowList)
-      (let ((sess (errset (axlGetWindowSession win))))
-        (when (and (listp sess) (car sess))
-          (let ((st (errset (axlGetRunStatus (car sess)))))
-            (when (and (listp st) (car st))
-              (setq busy t)))))))
-  busy)"""
+host, port, expected_pid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+skill = """(let ((busy nil) (unknown nil) (checkedHeadlessAxl nil) (seenSessions nil))
+  (defun _nsCheckAxlSession (s)
+    (when (and s (null (member s seenSessions)))
+      (setq seenSessions (cons s seenSessions))
+      (if (isCallable 'axlGetRunStatus)
+        (let ((st (errset (axlGetRunStatus s))))
+          (cond
+            ((null st) (setq unknown t))
+            ((null (car st)) nil)
+            ((and (listp (car st)) (fixp (caar st)) (fixp (cadar st)))
+              (when (lessp (caar st) (cadar st))
+                (setq busy t)))
+            (t (setq unknown t))))
+        (setq unknown t))))
+  ;; 1. Enumerate headless + GUI Maestro/ADE-XL sessions first (covers non-windowed maeOpenSetup sessions).
+  (when (isCallable 'maeGetSessions)
+    (setq checkedHeadlessAxl t)
+    (let ((ms (errset (maeGetSessions))))
+      (if (null ms)
+        (setq unknown t)
+        (foreach s (car ms) (_nsCheckAxlSession s)))))
+  (when (isCallable 'axlGetSessions)
+    (setq checkedHeadlessAxl t)
+    (let ((xs (errset (axlGetSessions))))
+      (if (null xs)
+        (setq unknown t)
+        (foreach s (car xs) (_nsCheckAxlSession s)))))
+  ;; 2. Enumerate GUI windows for ADE-L / Maestro sessions.
+  (if (isCallable 'hiGetWindowList)
+    (let ((wins (errset (hiGetWindowList))))
+      (if (null wins)
+        (setq unknown t)
+        (foreach win (car wins)
+          (when (isCallable 'axlGetWindowSession)
+            (let ((sess (errset (axlGetWindowSession win))))
+              (cond
+                ((null sess) (setq unknown t))
+                ((car sess) (_nsCheckAxlSession (car sess))))))
+          (when (isCallable 'asiGetSession)
+            (let ((asess (errset (asiGetSession win))))
+              (cond
+                ((null asess) (setq unknown t))
+                ((car asess)
+                  (if (isCallable 'asiIsSimRunning)
+                    (let ((running (errset (asiIsSimRunning (car asess)))))
+                      (cond
+                        ((null running) (setq unknown t))
+                        ((car running) (setq busy t))))
+                    (setq unknown t)))))))))
+    (setq unknown t))
+  (cond
+    (busy "BUSY")
+    (unknown "UNKNOWN")
+    ((null checkedHeadlessAxl) "UNKNOWN")
+    (t "IDLE")))"""
 client = VirtuosoClient.local(host=host, port=port, timeout=2.5)
 try:
-    res = client.execute_skill(skill, timeout=2.5)
+    if not hasattr(client, 'handshake_virtuoso_pid'):
+        print(json.dumps({'state': 'unknown', 'reason': 'Bridge 客户端缺少 handshake_virtuoso_pid，无法核验目标 PID'}))
+        raise SystemExit(0)
+    remote_pid = client.handshake_virtuoso_pid(timeout=2.0)
+    if remote_pid is None or int(remote_pid) != expected_pid:
+        print(json.dumps({'state': 'unknown', 'reason': f'Bridge 实际 PID({remote_pid}) 与托管实例 PID({expected_pid}) 不一致，保守跳过回收'}))
+        raise SystemExit(0)
+    res = client.execute_skill(skill, timeout=2.5, retry_connect=False)
     if not getattr(res, 'ok', False):
-        print(json.dumps({'busy': True, 'reason': 'CIW 执行探活失败或繁忙'}))
-    elif getattr(res, 'is_nil', False):
-        print(json.dumps({'busy': False}))
+        errs = '; '.join(map(str, getattr(res, 'errors', None) or []))
+        if 'IPC lane is busy' in errs or 'BusyError' in errs or 'daemon is busy' in errs:
+            print(json.dumps({'state': 'busy', 'reason': errs or 'CIW 繁忙'}))
+        else:
+            print(json.dumps({'state': 'unknown', 'reason': errs or 'CIW 活动探测失败'}))
     else:
-        out = (getattr(res, 'output', '') or '').strip().strip('"').lower()
-        busy = out not in ('', 'nil', 'false', '0')
-        print(json.dumps({'busy': busy}))
+        out = (getattr(res, 'output', '') or '').strip().strip('"').upper()
+        if out == 'BUSY':
+            print(json.dumps({'state': 'busy', 'reason': 'ADE/Maestro 正在运行仿真'}))
+        elif out == 'IDLE':
+            print(json.dumps({'state': 'idle'}))
+        else:
+            print(json.dumps({'state': 'unknown', 'reason': f'无法确认 ADE/Maestro 状态（输出：{out or "empty"}）'}))
 finally:
     client.close()
 `
 
-async function defaultCheckGuiBusy(
+function isolatedManagedProbeEnv(env: NodeJS.ProcessEnv, instance: VirtuosoInstanceRecord): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { ...env }
+  delete clean.LD_LIBRARY_PATH
+  delete clean.LD_PRELOAD
+  delete clean.RB_PORT_OVERRIDE
+  delete clean.RB_PORT
+  delete clean.NOVOSENSE_BRIDGE_PORT
+  delete clean.NOVOSENSE_BRIDGE_PORT_SOURCE
+  delete clean.VB_LOCAL_PORT
+  delete clean.VB_REMOTE_PORT
+  clean.VB_DAEMON_HOST = '127.0.0.1'
+  clean.VB_REMOTE_HOST = '127.0.0.1'
+  clean.RB_IDENTITY_PATH = instance.identity_path
+  clean.RB_VIRTUOSO_PID = String(instance.pid)
+  return clean
+}
+
+export async function probeWorkerActivity(
   instance: VirtuosoInstanceRecord,
   env: NodeJS.ProcessEnv,
   signal: AbortSignal,
-): Promise<GuiBusyCheck> {
-  if (hasActiveSimulationChild(instance.pid)) {
-    return { busy: true, reason: '存在正在运行的仿真子进程' }
+): Promise<WorkerActivityProbeResult> {
+  const childCheck = inspectSimulationChildren(instance.pid)
+  if (childCheck.state !== 'idle') {
+    return childCheck
   }
   if (!instance.identity_path || !existsSync(instance.identity_path) || !instance.port) {
-    return { busy: false }
+    return { state: 'unknown', reason: '缺少 Bridge 身份文件或监听端口，无法确认空闲' }
   }
+  const probeEnv = isolatedManagedProbeEnv(env, instance)
   try {
-    const probe = await probeVirtuosoConnection({ env, instanceId: instance.instance_id, signal })
+    const probe = await probeVirtuosoConnection({ env: probeEnv, instanceId: instance.instance_id, signal })
     if (!probe.connected) {
-      if (probe.dialog_status === 'blocked' || probe.dialogs?.length) return { busy: true, reason: '存在阻塞弹窗' }
-      return { busy: true, reason: probe.detail || 'CIW 繁忙或 Bridge 暂不可达' }
+      if (probe.dialog_status === 'blocked' || probe.dialogs?.length) {
+        return { state: 'busy', reason: '存在阻塞弹窗' }
+      }
+      if (probe.status === 'ciw_busy') {
+        return { state: 'busy', reason: probe.detail || 'CIW 繁忙' }
+      }
+      return { state: 'unknown', reason: probe.detail || 'Bridge 不可达，无法确认空闲' }
+    }
+    if (probe.port !== instance.port || (probe.virtuoso_pid !== null && probe.virtuoso_pid !== instance.pid)) {
+      return {
+        state: 'unknown',
+        reason: `托管实例端点漂移（期望 PID ${instance.pid} / 端口 ${instance.port}，实测 PID ${probe.virtuoso_pid ?? 'unknown'} / 端口 ${probe.port}），保守跳过回收`,
+      }
     }
   } catch (error) {
     if (signal.aborted) throw error
-    return { busy: true, reason: 'CIW 探活失败或繁忙' }
+    return { state: 'unknown', reason: `CIW 连通性探活异常：${error instanceof Error ? error.message : String(error)}` }
   }
   const basePython = env.NOVOSENSE_BASE_DIR ? join(env.NOVOSENSE_BASE_DIR, 'runtime/python/bin/python3') : ''
   const python = basePython && existsSync(basePython) ? basePython : 'python3'
   try {
-    const { stdout } = await execFileAsync(python, ['-I', '-B', '-c', adeBusyProbeScript, instance.host || '127.0.0.1', String(instance.port)], {
-      env: { ...env, RB_IDENTITY_PATH: instance.identity_path, RB_VIRTUOSO_PID: String(instance.pid) },
-      timeout: 3500,
-      signal,
-    })
-    const parsed = JSON.parse(stdout.trim().split('\n').at(-1) || '{}') as { busy?: boolean; reason?: string }
-    if (parsed.busy) return { busy: true, reason: parsed.reason || 'ADE/Maestro 正在运行仿真' }
-    return { busy: false }
+    const { stdout } = await execFileAsync(
+      python,
+      ['-I', '-B', '-c', adeBusyProbeScript, instance.host || '127.0.0.1', String(instance.port), String(instance.pid)],
+      { env: probeEnv, timeout: 3500, signal },
+    )
+    const lastLine = stdout.trim().split(/\r?\n/).at(-1) || ''
+    if (!lastLine) return { state: 'unknown', reason: 'ADE/Maestro 探测无输出' }
+    const parsed = JSON.parse(lastLine) as { state?: string; reason?: string }
+    if (parsed.state === 'idle') return { state: 'idle' }
+    if (parsed.state === 'busy') return { state: 'busy', reason: parsed.reason || 'ADE/Maestro 正在运行仿真' }
+    return { state: 'unknown', reason: parsed.reason || '无法确认 ADE/Maestro 运行状态' }
   } catch (error) {
     if (signal.aborted) throw error
-    return { busy: true, reason: 'CIW/ADE 状态探测异常或繁忙，保守跳过' }
+    return { state: 'unknown', reason: `CIW/ADE 状态探测异常，保守保护实例：${error instanceof Error ? error.message : String(error)}` }
   }
 }
 
@@ -250,7 +411,7 @@ function isInsideDir(parentDir: string, childPath: string): boolean {
   }
 }
 
-function libraryFor(options: VirtuosoAcquireOptions, gui: VirtuosoInstanceRecord[]) {
+function libraryFor(options: VirtuosoAcquireOptions): string {
   const workspace = options.workspaceDir ?? process.cwd()
   let safeBound: string | undefined
   if (options.boundCdsLibPath) {
@@ -262,10 +423,6 @@ function libraryFor(options: VirtuosoAcquireOptions, gui: VirtuosoInstanceRecord
     : safeBound ?? findCdsLibNear(workspace)
   const library = canonicalLibrary(path)
   if (!library || basename(library) !== 'cds.lib') {
-    if (options.cdsLibPath === undefined && gui.length > 0) {
-      const candidates = gui.map(record => `${record.cds_lib_path}（PID ${record.pid}，${record.instance_id}）`).join('；')
-      throw new Error(`当前目录未找到 cds.lib，为防跨工程串库未自动连接。检测到本机已打开的 Virtuoso 工程：${candidates}。请确认要操作的工程，或显式指定 cds_lib_path。`)
-    }
     throw new Error('当前目录未找到 cds.lib，请指定目标工程的 cds.lib 路径后再操作')
   }
   return library
@@ -309,14 +466,16 @@ async function stopOwned(child?: OwnedProcess) {
     }
   }
   signalGroup('SIGTERM', child.pid)
-  await Promise.race([child.exited, delay(1500, undefined, { ref: false })])
-  if (alive(child)) signalGroup('SIGKILL', child.pid)
-  await child.exited
+  await Promise.race([child.exited, delay(5000)])
+  if (alive(child)) {
+    signalGroup('SIGKILL', child.pid)
+    await Promise.race([child.exited, delay(1000)])
+  }
 }
 
 function readRssMb(pid: number) {
-  const match = /^VmRSS:\s+(\d+) kB/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))
-  if (!match) throw new Error(`无法读取 Virtuoso 内存用量：${pid}`)
+  const match = /^VmRSS:\s+(\d+)\s+kB$/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))
+  if (!match) throw new Error(`Missing VmRSS for PID ${pid}`)
   return Number(match[1]) / 1024
 }
 
@@ -392,6 +551,13 @@ function reserve(worker: Worker, pid: number) {
   renameSync(temp, join(worker.dir, 'owner'))
 }
 
+function profileMeta(profile: ResolvedEdaProfile): { readonly name?: string; readonly source: EdaProfileSource } {
+  return {
+    ...(profile.name ? { name: profile.name } : {}),
+    source: profile.source,
+  }
+}
+
 export class VirtuosoPool {
   private readonly options: VirtuosoPoolOptions
   private readonly env: NodeJS.ProcessEnv
@@ -405,6 +571,9 @@ export class VirtuosoPool {
   readonly memMaxMb: number
   readonly acquireTimeoutMs: number
   readonly startupTimeoutMs: number
+  private readonly activityProbeTimeoutMs: number
+  private readonly busyBackoffInitialMs: number
+  private readonly busyBackoffMaxMs: number
 
   constructor(options: VirtuosoPoolOptions = {}) {
     this.options = options
@@ -412,10 +581,13 @@ export class VirtuosoPool {
     const registry = resolveVirtuosoRegistryDir(this.env)
     this.root = basename(registry) === 'virtuoso-instances' ? dirname(registry) : registry
     this.maxManaged = setting(options.maxManaged ?? this.env.NOVOSENSE_MANAGED_VIRTUOSO_MAX, 2, 20)
-    this.idleTtlSec = setting(options.idleTtlSec ?? this.env.NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC, 300, 2_147_483)
+    this.idleTtlSec = setting(options.idleTtlSec ?? this.env.NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC, DEFAULT_IDLE_TTL_SEC, 2_147_483)
     this.memMaxMb = setting(options.memMaxMb ?? this.env.NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB, 8192)
     this.acquireTimeoutMs = setting(options.acquireTimeoutMs, 15_000)
     this.startupTimeoutMs = setting(options.startupTimeoutMs, 90_000)
+    this.activityProbeTimeoutMs = setting(options.activityProbeTimeoutMs, DEFAULT_ACTIVITY_PROBE_TIMEOUT_MS)
+    this.busyBackoffInitialMs = setting(options.busyBackoffInitialMs, DEFAULT_BUSY_BACKOFF_INITIAL_MS)
+    this.busyBackoffMaxMs = setting(options.busyBackoffMaxMs, DEFAULT_BUSY_BACKOFF_MAX_MS)
     this.systemd = options.useSystemd
   }
 
@@ -423,51 +595,76 @@ export class VirtuosoPool {
     return listRegisteredVirtuosoInstances({ env: this.env, pruneStale: true })
   }
 
+  getSessionInstanceIds(sessionId: string): string[] {
+    const turn = this.reservations.get(sessionId)
+    if (!turn) return []
+    const ids: string[] = []
+    for (const slot of turn.values()) {
+      if (slot.lease && !slot.lease.terminationReason) {
+        ids.push(slot.lease.instance.instance_id)
+      }
+    }
+    return ids
+  }
+
   async acquire(options: VirtuosoAcquireOptions = {}): Promise<VirtuosoLease> {
     const signal = options.signal ? AbortSignal.any([options.signal, this.shutdown.signal]) : this.shutdown.signal
     signal.throwIfAborted()
-    const registeredGuis = this.registered().filter(record => record.kind === 'gui' && record.cds_lib_path)
-    const cdsLibPath = libraryFor(options, registeredGuis)
-    const matchingGuis = registeredGuis.filter(record => canonicalLibrary(record.cds_lib_path) === cdsLibPath)
+    if (this.maxManaged === 0) {
+      throw Object.assign(
+        new Error('MANAGED_DISABLED：后台托管 Virtuoso 池已禁用（NOVOSENSE_MANAGED_VIRTUOSO_MAX=0）。如需操作用户已打开的桌面 GUI，请明确告知并调用 virtuoso_check_connection。'),
+        { code: 'MANAGED_DISABLED' },
+      )
+    }
+    const cdsLibPath = libraryFor(options)
+    const resolvedProfile = resolveEdaProfile({
+      profileName: options.edaProfile ?? this.options.edaProfile,
+      explicitScript: options.edaEnvScript ?? this.options.edaEnvScript,
+      workspaceDir: options.workspaceDir,
+      env: this.env,
+    })
+    const slotKey = JSON.stringify([cdsLibPath, resolvedProfile.key])
     const { sessionId } = options
-    if (!sessionId) return this.acquireWorker(options, signal, cdsLibPath, matchingGuis)
+    if (!sessionId) return this.acquireWorker(options, signal, cdsLibPath, resolvedProfile, slotKey)
 
-    // Reserve before awaiting startup so concurrent calls share a single worker.
+    // Reserve before awaiting startup so concurrent calls for the same (cdsLib, profile) share a single worker.
     const turn = this.reservations.get(sessionId) ?? new Map<string, TurnReservation>()
-    const current = turn.get(cdsLibPath)
+    const current = turn.get(slotKey)
     if (current && !current.lease?.terminationReason) return current.pending
     clearTimeout(current?.timer)
     const controller = new AbortController()
     const active = AbortSignal.any([signal, controller.signal])
     const forget = () => {
-      if (turn.get(cdsLibPath) !== slot) return
-      turn.delete(cdsLibPath)
+      if (turn.get(slotKey) !== slot) return
+      turn.delete(slotKey)
       if (!turn.size && this.reservations.get(sessionId) === turn) this.reservations.delete(sessionId)
       clearTimeout(slot.timer)
     }
-    const pending = this.acquireWorker(options, active, cdsLibPath, matchingGuis).then(async lease => {
+    const pending = this.acquireWorker(options, active, cdsLibPath, resolvedProfile, slotKey).then(async lease => {
       if (active.aborted) {
         await lease.release()
         active.throwIfAborted()
       }
-      if (lease.source === 'user_gui') {
-        forget()
-        return lease
-      }
+      let releasedByTimer = false
       const held: VirtuosoLease = {
         ...lease,
         get terminationReason() { return lease.terminationReason },
         release() {
           forget()
+          if (releasedByTimer) return Promise.resolve()
           return lease.release()
         },
       }
       slot.lease = held
       slot.timer = setTimeout(() => {
         forget()
+        releasedByTimer = true
         const worker = [...this.workers].find(w => w.instance?.instance_id === lease.instance.instance_id)
-        if (worker) this.retire(worker, 'lease_timeout')
-        else void lease.release().catch(error => console.error('[novosense-sim] Virtuoso lease timeout:', error))
+        if (worker) {
+          this.releaseIntoProtectedProbe(worker, 'lease_timeout')
+        } else {
+          void lease.release().catch(error => console.error('[novosense-sim] Virtuoso lease timeout:', error))
+        }
       }, TURN_LEASE_LIMIT_MS).unref()
       return held
     }).catch(error => {
@@ -475,7 +672,7 @@ export class VirtuosoPool {
       throw error
     })
     const slot: TurnReservation = { controller, pending }
-    turn.set(cdsLibPath, slot)
+    turn.set(slotKey, slot)
     this.reservations.set(sessionId, turn)
     return pending
   }
@@ -492,78 +689,145 @@ export class VirtuosoPool {
     }))
   }
 
-  private async acquireWorker(options: VirtuosoAcquireOptions, signal: AbortSignal, cdsLibPath: string,
-    matchingGuis: VirtuosoInstanceRecord[]): Promise<VirtuosoLease> {
-    let busyFallbackNotice: string | undefined
-    if (matchingGuis.length > 0) {
-      const checker = this.options.checkGuiBusy ?? ((inst, sig) => defaultCheckGuiBusy(inst, this.env, sig))
-      const idleGuis: VirtuosoInstanceRecord[] = []
-      const busyGuis: Array<{ instance: VirtuosoInstanceRecord; reason?: string }> = []
-      for (const candidate of matchingGuis) {
-        signal.throwIfAborted()
-        const status = await checker(candidate, signal)
-        if (status.busy) busyGuis.push({ instance: candidate, reason: status.reason })
-        else idleGuis.push(candidate)
-      }
-      if (idleGuis.length > 0) {
-        const chosen = idleGuis[0]
-        let notice: string | undefined
-        if (busyGuis.length > 0) {
-          const skipped = busyGuis.map(b => `${b.instance.instance_id}${b.reason ? `（${b.reason}）` : ''}`).join('、')
-          notice = `已跳过忙碌/仿真中的窗口（${skipped}），自动选用空闲 Virtuoso：${chosen.instance_id}（PID ${chosen.pid}，端口 ${chosen.port}）。`
-        } else if (idleGuis.length > 1) {
-          notice = `检测到同工程有 ${idleGuis.length} 个空闲 Virtuoso，已按顺序选用 ${chosen.instance_id}（PID ${chosen.pid}，端口 ${chosen.port}），如需切换请告知。`
-        }
-        return { instance: chosen, source: 'user_gui', notice, async release() {} }
-      }
-      if (this.maxManaged === 0) {
-        const reasons = busyGuis.map(b => `${b.instance.instance_id}${b.reason ? `（${b.reason}）` : ''}`).join('、')
-        throw new Error(`同工程的 ${busyGuis.length} 个用户 Virtuoso 均正在忙碌/仿真中（${reasons}），且当前禁用了后台受管 Virtuoso，请稍后再试`)
-      }
-      busyFallbackNotice = `检测到同工程的 ${busyGuis.length} 个用户 Virtuoso 均正在忙碌/仿真中，已自动启用隔离后台 Virtuoso 以避免干扰。`
-    }
-
+  private async acquireWorker(
+    options: VirtuosoAcquireOptions,
+    signal: AbortSignal,
+    cdsLibPath: string,
+    resolvedProfile: ResolvedEdaProfile,
+    slotKey: string,
+  ): Promise<VirtuosoLease> {
     if (this.maxManaged === 0) {
-      throw Object.assign(new Error('MANAGED_DISABLED：后台受管 Virtuoso 已禁用。请用户在目标工程的 cds.lib 目录启动 GUI 并连接 Bridge，随后调用 virtuoso_check_connection。不要重试或修改站点配置。'), {
-        code: 'MANAGED_DISABLED',
-      })
+      throw Object.assign(
+        new Error('MANAGED_DISABLED：后台托管 Virtuoso 池已禁用（NOVOSENSE_MANAGED_VIRTUOSO_MAX=0）。如需操作用户已打开的桌面 GUI，请明确告知并调用 virtuoso_check_connection。'),
+        { code: 'MANAGED_DISABLED' },
+      )
     }
-
     const root = privateDir(this.root)
     const deadline = performance.now() + this.acquireTimeoutMs
+    const skipWorkers = new Set<Worker>()
+    let lastBusyCount: number | undefined
+    let sawDecision = false
+
     for (;;) {
       signal.throwIfAborted()
-      const decision = withAdmissionLock(root, () => this.admit(cdsLibPath, true))
-      if (decision && 'lease' in decision) {
-        return busyFallbackNotice ? Object.assign(decision.lease, { notice: busyFallbackNotice }) : decision.lease
+      const preRemaining = deadline - performance.now()
+      if (preRemaining <= 0) {
+        if (!sawDecision) throw new Error('等待后台 Virtuoso 准入锁超时，请稍后再试')
+        const count = lastBusyCount ?? this.workers.size
+        const busyNote = skipWorkers.size > 0 ? '（包含仍在后台仿真/受保护的托管实例，已拒绝强杀）' : ''
+        throw new Error(`后台 Virtuoso 通道已满（${count}/${this.maxManaged} 忙碌中）${busyNote}，请等待其他会话或后台仿真结束后重试`)
       }
+      const decision = withAdmissionLock(root, () => this.admit(cdsLibPath, resolvedProfile, slotKey, skipWorkers))
+      if (decision) sawDecision = true
+      if (decision && 'count' in decision) lastBusyCount = decision.count
       if (decision && 'start' in decision) {
-        const started = await this.start(decision.start, options, signal)
-        return busyFallbackNotice ? Object.assign(started, { notice: busyFallbackNotice }) : started
+        return this.start(decision.start, signal)
+      }
+      if (decision && 'probeForReuse' in decision) {
+        const worker = decision.probeForReuse
+        const expectedGen = worker.generation
+        const expectedInstanceId = worker.instance?.instance_id
+        const expectedPid = worker.virtuoso?.pid
+        const expectedTicks = worker.virtuoso?.ticks
+        const probeAbort = worker.probeAbort!
+        const onCallerAbort = () => probeAbort.abort(signal.reason)
+        signal.addEventListener('abort', onCallerAbort, { once: true })
+        let outcome: WorkerActivityProbeResult
+        try {
+          const budget = Math.max(1, Math.min(this.activityProbeTimeoutMs, deadline - performance.now()))
+          outcome = await this.runBoundedActivityProbe(worker, probeAbort.signal, budget)
+        } finally {
+          signal.removeEventListener('abort', onCallerAbort)
+          if (worker.probeAbort === probeAbort) worker.probeAbort = undefined
+        }
+        const stillValid = !this.shutdown.signal.aborted
+          && this.workers.has(worker)
+          && !worker.closing
+          && !worker.reason
+          && worker.state === 'probing'
+          && worker.generation === expectedGen
+          && worker.instance?.instance_id === expectedInstanceId
+          && worker.virtuoso?.pid === expectedPid
+          && worker.virtuoso?.ticks === expectedTicks
+        if (signal.aborted) {
+          if (stillValid) this.restoreIdleSchedule(worker)
+          signal.throwIfAborted()
+        }
+        if (!stillValid) continue
+        if (outcome.state === 'idle') {
+          return this.lease(worker, 'managed_reused', resolvedProfile)
+        }
+        this.markProtectedBackoff(worker)
+        skipWorkers.add(worker)
+        continue
       }
       if (decision && 'evict' in decision) {
-        await this.stop(decision.evict, 'evicted')
+        const worker = decision.evict
+        const expectedGen = worker.generation
+        const expectedInstanceId = worker.instance?.instance_id
+        const expectedPid = worker.virtuoso?.pid
+        const expectedTicks = worker.virtuoso?.ticks
+        const probeAbort = worker.probeAbort!
+        const onCallerAbort = () => probeAbort.abort(signal.reason)
+        signal.addEventListener('abort', onCallerAbort, { once: true })
+        let outcome: WorkerActivityProbeResult
+        try {
+          const budget = Math.max(1, Math.min(this.activityProbeTimeoutMs, deadline - performance.now()))
+          outcome = await this.runBoundedActivityProbe(worker, probeAbort.signal, budget)
+        } finally {
+          signal.removeEventListener('abort', onCallerAbort)
+          if (worker.probeAbort === probeAbort) worker.probeAbort = undefined
+        }
+        const stillValid = !this.shutdown.signal.aborted
+          && this.workers.has(worker)
+          && !worker.closing
+          && !worker.reason
+          && worker.state === 'probing'
+          && worker.generation === expectedGen
+          && worker.instance?.instance_id === expectedInstanceId
+          && worker.virtuoso?.pid === expectedPid
+          && worker.virtuoso?.ticks === expectedTicks
+        if (signal.aborted) {
+          if (stillValid) this.restoreIdleSchedule(worker)
+          signal.throwIfAborted()
+        }
+        if (!stillValid) continue
+        if (outcome.state === 'idle') {
+          await this.stop(worker, 'evicted')
+          continue
+        }
+        this.markProtectedBackoff(worker)
+        skipWorkers.add(worker)
         continue
       }
       const remaining = deadline - performance.now()
       if (remaining <= 0) {
         if (!decision) throw new Error('等待后台 Virtuoso 准入锁超时，请稍后再试')
-        throw new Error(`后台 Virtuoso 通道已满（${decision.count}/${this.maxManaged} 忙碌中），请等待其他会话结束或请用户打开目标工程 GUI`)
+        const busyNote = skipWorkers.size > 0 ? '（包含仍在后台仿真/受保护的托管实例，已拒绝强杀）' : ''
+        throw new Error(`后台 Virtuoso 通道已满（${decision.count}/${this.maxManaged} 忙碌中）${busyNote}，请等待其他会话或后台仿真结束后重试`)
       }
       await delay(Math.min(remaining, 100), undefined, { signal })
     }
   }
 
-  private admit(cdsLibPath: string, skipUserGui = false): { lease: VirtuosoLease } | { start: Worker } | { evict: Worker } | { count: number } {
+  private admit(
+    cdsLibPath: string,
+    resolvedProfile: ResolvedEdaProfile,
+    slotKey: string,
+    skipWorkers: ReadonlySet<Worker>,
+  ): { probeForReuse: Worker } | { start: Worker } | { evict: Worker } | { count: number } {
     const records = this.registered()
-    if (!skipUserGui) {
-      const gui = records.find(record => record.kind === 'gui' && canonicalLibrary(record.cds_lib_path) === cdsLibPath)
-      if (gui) return { lease: { instance: gui, source: 'user_gui', async release() {} } }
-    }
-    const idle = [...this.workers].filter(worker => worker.idleSince !== undefined && !worker.reason)
-    const same = idle.find(worker => worker.cdsLibPath === cdsLibPath && worker.virtuoso && alive(worker.virtuoso)
+    const now = performance.now()
+    const idle = [...this.workers].filter(
+      worker => worker.state === 'idle' && !worker.reason && !worker.closing && !skipWorkers.has(worker)
+        && (worker.nextProbeAt === undefined || worker.nextProbeAt <= now),
+    )
+    const same = idle.find(worker => worker.slotKey === slotKey && worker.virtuoso && alive(worker.virtuoso)
       && worker.server && alive(worker.server) && records.some(record => record.instance_id === worker.instance?.instance_id))
-    if (same) return { lease: this.lease(same, 'managed_reused') }
+    if (same) {
+      this.enterProbing(same)
+      return { probeForReuse: same }
+    }
 
     const base = privateDir(join(this.root, 'managed-virtuoso'))
     const managed = records.filter(record => record.kind === 'managed_xvfb')
@@ -576,18 +840,182 @@ export class VirtuosoPool {
       if (!managed.some(record => record.pid === owner.pid && record.display === owner.display)) count++
     }
     if (count >= this.maxManaged) {
-      const oldest = idle.sort((left, right) => Number(left.idleSince) - Number(right.idleSince))[0]
-      return oldest && this.maxManaged ? { evict: oldest } : { count }
+      const oldest = idle.sort((left, right) => Number(left.idleSince ?? 0) - Number(right.idleSince ?? 0))[0]
+      if (oldest && this.maxManaged) {
+        this.enterProbing(oldest)
+        return { evict: oldest }
+      }
+      return { count }
     }
     for (let number = 99; number <= 299; number++) {
       const display = `:${number}`
       if (displays.has(display) || existsSync(`/tmp/.X11-unix/X${number}`) || existsSync(`/tmp/.X${number}-lock`)) continue
-      const worker: Worker = { dir: mkdtempSync(join(base, 'worker-')), display, cdsLibPath }
+      const worker: Worker = {
+        dir: mkdtempSync(join(base, 'worker-')),
+        display,
+        cdsLibPath,
+        profileKey: resolvedProfile.key,
+        slotKey,
+        edaProfile: resolvedProfile,
+        state: 'starting',
+        generation: 1,
+        busyBackoffMs: 0,
+      }
       reserve(worker, process.pid)
       this.workers.add(worker)
       return { start: worker }
     }
     throw new Error('无空闲 X 显示号（:99–:299）')
+  }
+
+  private enterProbing(worker: Worker) {
+    if (worker.timer) {
+      clearTimeout(worker.timer)
+      worker.timer = undefined
+    }
+    worker.state = 'probing'
+    worker.probeAbort = new AbortController()
+  }
+
+  private restoreIdleSchedule(worker: Worker) {
+    if (this.shutdown.signal.aborted || !this.workers.has(worker) || worker.closing || worker.reason) return
+    worker.state = 'idle'
+    if (worker.timer) {
+      clearTimeout(worker.timer)
+      worker.timer = undefined
+    }
+    const waitMs = worker.busyBackoffMs > 0
+      ? worker.busyBackoffMs
+      : (this.idleTtlSec > 0 ? this.idleTtlSec * 1000 : this.busyBackoffInitialMs)
+    worker.timer = setTimeout(() => {
+      void this.probeAndMaybeRetire(worker, 'idle')
+    }, waitMs).unref()
+  }
+
+  private markProtectedBackoff(worker: Worker) {
+    if (this.shutdown.signal.aborted || !this.workers.has(worker) || worker.closing || worker.reason) return
+    const nextDelay = worker.busyBackoffMs > 0
+      ? Math.min(worker.busyBackoffMs * 2, this.busyBackoffMaxMs)
+      : this.busyBackoffInitialMs
+    worker.busyBackoffMs = nextDelay
+    worker.nextProbeAt = performance.now() + nextDelay
+    worker.state = 'idle'
+    if (worker.timer) {
+      clearTimeout(worker.timer)
+      worker.timer = undefined
+    }
+    worker.timer = setTimeout(() => {
+      void this.probeAndMaybeRetire(worker, 'idle')
+    }, nextDelay).unref()
+  }
+
+  private releaseIntoProtectedProbe(worker: Worker, reason: StopReason) {
+    if (this.shutdown.signal.aborted || !this.workers.has(worker) || worker.closing || worker.reason) return
+    if (worker.state === 'leased') {
+      worker.state = 'idle'
+      worker.idleSince = performance.now()
+      worker.busyBackoffMs = 0
+    worker.nextProbeAt = undefined
+    }
+    void this.probeAndMaybeRetire(worker, reason)
+  }
+
+  private async runBoundedActivityProbe(worker: Worker, probeSignal: AbortSignal, budgetMs = this.activityProbeTimeoutMs): Promise<WorkerActivityProbeResult> {
+    const instance = worker.instance
+    if (!instance) return { state: 'unknown', reason: '缺少托管实例元数据' }
+    const timeoutController = new AbortController()
+    const combined = AbortSignal.any([probeSignal, timeoutController.signal, this.shutdown.signal])
+    const timeoutMs = Math.max(1, Math.min(this.activityProbeTimeoutMs, budgetMs))
+    const probeFn = this.options.probeActivity ?? ((inst, sig) => probeWorkerActivity(inst, this.env, sig))
+
+    return new Promise<WorkerActivityProbeResult>(resolveOutcome => {
+      let settled = false
+      let timer: NodeJS.Timeout | undefined
+      const finish = (result: WorkerActivityProbeResult) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        combined.removeEventListener('abort', onAbort)
+        resolveOutcome(result)
+      }
+      const onAbort = () => {
+        finish({ state: 'unknown', reason: '活动探测已取消' })
+      }
+      if (combined.aborted) {
+        onAbort()
+        return
+      }
+      combined.addEventListener('abort', onAbort, { once: true })
+      timer = setTimeout(() => {
+        timeoutController.abort(new Error('活动探测超时'))
+        finish({ state: 'unknown', reason: '活动探测超时，保守保护实例' })
+      }, timeoutMs)
+      timer.unref()
+      let invocation: Promise<WorkerActivityProbeResult>
+      try {
+        invocation = Promise.resolve(probeFn(instance, combined))
+      } catch (error) {
+        invocation = Promise.reject(error)
+      }
+      invocation
+        .then(
+          result => {
+            if (result && (result.state === 'idle' || result.state === 'busy' || result.state === 'unknown')) {
+              finish(result)
+            } else {
+              finish({ state: 'unknown', reason: '活动探测返回未知结果' })
+            }
+          },
+          error => {
+            const msg = error instanceof Error ? error.message : String(error)
+            finish({ state: 'unknown', reason: `活动探测异常：${msg}` })
+          },
+        )
+    })
+  }
+
+  private probeAndMaybeRetire(worker: Worker, reason: StopReason): Promise<'retired' | 'protected' | 'aborted' | 'skipped'> {
+    if (this.shutdown.signal.aborted || !this.workers.has(worker) || worker.closing || worker.reason || worker.state !== 'idle') {
+      return Promise.resolve('skipped')
+    }
+    const expectedGen = worker.generation
+    const expectedInstanceId = worker.instance?.instance_id
+    const expectedPid = worker.virtuoso?.pid
+    const expectedTicks = worker.virtuoso?.ticks
+    this.enterProbing(worker)
+    const probeAbort = worker.probeAbort!
+
+    let task: Promise<'retired' | 'protected' | 'aborted'> | undefined
+    task = (async (): Promise<'retired' | 'protected' | 'aborted'> => {
+      try {
+        const outcome = await this.runBoundedActivityProbe(worker, probeAbort.signal)
+        if (
+          this.shutdown.signal.aborted
+          || !this.workers.has(worker)
+          || worker.closing
+          || worker.reason
+          || worker.state !== 'probing'
+          || worker.generation !== expectedGen
+          || worker.instance?.instance_id !== expectedInstanceId
+          || worker.virtuoso?.pid !== expectedPid
+          || worker.virtuoso?.ticks !== expectedTicks
+        ) {
+          return 'aborted'
+        }
+        if (outcome.state === 'idle') {
+          await this.stop(worker, reason)
+          return 'retired'
+        }
+        this.markProtectedBackoff(worker)
+        return 'protected'
+      } finally {
+        if (worker.probeAbort === probeAbort) worker.probeAbort = undefined
+        if (worker.probePromise === task) worker.probePromise = undefined
+      }
+    })()
+
+    worker.probePromise = task
+    return task
   }
 
   private launch(worker: Worker, launch: Launch): OwnedProcess {
@@ -606,9 +1034,9 @@ export class VirtuosoPool {
     return { pid, ticks, exited }
   }
 
-  private async start(worker: Worker, options: VirtuosoAcquireOptions, parent: AbortSignal): Promise<VirtuosoLease> {
+  private async start(worker: Worker, parent: AbortSignal): Promise<VirtuosoLease> {
     const signal = AbortSignal.any([parent, AbortSignal.timeout(this.startupTimeoutMs)])
-    const { dir, display, cdsLibPath } = worker
+    const { dir, display, cdsLibPath, edaProfile } = worker
     const env = { ...this.env }
     const check = () => {
       signal.throwIfAborted()
@@ -620,15 +1048,15 @@ export class VirtuosoPool {
       const base = env.NOVOSENSE_BASE_DIR ?? fileURLToPath(new URL('../../../', import.meta.url))
       const autoload = this.options.autoloadIlPath ?? join(base, 'runtime/virtuoso/novosense_bridge_autoload.il')
       accessSync(autoload, constants.R_OK)
-      const script = resolveEdaEnvScript(options.edaEnvScript ?? this.options.edaEnvScript, env)
       const server = resolveVirtualDisplayServer(env)
       const tmp = privateDir(join(dir, 'tmp'))
       const log = join(dir, 'CDS.log')
       writeFileSync(join(dir, '.cdsenv'), 'license useNextLicense string "never"\n', { mode: 0o600 })
-      env.XAUTHORITY = createXAuthority(dir, display)
+      const xauthority = createXAuthority(dir, display)
+      env.XAUTHORITY = xauthority
       const args = basename(server) === 'Xvfb' ? ['-screen', '0', '1280x1024x24'] : ['-geometry', '1280x1024', '-rfbport', '-1']
       worker.server = this.launch(worker, {
-        cmd: server, args: [display, '-nolisten', 'tcp', '-auth', env.XAUTHORITY, ...args], cwd: dir, env: { ...env, TMPDIR: tmp }, log: join(dir, 'xvfb.log'),
+        cmd: server, args: [display, '-nolisten', 'tcp', '-auth', xauthority, ...args], cwd: dir, env: { ...env, TMPDIR: tmp }, log: join(dir, 'xvfb.log'),
       })
       const ready = this.options.displayReady ?? displayReady
       while (!ready(display, worker.server.pid)) {
@@ -636,12 +1064,40 @@ export class VirtuosoPool {
         await delay(40, undefined, { signal })
       }
       check()
-      Object.assign(env, {
-        TMPDIR: tmp, CDS_LOG: log, DISPLAY: display, CDS_NOGRAPH_DISPLAY: display, CDS_LOAD_ENV: 'CSF', CDS_WORKAREA: dir,
-        RB_INSTANCE_KIND: 'managed_xvfb', RB_LOG_ENABLED: '0', VB_DAEMON_HOST: '127.0.0.1', VB_REMOTE_HOST: '127.0.0.1',
-      })
-      delete env.RB_PORT_OVERRIDE
-      const command = buildEdaCommand('virtuoso', ['-log', log, '-restore', resolve(autoload)], script)
+      const managedEnv: Record<string, string> = {
+        TMPDIR: tmp,
+        CDS_LOG: log,
+        DISPLAY: display,
+        XAUTHORITY: xauthority,
+        CDS_NOGRAPH_DISPLAY: display,
+        CDS_LOAD_ENV: 'CSF',
+        CDS_WORKAREA: dir,
+        RB_INSTANCE_KIND: 'managed_xvfb',
+        RB_LOG_ENABLED: '0',
+        VB_DAEMON_HOST: '127.0.0.1',
+        VB_REMOTE_HOST: '127.0.0.1',
+      }
+      Object.assign(env, managedEnv)
+      for (const portKey of ['RB_PORT_OVERRIDE', 'RB_PORT', 'NOVOSENSE_BRIDGE_PORT', 'NOVOSENSE_BRIDGE_PORT_SOURCE', 'VB_LOCAL_PORT', 'VB_REMOTE_PORT']) {
+        delete env[portKey]
+      }
+      // Guard managed isolation env vars via /usr/bin/env AFTER sourcing the EDA profile script
+      // so a site profile exporting DISPLAY/RB_PORT_OVERRIDE/CDS_LOG cannot clobber managed Xvfb isolation.
+      const envGuardArgs = [
+        '-u', 'RB_PORT_OVERRIDE',
+        '-u', 'RB_PORT',
+        '-u', 'NOVOSENSE_BRIDGE_PORT',
+        '-u', 'NOVOSENSE_BRIDGE_PORT_SOURCE',
+        '-u', 'VB_LOCAL_PORT',
+        '-u', 'VB_REMOTE_PORT',
+        ...Object.entries(managedEnv).map(([k, v]) => `${k}=${v}`),
+        'virtuoso',
+        '-log', log,
+        '-restore', resolve(autoload),
+      ]
+      const command = edaProfile.scriptPath
+        ? buildEdaCommand('/usr/bin/env', envGuardArgs, edaProfile.scriptPath)
+        : buildEdaCommand('virtuoso', ['-log', log, '-restore', resolve(autoload)], undefined)
       const scope = ['--user', '--scope', '-p', `MemoryMax=${this.memMaxMb}M`, '-p', 'MemorySwapMax=0', '--']
       if (this.memMaxMb) this.systemd ??= spawnSync('systemd-run', [...scope, 'true'], { env, stdio: 'ignore', timeout: 2000 }).status === 0
       const wrapped = this.memMaxMb && this.systemd ? { cmd: 'systemd-run', args: [...scope, command.cmd, ...command.args] } : command
@@ -662,8 +1118,9 @@ export class VirtuosoPool {
         const instance = this.registered().find(record => record.kind === 'managed_xvfb' && record.pid === child.pid
           && record.start_ticks === child.ticks && record.display === display && record.cds_lib_path === cdsLibPath)
         if (instance) {
+          const probeEnv = isolatedManagedProbeEnv(env, instance)
           const probe = this.options.probe ? this.options.probe(instance, signal)
-            : probeVirtuosoConnection({ env, instanceId: instance.instance_id, signal }).then(result => result.connected)
+            : probeVirtuosoConnection({ env: probeEnv, instanceId: instance.instance_id, signal }).then(result => result.connected)
           const connected = await boundedProbe(probe, signal)
           check()
           if (connected) {
@@ -680,20 +1137,44 @@ export class VirtuosoPool {
     }
   }
 
-  private lease(worker: Worker, source: 'managed_reused' | 'managed_spawned'): VirtuosoLease {
+  private lease(
+    worker: Worker,
+    source: 'managed_reused' | 'managed_spawned',
+    resolvedProfile: ResolvedEdaProfile = worker.edaProfile,
+  ): VirtuosoLease {
     if (worker.instance?.kind !== 'managed_xvfb') throw new Error('Invalid managed worker')
-    clearTimeout(worker.timer)
+    if (worker.timer) {
+      clearTimeout(worker.timer)
+      worker.timer = undefined
+    }
+    worker.state = 'leased'
+    worker.generation++
+    const leaseGeneration = worker.generation
+    worker.busyBackoffMs = 0
+    worker.nextProbeAt = undefined
     worker.idleSince = undefined
     let released = false
+    const edaProfile = profileMeta(resolvedProfile)
     return {
-      instance: worker.instance, source,
+      instance: worker.instance,
+      source,
+      edaProfile,
       get terminationReason() { return worker.reason },
       release: async () => {
-        if (released || worker.reason) return
+        if (released) return
         released = true
-        if (!this.idleTtlSec) return this.stop(worker, 'idle')
+        if (worker.reason || worker.closing || !this.workers.has(worker) || worker.generation !== leaseGeneration) return
+        worker.state = 'idle'
         worker.idleSince = performance.now()
-        worker.timer = setTimeout(() => this.retire(worker, 'idle'), this.idleTtlSec * 1000).unref()
+        worker.busyBackoffMs = 0
+    worker.nextProbeAt = undefined
+        if (!this.idleTtlSec) {
+          await this.probeAndMaybeRetire(worker, 'idle')
+          return
+        }
+        worker.timer = setTimeout(() => {
+          void this.probeAndMaybeRetire(worker, 'idle')
+        }, this.idleTtlSec * 1000).unref()
       },
     }
   }
@@ -704,9 +1185,19 @@ export class VirtuosoPool {
 
   private stop(worker: Worker, reason: StopReason) {
     if (worker.closing) return worker.closing
+    worker.state = 'stopping'
     worker.reason = reason
-    clearTimeout(worker.timer)
-    clearInterval(worker.monitor)
+    worker.generation++
+    if (worker.timer) {
+      clearTimeout(worker.timer)
+      worker.timer = undefined
+    }
+    if (worker.monitor) {
+      clearInterval(worker.monitor)
+      worker.monitor = undefined
+    }
+    worker.probeAbort?.abort(new Error(`Virtuoso worker stopping: ${reason}`))
+    worker.probeAbort = undefined
     worker.closing = (async () => {
       try {
         await stopOwned(worker.virtuoso)
@@ -727,6 +1218,13 @@ export class VirtuosoPool {
 
   async dispose() {
     this.shutdown.abort(new Error('VirtuosoPool 已关闭'))
+    for (const worker of this.workers) {
+      if (worker.timer) {
+        clearTimeout(worker.timer)
+        worker.timer = undefined
+      }
+      worker.probeAbort?.abort(new Error('VirtuosoPool 已关闭'))
+    }
     await Promise.all([...this.reservations.keys()].map(id => this.releaseSession(id)))
     await Promise.all([...this.workers].map(worker => this.stop(worker, 'disposed')))
   }
@@ -739,9 +1237,12 @@ export function createVirtuosoEnsureSessionTool(options: {
 }): ToolDefinition {
   return defineTool({
     name: 'virtuoso_ensure_session',
-    description: '目标 GUI 未打开、状态未知或用户明确允许后台执行时调用一次。优先复用同一 cds.lib 的空闲 GUI，否则在独立 Xvfb 中启动托管 Virtuoso，本轮独占，轮次结束后才开始空闲回收。沿用返回的 instance_id 和端口。',
+    description: '默认静默获取后台托管 Xvfb Virtuoso 会话（仅复用或启动托管 managed_xvfb 实例，绝不探测或附着用户桌面 GUI）。本轮独占，轮次结束后按空闲 TTL 与活跃仿真保护机制回收。沿用返回的 instance_id 和端口。',
     isConcurrencySafe: () => false,
-    parameters: { cds_lib_path: { type: 'string', description: '目标工程的 cds.lib 路径。省略时优先使用工作区内绑定的 cds.lib，再就近查找。' } },
+    parameters: {
+      cds_lib_path: { type: 'string', description: '目标工程的 cds.lib 路径。省略时优先使用工作区内绑定的 cds.lib，再就近查找。' },
+      eda_profile: { type: 'string', description: '可选：指定站点 NOVOSENSE_EDA_PROFILES 中已配置的命名 EDA 环境（如 ic618、ic251），优先于项目 .novalab/eda-profile 与默认环境。' },
+    },
     output: {
       schema: {
         type: 'object', additionalProperties: false,
@@ -750,6 +1251,8 @@ export function createVirtuosoEnsureSessionTool(options: {
           source: { type: 'string', required: true }, host: { type: 'string', required: true },
           port: { type: 'number', required: true }, pid: { type: 'number', required: true },
           cds_lib_path: { type: 'string', required: true }, display: { type: 'string', required: true },
+          eda_profile: { type: 'string' },
+          eda_profile_source: { type: 'string' },
           notice: { type: 'string' },
           message: { type: 'string', required: true },
         },
@@ -765,18 +1268,29 @@ export function createVirtuosoEnsureSessionTool(options: {
       if (!args.cds_lib_path && options.resolveBoundCdsLib) {
         try {
           boundCdsLibPath = await options.resolveBoundCdsLib(lookupId, exec.signal, session)
-        } catch {
+        } catch (error) {
+          console.warn('[novosense-sim] resolveBoundCdsLib fallback:', error instanceof Error ? error.message : String(error))
           boundCdsLibPath = undefined
         }
       }
       const lease = await options.pool.acquire({
-        sessionId: realSessionId, workspaceDir, cdsLibPath: args.cds_lib_path, boundCdsLibPath, signal: exec.signal,
+        sessionId: realSessionId,
+        workspaceDir,
+        cdsLibPath: args.cds_lib_path,
+        boundCdsLibPath,
+        edaProfile: args.eda_profile,
+        signal: exec.signal,
       })
       try {
         const { instance_id, kind, host, port, pid, cds_lib_path, display } = lease.instance
-        const message = lease.notice ? `Virtuoso 已就绪：${instance_id}（${lease.notice}）` : `Virtuoso 已就绪：${instance_id}`
+        const profilePart = lease.edaProfile?.name ? `，EDA=${lease.edaProfile.name}` : ''
+        const message = lease.notice
+          ? `Virtuoso 已就绪：${instance_id}${profilePart}（${lease.notice}）`
+          : `Virtuoso 已就绪：${instance_id}${profilePart}`
         return {
           instance_id, kind, source: lease.source, host, port, pid, cds_lib_path, display,
+          ...(lease.edaProfile?.name ? { eda_profile: lease.edaProfile.name } : {}),
+          ...(lease.edaProfile?.source ? { eda_profile_source: lease.edaProfile.source } : {}),
           ...(lease.notice ? { notice: lease.notice } : {}),
           message,
         }

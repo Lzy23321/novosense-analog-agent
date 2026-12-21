@@ -340,4 +340,100 @@ describe('pdk-netlist helpers and OceanPool', () => {
       }),
     ).rejects.toThrow(/missing-bound-cds\.lib/)
   })
+
+  it('isolates OceanPool workers across EDA profiles on the same cds.lib and passes the same profile to ocean and si', async () => {
+    const dir = makeTemp()
+    const simDir = join(dir, 'sim')
+    const cdsLib = join(dir, 'cds.lib')
+    writeFileSync(cdsLib, 'DEFINE smic18mmrf /fake/pdk\n')
+
+    const ic618 = join(dir, 'ic618.sh')
+    const ic251 = join(dir, 'ic251.sh')
+    writeFileSync(ic618, 'export NS_TEST_EDA_VER=ic618\n', { mode: 0o644 })
+    writeFileSync(ic251, 'export NS_TEST_EDA_VER=ic251\n', { mode: 0o644 })
+    vi.stubEnv('NOVOSENSE_EDA_PROFILES', `ic618=${ic618},ic251=${ic251}`)
+
+    const traceLog = join(dir, 'eda-trace.log')
+    const oceanBin = join(dir, 'fake-ocean-prof.mjs')
+    writeFileSync(oceanBin, `#!/usr/bin/env node
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+
+const ver = process.env.NS_TEST_EDA_VER || 'unset'
+appendFileSync(${JSON.stringify(traceLog)}, 'OCEAN:' + process.pid + ':' + ver + '\\n')
+const rl = createInterface({ input: process.stdin })
+for await (const raw of rl) {
+  const line = raw.trim()
+  if (line === 'exit()') process.exit(0)
+  const ready = /__NS_OK__ ([0-9a-f]+)/.exec(line)
+  if (ready) { process.stdout.write('__NS_OK__ ' + ready[1] + '\\n'); continue }
+  const load = /^load\\("([^"]+)"\\)/.exec(line)
+  if (load && load[1].endsWith('job.il')) {
+    const text = readFileSync(load[1], 'utf8')
+    const strings = [...text.matchAll(/"([^"]*)"/g)].map(m => m[1])
+    const libPath = strings[1]
+    const cellName = strings[2]
+    const token = strings.at(-1)
+    const reportFile = strings.at(-2)
+    mkdirSync(join(libPath, cellName), { recursive: true })
+    writeFileSync(reportFile, 'DEV\\tMN0\\tw\\tstring\\t2u\\nDEV\\tMN0\\teda_ver\\tstring\\t' + ver + '\\n')
+    writeFileSync(join(libPath, cellName, 'mock_netlist.txt'), 'MN0 (d g s b) n18 w=2u ver=' + ver + '\\n')
+    process.stdout.write('__NS_OK__ ' + token + '\\n')
+  }
+}
+`, { mode: 0o755 })
+    chmodSync(oceanBin, 0o755)
+
+    const siBin = join(dir, 'fake-si-prof.mjs')
+    writeFileSync(siBin, `#!/usr/bin/env node
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const ver = process.env.NS_TEST_EDA_VER || 'unset'
+appendFileSync(${JSON.stringify(traceLog)}, 'SI:' + ver + '\\n')
+const args = process.argv.slice(2)
+const cdsLibText = readFileSync(args[args.indexOf('-cdslib') + 1], 'utf8')
+const libMatch = /DEFINE AI_SCRATCH_LIB (.+)/.exec(cdsLibText)
+const siEnv = readFileSync('si.env', 'utf8')
+const cellMatch = /simCellName = "([^"]+)"/.exec(siEnv)
+const body = readFileSync(join(libMatch[1].trim(), cellMatch[1], 'mock_netlist.txt'), 'utf8')
+writeFileSync('netlist', '// si ver=' + ver + '\\n' + body)
+`, { mode: 0o755 })
+    chmodSync(siBin, 0o755)
+
+    const pool = new OceanPool({ userSimDir: simDir, pdkHostDir: join(dir, 'host'), oceanBin, idleTtlSec: 3600, maxEdaProcs: 5 })
+    const svc = new PdkNetlistService({ userSimDir: simDir, oceanPool: pool, siBin })
+    const dev = [{ instance_name: 'MN0', lib: 'smic18mmrf', cell: 'n18', params: { w: '2u' } }]
+
+    try {
+      const r1 = await svc.generate({ cds_lib: cdsLib, eda_profile: 'ic618', devices: dev }, { sessionId: 's1', workspaceDir: dir })
+      const r2 = await svc.generate({ cds_lib: cdsLib, eda_profile: 'ic251', devices: dev }, { sessionId: 's1', workspaceDir: dir })
+      const r3 = await svc.generate({ cds_lib: cdsLib, eda_profile: 'ic618', devices: dev }, { sessionId: 's1', workspaceDir: dir })
+
+      expect(r1.eda_profile).toBe('ic618')
+      expect(r2.eda_profile).toBe('ic251')
+      expect(r3.eda_profile).toBe('ic618')
+      expect(r1.devices[0].netlist_line).toContain('ver=ic618')
+      expect(r2.devices[0].netlist_line).toContain('ver=ic251')
+      expect(r3.devices[0].netlist_line).toContain('ver=ic618')
+
+      // Two warm workers (one per profile), third call reused ic618 worker
+      expect(pool.workerCount).toBe(2)
+      const traceLines = readFileSync(traceLog, 'utf8').trim().split('\n')
+      const oceanSpawns = traceLines.filter(l => l.startsWith('OCEAN:'))
+      const siCalls = traceLines.filter(l => l.startsWith('SI:'))
+      expect(oceanSpawns).toHaveLength(2)
+      expect(oceanSpawns.map(l => l.split(':')[2])).toEqual(['ic618', 'ic251'])
+      expect(siCalls).toEqual(['SI:ic618', 'SI:ic251', 'SI:ic618'])
+
+      // Unknown profile fails fast without spawning a new OCEAN worker
+      await expect(
+        svc.generate({ cds_lib: cdsLib, eda_profile: 'ic999', devices: dev }, { sessionId: 's1', workspaceDir: dir }),
+      ).rejects.toThrow(/Unknown EDA profile "ic999"/)
+      expect(pool.workerCount).toBe(2)
+    } finally {
+      await pool.dispose()
+    }
+  })
 })

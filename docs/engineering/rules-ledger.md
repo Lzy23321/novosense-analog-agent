@@ -8,6 +8,7 @@
 | FE-02 | 插件界面禁止引入外部 UI 组件库或 Tailwind。 | 架构静态检查 | `scripts/check-architecture.mjs` · `E_UI_LIB` | [前端 §1.3](frontend.md) | ✅ 已机械化 |
 | FE-03 | 插件页挂到宿主 Slot，禁止向宿主 DOM 另挂应用。 | 架构静态检查 | `scripts/check-architecture.mjs` · `E_DOM_MOUNT` | [前端 §1.1–1.2](frontend.md) | ✅ 已机械化 |
 | FE-04 | 功能样式用主题色变量，`:hover` 受 `@media (hover: hover)` 保护。 | 架构静态检查 | `scripts/check-architecture.mjs` · `E_UI_CSS` | [前端 §2.1、§3.2](frontend.md) | ✅ 已机械化 |
+| FE-05 | Cordis 客户端服务须显式声明 `inject` 或改用 `ctx.get()`，禁止直接读取未注入属性。 | 架构静态检查 | `scripts/check-architecture.mjs` · `E_CLIENT_INJECT` | [前端 §1.6](frontend.md) | ✅ 已机械化 |
 | BE-01 | Bundle 须有包内补丁、文件白名单、预发布版兼容声明及中英文键，依赖和安装钩子须符合市场约束。 | 清单静态检查 | `scripts/check-architecture.mjs` · `E_MANIFEST` | [后端 §1](backend-and-plugins.md) | ✅ 已机械化 |
 | BE-02 | 改插件配置走 `configEditor.edit()`，禁止直接读写用户的 `cordis.patch.yml`。 | 架构静态检查 | `scripts/check-architecture.mjs` · `E_CONFIG_IO` | [后端 §3.1](backend-and-plugins.md) | ✅ 已机械化 |
 | BE-03 | 通过事件与投影获取会话状态，禁止轮询 `agent/status`。 | 架构静态检查 | `scripts/check-architecture.mjs` · `E_SESSION_POLL` | [后端 §2.2](backend-and-plugins.md) | ✅ 已机械化 |

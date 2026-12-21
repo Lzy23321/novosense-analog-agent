@@ -3,7 +3,7 @@ import { Children, isValidElement, type ReactElement, type ReactNode } from 'rea
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ts from 'typescript'
 import { createApi, readPackage, RequestError } from '../src/client/api'
-import type { ClientContext, Draft } from '../src/client/client-context'
+import { service, type ClientContext, type Draft } from '../src/client/client-context'
 import { citeSkill, createSkill } from '../src/client/composer-insert'
 import { detailMetadata, groupsFor, matchesFilter, skillTitle, statusKey } from '../src/client/helpers'
 import { panelEvents } from '../src/client/event-socket'
@@ -464,5 +464,35 @@ describe('client activation', () => {
     expect(dictionary('zh')('importShort')).toBe('导入')
     expect(dictionary('zh')('detail')).toBe('详情')
     expect(css).toMatch(/\.nsh-drawer\s*\{/)
+  })
+})
+
+describe('service() strict Cordis proxy safety', () => {
+  it('returns undefined from ctx.get() without triggering an uninjected property trap on a strict Cordis Proxy', () => {
+    const accessed: string[] = []
+    const openWebSocket = vi.fn()
+    const strictCtx = new Proxy<ClientContext>(
+      {
+        effect: () => {},
+        get: (name: string) => (name === 'connection' ? { openWebSocket } : undefined),
+      },
+      {
+        get(target, prop, receiver) {
+          if (prop === 'get' || prop === 'effect') return Reflect.get(target, prop, receiver)
+          accessed.push(String(prop))
+          throw new Error(`cannot get property "${String(prop)}" without inject`)
+        },
+      },
+    )
+
+    expect(service(strictCtx, 'betterSidebar')).toBeUndefined()
+    expect(service(strictCtx, 'connection')?.openWebSocket).toBe(openWebSocket)
+    expect(accessed).toEqual([])
+  })
+
+  it('keeps direct property access only when ctx.get is absent on legacy mocks', () => {
+    const openWebSocket = vi.fn()
+    const legacyCtx: ClientContext = { effect: () => {}, connection: { openWebSocket } }
+    expect(service(legacyCtx, 'connection')?.openWebSocket).toBe(openWebSocket)
   })
 })

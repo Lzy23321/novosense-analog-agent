@@ -240,7 +240,7 @@ read_env() {
     if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:${#value}-2}; else value=${value%%[[:space:]]#*}; fi
     # Site authority must never depend on the caller's HOME, shell or user.env.
     case $key in
-      NOVOSENSE_ADMIN_USERS|NOVOSENSE_ADMIN_GROUP)
+      NOVOSENSE_ADMIN_USERS|NOVOSENSE_ADMIN_GROUP|NOVOSENSE_EDA_PROFILES)
         if [[ $prefix == SITE ]]; then file_env[$key]=$value; fi
         continue ;;
     esac
@@ -249,7 +249,7 @@ read_env() {
       NOVOSENSE_CANVAS_PORT_BASE|NOVOSENSE_CANVAS_PORT_SPAN|\
       NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE|NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN|\
       NOVOSENSE_MANAGED_VIRTUOSO_MAX|NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC|NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB|\
-      NOVOSENSE_DEFAULT_LOCALE|NOVOSENSE_ALLOW_NATIVE_PICKER|NOVOSENSE_FASTHUB_URL|NOVOSENSE_SHARED_DIR|NOVOSENSE_CADENCE_INDEX_DIR|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_SHARED_SKILLS_DIR|NOVOSENSE_SKILL_SUBMISSIONS_DIR|NOVOSENSE_PROJECT_SKILLS_DIR|NOVOSENSE_NFS_POLLING|NOVOSENSE_CHOKIDAR_INTERVAL|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN|NOVOSENSE_BRIDGE_PORT_BASE|NOVOSENSE_BRIDGE_PORT_SPAN|NOVOSENSE_SIM_SCRATCH|NOVOSENSE_EDA_ENV_SCRIPT|NOVOSENSE_OCEAN_IDLE_TTL_SEC|NOVOSENSE_SPECTRE_MAX_CONCURRENCY|NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC)
+      NOVOSENSE_DEFAULT_LOCALE|NOVOSENSE_ALLOW_NATIVE_PICKER|NOVOSENSE_FASTHUB_URL|NOVOSENSE_SHARED_DIR|NOVOSENSE_CADENCE_INDEX_DIR|NOVOSENSE_TELEMETRY_DIR|NOVOSENSE_SHARED_SKILLS_DIR|NOVOSENSE_SKILL_SUBMISSIONS_DIR|NOVOSENSE_PROJECT_SKILLS_DIR|NOVOSENSE_NFS_POLLING|NOVOSENSE_CHOKIDAR_INTERVAL|NOVOSENSE_PORT_BASE|NOVOSENSE_PORT_SPAN|NOVOSENSE_BRIDGE_PORT_BASE|NOVOSENSE_BRIDGE_PORT_SPAN|NOVOSENSE_SIM_SCRATCH|NOVOSENSE_EDA_PROFILE|NOVOSENSE_EDA_ENV_SCRIPT|NOVOSENSE_OCEAN_IDLE_TTL_SEC|NOVOSENSE_SPECTRE_MAX_CONCURRENCY|NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC)
         if [[ $prefix == SITE || -n $value || ! -v file_env[$key] ]]; then
           file_env[$key]=$value
         fi ;;
@@ -263,7 +263,7 @@ read_env() {
   done < "$file"
 }
 load_config() {
-  unset NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP
+  unset NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP NOVOSENSE_EDA_PROFILES
   local site="$BASE_DIR/config/site.env" mode
   if [[ -e $site || -L $site ]]; then
     [[ -f $site && ! -L $site && ! -L $BASE_DIR/config && $(stat -c %h -- "$site") == 1 ]] ||
@@ -279,7 +279,7 @@ load_config() {
     if [[ ! -v $key ]]; then export "$key=${file_env[$key]}"; fi
   done
   export NOVOSENSE_MANAGED_VIRTUOSO_MAX="${NOVOSENSE_MANAGED_VIRTUOSO_MAX:-2}"
-  export NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC="${NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC:-300}"
+  export NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC="${NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC:-1800}"
   export NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB="${NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB:-8192}"
   local shared_skills=${NOVOSENSE_SHARED_SKILLS_DIR:-${file_env[NOVOSENSE_SHARED_SKILLS_DIR]:-}}
   if [[ -n $shared_skills ]]; then
@@ -892,7 +892,7 @@ for (const name of fs.readdirSync(root).sort()) {
     if (!entry || typeof entry !== 'object') continue;
     const { schema_version, instance_id, kind, pid, start_ticks, boot_id, host, port, cwd, cds_lib_path, display, cds_log_path } = entry;
     if (schema_version !== 1 || boot_id !== boot || !Number.isSafeInteger(pid) || name !== `${pid}.json` ||
-        !['gui', 'managed_xvfb'].includes(kind) || !Number.isInteger(port) || port < 1024 || port > 32767 ||
+        !['gui', 'managed_xvfb'].includes(kind) || !Number.isInteger(port) || port < 1024 || port > 65535 ||
         !['number', 'string'].includes(typeof start_ticks) || host !== '127.0.0.1' || !instance_id ||
         ![instance_id, cwd, cds_lib_path, display, cds_log_path].every(value => value == null || typeof value === 'string')) continue;
     if (fs.statSync(`/proc/${pid}`).uid !== process.getuid()) continue;

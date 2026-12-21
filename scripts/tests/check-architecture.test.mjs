@@ -294,3 +294,189 @@ test('shell detects a wrapped command and keeps a heredoc from granting an exemp
   })
   assert.deepEqual(issues.map(i => [i.code, i.line]), [['E_LD_ISOLATION', 1], ['E_LD_ISOLATION', 5]])
 })
+
+test('E_CLIENT_INJECT FE-05 catches uninjected Cordis client service access across files and scopes without false positives', t => {
+  const entry = bundle + 'src/client/index.tsx'
+  const helper = bundle + 'src/client/canvas-client.ts'
+  const single = 'plugins/novosense-single/'
+  const singleBundle = Object.fromEntries(Object.entries(goodBundle).map(([k, v]) => [k.replace('novosense-fixture', 'novosense-single'), v]))
+  const singleEntry = single + 'src/client.tsx'
+
+  const bad = {
+    ...goodBundle,
+    ...singleBundle,
+    [entry]: lines(
+      "export const inject = ['slots', 'locale', 'theme'] as const",
+      'export interface ClientContext {',
+      '  connection?: unknown',
+      '  slots: { inject(name: string, fn: () => () => void): void }',
+      '  locale: unknown',
+      '  theme: unknown',
+      '  get?(name: string): unknown',
+      '  effect(fn: () => () => void): void',
+      '  inject(deps: readonly string[], cb: (scope: any) => void): void',
+      '}',
+      'export function apply(ctx: ClientContext) {',
+      '  void ctx.connection',
+      '  void ctx?.betterSidebar',
+      "  void ctx['layout']",
+      '  const { sidebarRight } = ctx',
+      '  void (ctx as Record<string, unknown>).connection',
+      '  const alias = ctx',
+      '  void alias.connection',
+      "  ctx.inject(['betterSidebar'], scope => {",
+      '    void scope.betterSidebar',
+      '    void scope.connection',
+      "    scope.inject(['layout'], inner => {",
+      '      void inner.betterSidebar',
+      '      void inner.layout',
+      '      void inner.sidebarRight',
+      '    })',
+      '    void scope.layout',
+      '  })',
+      '  void ctx.betterSidebar',
+      "  ctx.inject(['betterSidebar'], ctx => {",
+      '    void ctx.betterSidebar',
+      '    void ctx.layout',
+      '  })',
+      '  void ctx.betterSidebar',
+      '}',
+    ),
+    [helper]: lines(
+      "import type { ClientContext } from './index.tsx'",
+      'export class CanvasClient {',
+      '  constructor(readonly ctx: ClientContext) {}',
+      '  listen() {',
+      '    void this.ctx.locale',
+      '    return this.ctx.connection',
+      '  }',
+      '}',
+    ),
+    [singleEntry]: lines(
+      "export const inject = ['slots']",
+      'export function apply(ctx: any) {',
+      '  void ctx.slots',
+      '  void ctx.theme',
+      '}',
+    ),
+  }
+
+  const failed = run(t, bad)
+  assert.equal(failed.status, 1)
+  const actual = failed.issues.map(issue => {
+    assert.equal(issue.code, 'E_CLIENT_INJECT', JSON.stringify(issue))
+    assert.equal(issue.ruleId, 'FE-05')
+    assert.match(issue.fix, /export const inject/)
+    assert.match(issue.fix, /ctx\.inject/)
+    assert.match(issue.fix, /ctx\.get/)
+    assert.match(issue.doc, /^docs\/engineering\/frontend\.md §/)
+    return issue.file + ':' + issue.line
+  })
+  assert.deepEqual(actual.sort(), [
+    entry + ':12',
+    entry + ':13',
+    entry + ':14',
+    entry + ':15',
+    entry + ':16',
+    entry + ':18',
+    entry + ':21',
+    entry + ':25',
+    entry + ':27',
+    entry + ':29',
+    entry + ':32',
+    entry + ':34',
+    helper + ':6',
+    singleEntry + ':4',
+  ].sort())
+
+  const good = {
+    ...goodBundle,
+    [entry]: lines(
+      "export const inject = ['slots', 'locale', 'theme'] as const",
+      'export interface ClientContext {',
+      '  connection?: unknown',
+      '  slots: { inject(name: string, fn: () => () => void): void }',
+      '  locale: unknown',
+      '  theme: unknown',
+      '  get?(name: string): unknown',
+      '  effect(fn: () => () => void): void',
+      '  on(event: string, fn: () => void): () => void',
+      '  inject?(deps: readonly string[], cb: (scope: ClientContext) => void): void',
+      '}',
+      'function Panel({ scope }: { scope: { sessionId: string; cwd?: string } }) {',
+      '  return scope.sessionId + (scope.cwd ?? "")',
+      '}',
+      'export function getService(ctx: ClientContext, name: string) {',
+      "  if (typeof ctx.get === 'function') return ctx.get(name)",
+      '  return (ctx as Record<string, unknown>)[name]',
+      '}',
+      'export function apply(ctx: ClientContext) {',
+      '  // ctx.connection in a comment is ignored',
+      '  const plain = { connection: 1 }; void plain.connection',
+      "  ctx.slots.inject('main', () => () => {})",
+      '  ctx.effect(() => () => {})',
+      "  const conn = ctx.get?.('connection')",
+      '  void conn; void ctx.locale; void ctx.theme',
+      "  ctx.inject?.(['betterSidebar'], s => {",
+      '    void s.betterSidebar',
+      '    void s.locale',
+      '    s.effect(() => () => {})',
+      '  })',
+      '  return Panel',
+      '}',
+    ),
+    [helper]: lines(
+      "import type { ClientContext } from './index.tsx'",
+      'export class CanvasClient {',
+      '  constructor(readonly ctx: ClientContext) {}',
+      '  listen() {',
+      "    const conn = this.ctx.get?.('connection')",
+      '    return [this.ctx.locale, this.ctx.theme, conn]',
+      '  }',
+      '}',
+    ),
+  }
+  assert.deepEqual(run(t, good), { status: 0, issues: [] })
+})
+
+test('FE-05 覆盖常量键下标、计算解构、跨文件类型别名、外层别名赋值防污染、具名回调与 ctx.runtime', t => {
+  const files = {
+    ...goodBundle,
+    'plugins/novosense-test/src/client/types.ts': lines(
+      'export interface ClientContext {',
+      '  locale: unknown',
+      '  connection?: unknown',
+      '  betterSidebar?: unknown',
+      '  runtime?: unknown',
+      '  inject(deps: string[], fn: (s: ClientContext) => void): void',
+      '}',
+    ),
+    'plugins/novosense-test/src/client/helper.ts': lines(
+      "import type { ClientContext as Ctx } from './types'",
+      'export function badAlias(c: Ctx) { return c.connection }',
+    ),
+    'plugins/novosense-test/src/client/index.tsx': lines(
+      "import type { ClientContext } from './types'",
+      "export const inject = ['locale'] as const",
+      'export function apply(ctx: ClientContext) {',
+      "  const k = 'connection'",
+      '  void ctx[k]',
+      '  const { [k]: rpc } = ctx',
+      '  void rpc',
+      '  let outer = ctx',
+      "  ctx.inject(['betterSidebar'], scope => { outer = scope })",
+      '  void outer.betterSidebar',
+      '  void ctx.runtime',
+      '  function onReady(scoped: ClientContext) { return scoped.betterSidebar }',
+      "  ctx.inject(['betterSidebar'], onReady)",
+      '}',
+    ),
+  }
+  const result = run(t, files)
+  const fe05 = result.issues.filter(i => i.code === 'E_CLIENT_INJECT')
+  assert.equal(fe05.length, 4, JSON.stringify(fe05))
+  assert.ok(fe05.some(i => i.file.endsWith('helper.ts') && i.message.includes('connection')))
+  assert.ok(fe05.some(i => i.file.endsWith('index.tsx') && i.message.includes('connection')))
+  assert.ok(fe05.some(i => i.file.endsWith('index.tsx') && i.message.includes('betterSidebar')))
+  assert.ok(!fe05.some(i => i.message.includes('runtime')))
+})

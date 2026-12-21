@@ -89,7 +89,7 @@ BASE=/var/tmp/novosense-analog-agent-base   # 生产发布目录示例：/nashom
 
 共享底座自带官方绿色简体中文版 **Firefox ESR**（版本见 `config/versions.lock.yaml`，位于 `runtime/firefox/`，企业离线策略禁自动更新与遥测），以及自包含的 **IBus + Rime 雾凇拼音**（`runtime/ime/`）。用户无需安装系统 Firefox 或中文输入法；系统仍需 X11 桌面及 GTK 等基础库。默认优先使用底座浏览器，`--firefox BIN` / `NOVOSENSE_FIREFOX_BIN` 可显式指定，`--system-firefox` 可跳过底座浏览器；`--dry-run` 会打印 `FIREFOX_SOURCE`。详见 [Firefox 与中文输入法说明](docs/engineering/firefox-ime.md)。
 
-底座默认启用 12 个插件，其中市场「发现」展示 9 个工程工具，包括增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎（`novosense-sim`）、Analog Canvas、上下文洞察、GenUI 工程图表、[SVG 预览](plugins/novosense-svg-preview/README.md)和[提问润色](plugins/novosense-prompt-polish/README.md)。其余 3 个为插件市场、NovaLab 品牌与账号管理。
+底座默认启用 12 个插件，其中市场「发现」展示 9 个工程工具，包括增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎（`novosense-sim`）、Analog Canvas、上下文洞察、动态图表与 3D 视图（`dsh-genui`）、[SVG 预览](plugins/novosense-svg-preview/README.md)和[提问润色](plugins/novosense-prompt-polish/README.md)。其余 3 个为插件市场、NovaLab 品牌与账号管理。
 
 底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–31999` 段 Virtuoso Bridge 隔离端口。启动器默认加载 `config/site-models.patch.yml.example`，新会话使用 fastHub Chat 的 `deepseek/deepseek-v4-pro`。
 

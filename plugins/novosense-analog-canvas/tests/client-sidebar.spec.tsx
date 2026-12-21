@@ -4,10 +4,11 @@ import { afterEach, expect, test, vi } from 'vitest'
 import { ApiError } from '../src/client/api.ts'
 import { CanvasClient } from '../src/client/canvas-client.ts'
 import { CanvasSessionManager } from '../src/client/canvas-session-manager.ts'
-import type { ClientContext, LayoutService, Sidebar, SidebarRightService } from '../src/client/client-context.ts'
+import { getOptionalService, type ClientContext, type LayoutService, type Sidebar, type SidebarRightService } from '../src/client/client-context.ts'
 import { CloseCoordinator } from '../src/client/close-coordinator.ts'
 import { BRIDGE_CHANNEL, BRIDGE_VERSION, parseBridgeMessage } from '../src/client/editor-bridge.ts'
-import { apply } from '../src/client/index.tsx'
+import type { Connection } from '../src/client/event-socket.ts'
+import { apply, inject as pluginInject } from '../src/client/index.tsx'
 import { errorKey, messages, pluginId } from '../src/client/locales.ts'
 import { StandaloneCanvasPage } from '../src/client/StandaloneCanvasPage.tsx'
 import { StandaloneWorkspace } from '../src/client/standalone-workspace.ts'
@@ -304,8 +305,7 @@ test('injected sockets back off once, reconcile a missed open and stop on page e
     sockets.push(current)
     return current
   })
-  ctx.connection = { openWebSocket }
-  const stop = new CanvasClient(ctx, sidebar).listen()
+  const stop = new CanvasClient(ctx, sidebar, undefined, undefined, { openWebSocket }).listen()
   expect(openWebSocket).toHaveBeenCalledWith('/novosense-analog-canvas/api/ws')
   for (const wait of [500, 1000]) {
     const socket = sockets.at(-1)!
@@ -561,4 +561,213 @@ test('CloseCoordinator serializes concurrent close prompts and preserves prompt 
   expect(coordinator.snapshot().prompt).toBeNull()
   coordinator.dispose()
   sessions.dispose()
+})
+
+function createStrictCordisRuntime(options: { connection?: Connection; failThemeOn?: boolean } = {}) {
+  const base = setup()
+  const activeTabs = new Set<string>()
+  const activeViewers = new Set<string>()
+  const activeActions = new Set<string>()
+  const activeCloseHandlers = new Set<string>()
+
+  const trackedSidebar: Sidebar = {
+    ...base.sidebar,
+    registerTab: descriptor => {
+      activeTabs.add(descriptor.id)
+      base.registerTab(descriptor)
+      return () => { activeTabs.delete(descriptor.id); base.dispose() }
+    },
+    registerFileViewer: descriptor => {
+      activeViewers.add(descriptor.id)
+      base.registerFileViewer(descriptor)
+      return () => { activeViewers.delete(descriptor.id); base.dispose() }
+    },
+    registerFileAction: descriptor => {
+      activeActions.add(descriptor.id)
+      base.registerFileAction(descriptor)
+      return () => { activeActions.delete(descriptor.id); base.dispose() }
+    },
+  }
+  const trackedSidebarRight: SidebarRightService = {
+    registerCloseHandler: (kind, handler) => {
+      activeCloseHandlers.add(kind)
+      base.registerCloseHandler(kind, handler)
+      return () => { activeCloseHandlers.delete(kind); base.dispose() }
+    },
+  }
+
+  const allServices: Record<string, unknown> = {
+    slots: base.ctx.slots,
+    locale: base.ctx.locale,
+    theme: base.ctx.theme,
+    betterSidebar: trackedSidebar,
+    layout: base.layout,
+    sidebarRight: trackedSidebarRight,
+    ...(options.connection ? { connection: options.connection } : {}),
+  }
+
+  const builtins = new Set(['effect', 'inject', 'get', 'on', 'once', 'off', 'emit', 'dispose'])
+  interface ChildFiber {
+    deps: readonly string[]
+    callback: (scope: Record<string, unknown>) => void
+    disposers: (() => void)[]
+    mount(): void
+    dispose(): void
+  }
+  const childFibers: ChildFiber[] = []
+  const rootDisposers: (() => void)[] = []
+
+  function makeContextProxy(allowed: ReadonlySet<string>, disposers: (() => void)[]): ClientContext {
+    const target: Record<string, unknown> = {
+      effect: (setupFn: () => () => void) => {
+        const stop = setupFn()
+        if (typeof stop === 'function') disposers.push(stop)
+      },
+      get: (name: string) => allServices[name],
+      on: (event: 'theme/change', listener: () => void) => {
+        if (options.failThemeOn) throw new Error('theme listener failed')
+        return base.ctx.on(event, listener)
+      },
+      inject: (deps: readonly string[], callback: (scope: Record<string, unknown>) => void) => {
+        const childDisposers: (() => void)[] = []
+        const childAllowed = new Set([...allowed, ...deps])
+        const fiber: ChildFiber = {
+          deps,
+          callback,
+          disposers: childDisposers,
+          dispose() {
+            for (const stop of childDisposers.splice(0).reverse()) stop()
+          },
+          mount() {
+            fiber.dispose()
+            const scope = makeContextProxy(childAllowed, childDisposers) as unknown as Record<string, unknown>
+            try {
+              callback(scope)
+            } catch (error) {
+              fiber.dispose()
+              throw error
+            }
+          },
+        }
+        childFibers.push(fiber)
+        fiber.mount()
+      },
+    }
+    return new Proxy(target, {
+      get(obj, prop, receiver) {
+        if (typeof prop === 'symbol') return Reflect.get(obj, prop, receiver)
+        if (builtins.has(prop)) return Reflect.get(obj, prop, receiver)
+        if (!allowed.has(prop)) {
+          throw new Error(`cannot get property "${prop}" without inject`)
+        }
+        return allServices[prop]
+      },
+    }) as unknown as ClientContext
+  }
+
+  const rootAllowed = new Set<string>(pluginInject)
+  const ctx = makeContextProxy(rootAllowed, rootDisposers)
+  return {
+    ...base,
+    ctx,
+    activeTabs,
+    activeViewers,
+    activeActions,
+    activeCloseHandlers,
+    childFibers,
+    disposeAll() {
+      for (const fiber of [...childFibers].reverse()) fiber.dispose()
+      for (const stop of rootDisposers.splice(0).reverse()) stop()
+    },
+    remountSidebar() {
+      const fiber = childFibers.find(item => item.deps.includes('betterSidebar'))
+      if (!fiber) throw new Error('betterSidebar fiber not registered')
+      fiber.mount()
+    },
+  }
+}
+
+test('strict Cordis Proxy: applies cleanly with connection via ctx.get and keeps tab, viewer and file action registered', () => {
+  const sockets: FakeSocket[] = []
+  const openWebSocket = vi.fn((path: string) => {
+    const socket = new FakeSocket(path)
+    sockets.push(socket)
+    return socket
+  })
+  const runtime = createStrictCordisRuntime({ connection: { openWebSocket } })
+  expect(() => apply(runtime.ctx)).not.toThrow()
+  expect(openWebSocket).toHaveBeenCalledWith('/novosense-analog-canvas/api/ws')
+  expect(runtime.streams).toHaveLength(0)
+  expect([...runtime.activeTabs]).toEqual([pluginId])
+  expect([...runtime.activeViewers]).toEqual([`${pluginId}:project`])
+  expect([...runtime.activeActions]).toEqual([`${pluginId}:open`])
+  expect([...runtime.activeCloseHandlers]).toEqual([pluginId])
+  expect(getOptionalService(runtime.ctx, 'connection')?.openWebSocket).toBe(openWebSocket)
+
+  runtime.disposeAll()
+  expect(sockets[0].close).toHaveBeenCalledTimes(1)
+  expect(runtime.activeTabs.size).toBe(0)
+  expect(runtime.activeViewers.size).toBe(0)
+  expect(runtime.activeActions.size).toBe(0)
+})
+
+test('strict Cordis Proxy: falls back to WebSocket when connection is absent and supports sidebar remount/dispose', () => {
+  const runtime = createStrictCordisRuntime()
+  expect(() => apply(runtime.ctx)).not.toThrow()
+  expect(runtime.streams).toHaveLength(1)
+  expect([...runtime.activeTabs]).toEqual([pluginId])
+  expect([...runtime.activeViewers]).toEqual([`${pluginId}:project`])
+  expect([...runtime.activeActions]).toEqual([`${pluginId}:open`])
+
+  // Remounting betterSidebar disposes old registrations & socket and cleanly re-registers everything.
+  runtime.remountSidebar()
+  expect(runtime.streams[0].close).toHaveBeenCalledTimes(1)
+  expect(runtime.streams).toHaveLength(2)
+  expect([...runtime.activeTabs]).toEqual([pluginId])
+  expect([...runtime.activeViewers]).toEqual([`${pluginId}:project`])
+  expect([...runtime.activeActions]).toEqual([`${pluginId}:open`])
+
+  runtime.disposeAll()
+  expect(runtime.streams[1].close).toHaveBeenCalledTimes(1)
+  expect(runtime.activeTabs.size).toBe(0)
+  expect(runtime.activeViewers.size).toBe(0)
+  expect(runtime.activeActions.size).toBe(0)
+})
+
+test('strict Cordis Proxy: uninjected property access throws and rolls back all fiber effects', () => {
+  const runtime = createStrictCordisRuntime()
+  const disposed = vi.fn()
+  expect(() => {
+    runtime.ctx.inject(['betterSidebar'], scope => {
+      scope.effect(() => disposed, 'probe')
+      // Direct access to an uninjected service must throw like @deepseek-ai/cordis ReflectService.
+      void (scope as unknown as Record<string, unknown>).connection
+    })
+  }).toThrow('cannot get property "connection" without inject')
+  expect(disposed).toHaveBeenCalledTimes(1)
+})
+
+test('strict Cordis Proxy & CanvasClient.listen: partial init failure rolls back visibilitychange, socket and sidebar effects', () => {
+  const doc = Object.assign(new EventTarget(), {
+    hidden: false,
+    head: { querySelector: () => null, appendChild: () => {} },
+    createElement: () => ({ dataset: {}, textContent: '', remove: () => {} }),
+  })
+  const addSpy = vi.spyOn(doc, 'addEventListener')
+  vi.stubGlobal('document', doc)
+  const runtime = createStrictCordisRuntime({ failThemeOn: true })
+
+  expect(() => apply(runtime.ctx)).toThrow('theme listener failed')
+  // All effects registered in the betterSidebar fiber before listen() threw must be rolled back.
+  expect(runtime.activeTabs.size).toBe(0)
+  expect(runtime.activeViewers.size).toBe(0)
+  expect(runtime.activeActions.size).toBe(0)
+  // The socket created inside listen() before listenTheme() threw must be closed cleanly.
+  expect(runtime.streams).toHaveLength(1)
+  expect(runtime.streams[0].close).toHaveBeenCalledTimes(1)
+  // The visibilitychange listener signal must be aborted so no listener leaks.
+  const visCall = addSpy.mock.calls.find(([event]) => event === 'visibilitychange')
+  const signal = (visCall?.[2] as AddEventListenerOptions | undefined)?.signal
+  expect(signal?.aborted).toBe(true)
+  runtime.disposeAll()
 })

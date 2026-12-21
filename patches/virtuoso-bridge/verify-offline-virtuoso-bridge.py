@@ -39,12 +39,23 @@ def verify_registry(py_dir: Path, repo_root: Path) -> None:
             assert 29000 <= registry.pick_free_port(kind="managed_xvfb") <= 31999
             other = dict(record, kind="managed_xvfb", instance_id="managed_xvfb-123-456")
             records = [other, record]
-            assert registry.select_instance(records, cds_lib_path=library)["instance"] == record
+            assert registry.select_instance([record], cds_lib_path=library)["instance"] == record
+            assert registry.select_instance(records, cds_lib_path=library)["status"] == "ambiguous"
             assert registry.select_instance(records, instance_id=other["instance_id"])["instance"] == other
             assert registry.select_instance(records)["status"] == "ambiguous"
-            with patch.object(registry, "list_live_instances", return_value=[record]) as discover:
+            with patch.object(registry, "list_live_instances", return_value=[record]) as discover,                  patch.object(registry, "verify_instance", return_value=True):
                 assert VirtuosoClient.from_registry(instance_id=record["instance_id"])._port == record["port"]
+                os.environ["RB_INSTANCE_ID"] = record["instance_id"]
                 assert VirtuosoClient.from_env()._port == record["port"]
+                os.environ.pop("RB_INSTANCE_ID", None)
+                os.environ["NOVOSENSE_BRIDGE_PORT_SOURCE"] = "derived"
+                try:
+                    VirtuosoClient.from_env()
+                except LookupError:
+                    pass
+                else:
+                    raise AssertionError("derived port without RB_INSTANCE_ID must fail closed")
+                os.environ.pop("NOVOSENSE_BRIDGE_PORT_SOURCE", None)
                 discover.reset_mock()
                 os.environ["VB_REMOTE_PORT"] = "26010"
                 assert VirtuosoClient.from_env()._port == 26010

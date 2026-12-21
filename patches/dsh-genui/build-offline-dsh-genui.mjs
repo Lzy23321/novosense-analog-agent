@@ -43,7 +43,7 @@ try {
   const icon = './assets/genui-icon.svg'
   const patch = './cordis.patch.yml'
   writeFileSync(join(pkg,'package.json'),JSON.stringify({
-    name:manifest.name, version:manifest.version, description:'NovaLab 离线工程图表、表单与三维场景', license:'MIT',
+    name:manifest.name, version:manifest.version, description:'NovaLab 离线动态图表、表单与 3D 视图', license:'MIT',
     type:'module', icon, main:'./lib/index.js', engines:{dsh:'^0.2.3-alpha.3'},
     dsh:{manifestVersion:1,bundle:{patch},client:{platform:'web',inject:['@deepseek-ai/dsh-client-ui-slots','@deepseek-ai/dsh-client-ui-session']}},
     exports:{'.':'./lib/index.js','./client':'./lib/client.js','./icon':icon,'./skill':'./SKILL.md','./package.json':'./package.json','./locale/*.json':'./locale/*.json'},
@@ -51,7 +51,7 @@ try {
     novosense:{revision,fenceSection:'minimal',usageStats:false,fenceFeedback:true}
   },null,2)+'\n')
   mkdirSync(join(pkg,'locale'))
-  for (const [lang,title,description] of [['zh','工程图表','在对话中展示交互图表、表单和三维场景。'],['en','Engineering graphics','Interactive charts, forms and 3D scenes in chat.']])
+  for (const [lang,title,description] of [['zh','动态图表与 3D 视图','在对话中展示交互式动态图表、表单与 3D 视图。'],['en','Engineering graphics','Interactive charts, forms and 3D scenes in chat.']])
     writeFileSync(join(pkg,'locale',lang+'.json'),JSON.stringify({meta:{title,description}}))
   run(stage,'tar',['--sort=name','--mtime=@0','--owner=0','--group=0','--numeric-owner','--mode=u+rwX,go+rX,go-w','-cf','package.tar','package'])
   writeFileSync(join(stage,name), gzipSync(readFileSync(join(stage,'package.tar'))))

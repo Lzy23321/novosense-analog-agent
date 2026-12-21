@@ -42,9 +42,8 @@ procedure(nsBridgeUnregister()
     t
 )
 
-procedure(nsBridgeLaunch()
-    let((base python helper cwd library display logPath kind command output fields values
-         skillPath daemonPath pythonPath required)
+procedure(nsBridgeHelperPrefix()
+    let((base python)
         base = getShellEnvVar("NOVOSENSE_BASE_DIR")
         unless(base && strlen(base) > 0
             base = pcreReplace(pcreCompile("/runtime/virtuoso/[^/]+$")
@@ -52,8 +51,13 @@ procedure(nsBridgeLaunch()
         )
         python = strcat(base "/runtime/python/bin/python3")
         unless(isFile(python) python = "python3")
-        helper = strcat("/usr/bin/env -u LD_LIBRARY_PATH -u LD_PRELOAD /usr/bin/timeout -k 1 7 "
-                        nsBridgeQuote(python) " -I -B -m virtuoso_bridge.novosense_registry")
+        strcat("/usr/bin/env -u LD_LIBRARY_PATH -u LD_PRELOAD /usr/bin/timeout -k 1 7 "
+               nsBridgeQuote(python) " -I -B -m virtuoso_bridge.novosense_registry")
+    )
+)
+
+procedure(nsBridgeBuildPrepareCommand(helper subcommand extraArgs)
+    let((cwd library display logPath kind command)
         cwd = getWorkingDir()
         library = ddGetForcedLib()
         unless(library && strlen(library) > 0
@@ -65,10 +69,64 @@ procedure(nsBridgeLaunch()
         unless(logPath && strlen(logPath) > 0 logPath = simplifyFilename("~/CDS.log"))
         kind = getShellEnvVar("RB_INSTANCE_KIND")
         unless(kind && strlen(kind) > 0 kind = "gui")
-        command = sprintf(nil "%s prepare --skill --pid %d --kind=%s --cwd=%s --cds-log=%s"
-                          helper ipcGetPid() nsBridgeQuote(kind) nsBridgeQuote(cwd) nsBridgeQuote(logPath))
+        command = sprintf(nil "%s %s --pid %d --kind=%s --cwd=%s --cds-log=%s"
+                          helper subcommand ipcGetPid() nsBridgeQuote(kind) nsBridgeQuote(cwd) nsBridgeQuote(logPath))
         when(library command = strcat(command " --cds-lib=" nsBridgeQuote(library)))
         when(display command = strcat(command " --display=" nsBridgeQuote(display)))
+        when(extraArgs && strlen(extraArgs) > 0 command = strcat(command " " extraArgs))
+        command
+    )
+)
+
+procedure(nsBridgeCurrentPort()
+    let((port raw)
+        port = nil
+        when(boundp('RBPort) && fixp(RBPort) && RBPort >= 1024 && RBPort <= 65535
+            port = RBPort
+        )
+        unless(port
+            raw = getShellEnvVar("RB_PORT_OVERRIDE")
+            unless(raw && strlen(raw) > 0 raw = getShellEnvVar("RB_PORT"))
+            when(raw && strlen(raw) > 0
+                port = atoi(raw)
+                unless(fixp(port) && port >= 1024 && port <= 65535 port = nil)
+            )
+        )
+        port
+    )
+)
+
+procedure(nsBridgeRefreshRegistry()
+    let((helper port extra identityPath command)
+        helper = nsBridgeHelperPrefix()
+        port = nsBridgeCurrentPort()
+        when(port
+            extra = sprintf(nil "--port %d" port)
+            identityPath = nil
+            when(boundp('RBIdentityPath) && stringp(RBIdentityPath) && strlen(RBIdentityPath) > 0
+                identityPath = RBIdentityPath
+            )
+            unless(identityPath
+                identityPath = getShellEnvVar("RB_IDENTITY_PATH")
+            )
+            when(identityPath && strlen(identityPath) > 0
+                extra = strcat(extra " --identity-path=" nsBridgeQuote(identityPath))
+            )
+            command = nsBridgeBuildPrepareCommand(helper "prepare --json" extra)
+            nsBridgeCleanupCommand = sprintf(nil "%s unregister --pid %d" helper ipcGetPid())
+            nsBridgeHelper(command)
+            unless(boundp('nsBridgeExitInstalled) && nsBridgeExitInstalled
+                nsBridgeExitInstalled = regExitBefore('nsBridgeUnregister)
+            )
+        )
+        t
+    )
+)
+
+procedure(nsBridgeLaunch()
+    let((helper command output fields values skillPath daemonPath pythonPath required)
+        helper = nsBridgeHelperPrefix()
+        command = nsBridgeBuildPrepareCommand(helper "prepare --skill" nil)
         nsBridgeCleanupCommand = sprintf(nil "%s unregister --pid %d" helper ipcGetPid())
         output = nsBridgeHelper(command)
         values = makeTable('nsBridgeSettings nil)
@@ -104,6 +162,9 @@ procedure(nsBridgeLaunch()
 
 unless(errset(
     if(nsBridgeRunning() then
+        unless(errset(nsBridgeRefreshRegistry() t)
+            printf("[Novosense] Bridge already running; registry refresh skipped.\n")
+        )
         printf("[Novosense] Bridge already running.\n")
     else
         unless(errset(nsBridgeLaunch() t)

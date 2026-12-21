@@ -1,9 +1,15 @@
-import { createHash, randomBytes } from 'node:crypto'
+﻿import { createHash, randomBytes } from 'node:crypto'
 import { constants, createWriteStream } from 'node:fs'
 import { access, lstat, mkdir, open, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import {
+  inspectCdslckFile,
+  isCdslckFilename,
+  type CdslckInspectOptions,
+  type CdslckStatus,
+} from './cdslck.ts'
 import { spawnManaged } from './process.ts'
 import {
   findCdsLibNear, listRegisteredVirtuosoInstances, selectVirtuosoInstance, type VirtuosoInstanceRecord,
@@ -19,14 +25,20 @@ export interface CellViewPreflightInput extends CellView {
   cdsLibPath: string
   draftLib?: string
   draftCell?: string
+  instanceId?: string
 }
+
+const lockStatuses = ['alive', 'stale', 'remote_host', 'unknown'] as const
 
 export interface CellViewLockInfo {
   path: string
+  status: CdslckStatus
   host?: string
   pid?: number
   user?: string
   time?: string
+  process_creation_time_utc?: number
+  reason?: string
 }
 
 const guiStates = ['closed', 'open_readonly', 'open_edit', 'open_unsaved', 'unknown_busy'] as const
@@ -35,11 +47,12 @@ export type GuiState = typeof guiStates[number]
 export interface PreflightDeps {
   env?: NodeJS.ProcessEnv
   signal?: AbortSignal
+  allowedManagedIds?: ReadonlySet<string>
   probeGui?: (instance: VirtuosoInstanceRecord, target: CellView, signal: AbortSignal) => Promise<GuiState | 'ciw_busy'>
+  cdslckOptions?: CdslckInspectOptions
 }
 
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
-const lockName = /\.cdslck|\.lck$/i
 
 function checkName(name: string): string {
   if (typeof name !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_.$+-]{0,254}$/.test(name) || name.includes('..')) {
@@ -133,31 +146,18 @@ export async function resolveLibraryDirFromCdsLib(
   return directory
 }
 
-async function readLock(file: string, path: string): Promise<CellViewLockInfo> {
-  const lock: CellViewLockInfo = { path }
-  try {
-    await using handle = await open(file, readFlags)
-    if (!(await handle.stat()).isFile()) return lock
-    const buffer = Buffer.alloc(8192)
-    const { bytesRead } = await handle.read(buffer)
-    const text = buffer.toString('utf8', 0, bytesRead)
-    if (text.includes('\0') || text.includes('\uFFFD')) return lock
-    for (const line of text.split(/\r?\n/)) {
-      const parts = /^\s*(\w+)(?:\s*[:=]\s*|\s+)(.{1,256})$/.exec(line)
-      if (!parts) continue
-      const key = parts[1].toLowerCase()
-      const value = parts[2].trim()
-      if (key === 'host' || key === 'hostname') lock.host = value
-      if (key === 'user' || key === 'loginname') lock.user = value
-      if ((key === 'pid' || key === 'processidentifier') && /^\d{1,10}$/.test(value)) lock.pid = Number(value)
-      if (key === 'time' || key === 'timeeditlocked' || (key === 'processcreationtime_utc' && !lock.time)) lock.time = value
-    }
-    const short = /^([^:\s]{1,255}):([^:\s]{1,255}):(\d{1,10}):/.exec(text)
-    if (short) return { path, host: short[1], user: short[2], pid: Number(short[3]) }
-    return lock
-  } catch (error) {
-    if (error instanceof Error && 'code' in error) return { path }
-    throw error
+async function readLock(file: string, displayPath: string, options: CdslckInspectOptions): Promise<CellViewLockInfo> {
+  const inspected = await inspectCdslckFile(file, options)
+  const { parsed } = inspected
+  return {
+    path: displayPath,
+    status: inspected.status,
+    ...(parsed.host !== undefined ? { host: parsed.host } : {}),
+    ...(parsed.user !== undefined ? { user: parsed.user } : {}),
+    ...(parsed.pid !== undefined ? { pid: parsed.pid } : {}),
+    ...(parsed.timeEditLocked !== undefined ? { time: parsed.timeEditLocked } : {}),
+    ...(parsed.processCreationTimeUtc !== undefined ? { process_creation_time_utc: parsed.processCreationTimeUtc } : {}),
+    ...(inspected.reason ? { reason: inspected.reason } : {}),
   }
 }
 
@@ -165,7 +165,18 @@ async function checkDirectory(path: string): Promise<void> {
   if (!(await lstat(path)).isDirectory()) throw new Error(`Not a real directory (symlinks forbidden): ${path}`)
 }
 
-export async function scanCellViewLocks(viewDir: string, signal?: AbortSignal): Promise<CellViewLockInfo[]> {
+function normalizeScanOptions(signalOrOptions?: AbortSignal | CdslckInspectOptions): CdslckInspectOptions {
+  if (!signalOrOptions) return {}
+  if (signalOrOptions instanceof AbortSignal) return { signal: signalOrOptions }
+  return signalOrOptions
+}
+
+export async function scanCellViewLocks(
+  viewDir: string,
+  signalOrOptions?: AbortSignal | CdslckInspectOptions,
+): Promise<CellViewLockInfo[]> {
+  const inspectOptions = normalizeScanOptions(signalOrOptions)
+  const signal = inspectOptions.signal
   const locks: CellViewLockInfo[] = []
   async function scan(path: string, displayPath: string, recursive: boolean) {
     await using directory = await open(path, readFlags | constants.O_DIRECTORY)
@@ -173,8 +184,8 @@ export async function scanCellViewLocks(viewDir: string, signal?: AbortSignal): 
     for (const entry of await readdir(base, { withFileTypes: true })) {
       signal?.throwIfAborted()
       const child = join(base, entry.name)
-      if (entry.isFile() && lockName.test(entry.name)) {
-        locks.push(await readLock(child, join(displayPath, entry.name)))
+      if (entry.isFile() && isCdslckFilename(entry.name, { includeLck: true })) {
+        locks.push(await readLock(child, join(displayPath, entry.name), inspectOptions))
       } else if (recursive && entry.isDirectory()) {
         await scan(child, join(displayPath, entry.name), true)
       }
@@ -217,44 +228,105 @@ async function probeBridge(instance: VirtuosoInstanceRecord, target: CellView, e
   return guiStates.find(state => state === result.stdoutTail.trim()) ?? 'unknown_busy'
 }
 
-export async function queryGuiCellViewState(input: CellViewPreflightInput, deps: PreflightDeps = {}): Promise<GuiState> {
-  const target = originalOf(input)
+async function probeExplicitInstance(
+  instance: VirtuosoInstanceRecord,
+  target: CellView,
+  deps: PreflightDeps,
+): Promise<GuiState> {
   const { env = process.env, signal, probeGui } = deps
   signal?.throwIfAborted()
-  const instances = listRegisteredVirtuosoInstances({ env, pruneStale: false }).filter(record => record.kind === 'gui')
-  const selection = selectVirtuosoInstance(instances, { cdsLibPath: input.cdsLibPath })
-  if (selection.matchReason !== 'cds_lib_path') return 'closed'
-  let worst: GuiState = 'closed'
-  for (const instance of selection.candidates) {
-    signal?.throwIfAborted()
-    let state: GuiState | 'ciw_busy'
-    try {
-      if (probeGui) {
-        const deadline = AbortSignal.timeout(5000)
-        const stop = signal ? AbortSignal.any([signal, deadline]) : deadline
-        state = await Promise.race([
-          probeGui(instance, target, stop),
-          new Promise<'ciw_busy'>(resolveBusy => stop.addEventListener('abort', () => resolveBusy('ciw_busy'), { once: true })),
-        ])
-      } else {
-        state = await probeBridge(instance, target, env, signal)
-      }
-    } catch (error) {
-      if (!(error instanceof Error)) throw error
-      state = 'unknown_busy'
+  let state: GuiState | 'ciw_busy'
+  try {
+    if (probeGui) {
+      const deadline = AbortSignal.timeout(5000)
+      const stop = signal ? AbortSignal.any([signal, deadline]) : deadline
+      state = await Promise.race([
+        probeGui(instance, target, stop),
+        new Promise<'ciw_busy'>(resolveBusy => stop.addEventListener('abort', () => resolveBusy('ciw_busy'), { once: true })),
+      ])
+    } else {
+      state = await probeBridge(instance, target, env, signal)
     }
-    signal?.throwIfAborted()
-    if (state === 'ciw_busy' || !guiStates.includes(state)) state = 'unknown_busy'
-    if (guiStates.indexOf(state) > guiStates.indexOf(worst)) worst = state
+  } catch (error) {
+    if (!(error instanceof Error)) throw error
+    state = 'unknown_busy'
   }
-  return worst
+  signal?.throwIfAborted()
+  if (state === 'ciw_busy' || !guiStates.includes(state)) return 'unknown_busy'
+  return state
+}
+
+export async function queryGuiCellViewState(input: CellViewPreflightInput, deps: PreflightDeps = {}): Promise<GuiState> {
+  const target = originalOf(input)
+  const { env = process.env, signal } = deps
+  signal?.throwIfAborted()
+
+  const registered = listRegisteredVirtuosoInstances({ env, pruneStale: false })
+
+  // Helper: detect if any desktop GUI (optionally excluding one instance) could edit the same cds.lib/workspace.
+  const hasOtherPotentialSameProjectGui = (excludeId?: string): boolean => {
+    const others = registered.filter(record => record.kind === 'gui' && record.instance_id !== excludeId)
+    if (!others.length) return false
+    const byCds = selectVirtuosoInstance(others, { cdsLibPath: input.cdsLibPath })
+    if (byCds.matchReason === 'cds_lib_path') return true
+    const unlabeled = others.filter(record => !record.cds_lib_path)
+    if (unlabeled.length) {
+      const byWs = selectVirtuosoInstance(unlabeled, { workspaceDir: dirname(input.cdsLibPath) })
+      if (byWs.matchReason === 'cwd' || byWs.matchReason === 'workspace') return true
+    }
+    return false
+  }
+
+  // Only probe a GUI via SKILL when an explicit instanceId target was requested.
+  if (input.instanceId !== undefined) {
+    const selection = selectVirtuosoInstance(registered, { instanceId: input.instanceId })
+    if (selection.status !== 'matched' || !selection.instance) {
+      return 'unknown_busy'
+    }
+    const inst = selection.instance
+    // Enforce session lease ownership before executing SKILL on any managed_xvfb worker.
+    if (inst.kind === 'managed_xvfb' && deps.allowedManagedIds !== undefined && !deps.allowedManagedIds.has(inst.instance_id)) {
+      return 'unknown_busy'
+    }
+    // Verify the explicit instance matches the requested cds.lib (do not trust an unrelated project's 'closed').
+    if (!inst.cds_lib_path || selectVirtuosoInstance([inst], { cdsLibPath: input.cdsLibPath }).matchReason !== 'cds_lib_path') {
+      return 'unknown_busy'
+    }
+    const probed = await probeExplicitInstance(inst, target, deps)
+    if (probed !== 'closed') return probed
+    // Even if the explicit instance says closed, stay conservative if another desktop GUI on the same project exists.
+    if (hasOtherPotentialSameProjectGui(inst.instance_id)) {
+      return 'unknown_busy'
+    }
+    return 'closed'
+  }
+
+  // Default path: read-only registry metadata only — NEVER proactively execute SKILL on unsolicited user desktop GUIs.
+  const desktopGuis = registered.filter(record => record.kind === 'gui')
+  if (!desktopGuis.length) return 'closed'
+
+  const byCdsLib = selectVirtuosoInstance(desktopGuis, { cdsLibPath: input.cdsLibPath })
+  if (byCdsLib.matchReason === 'cds_lib_path') {
+    return 'unknown_busy'
+  }
+
+  // Conservatively treat desktop GUIs with missing cds_lib_path in the same workspace as unverified rather than closed.
+  const unlabeledGuis = desktopGuis.filter(record => !record.cds_lib_path)
+  if (unlabeledGuis.length) {
+    const byWorkspace = selectVirtuosoInstance(unlabeledGuis, { workspaceDir: dirname(input.cdsLibPath) })
+    if (byWorkspace.matchReason === 'cwd' || byWorkspace.matchReason === 'workspace') {
+      return 'unknown_busy'
+    }
+  }
+
+  return 'closed'
 }
 
 async function oaHash(viewDir: string, signal?: AbortSignal): Promise<string | undefined> {
   await using directory = await open(viewDir, readFlags | constants.O_DIRECTORY)
   const base = `/proc/self/fd/${directory.fd}`
   const files = (await readdir(base, { withFileTypes: true }))
-    .filter(entry => entry.isFile() && entry.name.endsWith('.oa') && !lockName.test(entry.name))
+    .filter(entry => entry.isFile() && entry.name.endsWith('.oa') && !isCdslckFilename(entry.name, { includeLck: true }))
     .map(entry => entry.name).sort()
   if (!files.length) return undefined
   const view = basename(viewDir)
@@ -295,7 +367,7 @@ async function copyView(source: string, destination: string, signal?: AbortSigna
   await mkdir(destination, { mode: 0o700 })
   for (const entry of await readdir(base, { withFileTypes: true })) {
     signal?.throwIfAborted()
-    if (lockName.test(entry.name) || entry.isSymbolicLink()) continue
+    if (isCdslckFilename(entry.name, { includeLck: true }) || entry.isSymbolicLink()) continue
     const from = join(base, entry.name)
     const to = join(destination, entry.name)
     if (entry.isDirectory()) await copyView(from, to, signal)
@@ -391,9 +463,27 @@ export interface CellViewPreflightResult {
   engineer_notice?: string
 }
 
-const guiReasons: Record<GuiState, string> = {
-  closed: '', open_readonly: '工程师已只读打开', open_edit: '工程师正在编辑',
-  open_unsaved: '工程师有未保存的修改', unknown_busy: 'GUI 繁忙或无法确认编辑状态',
+function summarizeLockReasons(locks: readonly CellViewLockInfo[]): string[] {
+  if (!locks.length) return []
+  const reasons: string[] = []
+  if (locks.some(lock => lock.status === 'alive')) reasons.push('检测到活动 Cadence 锁文件')
+  if (locks.some(lock => lock.status === 'remote_host')) reasons.push('检测到远程主机 Cadence 锁文件')
+  if (locks.some(lock => lock.status === 'unknown')) reasons.push('检测到无法确认状态的 Cadence 锁文件')
+  if (locks.some(lock => lock.status === 'stale')) reasons.push('检测到遗留 Cadence 锁文件')
+  return reasons
+}
+
+function summarizeGuiReason(gui: GuiState, explicitInstance: boolean): string {
+  switch (gui) {
+    case 'closed': return ''
+    case 'open_readonly': return '工程师已只读打开'
+    case 'open_edit': return '工程师正在编辑'
+    case 'open_unsaved': return '工程师有未保存的修改'
+    case 'unknown_busy':
+      return explicitInstance
+        ? 'GUI 繁忙或无法确认编辑状态'
+        : '检测到同工程桌面 Virtuoso GUI（默认不主动探测），无法确认编辑状态'
+  }
 }
 
 export async function preflightCellViewMutation(input: CellViewPreflightInput, deps: PreflightDeps = {}): Promise<CellViewPreflightResult> {
@@ -403,9 +493,12 @@ export async function preflightCellViewMutation(input: CellViewPreflightInput, d
   const resolved = await resolveSource(input, bounded)
   const { original, viewDir } = resolved
   const gui = await queryGuiCellViewState(input, bounded)
-  const locks = await scanCellViewLocks(viewDir, signal)
+  const locks = await scanCellViewLocks(viewDir, { ...deps.cdslckOptions, signal })
   signal.throwIfAborted()
-  const reasons = [locks.length ? '检测到 Cadence 锁文件' : '', guiReasons[gui]].filter(Boolean)
+  const reasons = [
+    ...summarizeLockReasons(locks),
+    summarizeGuiReason(gui, input.instanceId !== undefined),
+  ].filter(Boolean)
   const common = { original, conflict_reasons: reasons, lock_files: locks, gui_state: gui }
   if (!reasons.length) return { ...common, conflict: false, action: 'direct', target: original }
   const fork = await forkResolved(input, reasons, resolved, bounded)
@@ -425,10 +518,11 @@ const cellViewSchema = { type: 'object', required: true, additionalProperties: f
 
 export function createVirtuosoPreflightTool(options: {
   getWorkspaceDir: (sessionId: string, session?: { id: string }) => string | undefined
+  getSessionInstanceIds?: (sessionId: string) => readonly string[]
 }): ToolDefinition {
   return defineTool({
     name: 'virtuoso_preflight_cellview',
-    description: '修改已有 CellView 前检查锁和 GUI 打开状态。只编辑和验证返回的 target。若为 draft_fork，向工程师转达 engineer_notice，确认后再合并。',
+    description: '修改已有 CellView 前检查磁盘锁与只读注册表元数据（默认不主动向用户桌面 GUI 注入 SKILL；仅显式传入 instance_id 时探测指定实例）。只编辑和验证返回的 target。若为 draft_fork，向工程师转达 engineer_notice，确认后再合并。',
     timeoutMs: 60_000,
     isConcurrencySafe: () => false,
     parameters: {
@@ -436,6 +530,7 @@ export function createVirtuosoPreflightTool(options: {
       cds_lib_path: { type: 'string', description: 'cds.lib 路径，默认使用离会话工作区最近的 cds.lib。' },
       draft_lib: { type: 'string', description: '发生冲突时存放草稿的可写库，默认使用原库。' },
       draft_cell: { type: 'string', description: '草稿的新 Cell 名，须未被占用，默认 <cell>__ai_draft_<shortId>。' },
+      instance_id: { type: 'string', description: '可选：仅当用户明确要求检查某个已打开的 Virtuoso 实例时传入；未传入时默认不主动探测桌面 GUI。' },
     },
     output: {
       schema: {
@@ -448,8 +543,14 @@ export function createVirtuosoPreflightTool(options: {
           lock_files: {
             type: 'array', required: true, items: {
               type: 'object', additionalProperties: false, properties: {
-                path: { type: 'string', required: true }, host: { type: 'string' }, user: { type: 'string' },
-                pid: { type: 'integer' }, time: { type: 'string' },
+                path: { type: 'string', required: true },
+                status: { type: 'string', required: true, enum: lockStatuses },
+                host: { type: 'string' },
+                user: { type: 'string' },
+                pid: { type: 'integer' },
+                time: { type: 'string' },
+                process_creation_time_utc: { type: 'integer' },
+                reason: { type: 'string' },
               },
             },
           },
@@ -466,9 +567,13 @@ export function createVirtuosoPreflightTool(options: {
       const workspace = options.getWorkspaceDir(session?.id ?? 'default', session)
       const cdsLibPath = args.cds_lib_path ? resolve(workspace ?? process.cwd(), args.cds_lib_path) : workspace && findCdsLibNear(workspace)
       if (!cdsLibPath) throw new Error('未找到当前工程的 cds.lib，请显式提供 cds_lib_path。')
+      const allowedManagedIds = options.getSessionInstanceIds
+        ? new Set(options.getSessionInstanceIds(session?.id ?? 'default'))
+        : undefined
       const result = await preflightCellViewMutation({
-        lib: args.lib, cell: args.cell, view: args.view, cdsLibPath, draftLib: args.draft_lib, draftCell: args.draft_cell,
-      }, { signal: exec.signal })
+        lib: args.lib, cell: args.cell, view: args.view, cdsLibPath,
+        draftLib: args.draft_lib, draftCell: args.draft_cell, instanceId: args.instance_id,
+      }, { signal: exec.signal, allowedManagedIds })
       return { ...result, lock_files: [...result.lock_files] }
     },
   })
