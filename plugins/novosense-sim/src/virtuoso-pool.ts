@@ -1054,7 +1054,7 @@ export class VirtuosoPool {
       writeFileSync(join(dir, '.cdsenv'), 'license useNextLicense string "never"\n', { mode: 0o600 })
       const xauthority = createXAuthority(dir, display)
       env.XAUTHORITY = xauthority
-      const args = basename(server) === 'Xvfb' ? ['-screen', '0', '1280x1024x24'] : ['-geometry', '1280x1024', '-rfbport', '-1']
+      const args = basename(server) === 'Xvfb' ? ['-screen', '0', '1920x1080x24'] : ['-geometry', '1920x1080', '-rfbport', '-1']
       worker.server = this.launch(worker, {
         cmd: server, args: [display, '-nolisten', 'tcp', '-auth', xauthority, ...args], cwd: dir, env: { ...env, TMPDIR: tmp }, log: join(dir, 'xvfb.log'),
       })

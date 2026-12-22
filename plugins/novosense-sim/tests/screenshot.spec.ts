@@ -221,9 +221,11 @@ describe('capture_screenshot', () => {
     for (const args of [
       { source: 'window' }, { source: 'window', window_title: '   ' }, { source: 'window', window_title: 'abc', window_id: 42 },
       { source: 'window', window_id: '0xg' }, { source: 'window', window_id: 0 }, { source: 'screen', display: 'bad:0' },
-      { source: 'screen', window_title: 'unrelated' }, { source: 'virtuoso', target: -1 }, { source: 'svg' },
+      { source: 'screen', window_title: 'unrelated' }, { source: 'screen', region: 'entire_design' },
+      { source: 'virtuoso', target: -1 }, { source: 'virtuoso', target: 'viva', region: 'entire_design' }, { source: 'svg' },
       { ...svgArgs, width: 0 }, { ...svgArgs, scale: -1 }, { ...svgArgs, background: 'url(http://example.org)' },
     ]) await expect(tool.execute(args, execution())).resolves.toMatchObject({ ok: false, code: 'INVALID_ARGUMENT' })
+    await expect(tool.execute({ source: 'virtuoso', target: 'layout', region: 'bad' as never }, execution())).rejects.toThrow(/region/)
     await expect(tool.execute({ source: 'virtuoso', instance_id: 'other' }, execution())).resolves.toMatchObject({ ok: false, code: 'INSTANCE_UNAVAILABLE' })
     expect(spy).not.toHaveBeenCalled()
   })
@@ -240,8 +242,8 @@ describe('capture_screenshot', () => {
     await expect(tool.execute({ source: 'virtuoso', target: 7, instance_id }, exec)).resolves.toMatchObject({ ok: false, code: 'BRIDGE_ERROR', error: 'offline' })
     const [command, argv, opts] = spy.mock.calls[0]
     expect(command).toBe(python)
-    expect(argv[3]).toContain('client.screenshot(output, target=target)')
-    expect(JSON.parse(argv[4])).toMatchObject({ target: 7, pid: process.pid, port: 29282 })
+    expect(argv[3]).toContain('client.screenshot(output, **shot_kwargs)')
+    expect(JSON.parse(argv[4])).toMatchObject({ target: 7, region: 'auto', pid: process.pid, port: 29282 })
     expect(opts.env).toMatchObject({ DISPLAY: ':108', VB_LOCAL_PORT: '29282', RB_IDENTITY_PATH: join(root, 'identity') })
     expect(opts.signal).toBe(exec.signal)
     expect(opts.maxWallTimeoutMs).toBeLessThanOrEqual(30_000)
@@ -308,11 +310,13 @@ from virtuoso_bridge import VirtuosoClient
 from virtuoso_bridge.models import ExecutionStatus
 VirtuosoClient.local = lambda **kwargs: SimpleNamespace(
     _ensure_daemon_capabilities=lambda deadline: {},
-    screenshot=lambda output, target: SimpleNamespace(status=ExecutionStatus.ERROR, errors=['Window not found: ' + target]))
+    screenshot=lambda output, target, region='window', max_dimension=1600: SimpleNamespace(status=ExecutionStatus.ERROR, errors=['Window not found: ' + target]))
 `
           return start(command, [...argv.slice(0, 3), stub + argv[3], ...argv.slice(4)], options)
         })
-        await expect(capture({ source: 'virtuoso', target: 'schematic', instance_id })).resolves.toMatchObject({ ok: true, width: 150, height: 90 })
+        // Design views (schematic/layout/symbol) must NOT silently fall back to unrelated X11 title matches.
+        await expect(capture({ source: 'virtuoso', target: 'schematic', instance_id })).resolves.toMatchObject({ ok: false, code: 'BRIDGE_ERROR' })
+        await expect(capture({ source: 'virtuoso', target: 'symbol', region: 'visible_area', instance_id })).resolves.toMatchObject({ ok: false, code: 'BRIDGE_ERROR' })
       })
     })
   }, 25_000)
@@ -366,4 +370,83 @@ VirtuosoClient.local = lambda **kwargs: SimpleNamespace(
     })
     expect(spy).toHaveBeenCalledTimes(2)
   })
+  it('exercises auto degradation, rejects explicit design regions on legacy bridges, and forwards region/max_dimension independently', async () => {
+    const { tool } = fixture(['text', 'image'])
+    const instance_id = registerInstance(':108')
+    const start = processes.spawnManaged
+
+    // 1. Auto mode surfaces degraded canvas fallback metadata cleanly
+    const spy = vi.spyOn(processes, 'spawnManaged').mockImplementation((command, argv, options) => {
+      const stub = `
+from types import SimpleNamespace
+from PIL import Image
+from virtuoso_bridge import VirtuosoClient
+from virtuoso_bridge.models import ExecutionStatus
+def _fake_shot(output, target='ciw', region='window', max_dimension=1600):
+    assert target == 'symbol' and region == 'auto' and max_dimension == 1600
+    Image.new('RGB', (320, 240), (10, 20, 30)).save(output)
+    return SimpleNamespace(status=ExecutionStatus.SUCCESS, metadata={'capture_mode': 'window_canvas_degraded', 'degraded': True}, errors=[])
+VirtuosoClient.local = lambda **kwargs: SimpleNamespace(
+    _ensure_daemon_capabilities=lambda deadline: {'virtuoso_pid': ${process.pid}},
+    screenshot=_fake_shot)
+`
+      return start(command, [...argv.slice(0, 3), stub + argv[3], ...argv.slice(4)], options)
+    })
+    const autoRes = await tool.execute({ source: 'virtuoso', target: 'symbol', instance_id }, execution())
+    expect(autoRes).toMatchObject({
+      ok: true,
+      width: 320,
+      height: 240,
+      captureMode: 'window_canvas_degraded',
+      degraded: true,
+      note: expect.stringContaining('已降级'),
+    })
+
+    // 2. Legacy bridge without region parameter must reject explicit entire_design/visible_area instead of silently capturing a window
+    spy.mockImplementation((command, argv, options) => {
+      const stub = `
+from types import SimpleNamespace
+from PIL import Image
+from virtuoso_bridge import VirtuosoClient
+from virtuoso_bridge.models import ExecutionStatus
+def _legacy_shot(output, target='ciw'):
+    Image.new('RGB', (120, 80), (1, 2, 3)).save(output)
+    return SimpleNamespace(status=ExecutionStatus.SUCCESS, errors=[])
+VirtuosoClient.local = lambda **kwargs: SimpleNamespace(
+    _ensure_daemon_capabilities=lambda deadline: {'virtuoso_pid': ${process.pid}},
+    screenshot=_legacy_shot)
+`
+      return start(command, [...argv.slice(0, 3), stub + argv[3], ...argv.slice(4)], options)
+    })
+    await expect(tool.execute({ source: 'virtuoso', target: 'layout', region: 'entire_design', instance_id }, execution())).resolves.toMatchObject({
+      ok: false,
+      code: 'UNSUPPORTED_REGION',
+    })
+    await expect(tool.execute({ source: 'virtuoso', target: 'layout', region: 'window', instance_id }, execution())).resolves.toMatchObject({
+      ok: true,
+      width: 120,
+      height: 80,
+    })
+
+    // 3. Bridge accepting region (without max_dimension) still receives explicit region and propagates export error cleanly
+    spy.mockImplementation((command, argv, options) => {
+      const stub = `
+from types import SimpleNamespace
+from virtuoso_bridge import VirtuosoClient
+from virtuoso_bridge.models import ExecutionStatus
+def _region_only(output, target='ciw', region='window'):
+    assert target == 'maestro' and region == 'entire_design'
+    return SimpleNamespace(status=ExecutionStatus.ERROR, errors=['Window not found: maestro'])
+VirtuosoClient.local = lambda **kwargs: SimpleNamespace(
+    _ensure_daemon_capabilities=lambda deadline: {'virtuoso_pid': ${process.pid}},
+    screenshot=_region_only)
+`
+      return start(command, [...argv.slice(0, 3), stub + argv[3], ...argv.slice(4)], options)
+    })
+    await expect(tool.execute({ source: 'virtuoso', target: 'maestro', region: 'entire_design', instance_id }, execution())).resolves.toMatchObject({
+      ok: false,
+      code: 'BRIDGE_ERROR',
+    })
+  })
+
 })

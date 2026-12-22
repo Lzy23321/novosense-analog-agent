@@ -66,6 +66,71 @@ def verify_registry(py_dir: Path, repo_root: Path) -> None:
             assert not filename.exists()
 
 
+def verify_screenshot_export() -> None:
+    from virtuoso_bridge.models import ExecutionStatus, VirtuosoResult
+    from virtuoso_bridge.virtuoso.basic.bridge import VirtuosoClient
+
+    client = VirtuosoClient(host="127.0.0.1", port=27000, daemon_token="tok")
+    captured_skills: list[str] = []
+
+    def fake_exec(skill: str, timeout: int | None = None) -> VirtuosoResult:
+        captured_skills.append(skill)
+        if "ambig" in skill and "fake_ambig" in skill:
+            return VirtuosoResult(status=ExecutionStatus.SUCCESS, output='"error:ambiguous:#2(lib/a/layout), #3(lib/b/layout)"')
+        if "unsupported_case" in skill:
+            return VirtuosoResult(status=ExecutionStatus.SUCCESS, output='"error:unsupported_region:非设计窗口"')
+        if "malformed_ok" in skill:
+            return VirtuosoResult(status=ExecutionStatus.SUCCESS, output='"ok:"')
+        if "entireDesign" in skill:
+            return VirtuosoResult(status=ExecutionStatus.SUCCESS, output='"ok:entire_design"')
+        if "visibleArea" in skill:
+            return VirtuosoResult(status=ExecutionStatus.SUCCESS, output='"ok:visible_area"')
+        return VirtuosoResult(status=ExecutionStatus.SUCCESS, output='"ok:window"')
+
+    def fake_dl(remote_path: str, local_path: Path, timeout: int | None = None) -> VirtuosoResult:
+        Path(local_path).write_bytes(b"PNG")
+        return VirtuosoResult(status=ExecutionStatus.SUCCESS, output=str(local_path), metadata={"remote": remote_path})
+
+    with tempfile.TemporaryDirectory(prefix="vb-shot-", dir="/tmp") as tmp:
+        out = Path(tmp) / "shot.png"
+        with patch.object(client, "execute_skill", side_effect=fake_exec),              patch.object(client, "download_file", side_effect=fake_dl) as dl_mock:
+            r_def = client.screenshot(out, target=2)
+            assert r_def.status == ExecutionStatus.SUCCESS
+            assert r_def.metadata.get("capture_mode") == "window"
+            assert "hiWindowSaveImage" in captured_skills[-1] and "?grabFromScreen nil" in captured_skills[-1]
+            assert "hiExportImage(" not in captured_skills[-1]
+
+            r_auto = client.screenshot(out, target="layout", region="auto", max_dimension=1600)
+            assert r_auto.status == ExecutionStatus.SUCCESS
+            assert r_auto.metadata.get("capture_mode") == "entire_design"
+            assert r_auto.metadata.get("degraded") is False
+            sk = captured_skills[-1]
+            assert "geIsGraphicalWindow(w t)" in sk and "geGetWindowCellView(w)" in sk
+            assert "hiExportImage" in sk and "'entireDesign" in sk and "?centralWidget t" in sk
+            assert "hiGetCurrentWindow()" in sk and "ambig" in sk
+
+            r_vis = client.screenshot(out, target="symbol", region="visible_area")
+            assert r_vis.status == ExecutionStatus.SUCCESS
+            assert r_vis.metadata.get("capture_mode") == "visible_area"
+            assert "'visibleArea" in captured_skills[-1]
+
+            dl_mock.reset_mock()
+            r_amb = client.screenshot(out, target="fake_ambig", region="auto")
+            assert r_amb.status == ExecutionStatus.ERROR and "#2(lib/a/layout)" in r_amb.errors[0]
+            dl_mock.assert_not_called()
+
+            r_uns = client.screenshot(out, target="unsupported_case", region="entire_design")
+            assert r_uns.status == ExecutionStatus.ERROR and "非设计窗口" in r_uns.errors[0]
+            dl_mock.assert_not_called()
+
+            r_bad = client.screenshot(out, target="layout", region="bogus")
+            assert r_bad.status == ExecutionStatus.ERROR
+
+            r_mal = client.screenshot(out, target="malformed_ok", region="auto")
+            assert r_mal.status == ExecutionStatus.ERROR
+            dl_mock.assert_not_called()
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print("Usage: verify-offline-virtuoso-bridge.py <py-dir> <repo-root>", file=sys.stderr)
@@ -184,6 +249,7 @@ def main() -> int:
             raise AssertionError(f"{label} should be disabled and raise RuntimeError")
 
     verify_registry(py_dir, repo_root)
+    verify_screenshot_export()
     print(f"OK: verified patched virtuoso_bridge at {vb_file} with shared CDF engine ({packaged_il.name}), VB_REMOTE_SCRATCH_ROOT, disabled direct Spectre runner and registry")
     return 0
 

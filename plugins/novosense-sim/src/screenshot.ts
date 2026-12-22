@@ -9,7 +9,8 @@ import { spawnManaged } from './process.ts'
 import { resolveBridgePortFromEnv } from './virtuoso-guard.ts'
 import { applyManagedXAuthority, listRegisteredVirtuosoInstances, selectVirtuosoInstance } from './virtuoso-registry.ts'
 
-const targets = ['ciw', 'current', 'schematic', 'layout', 'maestro', 'viva']
+const targets = ['ciw', 'current', 'schematic', 'layout', 'symbol', 'maestro', 'viva']
+const virtuosoRegions = ['entire_design', 'visible_area', 'window']
 const parameters = {
   source: { type: 'string', required: true, enum: ['svg', 'virtuoso', 'window', 'screen'], description: '截图来源，svg 渲染本地 SVG，virtuoso 截取 Virtuoso 窗口，window 截取指定 X11 窗口，screen 截取整屏。' },
   svg_path: { type: 'string', description: 'source 为 svg 时必填，指定工作区或个人仿真热盘内的 .svg 文件。' },
@@ -18,6 +19,7 @@ const parameters = {
   scale: { type: 'number', description: 'SVG 缩放倍数，默认 1。缩放后单边最多 16384 像素，总计最多 3200 万像素。' },
   background: { type: 'string', description: 'SVG 背景色：white（默认）、black 或 #RGB / #RRGGBB。' },
   target: { oneOf: [{ type: 'string', enum: targets }, { type: 'integer' }], description: 'Virtuoso 目标窗口，默认 ciw，也可指定非负整数窗口号。' },
+  region: { type: 'string', enum: virtuosoRegions, description: '仅 source="virtuoso" 适用：设计窗口默认离屏导出完整设计（entire_design）；visible_area 仅导出当前缩放视野；window 截取含工具栏的完整窗口。非设计窗口默认截取窗口。' },
   instance_id: { type: 'string', description: 'source 为 virtuoso 时沿用已选定的 instance_id。' },
   window_title: { type: 'string', description: 'source 为 window 时，与 window_id 二选一。按标题子串匹配，忽略大小写。' },
   window_id: { oneOf: [{ type: 'string' }, { type: 'integer' }], description: 'X11 窗口 ID，支持十进制或 0x 开头的十六进制，与 window_title 二选一。' },
@@ -323,9 +325,10 @@ def capture_x11(titles, window_id=None):
 
 def capture_virtuoso():
     target = options['target']
+    region = options.get('region') or 'auto'
     if target == 'viva':
         return capture_x11(['viva', 'visualization & analysis', 'visualization and analysis', 'waveform'])
-    import time
+    import inspect, time
     from virtuoso_bridge import VirtuosoClient
     from virtuoso_bridge.models import ExecutionStatus
     client = VirtuosoClient.local(host='127.0.0.1', port=options['port'], timeout=20)
@@ -333,12 +336,30 @@ def capture_virtuoso():
         capabilities = client._ensure_daemon_capabilities(time.monotonic() + 5)
         if capabilities.get('virtuoso_pid') not in (None, options['pid']):
             fail('INSTANCE_MISMATCH', 'Bridge 进程与所选实例不一致，请重新选择实例。')
-    result = client.screenshot(output, target=target)
+    try:
+        sig = inspect.signature(client.screenshot)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        accepts_region = has_var_kw or 'region' in sig.parameters
+        accepts_max_dim = has_var_kw or 'max_dimension' in sig.parameters
+    except (TypeError, ValueError):
+        accepts_region = False
+        accepts_max_dim = False
+    if not accepts_region and region in ('entire_design', 'visible_area'):
+        fail('UNSUPPORTED_REGION', f'当前 virtuoso_bridge 版本不支持显式 region={region}，请改用 region="window" 或更新底座。')
+    shot_kwargs = {'target': target}
+    if accepts_region:
+        shot_kwargs['region'] = region
+    if accepts_max_dim:
+        shot_kwargs['max_dimension'] = 1600
+    result = client.screenshot(output, **shot_kwargs)
     if result.status != ExecutionStatus.SUCCESS:
         message = '; '.join(map(str, result.errors or [])) or result.output or 'Virtuoso 截图失败。'
-        if target in ('schematic', 'layout', 'maestro') and 'window not found' in message.lower():
-            return capture_x11(['maestro', 'ade explorer', 'ade assembler'] if target == 'maestro' else [target])
+        if target == 'maestro' and region in ('auto', 'window') and 'window not found' in message.lower():
+            return capture_x11(['maestro', 'ade explorer', 'ade assembler'])
         fail('BRIDGE_ERROR', message)
+    meta = getattr(result, 'metadata', None) or {}
+    if meta.get('capture_mode'):
+        print(json.dumps({'capture_mode': meta.get('capture_mode'), 'degraded': bool(meta.get('degraded'))}))
 
 try:
     if options['source'] == 'virtuoso':
@@ -362,6 +383,13 @@ function resolveVirtuoso(
   const target = args.target ?? 'ciw'
   if (typeof target === 'number' ? !Number.isSafeInteger(target) || target < 0 : !targets.includes(target)) {
     invalid('target 应为 Virtuoso 视图名或非负整数窗口号。')
+  }
+  const region = args.region
+  if (region !== undefined && !virtuosoRegions.includes(region)) {
+    invalid('region 应为 entire_design、visible_area 或 window。')
+  }
+  if (target === 'viva' && region !== undefined && region !== 'window') {
+    invalid('ViVA 波形窗口仅支持窗口截图，不支持 entire_design 或 visible_area。')
   }
   if (args.instance_id !== undefined && !args.instance_id.trim()) invalid('instance_id 不能为空。')
   const forcedRaw = env.RB_PORT_OVERRIDE
@@ -391,7 +419,7 @@ function resolveVirtuoso(
     applyManagedXAuthority(env, instance)
     env.RB_VIRTUOSO_PID = String(instance.pid)
     env.VB_LOCAL_PORT = env.VB_REMOTE_PORT = env.RB_PORT = env.RB_PORT_OVERRIDE = env.NOVOSENSE_BRIDGE_PORT = String(instance.port)
-    return { source: args.source, target, port: instance.port, pid: instance.pid }
+    return { source: args.source, target, region: region ?? 'auto', port: instance.port, pid: instance.pid }
   }
 
   if (forcedRaw) {
@@ -401,7 +429,7 @@ function resolveVirtuoso(
       throw new CaptureError('INSTANCE_UNAVAILABLE', `端口 ${port} 对应的托管 Virtuoso 实例 ${managedOnPort.instance_id} 未由当前会话租用，已拒绝跨会话截图。`)
     }
     env.VB_LOCAL_PORT = env.VB_REMOTE_PORT = env.RB_PORT = env.RB_PORT_OVERRIDE = env.NOVOSENSE_BRIDGE_PORT = String(port)
-    return { source: args.source, target, port, pid: undefined }
+    return { source: args.source, target, region: region ?? 'auto', port, pid: undefined }
   }
 
   // Without an explicit instance_id, restrict strictly to managed_xvfb workers leased by this session.
@@ -425,7 +453,7 @@ function resolveVirtuoso(
   applyManagedXAuthority(env, instance)
   env.RB_VIRTUOSO_PID = String(instance.pid)
   env.VB_LOCAL_PORT = env.VB_REMOTE_PORT = env.RB_PORT = env.RB_PORT_OVERRIDE = env.NOVOSENSE_BRIDGE_PORT = String(instance.port)
-  return { source: args.source, target, port: instance.port, pid: instance.pid }
+  return { source: args.source, target, region: region ?? 'auto', port: instance.port, pid: instance.pid }
 }
 
 function resolveSvgLibrary(env: NodeJS.ProcessEnv, explicit?: string): string {
@@ -451,7 +479,7 @@ function renderOptions(
 ) {
   const groups = {
     svg: [args.svg_path, args.width, args.height, args.scale, args.background],
-    virtuoso: [args.target, args.instance_id], window: [args.window_title, args.window_id], screen: [],
+    virtuoso: [args.target, args.instance_id, args.region], window: [args.window_title, args.window_id], screen: [],
   }
   for (const [source, values] of Object.entries(groups)) {
     if (source !== args.source && values.some(value => value !== undefined)) invalid(`当前来源不能使用 ${source} 专用参数。`)
@@ -578,7 +606,11 @@ async function renderScreenshot(
     const data = await readFile(output, { signal })
     if (data.length < 33 || !data.subarray(0, 16).equals(Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'))
       || !data.readUInt32BE(16) || !data.readUInt32BE(20)) throw new CaptureError('INVALID_PNG', '未生成有效的 PNG 截图。')
-    return data
+    const captureMode = report && typeof report === 'object' && 'capture_mode' in report && typeof report.capture_mode === 'string'
+      ? report.capture_mode
+      : undefined
+    const degraded = Boolean(report && typeof report === 'object' && 'degraded' in report && report.degraded)
+    return { data, captureMode, degraded }
   } finally {
     await rm(temp, { recursive: true, force: true, maxRetries: 3 })
   }
@@ -625,6 +657,7 @@ export function createScreenshotTool(ctx: CaptureContext, options: CaptureOption
           ok: { type: 'boolean', required: true }, source: { type: 'string', required: true }, path: { type: 'string' },
           width: { type: 'integer' }, height: { type: 'integer' }, bytes: { type: 'integer' },
           imageAttached: { type: 'boolean', required: true }, image: imageSchema, note: { type: 'string' },
+          captureMode: { type: 'string' }, degraded: { type: 'boolean' },
           code: { type: 'string' }, error: { type: 'string' }, titles: { type: 'array', items: { type: 'string' } },
         },
       },
@@ -646,12 +679,26 @@ export function createScreenshotTool(ctx: CaptureContext, options: CaptureOption
         if (sim !== resolve(options.userSimDir)) throw new CaptureError('INVALID_PATH', '仿真热盘根目录已被替换。')
         const { root, path } = outputLocation(args, workspace, sim)
         const sessionInstanceIds = options.getSessionInstanceIds?.(sessionId, session) ?? []
-        const data = await renderScreenshot(args, workspace, sim, options, sessionInstanceIds, exec.signal)
+        const { data, captureMode, degraded } = await renderScreenshot(args, workspace, sim, options, sessionInstanceIds, exec.signal)
         await publishPng(root, path, data, exec.signal)
         exec.signal.throwIfAborted()
         const attachment = args.attach_image === false ? { imageAttached: false } : await attach(ctx, exec, path, data)
         exec.signal.throwIfAborted()
-        return { ok: true, path, source, width: data.readUInt32BE(16), height: data.readUInt32BE(20), bytes: data.length, ...attachment }
+        const degradedNote = degraded ? '设计离屏导出未能生效，已降级为窗口/画布截图。' : undefined
+        const attachNote = 'note' in attachment ? attachment.note : undefined
+        const mergedNote = [attachNote, degradedNote].filter(Boolean).join(' ') || undefined
+        return {
+          ok: true,
+          path,
+          source,
+          width: data.readUInt32BE(16),
+          height: data.readUInt32BE(20),
+          bytes: data.length,
+          ...(captureMode ? { captureMode } : {}),
+          ...(degraded ? { degraded: true } : {}),
+          ...attachment,
+          ...(mergedNote ? { note: mergedNote } : {}),
+        }
       } catch (error) {
         exec.signal.throwIfAborted()
         const code = error instanceof CaptureError ? error.code : 'CAPTURE_FAILED'

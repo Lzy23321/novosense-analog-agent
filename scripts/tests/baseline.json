@@ -129,8 +129,8 @@
       "assertions": 59
     },
     "plugins/novosense-sim/tests/screenshot.spec.ts": {
-      "tests": 11,
-      "assertions": 68
+      "tests": 12,
+      "assertions": 74
     },
     "plugins/novosense-sim/tests/spectre.spec.ts": {
       "tests": 17,
