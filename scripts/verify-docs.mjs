@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { globSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, globSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 
@@ -14,6 +15,7 @@ const indexes = ['AGENTS.md', 'README.md']
 const engineering = 'docs/engineering/'
 const ledger = engineering + 'rules-ledger.md'
 const featureMap = 'docs/feature-map.yaml'
+const toolContract = 'config/tool-doc-contract.json'
 const lockFile = 'config/versions.lock.yaml'
 const versionDocs = new Set([...indexes, ...['server-baseline', 'firefox-ime', 'backend-and-plugins'].map(name => engineering + name + '.md')])
 const knownDir = /^(?:scripts|docs|config|plugins|patches|\.agents|\.githooks)\//
@@ -275,10 +277,637 @@ function checkFeatureMap() {
   }
 }
 
+
+let cachedTs
+function loadTypeScript() {
+  if (cachedTs) return cachedTs
+  const require = createRequire(import.meta.url)
+  const pluginsDir = join(repo, 'plugins')
+  if (existsSync(pluginsDir)) {
+    for (const ent of readdirSync(pluginsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!ent.isDirectory()) continue
+      const dir = join(pluginsDir, ent.name, 'node_modules', 'typescript')
+      if (existsSync(join(dir, 'package.json')) && require(join(dir, 'package.json')).version === '5.9.3') {
+        cachedTs = require(dir)
+        return cachedTs
+      }
+    }
+  }
+  throw new Error('需要本仓库插件 node_modules 中已有的 TypeScript 5.9.3，请先恢复项目开发依赖。')
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function containsIdentifier(text, ident) {
+  return new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(ident)}(?![A-Za-z0-9_])`).test(text)
+}
+
+function splitMarkdownBlocks(text) {
+  const blocks = []
+  let current = []
+  let fence = null
+  const flush = () => {
+    if (current.length) {
+      blocks.push(current.join('\n'))
+      current = []
+    }
+  }
+  for (const line of text.split(/\r?\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+    if (fence) {
+      current.push(line)
+      if (marker?.[1].startsWith(fence) && !marker[2].trim()) fence = null
+      continue
+    }
+    if (marker) {
+      // Attach fenced code block to immediately preceding intro line/item when present.
+      fence = marker[1]
+      current.push(line)
+      continue
+    }
+    if (!line.trim()) {
+      flush()
+      continue
+    }
+    if (/^#{1,6}\s/.test(line) || /^ {0,3}(?:[-*+]|\d+[.)])\s/.test(line)) {
+      flush()
+    }
+    current.push(line)
+  }
+  flush()
+  return blocks
+}
+
+function stripOtherToolCalls(text, toolName, allToolNames) {
+  let out = text
+  for (const other of allToolNames) {
+    if (other === toolName) continue
+    const callRe = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(other)}\\s*\\(`, 'g')
+    let result = ''
+    let pos = 0
+    let match
+    while ((match = callRe.exec(out)) !== null) {
+      let i = callRe.lastIndex
+      let depth = 1
+      let quote = null
+      while (i < out.length && depth > 0) {
+        const ch = out[i]
+        if (quote) {
+          if (ch === '\\') i++
+          else if (ch === quote) quote = null
+        } else if (ch === '"' || ch === "'") {
+          quote = ch
+        } else if (ch === '(') {
+          depth++
+        } else if (ch === ')') {
+          depth--
+        }
+        i++
+      }
+      const newlines = out.slice(match.index, i).replace(/[^\n]/g, '')
+      result += out.slice(pos, match.index) + (newlines || ' ')
+      pos = i
+      callRe.lastIndex = i
+    }
+    if (pos > 0) out = result + out.slice(pos)
+  }
+  return out
+}
+
+function stripQuotedValues(text) {
+  return text.replace(/([:=])\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g, '$1 ""')
+}
+
+function docMentionsParamForTool(docText, toolName, paramName, allToolNames = []) {
+  const esc = escapeRegExp(paramName)
+  const idRe = new RegExp(`(?<![A-Za-z0-9_])${esc}(?![A-Za-z0-9_])`)
+  const keyOrAssignRe = new RegExp(`(?<![A-Za-z0-9_"'])${esc}\\s*[=:]|"${esc}"\\s*:`)
+  const toolCallArgRe = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(toolName)}\\s*\\([^)]*(?<![A-Za-z0-9_])${esc}(?![A-Za-z0-9_])`)
+
+  const lineHasParam = (line, inFence) => {
+    const noVal = stripQuotedValues(line)
+    if (inFence) {
+      return keyOrAssignRe.test(noVal) || toolCallArgRe.test(noVal)
+    }
+    for (const m of line.matchAll(/`([^`]+)`/g)) {
+      if (idRe.test(stripQuotedValues(m[1]))) return true
+    }
+    return keyOrAssignRe.test(noVal) || toolCallArgRe.test(noVal)
+  }
+
+  for (const rawBlock of splitMarkdownBlocks(docText)) {
+    if (!containsIdentifier(rawBlock, toolName)) continue
+    const block = stripOtherToolCalls(rawBlock, toolName, allToolNames)
+    let fence = null
+    for (const line of block.split(/\r?\n/)) {
+      const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+      if (fence) {
+        if (marker?.[1].startsWith(fence) && !marker[2].trim()) {
+          fence = null
+          continue
+        }
+        if (lineHasParam(line, true)) return true
+        continue
+      }
+      if (marker) {
+        fence = marker[1]
+        continue
+      }
+      if (lineHasParam(line, false)) return true
+    }
+  }
+  return false
+}
+
+function findJsonLine(lines, needle, startLine = 1, endLine = lines.length) {
+  const quoted = JSON.stringify(needle)
+  const lo = Math.max(0, startLine - 1)
+  const hi = Math.min(lines.length, endLine)
+  for (let i = lo; i < hi; i++) {
+    if (lines[i].includes(quoted)) return i + 1
+  }
+  return Math.max(1, startLine)
+}
+
+function buildToolLineRanges(rawLines, toolNames) {
+  const ranges = new Map()
+  const keyPositions = []
+  const nameSet = new Set(toolNames)
+  for (let i = 0; i < rawLines.length; i++) {
+    const m = /^\s*"([^"]+)"\s*:\s*\{/.exec(rawLines[i])
+    if (m && nameSet.has(m[1])) keyPositions.push({ name: m[1], line: i + 1 })
+  }
+  for (let i = 0; i < keyPositions.length; i++) {
+    const start = keyPositions[i].line
+    const end = i + 1 < keyPositions.length ? keyPositions[i + 1].line - 1 : rawLines.length
+    ranges.set(keyPositions[i].name, [start, end])
+  }
+  return ranges
+}
+
+function extractDefinedTools() {
+  const files = globSync('plugins/novosense-*/src/**/*.{ts,tsx}', {
+    cwd: root,
+    exclude: ['**/node_modules/**', '**/tests/**', '**/lib/**', '**/dist/**'],
+  }).sort().filter(file => stat(file)?.isFile())
+  const candidateFiles = files.filter(file => read(file).includes('defineTool'))
+  if (!candidateFiles.length) return []
+
+  const ts = loadTypeScript()
+  const tools = []
+
+  const unwrap = node => {
+    while (node && (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isParenthesizedExpression(node))) {
+      node = node.expression
+    }
+    return node
+  }
+  const propName = node => (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node)) ? node.text : null
+
+  const collectBindingNames = (bindingName, out = new Set()) => {
+    if (!bindingName) return out
+    if (ts.isIdentifier(bindingName)) {
+      out.add(bindingName.text)
+    } else if (ts.isObjectBindingPattern(bindingName) || ts.isArrayBindingPattern(bindingName)) {
+      for (const el of bindingName.elements) {
+        if (ts.isBindingElement(el)) collectBindingNames(el.name, out)
+      }
+    }
+    return out
+  }
+
+  const hasHoistedVarInScope = (scopeContainer, identName) => {
+    let found = false
+    const scan = node => {
+      if (found) return
+      if (node !== scopeContainer && (ts.isFunctionLike(node) || ts.isClassLike(node))) return
+      if (ts.isVariableDeclarationList(node)) {
+        const isBlockScoped = (node.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) !== 0
+        if (!isBlockScoped) {
+          for (const decl of node.declarations) {
+            if (collectBindingNames(decl.name).has(identName)) {
+              found = true
+              return
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scan)
+    }
+    scan(scopeContainer)
+    return found
+  }
+
+  // Lexically resolve a const binding visible from `fromNode`. Any shadowing let/var/param/destructuring/function stops lookup.
+  const resolveConstBinding = (identName, fromNode, extraBindings) => {
+    let cur = fromNode
+    while (cur) {
+      if (ts.isCatchClause(cur) && cur.variableDeclaration && collectBindingNames(cur.variableDeclaration.name).has(identName)) {
+        return null
+      }
+      if ((ts.isForStatement(cur) || ts.isForInStatement(cur) || ts.isForOfStatement(cur))
+        && cur.initializer && ts.isVariableDeclarationList(cur.initializer)) {
+        for (const decl of cur.initializer.declarations) {
+          if (collectBindingNames(decl.name).has(identName)) return null
+        }
+      }
+      if (ts.isFunctionLike(cur)) {
+        if (cur.body && hasHoistedVarInScope(cur.body, identName)) return null
+        const extra = extraBindings?.get(identName)
+        if (extra && extra.ownerFn === cur) return extra
+        if (cur.parameters.some(p => collectBindingNames(p.name).has(identName))) return null
+      }
+      const stmts = (ts.isBlock(cur) || ts.isModuleBlock(cur) || ts.isSourceFile(cur) || ts.isCaseClause(cur) || ts.isDefaultClause(cur))
+        ? cur.statements
+        : null
+      if (stmts) {
+        if (ts.isSourceFile(cur) && hasHoistedVarInScope(cur, identName)) return null
+        for (const stmt of stmts) {
+          if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === identName) return null
+          if (ts.isClassDeclaration(stmt) && stmt.name?.text === identName) return null
+          if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+            if (stmt.importClause.name?.text === identName) return null
+            const nb = stmt.importClause.namedBindings
+            if (nb && ts.isNamespaceImport(nb) && nb.name.text === identName) return null
+            if (nb && ts.isNamedImports(nb) && nb.elements.some(e => e.name.text === identName)) return null
+          }
+          if (!ts.isVariableStatement(stmt)) continue
+          const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0
+          for (const decl of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(decl.name) && decl.name.text === identName) {
+              if (!isConst || !decl.initializer) return null
+              return { node: decl.initializer, scopeNode: decl }
+            }
+            if (collectBindingNames(decl.name).has(identName)) return null
+          }
+        }
+      }
+      cur = cur.parent
+    }
+    return null
+  }
+
+  // Evaluate an object expression in exact left-to-right property/spread order. Returns Map<key, {node, scopeNode}> or null.
+  const evalObjectProps = (rawNode, scopeNode, extraBindings = null, visited = new Set()) => {
+    const node = unwrap(rawNode)
+    if (!node) return null
+    if (ts.isIdentifier(node)) {
+      const bound = resolveConstBinding(node.text, scopeNode, extraBindings)
+      if (!bound) return null
+      const visitKey = `${node.text}@${bound.scopeNode.pos}`
+      if (visited.has(visitKey)) return null
+      const nextVisited = new Set(visited)
+      nextVisited.add(visitKey)
+      return evalObjectProps(bound.node, bound.scopeNode, extraBindings, nextVisited)
+    }
+    if (!ts.isObjectLiteralExpression(node)) return null
+    const props = new Map()
+    for (const prop of node.properties) {
+      if (ts.isPropertyAssignment(prop)) {
+        const key = propName(prop.name)
+        if (!key) return null
+        props.set(key, { node: prop.initializer, scopeNode: prop })
+      } else if (ts.isShorthandPropertyAssignment(prop)) {
+        const key = prop.name.text
+        props.set(key, { node: prop.name, scopeNode: prop })
+      } else if (ts.isSpreadAssignment(prop)) {
+        const spreadMap = evalObjectProps(prop.expression, prop, extraBindings, visited)
+        if (!spreadMap) return null
+        for (const [k, v] of spreadMap) props.set(k, v)
+      } else if (ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) {
+        const key = propName(prop.name)
+        if (!key) return null
+        props.set(key, { node: prop, scopeNode: prop })
+      } else {
+        return null
+      }
+    }
+    return props
+  }
+
+  const extractParams = (paramRef, extraBindings) => {
+    const props = evalObjectProps(paramRef.node, paramRef.scopeNode, extraBindings)
+    if (!props) return null
+    const params = []
+    for (const [name, specRef] of props) {
+      const specProps = evalObjectProps(specRef.node, specRef.scopeNode, extraBindings)
+      let required = false
+      if (specProps) {
+        if (specProps.has('required')) {
+          const reqNode = unwrap(specProps.get('required').node)
+          if (reqNode?.kind === ts.SyntaxKind.TrueKeyword) required = true
+          else if (reqNode?.kind === ts.SyntaxKind.FalseKeyword) required = false
+          else required = 'unknown'
+        }
+      } else {
+        // Spec has an unresolvable spread/binding: check direct literal `required: true`, otherwise fail-closed (`unknown`).
+        const rawSpec = unwrap(specRef.node)
+        let directReq = 'unknown'
+        if (rawSpec && ts.isObjectLiteralExpression(rawSpec)) {
+          for (const prop of rawSpec.properties) {
+            if (ts.isPropertyAssignment(prop)) {
+              const k = propName(prop.name)
+              if (!k) {
+                directReq = 'unknown'
+              } else if (k === 'required') {
+                const reqNode = unwrap(prop.initializer)
+                if (reqNode?.kind === ts.SyntaxKind.TrueKeyword) directReq = true
+                else if (reqNode?.kind === ts.SyntaxKind.FalseKeyword) directReq = false
+                else directReq = 'unknown'
+              }
+            } else if (ts.isShorthandPropertyAssignment(prop)) {
+              if (prop.name.text === 'required') directReq = 'unknown'
+            } else {
+              directReq = 'unknown'
+            }
+          }
+        }
+        required = directReq
+      }
+      params.push({ name, required })
+    }
+    return params
+  }
+
+  for (const file of candidateFiles) {
+    const text = read(file)
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
+    const lineOf = node => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+
+    const extractToolFromSpec = (rawObj, scopeNode, fallbackLine, extraBindings = null) => {
+      const props = evalObjectProps(rawObj, scopeNode, extraBindings)
+      if (!props) return null
+      const nameRef = props.get('name')
+      if (!nameRef) return null
+      const nameNode = unwrap(nameRef.node)
+      if (!nameNode || (!ts.isStringLiteral(nameNode) && !ts.isNoSubstitutionTemplateLiteral(nameNode))) return null
+      const paramsRef = props.get('parameters')
+      const params = paramsRef ? extractParams(paramsRef, extraBindings) : []
+      return { file, line: lineOf(nameNode) || fallbackLine, name: nameNode.text, params }
+    }
+
+    const resolveMappedArray = node => {
+      let cur = node.parent
+      while (cur) {
+        if ((ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) && cur.parameters.length >= 1) {
+          const firstParam = cur.parameters[0].name
+          if (ts.isIdentifier(firstParam)) {
+            const call = cur.parent
+            if (call && ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === 'map') {
+              let receiver = unwrap(call.expression.expression)
+              let recvScope = call.expression
+              if (receiver && ts.isIdentifier(receiver)) {
+                const bound = resolveConstBinding(receiver.text, recvScope, null)
+                if (bound) {
+                  receiver = unwrap(bound.node)
+                  recvScope = bound.scopeNode
+                }
+              }
+              if (receiver && ts.isArrayLiteralExpression(receiver)) {
+                return { paramName: firstParam.text, elements: receiver.elements, recvScope, fnNode: cur }
+              }
+            }
+          }
+        }
+        cur = cur.parent
+      }
+      return null
+    }
+
+    const visit = node => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'defineTool' && node.arguments.length >= 1) {
+        const arg = unwrap(node.arguments[0])
+        const callLine = lineOf(node)
+        const mapped = resolveMappedArray(node)
+        if (mapped) {
+          for (const el of mapped.elements) {
+            const bindings = new Map([[mapped.paramName, { node: el, scopeNode: mapped.recvScope, ownerFn: mapped.fnNode }]])
+            const item = extractToolFromSpec(arg, node, lineOf(el), bindings)
+            if (!item || item.params === null) {
+              report('E_TOOL_SKILL_SYNC', file, lineOf(el), '无法静态解析数组映射中自研工具的名称或 parameters。',
+                '工具参数同步检查要求所有自研工具及展开/覆盖后的参数均可静态审计（DOCS-03）。',
+                '确保数组元素与映射覆盖均使用静态字面量 name 及静态 const parameters。')
+            } else {
+              tools.push(item)
+            }
+          }
+        } else {
+          const direct = extractToolFromSpec(arg, node, callLine)
+          if (!direct) {
+            report('E_TOOL_SKILL_SYNC', file, callLine, '无法静态解析 defineTool(...) 的工具名称或展开对象。',
+              '工具参数同步检查要求所有自研工具及展开属性可被静态审计（DOCS-03）。',
+              '向 defineTool 传入静态字面量对象或同作用域 const 对象展开。')
+          } else if (direct.params === null) {
+            report('E_TOOL_SKILL_SYNC', file, direct.line, `无法静态解析自研工具 ${direct.name} 的 parameters 定义。`,
+              '工具参数同步检查需要静态识别每个工具的参数键与必填属性（DOCS-03）。',
+              '改用静态对象字面量或同作用域 const 对象声明 parameters。')
+          } else {
+            tools.push(direct)
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(sf)
+  }
+  return tools
+}
+
+function checkToolDocSync() {
+  const definedTools = extractDefinedTools()
+  const contractStat = stat(toolContract)
+  if (!definedTools.length && !contractStat) return
+  if (!contractStat?.isFile()) {
+    report('E_TOOL_SKILL_SYNC', toolContract, 1, '缺少工具与文档同步契约文件。',
+      `仓库源码定义了 ${definedTools.length} 个自研工具，必须通过 ${toolContract} 核验 Skill 与手册覆盖（DOCS-03）。`,
+      `创建 ${toolContract} 并登记所有自研工具对应的 Skill/文档路径。`)
+    return
+  }
+  const rawLines = linesOf(toolContract)
+  let contract
+  try {
+    contract = JSON.parse(read(toolContract))
+  } catch (error) {
+    report('E_TOOL_SKILL_SYNC', toolContract, 1, `工具同步契约 JSON 解析失败：${error.message}`,
+      'DOCS-03 依赖合法的 JSON 契约文件。', `修复 ${toolContract} 的 JSON 语法错误。`)
+    return
+  }
+  if (!contract || typeof contract !== 'object' || contract.schemaVersion !== 1 || !contract.tools || typeof contract.tools !== 'object' || Array.isArray(contract.tools)) {
+    report('E_TOOL_SKILL_SYNC', toolContract, 1, '工具同步契约格式无效（须包含 schemaVersion: 1 与 tools 对象）。',
+      'DOCS-03 要求契约采用固定结构，避免静默跳过校验。', `按 schemaVersion: 1、tools: {...} 修正 ${toolContract}。`)
+    return
+  }
+
+  const realRoot = realpathSync(root)
+  const docCache = new Map()
+  const loadDoc = rel => {
+    if (!docCache.has(rel)) docCache.set(rel, read(rel))
+    return docCache.get(rel)
+  }
+
+  const byName = new Map()
+  for (const tool of definedTools) {
+    if (byName.has(tool.name)) {
+      report('E_TOOL_SKILL_SYNC', tool.file, tool.line, `发现重复的自研工具名 ${tool.name}。`,
+        '同名工具会导致文档同步与模型调用歧义。', '保持每个自研工具名在全仓唯一。')
+      continue
+    }
+    byName.set(tool.name, tool)
+  }
+
+  const allToolNames = [...new Set([...byName.keys(), ...Object.keys(contract.tools)])]
+  const toolRanges = buildToolLineRanges(rawLines, Object.keys(contract.tools))
+  const lineInTool = (toolName, needle) => {
+    const [start, end] = toolRanges.get(toolName) ?? [1, rawLines.length]
+    return findJsonLine(rawLines, needle, start, end)
+  }
+
+  for (const [name, tool] of byName) {
+    const entry = contract.tools[name]
+    if (!entry || typeof entry !== 'object') {
+      report('E_TOOL_SKILL_SYNC', tool.file, tool.line, `自研工具 ${name} 未在 ${toolContract} 中登记。`,
+        '新增或改名工具后必须同步更新对应 Skill/手册并登记到契约（DOCS-03）。',
+        `更新对应 Skill 或手册，并将 ${name} 加入 ${toolContract}。`)
+      continue
+    }
+    const [entryLine] = toolRanges.get(name) ?? [findJsonLine(rawLines, name)]
+    if (!Array.isArray(entry.docs) || entry.docs.length === 0) {
+      report('E_TOOL_SKILL_SYNC', toolContract, entryLine, `工具 ${name} 缺少非空 docs 列表。`,
+        '每个自研工具至少须绑定 1 份仓库内 Markdown Skill 或手册文档（DOCS-03）。',
+        `在 ${toolContract} 中为 ${name} 补齐 .md 文档路径列表。`)
+      continue
+    }
+    const validDocs = []
+    for (const docPath of entry.docs) {
+      const checked = typeof docPath === 'string' ? featureFile(docPath, realRoot) : undefined
+      if (!checked || !checked.endsWith('.md')) {
+        report('E_TOOL_SKILL_SYNC', toolContract, lineInTool(name, String(docPath)),
+          `工具 ${name} 绑定的文档路径无效或非 Markdown 文件：${docPath}。`,
+          'DOCS-03 仅允许绑定仓库内实际存在的 .md Skill/手册文件，禁止绑定源码文件。',
+          `修正 ${toolContract} 中的路径，确保指向有效的 .md 文档。`)
+      } else {
+        validDocs.push(checked)
+        if (!containsIdentifier(loadDoc(checked), name)) {
+          report('E_TOOL_SKILL_SYNC', toolContract, lineInTool(name, docPath),
+            `绑定文档 ${checked} 中未提及工具 ${name}。`,
+            '声明为工具主文档的文件必须实际包含该工具的使用说明（DOCS-03）。',
+            `在 ${checked} 中补充 ${name} 的使用说明，或从 ${toolContract} 移除无关路径。`)
+        }
+      }
+    }
+    const internal = entry.internalParams ?? []
+    if (!Array.isArray(internal) || internal.some(p => typeof p !== 'string' || !p.trim())) {
+      report('E_TOOL_SKILL_SYNC', toolContract, entryLine, `工具 ${name} 的 internalParams 必须为非空字符串数组。`,
+        '非法 internalParams 配置会削弱参数覆盖校验（DOCS-03）。',
+        `将 ${name}.internalParams 修正为字符串数组。`)
+      continue
+    }
+    const paramMap = new Map(tool.params.map(p => [p.name, p]))
+    const internalSet = new Set(internal)
+    for (const p of internalSet) {
+      if (!paramMap.has(p)) {
+        report('E_TOOL_SKILL_SYNC', toolContract, lineInTool(name, p),
+          `工具 ${name} 的 internalParams 包含已不存在的参数 ${p}。`,
+          '清理过期参数可防止契约与真实接口漂移（DOCS-03）。',
+          `从 ${toolContract} 的 ${name}.internalParams 中删除 ${p}。`)
+      } else if (paramMap.get(p).required === true) {
+        report('E_TOOL_SKILL_SYNC', toolContract, lineInTool(name, p),
+          `工具 ${name} 的必填参数 ${p}（required: true）不得列入 internalParams 豁免。`,
+          '必填参数直接决定 Agent 能否正确调用该工具，必须在绑定 Skill/文档中明确说明（DOCS-03）。',
+          `从 ${name}.internalParams 移除 ${p}，并在 ${validDocs[0] ?? '绑定 Skill'} 中补充该参数说明。`)
+      } else if (paramMap.get(p).required === 'unknown') {
+        report('E_TOOL_SKILL_SYNC', toolContract, lineInTool(name, p),
+          `工具 ${name} 的参数 ${p} 含无法静态判定的必填声明，禁止列入 internalParams 豁免。`,
+          '为防止动态展开绕过必填参数保护，无法静态确认非必填的参数不得豁免（DOCS-03）。',
+          `将 ${p} 的参数声明改为静态 const，或在 ${validDocs[0] ?? '绑定 Skill'} 中明确说明并移出 internalParams。`)
+      }
+    }
+    if (validDocs.length) {
+      for (const { name: paramName } of tool.params) {
+        if (internalSet.has(paramName)) continue
+        const covered = validDocs.some(rel => docMentionsParamForTool(loadDoc(rel), name, paramName, allToolNames))
+        if (!covered) {
+          report('E_TOOL_SKILL_SYNC', tool.file, tool.line,
+            `工具 ${name} 的参数 ${paramName} 未在提及该工具的 Skill/文档段落中明确说明（${validDocs.join('、')}）。`,
+            '仅在无关段落或普通英文词中出现不算已说明；新增或修改参数后须在对应工具段落用行内代码或调用示例说明（DOCS-03）。',
+            `在 ${validDocs[0]} 涉及 ${name} 的章节中用 \`${paramName}\` 说明用法；非必填低层参数可显式登记到 ${toolContract} 的 internalParams。`)
+        }
+      }
+    }
+  }
+
+  for (const name of Object.keys(contract.tools)) {
+    if (!byName.has(name)) {
+      report('E_TOOL_SKILL_SYNC', toolContract, lineInTool(name, name),
+        `契约中登记的工具 ${name} 在 plugins/novosense-*/src 下已不存在。`,
+        '下线或重命名工具后须同步清理契约与文档（DOCS-03）。',
+        `从 ${toolContract} 中删除过期的 ${name} 条目。`)
+    }
+  }
+
+  const retired = contract.retiredPhrases ?? []
+  if (!Array.isArray(retired)) {
+    report('E_TOOL_SKILL_SYNC', toolContract, findJsonLine(rawLines, 'retiredPhrases'),
+      'retiredPhrases 必须为数组。', 'DOCS-03 需要遍历废弃口径列表。', `修正 ${toolContract} 的 retiredPhrases。`)
+    return
+  }
+  const retiredStart = findJsonLine(rawLines, 'retiredPhrases')
+  for (const rule of retired) {
+    const ruleLine = findJsonLine(rawLines, typeof rule?.phrase === 'string' && rule.phrase ? rule.phrase : 'retiredPhrases', retiredStart)
+    if (!rule || typeof rule.phrase !== 'string' || !rule.phrase || !Array.isArray(rule.scope) || !rule.scope.length || typeof rule.reason !== 'string' || !rule.reason || typeof rule.fix !== 'string' || !rule.fix) {
+      report('E_TOOL_SKILL_SYNC', toolContract, ruleLine,
+        'retiredPhrases 条目缺少 phrase、scope、reason 或 fix。',
+        '每条旧口径拦截规则必须给出清晰的原因与改法（DOCS-03）。',
+        `补齐 ${toolContract} 中该 retiredPhrases 条目的必填字段。`)
+      continue
+    }
+    const matchedFiles = new Set()
+    for (const pattern of rule.scope) {
+      if (typeof pattern !== 'string' || !pattern.trim() || /^(?:\/|[a-z]:)|[\\\x00-\x1f]|(?:^|\/)\.\.(?:\/|$)/i.test(pattern)) {
+        report('E_TOOL_SKILL_SYNC', toolContract, findJsonLine(rawLines, String(pattern), ruleLine),
+          `retiredPhrases 的 scope 模式不合法：${String(pattern)}。`,
+          'scope 必须为仓库内安全的相对路径或 glob 字符串（DOCS-03）。',
+          `在 ${toolContract} 中修正该 scope 为相对仓库根目录的合法 glob。`)
+        continue
+      }
+      const hits = []
+      for (const file of globSync(pattern, { cwd: root, exclude: ['**/node_modules/**', '**/.runtime/**'] }).sort()) {
+        const safe = featureFile(file, realRoot)
+        if (safe && safe !== toolContract) {
+          matchedFiles.add(safe)
+          hits.push(safe)
+        }
+      }
+      if (!hits.length) {
+        report('E_TOOL_SKILL_SYNC', toolContract, findJsonLine(rawLines, pattern, ruleLine),
+          `retiredPhrases 的 scope 模式未匹配到任何仓库文件：${pattern}。`,
+          '零匹配的 scope 会让废弃口径防线静默失效（DOCS-03）。',
+          `核对 ${toolContract} 中的 glob 路径，或删除已无对应文档的 scope 条目。`)
+      }
+    }
+    for (const file of [...matchedFiles].sort()) {
+      for (const [idx, lineText] of linesOf(file).entries()) {
+        if (lineText.includes(rule.phrase)) {
+          report('E_TOOL_SKILL_SYNC', file, idx + 1, `文档残留已废弃旧口径：“${rule.phrase}”。`, rule.reason, rule.fix)
+        }
+      }
+    }
+  }
+}
+
 const locks = readLocks()
 const docs = new Map()
 const engineeringDocs = globSync(engineering + '*.md', { cwd: root }).sort().filter(file => stat(file)?.isFile())
-const skills = globSync('.agents/skills/*/SKILL.md', { cwd: root }).sort()
+const realRootForSkills = realpathSync(root)
+const corporateSkills = []
+for (const file of globSync('skills/corporate/**/*.md', { cwd: root }).sort()) {
+  if (featureFile(file, realRootForSkills)) corporateSkills.push(file)
+  else report('E_DOC_DEAD_PATH', file, 1, '企业 Skill 文档路径越界或指向仓库外软链接。',
+    '所有企业 Skill 文档必须位于仓库根目录内，避免读取仓库外文件。', '移除越界软链接并恢复仓库内真实 Markdown 文件。')
+}
+const skills = [...globSync('.agents/skills/*/SKILL.md', { cwd: root }), ...corporateSkills].sort()
 for (const file of [...indexes, ...engineeringDocs, ...skills]) {
   if (stat(file)?.isFile()) docs.set(file, linesOf(file))
   else report('E_DOC_UNREGISTERED', file, 1, '缺少工程文档目录表。', '读者无法从此入口查找工程规范。', '恢复目录表并登记工程文档。')
@@ -309,10 +938,12 @@ const mapFile = stat(featureMap)
 if (mapFile?.isFile()) checkFeatureMap()
 else if (root === repo || mapFile) featureError(1, '缺少功能地图文件。', '无法核对功能与测试绑定。', '恢复 ' + featureMap + '。')
 
+checkToolDocSync()
+
 issues.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.code.localeCompare(b.code))
 const byCode = {}
 for (const { code } of issues) byCode[code] = (byCode[code] ?? 0) + 1
-const summary = { docsChecked: docs.size + (mapFile?.isFile() ? 1 : 0), rulesChecked: 6, errors: issues.length, byCode }
+const summary = { docsChecked: docs.size + (mapFile?.isFile() ? 1 : 0) + (stat(toolContract)?.isFile() ? 1 : 0), rulesChecked: 7, errors: issues.length, byCode }
 const durationMs = Math.round(performance.now() - started)
 if (values.json) {
   console.log(JSON.stringify({ ok: !issues.length, tool: 'verify-docs', durationMs, summary, issues }, null, 2))

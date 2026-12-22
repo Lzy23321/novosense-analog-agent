@@ -1,0 +1,170 @@
+{
+  "schemaVersion": 1,
+  "tools": {
+    "spectre_run": {
+      "docs": [
+        "skills/corporate/ns-spectre-run/SKILL.md",
+        "skills/corporate/ns-spectre-run/references/solver-and-pitfalls.md"
+      ],
+      "internalParams": [
+        "experiment_name",
+        "extra_args"
+      ]
+    },
+    "pdk_netlist_gen": {
+      "docs": [
+        "skills/corporate/ns-spectre-run/SKILL.md"
+      ],
+      "internalParams": [
+        "timeout_sec",
+        "keep_scratch_lib"
+      ]
+    },
+    "virtuoso_ensure_session": {
+      "docs": [
+        "skills/corporate/ns-virtuoso-gui/SKILL.md"
+      ],
+      "internalParams": []
+    },
+    "virtuoso_check_connection": {
+      "docs": [
+        "skills/corporate/ns-virtuoso-gui/SKILL.md",
+        "skills/corporate/ns-virtuoso-gui/references/troubleshooting.md"
+      ],
+      "internalParams": [
+        "timeout_sec",
+        "action_summary"
+      ]
+    },
+    "virtuoso_dismiss_dialog": {
+      "docs": [
+        "skills/corporate/ns-virtuoso-gui/SKILL.md"
+      ],
+      "internalParams": [
+        "timeout_sec"
+      ]
+    },
+    "virtuoso_list_instances": {
+      "docs": [
+        "skills/corporate/ns-virtuoso-gui/SKILL.md"
+      ],
+      "internalParams": []
+    },
+    "virtuoso_preflight_cellview": {
+      "docs": [
+        "skills/corporate/ns-virtuoso-gui/SKILL.md",
+        "skills/corporate/ns-virtuoso-gui/references/locks-and-sos-disk.md"
+      ],
+      "internalParams": [
+        "draft_lib",
+        "draft_cell"
+      ]
+    },
+    "virtuoso_check_locks": {
+      "docs": [
+        "skills/corporate/ns-virtuoso-gui/SKILL.md",
+        "skills/corporate/ns-virtuoso-gui/references/locks-and-sos-disk.md"
+      ],
+      "internalParams": [
+        "max_depth"
+      ]
+    },
+    "capture_screenshot": {
+      "docs": [
+        "skills/corporate/ns-virtuoso-gui/SKILL.md",
+        "skills/corporate/ns-virtuoso-gui/references/troubleshooting.md",
+        "skills/corporate/ns-analog-canvas/SKILL.md"
+      ],
+      "internalParams": [
+        "width",
+        "height",
+        "scale",
+        "background",
+        "window_title",
+        "window_id",
+        "display",
+        "output_path",
+        "attach_image"
+      ]
+    },
+    "virtuoso_design_library": {
+      "docs": [
+        "skills/corporate/ns-virtuoso-gui/SKILL.md",
+        "skills/corporate/ns-spectre-run/SKILL.md"
+      ],
+      "internalParams": [
+        "library",
+        "cell",
+        "query",
+        "scope_library",
+        "include_invisible",
+        "offset",
+        "limit"
+      ]
+    },
+    "canvas_status": {
+      "docs": [
+        "skills/corporate/ns-analog-canvas/SKILL.md"
+      ],
+      "internalParams": []
+    },
+    "canvas_open": {
+      "docs": [
+        "skills/corporate/ns-analog-canvas/SKILL.md"
+      ],
+      "internalParams": []
+    },
+    "canvas_read": {
+      "docs": [
+        "skills/corporate/ns-analog-canvas/SKILL.md"
+      ],
+      "internalParams": []
+    },
+    "canvas_edit": {
+      "docs": [
+        "skills/corporate/ns-analog-canvas/SKILL.md"
+      ],
+      "internalParams": []
+    },
+    "canvas_export": {
+      "docs": [
+        "skills/corporate/ns-analog-canvas/SKILL.md"
+      ],
+      "internalParams": [
+        "documentId"
+      ]
+    },
+    "canvas_describe": {
+      "docs": [
+        "skills/corporate/ns-analog-canvas/SKILL.md",
+        "skills/corporate/ns-analog-canvas/references/actions-and-symbols.md"
+      ],
+      "internalParams": [
+        "tool",
+        "action",
+        "field",
+        "editKind"
+      ]
+    }
+  },
+  "retiredPhrases": [
+    {
+      "phrase": "复用目标 cds.lib 对应的空闲用户 GUI",
+      "scope": [
+        "skills/corporate/**/*.md",
+        "docs/ops/manual-uat.md"
+      ],
+      "reason": "v0.3.2 起 virtuoso_ensure_session 已改为纯后台静默托管 Xvfb，绝不探测或复用用户桌面 GUI。",
+      "fix": "改写为纯后台静默托管 Xvfb 口径。"
+    },
+    {
+      "phrase": "目标 GUI 未打开或状态未知时调用一次 `virtuoso_ensure_session`",
+      "scope": [
+        "skills/corporate/**/*.md",
+        "docs/ops/manual-uat.md"
+      ],
+      "reason": "v0.3.2 起默认直接走后台托管 Xvfb，不依赖用户桌面 GUI 状态。",
+      "fix": "改写为默认后台静默 Xvfb 托管、仅明确要求操作桌面 GUI 时调 virtuoso_check_connection。"
+    }
+  ]
+}

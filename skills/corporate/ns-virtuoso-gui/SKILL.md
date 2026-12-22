@@ -10,7 +10,7 @@ metadata:
 # Virtuoso 交互操作指南
 
 按任务选最小接口，减少 License 占用：
-- **只读查库/搜 Cell**：用 `virtuoso_design_library`（零 Virtuoso 启动、零 License）。
+- **只读查库/搜 Cell**：用 `virtuoso_design_library`（`action`: `status`/`list_libraries`/`list_cells`/`list_views`/`search`，零 Virtuoso 启动、零 License）。
 - **独立 Spectre 网表仿真与波形分析**：用 `ns-spectre-run`。
 - **Virtuoso 设计操作与 Maestro**：按第 0 节选会话，结构化读写用底座默认 `python3` 调用 `virtuoso_bridge`；离线查手册/SKILL 函数无需启动会话。
 
@@ -18,16 +18,16 @@ metadata:
 
 禁止在 `bash` 中直接启动 Virtuoso（含 `virtuoso -nograph`/`icfb`/`layoutPlus`）。命中时直接拒绝、不弹审批框；勿重试或借其他 Shell/Python 绕过。
 
-- **默认策略（静默受管 Xvfb，不碰用户桌面 GUI）**：未明确要求操作桌面 GUI 时，直接调用 `virtuoso_ensure_session`。按当前工程 EDA 环境在隔离后台 Xvfb 启动或复用本会话独占的受管实例；**绝不主动探测或操作用户桌面 GUI**。本轮沿用返回的 `instance_id` 和端口，轮次结束后开始空闲计时（默认 1800 秒，活动仿真期间不回收）；用户 GUI 永不由池回收。
-- **仅当用户明确要求操作已打开桌面 GUI 时**：首次操作前调一次 `virtuoso_check_connection` 检查 Bridge 和 CIW；断开时按卡片提示恢复，或执行 `novalab virtuoso-hook install` 开启自动连接。
+- **默认静默 Xvfb（不碰桌面 GUI）**：未明确要求操作桌面 GUI 时直接调 `virtuoso_ensure_session`（按需传 `cds_lib_path`、`eda_profile`），在后台隔离 Xvfb 启动/复用本会话独占实例；沿用返回 `instance_id` 和端口，轮次结束后空闲 1800 秒回收（活动仿真期不回收）；用户 GUI 永不由池回收。
+- **明确要求操作桌面 GUI 时**：先调 `virtuoso_check_connection`（可传 `port`/`cds_lib_path`/`instance_id`）查 Bridge 与 CIW；断开按提示恢复，或 `novalab virtuoso-hook install` 开启自动连接。
 - **池禁用/启动失败**：说明原因并停止重试；遇 `MANAGED_DISABLED` 请用户在工程目录启动 GUI 并连 Bridge，勿改站点配置。
 - **多实例无法区分**：调 `virtuoso_list_instances` 请用户指定 `instance_id`，勿猜端口。
 
-**修改已有 CellView 前**必须调 `virtuoso_preflight_cellview`，失败即停，只改 `target`。默认仅核验磁盘 `.cdslck` 与只读注册表元数据，**不向用户桌面 GUI 注入 SKILL**（仅显式指定 `instance_id` 时才探测对应实例）。存在锁、同工程桌面 GUI 或状态不明时自动建草稿 `<cell>__ai_draft_*`（不含未保存内容）。**严禁擅删活动、远程主机或无法核验的 `.cdslck` 锁**，完成后向工程师报告草稿路径、验证结果与 `engineer_notice`。
+**修改已有 CellView 前**必须调 `virtuoso_preflight_cellview(lib, cell, view)`（必要时传 `cds_lib_path` 绑定目标工程），失败即停，只改 `target`。默认仅核验磁盘 `.cdslck` 与只读注册表元数据，**不向用户桌面 GUI 注入 SKILL**（仅显式指定 `instance_id` 时才探测对应实例）。存在锁、同工程桌面 GUI 或状态不明时自动建草稿 `<cell>__ai_draft_*`（不含未保存内容）。**严禁擅删活动、远程主机或无法核验的 `.cdslck` 锁**，完成后向工程师报告草稿路径、验证结果与 `engineer_notice`。
 
 **沙盒进程可见性与宿主机核验**：
 - 在 **`workspace-write`**（`bwrap`：`--unshare-pid` + `--tmpfs /tmp`）和 **`read-only`**（`bwrap`：`--unshare-pid` + 只读 `/tmp`）下，`bash` 里的 `ps`/`pgrep` **看不到宿主机 Virtuoso 进程**，严禁用其判断存活或锁失效（`auto-review`/`full-access` 不走 `bwrap`；详解见 `references/locks-and-sos-disk.md`）。
-- 全模式统一用宿主机工具：`virtuoso_list_instances`/`virtuoso_check_connection` 查实例与窗口，`virtuoso_check_locks` 核验 `.cdslck` 归属与真实进程存活。
+- 全模式统一用宿主机工具：`virtuoso_list_instances`/`virtuoso_check_connection` 查实例与窗口，`virtuoso_check_locks`（可传 `path` 指定工作区内目录或单个 `.cdslck`）核验 `.cdslck` 归属与真实进程存活。
 
 ## 1. 选最小接口，不手写大段裸 SKILL
 
@@ -52,6 +52,7 @@ client = VirtuosoClient.from_registry(instance_id="<instance_id>")
 2. **接手 Maestro 先 `open_gui_session()` 再 `snapshot()`**：一次看清全部 Test/DUT/变量/分析/输出/Corner，勿盲读 `active.state`。
 3. **CIW 超时或 `IPC lane is busy`**：全模式统一用 `virtuoso_check_connection` 读阻塞 X11 弹窗与 `CDS.log`，用 `virtuoso_check_locks` 查锁；核对窗口 ID 和完整标题后调 `virtuoso_dismiss_dialog(window_id, expected_title, action, instance_id)` 精准关窗。写超时先对账，勿擅自重启 daemon。
 4. **二进制文件禁止文本工具修改**：`sch.oa`/`symbol.oa`/`layout.oa`/`data.dm` 为二进制；复制库时排除 `*.cdslck*`。
+5. **截图**：设计图优先 `capture_screenshot(source="virtuoso", target="layout"|"schematic"|"symbol"|<窗口号>, instance_id=...)`，默认离屏导出完整设计；按需 `region="visible_area"`/`"window"`（详见 `references/troubleshooting.md`）。
 
 ## 3. 按当前任务只读对应分册（不要一次全读）
 

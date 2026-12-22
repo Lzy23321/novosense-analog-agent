@@ -61,7 +61,7 @@ function fixture(t) {
   write(ledger, [
     '`E_SILENT_CATCH` `E_NEW_RULE` `E_TEST_SKIP` `E_PORT_CONTRACT` `E_VERSION_LOCK` `E_STALE_BASE`',
     architecture + ' E_DOC_UNREGISTERED E_DOC_DEAD_PATH E_DOC_VERSION_DRIFT',
-    '`' + integrity + '` E_LEDGER_DRIFT E_AGENTS_BLOAT E_FEATURE_MAP', '',
+    '`' + integrity + '` E_LEDGER_DRIFT E_AGENTS_BLOAT E_FEATURE_MAP E_TOOL_SKILL_SYNC', '',
   ].join('\n'))
   write(architecture, '// report("E_RETIRED_RULE")\nconst rules = { E_SILENT_CATCH: [], E_NEW_RULE: [] }\n')
   write(integrity, 'report("E_TEST_SKIP")\n')
@@ -95,7 +95,7 @@ test('合法仓库通过，JSON 回执包含扫描计数和耗时', t => {
   const report = fixture(t).check(0)
   assert.equal(report.tool, 'verify-docs')
   assert.ok(Number.isFinite(report.durationMs) && report.durationMs >= 0)
-  assert.deepEqual(report.summary, { docsChecked: 8, rulesChecked: 6, errors: 0, byCode: {} })
+  assert.deepEqual(report.summary, { docsChecked: 8, rulesChecked: 7, errors: 0, byCode: {} })
   assert.deepEqual(report.issues, [])
 })
 
@@ -273,4 +273,383 @@ test('入口文件恰好 80 行通过，85 行时定位到首次超限的行', t
   assert.equal(report.issues[0].file, 'AGENTS.md')
   assert.equal(report.issues[0].line, 81)
   assert.match(report.issues[0].message, /85 行/)
+})
+
+test('DOCS-03：新增未登记自研工具、新增未同步参数与残留旧口径均报 E_TOOL_SKILL_SYNC', t => {
+  const { write, check } = fixture(t)
+  write('plugins/novosense-demo/src/tools.ts', [
+    'const shared = { instance_id: { type: "string" } } as const',
+    'export function register(defineTool: any) {',
+    '  return defineTool({',
+    '    name: "demo_capture",',
+    '    description: "demo",',
+    '    parameters: { ...shared, region: { type: "string" }, attach_image: { type: "boolean" } },',
+    '  })',
+    '}',
+    '',
+  ].join('\n'))
+  write('skills/corporate/ns-demo/SKILL.md', [
+    '# Demo Skill',
+    '调用 `demo_capture`，复用 `instance_id`。',
+    '旧口径：目标 GUI 未打开或状态未知时调用一次 `virtuoso_ensure_session`。',
+    '',
+  ].join('\n'))
+  write('config/tool-doc-contract.json', JSON.stringify({
+    schemaVersion: 1,
+    tools: {
+      demo_capture: {
+        docs: ['skills/corporate/ns-demo/SKILL.md'],
+        internalParams: ['attach_image'],
+      },
+    },
+    retiredPhrases: [
+      {
+        phrase: '目标 GUI 未打开或状态未知时调用一次 `virtuoso_ensure_session`',
+        scope: ['skills/corporate/**/*.md'],
+        reason: 'v0.3.2 起改为后台静默托管 Xvfb。',
+        fix: '改写为默认后台托管 Xvfb 口径。',
+      },
+    ],
+  }, null, 2) + '\n')
+
+  // 1. Missing parameter `region` in docs + retired phrase -> 2 E_TOOL_SKILL_SYNC
+  const report = check(1)
+  assert.deepEqual(report.summary.byCode, { E_TOOL_SKILL_SYNC: 2 })
+  assert.ok(report.issues.some(i => i.message.includes('region')))
+  assert.ok(report.issues.some(i => i.file === 'skills/corporate/ns-demo/SKILL.md' && i.line === 3))
+
+  // 2. Fix doc: document `region` and remove retired phrase -> PASS
+  write('skills/corporate/ns-demo/SKILL.md', '# Demo Skill\n调用 `demo_capture`，支持 `instance_id` 和 `region`。\n')
+  check(0)
+
+  // 3. Add a brand new unregistered tool via array declarations -> E_TOOL_SKILL_SYNC
+  write('plugins/novosense-demo/src/extra.ts', [
+    'const declarations = [{ name: "demo_unregistered", description: "x", parameters: { foo: { type: "string" } } }] as const',
+    'export function reg(defineTool: any) { return declarations.map(d => defineTool({ ...d })) }',
+    '',
+  ].join('\n'))
+  const unregistered = check(1)
+  assert.deepEqual(unregistered.summary.byCode, { E_TOOL_SKILL_SYNC: 1 })
+  assert.equal(unregistered.issues[0].file, 'plugins/novosense-demo/src/extra.ts')
+  assert.match(unregistered.issues[0].message, /demo_unregistered/)
+})
+
+test('DOCS-03：契约中失效工具、失效 internalParams、失效文档路径或未提及工具名均报 E_TOOL_SKILL_SYNC', t => {
+  const { write, check } = fixture(t)
+  write('plugins/novosense-demo/src/tools.ts', [
+    'export function register(defineTool: any) {',
+    '  return defineTool({ name: "demo_only", description: "demo", parameters: { mode: { type: "string" } } })',
+    '}',
+    '',
+  ].join('\n'))
+  write('skills/corporate/ns-demo/SKILL.md', '# Demo\n只提到了 mode，漏写了工具名。\n')
+  write('config/tool-doc-contract.json', JSON.stringify({
+    schemaVersion: 1,
+    tools: {
+      demo_only: {
+        docs: ['skills/corporate/ns-demo/SKILL.md', 'skills/corporate/ns-demo/missing.md'],
+        internalParams: ['stale_param'],
+      },
+      ghost_tool: {
+        docs: ['skills/corporate/ns-demo/SKILL.md'],
+        internalParams: [],
+      },
+    },
+    retiredPhrases: [],
+  }, null, 2) + '\n')
+
+  const report = check(1)
+  assert.equal(report.summary.byCode.E_TOOL_SKILL_SYNC, 5)
+  assert.ok(report.issues.some(i => i.message.includes('ghost_tool')))
+  assert.ok(report.issues.some(i => i.message.includes('stale_param')))
+  assert.ok(report.issues.some(i => i.message.includes('missing.md')))
+  assert.ok(report.issues.some(i => i.message.includes('demo_only')))
+  assert.ok(report.issues.some(i => i.message.includes('mode')))
+})
+
+test('DOCS-03：skills/corporate 下的失效相对链接也会触发 E_DOC_DEAD_PATH', t => {
+  const { write, check } = fixture(t)
+  write('skills/corporate/ns-demo/SKILL.md', '# Demo\n详见 [缺失分册](references/not-found.md)。\n')
+  const report = check(1)
+  assert.deepEqual(report.summary.byCode, { E_DOC_DEAD_PATH: 1 })
+  assert.equal(report.issues[0].file, 'skills/corporate/ns-demo/SKILL.md')
+  assert.equal(report.issues[0].line, 2)
+})
+
+test('DOCS-03：存在自研工具却缺少契约，或动态写法无法静态解析时 fail-closed 报错', t => {
+  const { write, check } = fixture(t)
+  write('plugins/novosense-demo/src/tools.ts', [
+    'export function reg(defineTool: any, spec: any) {',
+    '  return [defineTool(spec), defineTool({ name: "demo_ok", parameters: {} })]',
+    '}',
+    '',
+  ].join('\n'))
+  const report = check(1)
+  assert.equal(report.summary.byCode.E_TOOL_SKILL_SYNC, 2)
+  assert.ok(report.issues.some(i => i.file === 'plugins/novosense-demo/src/tools.ts' && i.line === 2))
+  assert.ok(report.issues.some(i => i.file === 'config/tool-doc-contract.json'))
+})
+
+test('DOCS-03 P1-1：按作用域解析 const、按展开顺序覆盖 parameters，并拒绝同名 let 遮蔽', t => {
+  const { write, check } = fixture(t)
+  write('plugins/novosense-demo/src/tools.ts', [
+    'const shared = { safe_param: { type: "string" } } as const',
+    'const extra = { overridden_param: { type: "string", required: true } } as const',
+    'const spec = { parameters: { spread_param: { type: "string" } } } as const',
+    'const declarations = [{ name: "demo_map", description: "m", parameters: { old_p: { type: "string" } } }] as const',
+    'export function reg(defineTool: any) {',
+    '  const a = defineTool({ name: "demo_spread", ...spec })',
+    '  const b = declarations.map(d => defineTool({ ...d, parameters: extra }))',
+    '  {',
+    '    let shared = { dynamic_only: { type: "string" } }',
+    '    defineTool({ name: "demo_shadow", parameters: shared })',
+    '  }',
+    '  return [a, ...b]',
+    '}',
+    '',
+  ].join('\n'))
+  write('skills/corporate/ns-demo/SKILL.md', [
+    '# Demo',
+    '## `demo_spread`',
+    '说明 `spread_param`。',
+    '## `demo_map`',
+    '使用 `demo_map`（缺少覆盖后的必填参数）。',
+    '## `demo_shadow`',
+    '说明 `demo_shadow`。',
+    '',
+  ].join('\n'))
+  write('config/tool-doc-contract.json', JSON.stringify({
+    schemaVersion: 1,
+    tools: {
+      demo_spread: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: [] },
+      demo_map: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: [] },
+      demo_shadow: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: [] },
+    },
+    retiredPhrases: [],
+  }, null, 2) + '\n')
+
+  const report = check(1)
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('overridden_param')))
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('demo_shadow')))
+  assert.ok(!report.issues.some(i => i.message.includes('spread_param')))
+})
+
+test('DOCS-03 P1-2 & P1-3：禁止豁免 required:true 参数，普通英文词与无关段落不算参数已说明', t => {
+  const { write, check } = fixture(t)
+  write('plugins/novosense-demo/src/tools.ts', [
+    'export function reg(defineTool: any) {',
+    '  return defineTool({',
+    '    name: "demo_locks",',
+    '    parameters: {',
+    '      target: { type: "string", required: true },',
+    '      path: { type: "string" },',
+    '    },',
+    '  })',
+    '}',
+    '',
+  ].join('\n'))
+  write('skills/corporate/ns-demo/SKILL.md', [
+    '# Demo',
+    '## 锁文件格式',
+    '锁文件里记录 <absolute path> 与宿主名。',
+    '## 查锁工具',
+    '调用 `demo_locks` 检查锁状态，支持 `target`。',
+    '',
+  ].join('\n'))
+  write('config/tool-doc-contract.json', JSON.stringify({
+    schemaVersion: 1,
+    tools: {
+      demo_locks: {
+        docs: ['skills/corporate/ns-demo/SKILL.md'],
+        internalParams: ['target'],
+      },
+    },
+    retiredPhrases: [],
+  }, null, 2) + '\n')
+
+  const report = check(1)
+  assert.equal(report.summary.byCode.E_TOOL_SKILL_SYNC, 2)
+  assert.ok(report.issues.some(i => i.message.includes('required: true') && i.message.includes('target')))
+  assert.ok(report.issues.some(i => i.message.includes('path')))
+
+  // Fix both: remove target from internalParams and document `path` in the demo_locks section
+  write('skills/corporate/ns-demo/SKILL.md', [
+    '# Demo',
+    '## 查锁工具',
+    '调用 `demo_locks` 检查锁状态，参数 `target`、`path`。',
+    '',
+  ].join('\n'))
+  write('config/tool-doc-contract.json', JSON.stringify({
+    schemaVersion: 1,
+    tools: {
+      demo_locks: {
+        docs: ['skills/corporate/ns-demo/SKILL.md'],
+        internalParams: [],
+      },
+    },
+    retiredPhrases: [],
+  }, null, 2) + '\n')
+  check(0)
+})
+
+test('DOCS-03 P2：拒绝非 .md 绑定、非法或零匹配 scope、越界企业 Skill 软链接，并按工具范围精确定位行号', t => {
+  const { root, write, check } = fixture(t)
+  write('plugins/novosense-demo/src/tools.ts', [
+    'export function reg(defineTool: any) {',
+    '  return [',
+    '    defineTool({ name: "demo_a", parameters: { timeout_sec: { type: "integer" } } }),',
+    '    defineTool({ name: "demo_b", parameters: {} }),',
+    '  ]',
+    '}',
+    '',
+  ].join('\n'))
+  write('skills/corporate/ns-demo/SKILL.md', '# Demo\n`demo_a` 与 `demo_b`。\n')
+  symlinkSync(checker, join(root, 'skills/corporate/ns-demo/escape.md'))
+  write('config/tool-doc-contract.json', JSON.stringify({
+    schemaVersion: 1,
+    tools: {
+      demo_a: {
+        docs: ['skills/corporate/ns-demo/SKILL.md'],
+        internalParams: ['timeout_sec'],
+      },
+      demo_b: {
+        docs: ['plugins/novosense-demo/src/tools.ts'],
+        internalParams: ['timeout_sec'],
+      },
+    },
+    retiredPhrases: [
+      {
+        phrase: 'legacy',
+        scope: [123, '../escape/*.md', 'skills/corporate/nonexistent/*.md'],
+        reason: 'r',
+        fix: 'f',
+      },
+    ],
+  }, null, 2) + '\n')
+
+  const report = check(1)
+  assert.equal(report.summary.byCode.E_DOC_DEAD_PATH, 1)
+  assert.ok(report.issues.some(i => i.code === 'E_DOC_DEAD_PATH' && i.file === 'skills/corporate/ns-demo/escape.md'))
+  // demo_b's stale timeout_sec must point to demo_b's block (> line 8), NOT demo_a's timeout_sec on line 8!
+  const staleB = report.issues.find(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('demo_b') && i.message.includes('timeout_sec'))
+  assert.ok(staleB && staleB.line > 10, `expected demo_b line > 10, got ${staleB?.line}`)
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('非 Markdown')))
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('scope 模式不合法：123')))
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('scope 模式不合法：../escape/*.md')))
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('未匹配到任何仓库文件')))
+})
+
+test('DOCS-03 R2：解构形参、嵌套块提升 var 遮蔽、动态展开必填项与跨工具/JSON值误判均被拦住', t => {
+  const { write, check } = fixture(t)
+  // 1) Destructured param & hoisted var inside nested block must NOT resolve outer const shared
+  write('plugins/novosense-demo/src/tools.ts', [
+    'const shared = {} as const',
+    'export function regA({ shared }: any, defineTool: any) {',
+    '  return defineTool({ name: "demo_destr", parameters: shared })',
+    '}',
+    'export function regB(cond: boolean, defineTool: any) {',
+    '  if (cond) { var shared = { real_p: { type: "string" } } }',
+    '  return defineTool({ name: "demo_hoist", parameters: shared })',
+    '}',
+    'export function regC(base: any, defineTool: any) {',
+    '  return defineTool({',
+    '    name: "demo_dyn_req",',
+    '    parameters: {',
+    '      must_have: { ...base, required: true },',
+    '      maybe_req: { ...base },',
+    '    },',
+    '  })',
+    '}',
+    'export function regD(defineTool: any) {',
+    '  return [',
+    '    defineTool({ name: "tool_read", parameters: { input: { type: "object" } } }),',
+    '    defineTool({ name: "tool_edit", parameters: { input: { type: "object", required: true } } }),',
+    '  ]',
+    '}',
+    '',
+  ].join('\n'))
+  write('skills/corporate/ns-demo/SKILL.md', [
+    '# Demo',
+    '## 工具用法',
+    '- 使用 `demo_dyn_req`、`demo_destr`、`demo_hoist`。',
+    '- 调用 `tool_edit` 提交修改。',
+    '- 调用 `tool_read(input={"x": 1})` 读取状态。',
+    '```json',
+    '{ "direction": "input" }',
+    '```',
+    '',
+  ].join('\n'))
+  write('config/tool-doc-contract.json', JSON.stringify({
+    schemaVersion: 1,
+    tools: {
+      demo_destr: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: [] },
+      demo_hoist: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: [] },
+      demo_dyn_req: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: ['must_have', 'maybe_req'] },
+      tool_read: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: [] },
+      tool_edit: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: [] },
+    },
+    retiredPhrases: [],
+  }, null, 2) + '\n')
+
+  const report = check(1)
+  // P1-1: both demo_destr and demo_hoist must fail static parameter resolution (not silently use outer const shared={})
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('demo_destr')))
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('demo_hoist')))
+  // P1-2: both must_have (required: true after ...base) and maybe_req (unknown required) must reject internalParams exemption
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('must_have') && i.message.includes('required: true')))
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('maybe_req') && i.message.includes('无法静态判定')))
+  // P1-3: tool_read(input=...) and JSON value "direction": "input" must NOT satisfy tool_edit.input
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('tool_edit') && i.message.includes('input')))
+  // Meanwhile tool_read.input IS validly documented via tool_read(input=...)
+  assert.ok(!report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('tool_read') && i.message.includes('input')))
+})
+
+test('DOCS-03 R3：.map 内层遮蔽、计算属性覆盖 required、同段落跨行他工具调用与参数值均不误放行', t => {
+  const { write, check } = fixture(t)
+  write('plugins/novosense-demo/src/tools.ts', [
+    'const declarations = [{ name: "map_item", parameters: {} }] as const',
+    'export function regMap(defineTool: any) {',
+    '  return declarations.map(spec => (({ spec }: any) => defineTool({ ...spec }))({ spec: {} }))',
+    '}',
+    'export function regComputed(key: string, defineTool: any) {',
+    '  return defineTool({ name: "demo_comp", parameters: { p: { required: false, [key]: true } } })',
+    '}',
+    'export function regSamePara(defineTool: any) {',
+    '  return [',
+    '    defineTool({ name: "tool_read", parameters: { input: { type: "object" } } }),',
+    '    defineTool({ name: "tool_edit", parameters: { input: { type: "object", required: true } } }),',
+    '  ]',
+    '}',
+    '',
+  ].join('\n'))
+  write('skills/corporate/ns-demo/SKILL.md', [
+    '# Demo',
+    '使用 `demo_comp`、`map_item`。',
+    '同段落说明 `tool_edit(direction="input")` 并紧接跨行调用：',
+    '```python',
+    'tool_read(',
+    '  input={"a": 1}',
+    ')',
+    '```',
+    '',
+  ].join('\n'))
+  write('config/tool-doc-contract.json', JSON.stringify({
+    schemaVersion: 1,
+    tools: {
+      map_item: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: [] },
+      demo_comp: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: ['p'] },
+      tool_read: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: [] },
+      tool_edit: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: [] },
+    },
+    retiredPhrases: [],
+  }, null, 2) + '\n')
+
+  const report = check(1)
+  // P1-1: inner ({ spec }) shadows outer .map(spec => ...) so defineTool({ ...spec }) must fail static resolution
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.file === 'plugins/novosense-demo/src/tools.ts' && i.line === 1 && i.message.includes('无法静态解析数组映射')))
+  // P1-2: { required: false, [key]: true } resets required to unknown and rejects internalParams
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('demo_comp') && i.message.includes('无法静态判定')))
+  // P1-3: tool_edit(direction="input") and multi-line tool_read(input=...) in same paragraph do NOT satisfy tool_edit.input
+  assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('tool_edit') && i.message.includes('input')))
+  assert.ok(!report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('tool_read') && i.message.includes('input')))
 })

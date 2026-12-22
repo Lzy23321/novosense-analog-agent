@@ -21,11 +21,11 @@ Analog Canvas 是 DSH 的离线原理图编辑器。会话画布保存在工作�
 1. **连接画布并确认目标实例**
    - 先调 `canvas_status` 看 `data.editors`。无画布时用 `canvas_open`；只有一张且目标明确时直接选它。
    - **有 2 张及以上画布或目标不明确时**，必须用 `ask_user_question` 展示按钮：文件名 `fileName` / 工程名 `projectTitle`（都缺失则「未命名画布」），附位置 `surface`（sidebar 侧栏、main 主页面、tab 独立标签页）和 `partCount`，例如「bandgap_core.icproj.json（侧栏，12 个器件）」。数量为 null 时省略，不写成 0；重名加序号，不用原始 UUID 当标题。
-   - **始终附加「新建一张空白画布」**，选中后调用 `canvas_open(createNew: true)`，不传旧 ID。选择已有画布则用对应的 `editorInstanceId` 调 `canvas_open`；后续读、改、导出均带选定或新返回的 ID。遇到 `PAIRING_REQUIRED` 等待连接并重新查状态，切勿重复新建。
+   - **始终附加「新建一张空白画布」**，选中后调用 `canvas_open(createNew: true)`，不传旧 ID。选择已有画布则用对应的 `editorInstanceId` 调 `canvas_open`；后续 `canvas_read`、`canvas_edit`、`canvas_export` 均带该 `editorInstanceId`。遇到 `PAIRING_REQUIRED` 等待连接并重新查状态，切勿重复新建。
    - 配对后先用 `canvas_read(operation="get_context")` 确认当前电路。
 
 2. **按需批量放置与连线（典型小电路 2 次 `canvas_edit` 完成）**
-   - **第 1 次 `canvas_edit(operation="apply_actions")`** 把全部器件、电源/地符号和端口打包放进同一个 `actions` 数组（为每个器件指定清晰的 `id` 和网格坐标 `position`）；大型复杂电路可按子模块分批（每批 5～15 个动作），兼顾省 Token 与容错。
+   - **第 1 次 `canvas_edit(operation="apply_actions", input={"actions": [...]})`** 把全部器件、电源/地符号和端口打包放进同一个 `actions` 数组（为每个器件指定清晰的 `id` 和网格坐标 `position`）；大型复杂电路可按子模块分批（每批 5～15 个动作），兼顾省 Token 与容错。
    - **如需对齐或核对引脚坐标**：调一次 `canvas_read(operation="inspect", input={"target":{"kind":"pins","instanceIds":[...]}})`。
    - **第 2 次 `canvas_edit(operation="apply_actions")`** 把全部 `connect` 连线、`add-power-rail`、`set-port-direction`、`set-property` 打包提交。
 

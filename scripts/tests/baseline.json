@@ -261,8 +261,8 @@
       "assertions": 9
     },
     "scripts/tests/verify-docs.test.mjs": {
-      "tests": 17,
-      "assertions": 53
+      "tests": 26,
+      "assertions": 94
     },
     "scripts/tests/verify-eda.test.mjs": {
       "tests": 12,

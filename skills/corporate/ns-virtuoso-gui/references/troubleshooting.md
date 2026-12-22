@@ -15,7 +15,7 @@
 
 ### 30 秒 Socket 超时或 `eval` 长期无响应
 - **常见根因**：CIW 正在执行另一条长耗时 SKILL（底层单线程串行排队），或被模态弹窗（如 "Next License"、PDK 首次初始化窗、Maestro 报错框）阻塞。
-- **正确处置**：先通过带外 X11 命令 `virtuoso-bridge inspect-dialogs --pid <PID> --json` 和 `virtuoso-bridge list-windows --top-level --json` 排查；绝不盲目重试或自动敲回车，详见 [shared-ciw-dialogs.md](shared-ciw-dialogs.md)。
+- **正确处置**：优先调用宿主机工具 `virtuoso_check_connection`（或带外 X11 命令 `virtuoso-bridge inspect-dialogs --pid <PID> --json` 与 `virtuoso-bridge list-windows --top-level --json`）排查；绝不盲目重试或自动敲回车，详见 [shared-ciw-dialogs.md](shared-ciw-dialogs.md)。
 
 ### 并发客户端过多被拒
 - Bridge daemon 并发连接上限为 8，且底层 SKILL 单线程串行。脚本中应复用单个 `VirtuosoClient` 实例，不要在多线程里狂开短连接。
@@ -104,8 +104,9 @@ client.execute_skill(f"hiZoom(window({wid}) list(0:0 700:700))")
 client.execute_skill(f"hiRedraw(window({wid}))")
 ```
 
-### `client.screenshot(target=...)` 必须传 `int`
-`target` 按类型分发：`"ciw"` 表示 CIW，`"current"` 表示当前窗口，`int` 按窗口号查找，**其他 `str` 会被当作视图名**。传 `str(wid)` 会报错 `Window not found: <number>`，务必传 `int(wid)`。另外若报 `hiWindowSaveImage: no permission to open file`，请确认个人 `~/.virtuoso-bridge/` 下的截图目录已创建且本人可写。
+### Virtuoso 截图（`capture_screenshot` 与 `client.screenshot`）
+- **优先使用工具 `capture_screenshot(source="virtuoso", target=...)`**：对 `layout`/`schematic`/`symbol` 等设计窗口默认走 Cadence `hiExportImage` 离屏导出完整设计（`entire_design`，不受 X11 分辨率、Palette 面板或遮挡影响，不改窗口状态）；按需传 `region="visible_area"` 仅导出当前缩放视野，或 `region="window"` 截取含菜单与工具栏的完整窗口。若旧版 Cadence 不支持或离屏导出失败，默认自动模式会降级为纯画布/窗口截图并在返回结果中标注 `captureMode`（`*_degraded`）与 `degraded: true`，交付前须核对这两个字段。
+- **在 Python 中直接调 `client.screenshot(target=...)`**：`target` 按类型分发（`"ciw"`、`"current"`、`int` 窗口号、其余 `str` 按视图名查找），传 `str(wid)` 会报错，务必传 `int(wid)`；当同名视图开有多个窗口且均非当前激活窗口时，会 fail-closed 列出 `#N(lib/cell/view)` 要求传整数窗口号。Python API 默认保持 `region="window"` 兼容，如需离屏导出完整设计请显式传 `region="entire_design"`（或 `region="auto"`）。若报 `hiWindowSaveImage: no permission to open file`，请确认个人 `~/.virtuoso-bridge/` 下的截图目录已创建且本人可写。
 
 ### 删除并重建 cell 后旧窗口仍持有过期 `~>cellView`
 `ddDeleteObj` 后重建同名 cell，原已打开窗口仍指向旧句柄（画布全黑、`cv~>shapes` 为空，但重新 `dbOpenCellViewByType(... "r")` 能看到新图形）。修复：先 `hiCloseWindow(window(N))` 关闭旧窗口，再 `client.open_window(LIB, CELL, view="layout")`。

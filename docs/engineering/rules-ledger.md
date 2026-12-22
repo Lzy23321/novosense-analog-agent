@@ -24,6 +24,7 @@
 | CONTRACT-02 | 默认版本只认 `config/versions.lock.yaml`，发版时核对候选底座清单、启动器与重建插件。 | 读取器与发版契约测试 | `scripts/version-lock.sh`、`scripts/tests/versions.test.mjs` · `E_VERSION_LOCK` / `E_STALE_BASE` | [底座版本](server-baseline.md#bridge-port) | ✅ 已机械化 |
 | DOCS-01 | 总纲应精简，两份入口须收录全部工程规范，路径、版本与台账须对得上仓库。 | 文档静态检查 | `scripts/verify-docs.mjs`（`./scripts/verify docs`） | [总纲 §1、§3](../../AGENTS.md) | ✅ 已机械化 |
 | DOCS-02 | 功能 ID 唯一，源码、测试与文档路径须在仓库内真实存在，每个 `active` 功能至少绑定一个自动化测试文件。 | 文档静态检查 | `scripts/verify-docs.mjs` · `E_FEATURE_MAP` | [功能地图](../feature-map.yaml) | ✅ 已机械化 |
+| DOCS-03 | 自研工具与参数变更须同步对应企业 Skill/手册，禁止残留已废弃旧口径，并校验企业 Skill 仓库内相对路径有效。 | 文档静态检查 | `scripts/verify-docs.mjs` · `E_TOOL_SKILL_SYNC` | [工具文档契约](../../config/tool-doc-contract.json) | ✅ 已机械化 |
 | REL-01 | 两位同事隔离并发运行 Firefox 后，共享底座清单及文件 SHA-256 必须零变更。 | 双账号交付验收 | `scripts/accept-colleagues.sh --firefox` | [发版 B6](release-benchmark.md)、[服务器 §6](server-baseline.md) | ✅ 已机械化 |
 | REL-02 | 遮蔽系统 Firefox 与输入法，在裸机沙箱核对便携程序来源、中文按键与退出清理。 | 桌面交付验收 | `scripts/verify-portable-ime.sh` | [便携输入法验收](firefox-ime.md) | ✅ 已机械化 |
 | EDA-01 | 用真实 SMIC18 PDK 和 Spectre 核对反相器 CDF 联动、收敛记录、直流阈值与瞬态摆幅和延时。 | `./scripts/verify eda`（仅缺环境时可显式 `--allow-skip`） | `scripts/verify-eda.mjs` · `E_EDA_VERIFY` / `E_EDA_UNAVAILABLE` | [发版 B3](release-benchmark.md) | ✅ 已机械化 |
@@ -33,6 +34,6 @@
 | ARCH-01 | UI 与 Agent 复用同一份 Host 逻辑，审批、授权与放宽策略只留给人。 | 架构评审 | 插件评审人 | [后端 §3.3](backend-and-plugins.md) | 📝 人工判断 |
 | GOV-01 | 总纲所列四类高危改动须由不同厂商或模型家族做只读复核。 | 交付评审 | 主控安排，独立模型复核 | [总纲 §4](../../AGENTS.md) | 📝 人工判断 |
 
-文档检查按问题返回 `E_DOC_UNREGISTERED`（入口缺文档）、`E_DOC_DEAD_PATH`（引用失效）、`E_DOC_VERSION_DRIFT`（锁定版本漂移）、`E_LEDGER_DRIFT`（检查器错误码漏登记、台账错误码无脚本或测试出处、检查入口失效）、`E_FEATURE_MAP`（功能地图格式、路径或测试绑定无效）或 `E_AGENTS_BLOAT`（总纲超长）。
+文档检查按问题返回 `E_DOC_UNREGISTERED`（入口缺文档）、`E_DOC_DEAD_PATH`（引用失效）、`E_DOC_VERSION_DRIFT`（锁定版本漂移）、`E_LEDGER_DRIFT`（检查器错误码漏登记、台账错误码无脚本或测试出处、检查入口失效）、`E_FEATURE_MAP`（功能地图格式、路径或测试绑定无效）`E_TOOL_SKILL_SYNC`（自研工具/参数漏同步 Skill、契约过期或残留废弃旧口径）或 `E_AGENTS_BLOAT`（总纲超长）。
 
 测试完整性检查另有两种运行诊断。`E_TEST_PARSE` 表示测试源码语法错误，`E_TEST_CONFIG` 表示检查器未能完成初始化或执行，先按报错核对参数、基线和本地依赖。

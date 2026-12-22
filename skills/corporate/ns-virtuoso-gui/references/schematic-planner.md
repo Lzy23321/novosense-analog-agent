@@ -53,7 +53,7 @@ plan = client.schematic.plan(request)
 client.schematic.create_from_plan(dst_lib, dst_cell, plan)
 ```
 
-完整的验收示例、冲突模型以及明确的非目标（non-goals）可对照上游示例 `examples/01_virtuoso/schematic/12_plan_differential_pair.py` 与设计文档 `docs/adr/0002-deterministic-schematic-planner.md`。
+完整的验收示例、冲突模型以及明确的非目标（non-goals）可对照上游 `virtuoso-bridge` 仓库的示例 `12_plan_differential_pair.py` 与 ADR-0002（deterministic-schematic-planner）。
 
 ### 精确坐标清单导入（Exact-coordinate manifest import）
 

@@ -12,7 +12,7 @@ metadata:
 
 本技能**仅用于独立 Spectre 网表仿真与波形分析**。独立 `.scs` 的瞬态、DC、AC、扫参、波形测量和排错可直接在本机完成，无需打开 GUI、连接 SSH 或启动 Virtuoso Bridge。
 
-严禁在 `bash` 中自行启动 `virtuoso -nograph`，也不要改用其他 Shell、Python 或临时脚本。独立器件网表用 `pdk_netlist_gen`，独立仿真用 `spectre_run`。操作原理图或从已有原理图导出网表时，切换到 `ns-virtuoso-gui`。目标 GUI 未打开或状态未知时调用一次 `virtuoso_ensure_session`，明确操作已打开的 GUI 时先调用 `virtuoso_check_connection`。
+严禁在 `bash` 中自行启动 `virtuoso -nograph`，也不要改用其他 Shell、Python 或临时脚本。独立器件网表用 `pdk_netlist_gen`，独立仿真用 `spectre_run`。操作原理图或从已有原理图导出网表时，切换到 `ns-virtuoso-gui`（默认走 `virtuoso_ensure_session` 后台静默托管 Xvfb，不碰用户桌面 GUI；仅用户明确要求操作已打开桌面 GUI 时才先调用 `virtuoso_check_connection`）。
 
 凡涉及 Virtuoso 原理图/Symbol/版图读写、设计库管理、ADE Maestro 配置或运行、SOS 版本管理或查本机 Cadence 手册，**无论当前 GUI 是否已打开**，一律改用 `ns-virtuoso-gui`。
 
@@ -30,17 +30,17 @@ metadata:
 - 工作区源码（纯文本，方便以后进 Git）：`<workspace>/ai_sim/experiments/<模块名>/`（`spec.yaml`、`netlist/`、`scripts/`）
 - 工作区运行记录（一次一目录）：`<workspace>/ai_sim/runs/<run_id>/`（`spectre_run` 自动原子写入 `run.json`，可附 `summary.md` 和轻量图）
 - 外置热盘重数据：`<userSimDir>/<项目键>/<run_id>/`（`input.scs`、`spectre.raw/`、`spectre.out`）
-重跑新开 `run_id` 并传 `retry_of` 指回上次记录；多点扫描传入 `expected_points` 提前冻结预期点集，防止少跑几点却误报 100% 通过。
+`spectre_run` 重跑时新开 `run_id` 并传 `retry_of` 指回上次记录；多点扫描传入 `expected_points` 提前冻结预期点集，防止少跑几点却误报 100% 通过。
 
 ## 3. 标准 4 步做法
 
 1. **获取真实的 PDK 器件网表行**
    - 有现成的原理图种子网表且用户允许复用时，优先复用。需要新增 PDK 有源或无源器件（MOS、BJT、电阻、电容、二极管、电感等）时，先从当前 `cds.lib` 确认库名，用 `virtuoso_design_library` 查实际 Cell 名。
-   - 批量调用 `pdk_netlist_gen`，在隔离的临时库中用无界面 OCEAN 执行完整 CDF 回调，用 `si -batch` 导出真实实例行。直接使用返回的 `netlist_line`，避免手写时漏掉源漏面积和周长（`as/ad/ps/pd`）、分段或寄生参数。
+   - 批量调用 `pdk_netlist_gen`（可按需传 `cds_lib` 显式指定工程 `cds.lib`），在隔离的临时库中用无界面 OCEAN 执行完整 CDF 回调，用 `si -batch` 导出真实实例行。直接使用返回的 `netlist_line`，避免手写时漏掉源漏面积和周长（`as/ad/ps/pd`）、分段或寄生参数。
    - 核对 `clamped_params`，向用户报告受影响的实例、参数、请求值和实际值，包括工艺最小尺寸钳位。若 `truncated` 为真，从 `netlist_path` 和 `report_path` 查完整网表及 CDF 回读记录。
 2. **用 `spectre_run` 受控跑仿真**
-   - 拼好完整网表（写上 `save <关键信号>` 和 `saveOptions options save=selected` 控制波形体积），传给 `spectre_run`（草稿模式可直接用 `netlist_content` 内联传入，连临时 `.scs` 文件都不用在工作区建）。
-   - 如果长仿真有较长时间不刷日志的求解阶段，可以把 `stall_timeout_sec` 调大或设为 `0`（总时长上限 `timeout_sec` 默认为 `0`，仍受站点上限约束）。
+   - 拼好完整网表（写上 `save <关键信号>` 和 `saveOptions options save=selected` 控制波形体积），传给 `spectre_run`（传 `netlist_path`，或草稿模式直接用 `netlist_content` 内联传入，连临时 `.scs` 文件都不用在工作区建）；多版本工艺站点（如 IC618/IC25.1/IC26.1）可在 `pdk_netlist_gen` 与 `spectre_run` 按需传 `eda_profile` 指定档位。
+   - 如果长仿真有较长时间不刷日志的求解阶段，可在 `spectre_run` 中把 `stall_timeout_sec` 调大或设为 `0`（总时长上限 `timeout_sec` 默认为 `0`，仍受站点上限约束）。
 3. **怎么判断仿真真的成功了 + 后处理画图**
    - 只有 `spectre_run` 返回 `ok: true` 且 `status: "ok"` 才算真成功；报错后目录里可能还留着旧 `.raw`，不要误读。
    - 直接在 `bash` 里用默认 `python3`（底座已自带 Python 3.11 + `numpy` / `matplotlib` / `Pillow` + `virtuoso_bridge`）读取 `raw_dir` 里的 PSF 波形，算指标并用 `matplotlib(Agg)` 画图。因为当前会话已自动放行热盘目录，直接读写 `raw_dir` 和 `<heavy_dir>/` 即可。
@@ -63,7 +63,7 @@ metadata:
 
 ## 4. 常见问题与原因
 
-1. **保持默认 `output_format="psfascii"`**：内置解析器针对文本 PSF 设计，改成 `psfbin` 会读不出来。
+1. **保持 `spectre_run` 默认 `output_format="psfascii"`**：内置解析器针对文本 PSF 设计，改成 `psfbin` 会读不出来。
 2. **总线信号名带反斜杠**：网表里保存 `DOUT\<0\>` 时，解析出来的字典键是原始 `r"DOUT\<0\>"`，不是 `"DOUT<0>"`。
 3. **别拿低精度档位做验收**：高精度瞬态、比较器、开关和环路别用 `lx` / `vx`；`mx` 适合快速摸底，正式看数回到 `spectre` / `aps` / `cx` / `ax`。
 4. **瞬态噪声记得改 `noiseruns=1`**：从 Maestro 拷出来的 `tran` 语句常默认 `noiseruns=100`，直接跑会多花百倍时间。
