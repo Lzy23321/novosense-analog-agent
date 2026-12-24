@@ -16,6 +16,11 @@ function checkVoiceBundles(source, client) {
   for (const name of ['HIDDEN_BUNDLES', ...names]) {
     const contents = new RegExp(`const ${name}\\s*=\\s*(?:new Set\\()?\\[([^\\]]*)\\]`).exec(source)?.[1]
     assert.ok(contents, name)
+    if (name === 'HIDDEN_BUNDLES') {
+      for (const pkg of ['@deepseek-ai/dsh-client-ui-environment', 'novosense-brand', 'novosense-account-admin', 'dshmarket']) {
+        assert.equal(contents.split(pkg).length - 1, 1, name + ': ' + pkg)
+      }
+    }
     for (const suffix of ['experimental-voice-input-bundle', 'read-aloud-bundle']) {
       const pkg = '@deepseek-ai/dsh-' + suffix
       assert.equal(contents.split(pkg).length - 1, name === 'HIDDEN_BUNDLES' ? 1 : 0, name + ': ' + pkg)
@@ -35,7 +40,7 @@ function checkFirefoxMenus(menu, model) {
   assert.ok(model.includes('@position-try --dsh-model-window{left:12px;right:12px;top:max(12px, var(--dsh-frame-overlay-top,12px));bottom:12px;'))
 }
 
-test('DSH 0.2.3-alpha.3 real artifacts: preflight, apply, syntax, idempotence, and drift', () => {
+test('DSH 0.2.3-alpha.4 real artifacts: preflight, apply, syntax, idempotence, and drift', () => {
   const root = mkdtempSync(join(tmpdir(), 'novosense-brand-test-'))
   const read = file => readFileSync(file, 'utf8')
   const extracted = new Set()
@@ -44,7 +49,7 @@ test('DSH 0.2.3-alpha.3 real artifacts: preflight, apply, syntax, idempotence, a
     if (!extracted.has(pkg)) {
       mkdirSync(dir, { recursive: true })
       const packed = execFileSync('npm', ['pack', '--offline', '--ignore-scripts', '--json', '--cache', npmCache,
-        '--pack-destination', root, 'https://registry.npmjs.org/@deepseek-ai/' + pkg + '/-/' + pkg + '-0.2.3-alpha.3.tgz'], { encoding: 'utf8', timeout: 30000 })
+        '--pack-destination', root, 'https://registry.npmjs.org/@deepseek-ai/' + pkg + '/-/' + pkg + '-0.2.3-alpha.4.tgz'], { encoding: 'utf8', timeout: 30000 })
       const archive = join(root, JSON.parse(packed)[0].filename)
       execFileSync('tar', ['-xzf', archive, '-C', dir, '--strip-components=1'], { timeout: 30000 })
       extracted.add(pkg)
@@ -94,7 +99,7 @@ test('DSH 0.2.3-alpha.3 real artifacts: preflight, apply, syntax, idempotence, a
     assert.equal(first.stdout.match(/^patched /gm)?.length, targets.length)
     const branded = files.map(read)
     assert.match(branded[0], /const productTitle=`纳芯智研 · NovaLab`/)
-    assert.match(branded[1], /this\.wordmark=di\(fi\.wordmark,"NovaLab"\)/)
+    assert.match(branded[1], /this\.wordmark=\$e\(he\.wordmark,"NovaLab"\)/)
     for (const title of ['纳芯智研', 'NovaLab']) {
       assert.ok(branded[2].includes('welcomeTitle:`' + title + '`,welcomeBody:`NOVOSENSE Advanced Lab`'))
     }

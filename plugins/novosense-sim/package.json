@@ -5,7 +5,7 @@
   "author": "NOVOSENSE Advanced Lab",
   "type": "module",
   "engines": {
-    "dsh": "^0.2.3-alpha.3",
+    "dsh": "^0.2.3-alpha.4",
     "node": ">=20"
   },
   "dsh": {
@@ -44,6 +44,10 @@
     "lib/types/**/*.d.ts",
     "templates/novosense_cdf_engine.il",
     "templates/pdk-netlist.il",
+    "templates/eda_api.py",
+    "templates/maestro_bridge.py",
+    "templates/maestro_policy.py",
+    "templates/maestro_results.py",
     "cordis.patch.yml",
     "icon.svg",
     "locale/*.json",
@@ -57,7 +61,7 @@
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.2.0-alpha.2",
-    "@deepseek-ai/dsh-tools": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.4",
     "@types/node": "24.19.4",
     "tsdown": "0.22.14",
     "typescript": "5.9.3",

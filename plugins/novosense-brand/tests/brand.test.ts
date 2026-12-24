@@ -172,13 +172,13 @@ it('transforms the index and registers exactly two offline DSH resources', async
   expect(transform).toBeUndefined()
 })
 
-it('disables only the offline web and official plugin recommendation rows', () => {
+it('disables registry probes, web tools and official recommendations', () => {
   const rows = readFileSync('cordis.patch.yml', 'utf8').trim().split('\n- id: ')
   expect(rows.shift()).toBe('- insert:\n    - id: novosense-brand\n      name: novosense-brand')
   expect(rows.sort()).toEqual([
     'web-search-deepseek', 'web-deepseek-api', 'web-fetch-http', 'tool-web', 'ui-settings-web-search',
     'plugin-recommendations', 'client-ui-plugin-recommendations',
-  ].map(id => `${id}\n  disabled: true`).sort())
+  ].map(id => `${id}\n  disabled: true`).concat('ui-plugin-manager\n  config:\n    registryProbeEnabled: false').sort())
 })
 
 function promptHarness() {
@@ -248,7 +248,7 @@ it('localizes the effective preset prefix before model interpolation and preserv
 })
 
 it('packs only the two runtime bundles, local metadata, icon, and docs', () => {
-  expect(manifest.engines.dsh).toBe('^0.2.3-alpha.3')
+  expect(manifest.engines.dsh).toBe('^0.2.3-alpha.4')
   expect(manifest.dependencies).toEqual({})
   for (const name of ['peerDependencies', 'optionalDependencies']) expect(manifest).not.toHaveProperty(name)
   for (const name of ['preinstall', 'install', 'postinstall', 'prepare']) expect(manifest.scripts).not.toHaveProperty(name)

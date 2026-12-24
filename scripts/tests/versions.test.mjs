@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { baseDir, lockedValue } from './test-environment.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
-const plugins = ['brand', 'account-admin', 'design-library', 'skill-hub', 'sim', 'analog-canvas', 'svg-preview', 'prompt-polish'].map(id => `novosense-${id}`);
+const plugins = ['brand', 'account-admin', 'design-library', 'skill-hub', 'sim', 'analog-canvas', 'svg-preview'].map(id => `novosense-${id}`);
 const runtimeKeys = ['node', 'pnpm', 'dsh', 'python', 'firefox', 'firefoxLang', 'analogCanvas', 'analogCanvasCommit', 'dshGenuiCommit', 'dshGenuiOfflineSha256', 'dshGenuiPatchDir'];
 
 function fixture(context, scripts) {
@@ -22,7 +22,7 @@ function fixture(context, scripts) {
   return root;
 }
 
-test('eight local plugin manifests match the DSH and plugin locks', () => {
+test('seven local plugin manifests match the DSH and plugin locks', () => {
   const engine = '^' + lockedValue('dsh');
   for (const name of plugins) {
     const pkg = JSON.parse(readFileSync(join(repo, 'plugins', name, 'package.json'), 'utf8'));
@@ -60,7 +60,7 @@ if (process.env.NOVOSENSE_TEST_MODE === 'release') {
     checkReleaseVersions(join(baseDir, 'manifest/versions.lock.yaml'));
   });
 
-  test('release base ships the current launchers, checks and eight rebuilt plugins', () => {
+  test('release base ships the current launchers, checks and seven rebuilt plugins', () => {
     const stale = file => `E_STALE_BASE: ${file} 与本次构建不同，请重新构建或检查 NOVOSENSE_BASE_DIR`;
     for (const [name, legacy] of [['novalab', 'novosense-dsh'], ['novalab-firefox', 'novosense-firefox']]) {
       const launcher = join(baseDir, 'bin', name);
@@ -77,9 +77,12 @@ if (process.env.NOVOSENSE_TEST_MODE === 'release') {
     execFileSync('sha256sum', ['--check', '--strict', '--quiet', 'SHA256SUMS'], { cwd: offline, timeout: 30000 });
     const installed = JSON.parse(readFileSync(join(offline, 'installed-manifest.json'), 'utf8')).plugins;
     const catalog = JSON.parse(readFileSync(join(offline, 'plugins.json'), 'utf8'));
-    assert.equal(installed.length, 12);
-    assert.equal(catalog.count, 9);
+    assert.equal(installed.length, 11);
+    assert.equal(catalog.count, 8);
     assert.deepEqual(catalog.plugins, installed.filter(p => !['dshmarket', 'novosense-account-admin', 'novosense-brand'].includes(p.name)));
+    assert.deepEqual(installed.map(p => p.name).sort(), [
+      ...plugins, '@changfenhuang/dsh-genui', 'dshmarket', 'dsh-better-sidebar', 'dsh-context',
+    ].sort());
     for (const name of [...plugins, '@changfenhuang/dsh-genui']) {
       const entries = installed.filter(plugin => plugin.name === name);
       assert.equal(entries.length, 1, name);
@@ -90,8 +93,14 @@ if (process.env.NOVOSENSE_TEST_MODE === 'release') {
         const sha = createHash('sha256').update(readFileSync(join(offline, tarball))).digest('hex');
         assert.equal(sha, lockedValue('dshGenuiOfflineSha256'));
         const zhLocale = JSON.parse(execFileSync('tar', ['-xzOf', join(offline, tarball), 'package/locale/zh.json'], { timeout: 10000, encoding: 'utf8' }));
-        assert.equal(zhLocale.meta?.title, '动态图表与 3D 视图');
+        assert.equal(zhLocale.meta?.title, '动态图表与表单');
+        assert.equal(entries[0].description.zh, zhLocale.meta.description);
+        assert.equal(entries[0].description.en, 'Offline interactive charts and forms');
         continue;
+      }
+      if (name === 'novosense-skill-hub') {
+        const entries = execFileSync('tar', ['-tzf', join(offline, tarball)], { timeout: 10000, encoding: 'utf8' });
+        assert.doesNotMatch(entries, /skills-builtin\/ns-prompt-polish\//);
       }
       for (const file of ['lib/index.js', 'lib/client.js']) {
         const bundled = execFileSync('tar', ['-xzOf', join(offline, tarball), `package/${file}`], { timeout: 10000, encoding: 'utf8' });

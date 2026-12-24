@@ -1,6 +1,6 @@
 ---
 name: genui
-description: 在对话涉及交互图表、工程明细表、滑块曲线、三维版图示意、流程图、结构化表单，或其他适合用可视化卡片/图表辅助解释比纯文字更直观的场景时，主动用 dsh-ui 在对话中呈现。简单问答和只需源码时跳过。
+description: 在对话涉及交互图表、工程明细表、滑块曲线、流程图、结构化表单，或其他适合用可视化卡片/图表辅助解释比纯文字更直观的场景时，主动用 dsh-ui 在对话中呈现。简单问答和只需源码时跳过。
 ---
 
 # 对话里的工程图形
@@ -12,7 +12,6 @@ description: 在对话涉及交互图表、工程明细表、滑块曲线、三�
 | 表格、指标、图片对照 | [tables-and-stats](references/tables-and-stats.md) |
 | ECharts、函数与滑块 | [charts-and-plots](references/charts-and-plots.md) |
 | 拓扑、流程、矢量图 | [diagrams-and-svg](references/diagrams-and-svg.md) |
-| 立体版图、器件结构 | [scene3d](references/scene3d.md) |
 | 参数、选择与提交 | [forms-and-actions](references/forms-and-actions.md) |
 | 自定义静态布局、提示和状态 | [visual-and-layout](references/visual-and-layout.md) |
 | 步骤、时间线、甘特图、目录与差异 | [engineering](references/engineering.md) |

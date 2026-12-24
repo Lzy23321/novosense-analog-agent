@@ -162,11 +162,11 @@ worker_init() {
   "$NODE" - "$BASE_DIR/plugins-offline/installed-manifest.json" "$DSH_HOME/profiles/web/package.json" <<'JS'
 const assert = require('node:assert/strict');
 const expected = require(process.argv[2]).plugins.map(p => p.name);
-assert.equal(new Set(expected).size, 12);
+assert.equal(new Set(expected).size, 11);
 const bundles = require(process.argv[3]).dsh.profile.bundles;
 for (const name of expected) assert.ok(bundles.includes(name), '未启用标配插件 ' + name);
 JS
-  pass "$USER_KEY 干净离线 init 和十二个标配离线插件的最终配置校验通过"
+  pass "$USER_KEY 干净离线 init 和十一个标配离线插件的最终配置校验通过"
   worker_cli init || fail '重复 init 失败'
   pass "$USER_KEY 重复 init 可用"
 }

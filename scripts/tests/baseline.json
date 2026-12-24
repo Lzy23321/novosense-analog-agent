@@ -88,26 +88,6 @@
       "tests": 2,
       "assertions": 6
     },
-    "plugins/novosense-prompt-polish/tests/client.spec.ts": {
-      "tests": 13,
-      "assertions": 50
-    },
-    "plugins/novosense-prompt-polish/tests/host.spec.ts": {
-      "tests": 8,
-      "assertions": 28
-    },
-    "plugins/novosense-prompt-polish/tests/lifecycle.spec.ts": {
-      "tests": 2,
-      "assertions": 12
-    },
-    "plugins/novosense-prompt-polish/tests/routes.spec.ts": {
-      "tests": 6,
-      "assertions": 22
-    },
-    "plugins/novosense-prompt-polish/tests/validator.spec.ts": {
-      "tests": 15,
-      "assertions": 32
-    },
     "plugins/novosense-sim/tests/cdslck.spec.ts": {
       "tests": 17,
       "assertions": 93
@@ -274,7 +254,7 @@
     },
     "scripts/tests/versions.test.mjs": {
       "tests": 7,
-      "assertions": 31
+      "assertions": 34
     },
     "scripts/tests/virtuoso-registry.test.mjs": {
       "tests": 11,

@@ -15,3 +15,6 @@
   disabled: true
 - id: client-ui-plugin-recommendations
   disabled: true
+- id: ui-plugin-manager
+  config:
+    registryProbeEnabled: false

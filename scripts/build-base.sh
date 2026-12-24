@@ -147,7 +147,9 @@ if [[ $build_python == true ]]; then
   "$repo/scripts/build-python-runtime.sh" "${py_args[@]}"
   python_status=enabled
   if [[ -x "$repo/scripts/build-cadence-index.sh" ]]; then
-    "$repo/scripts/build-cadence-index.sh" --output "$dist" --cache "$cache" --python "$dist/runtime/python/bin/python3"
+    index_args=(--output "$dist" --cache "$cache" --python "$dist/runtime/python/bin/python3")
+    "$repo/scripts/build-cadence-index.sh" "${index_args[@]}"
+    "$repo/scripts/build-cadence-index.sh" "${index_args[@]}" --spectre
   fi
 fi
 
@@ -423,7 +425,7 @@ build_plugin() (
       pkg.packageManager = "pnpm@" + process.argv[1];
       fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
     ' "$pnpm_version"
-    if [[ $name == novosense-analog-canvas || $name == novosense-skill-hub || $name == novosense-svg-preview || $name == novosense-prompt-polish ]]; then
+    if [[ $name == novosense-analog-canvas || $name == novosense-skill-hub || $name == novosense-svg-preview ]]; then
       install_with_local_cache pnpm install --frozen-lockfile --ignore-scripts --fetch-retries=0 "${offline_args[@]}"
     else
       bounded pnpm install --frozen-lockfile --ignore-scripts "${offline_args[@]}"
@@ -433,12 +435,24 @@ build_plugin() (
     has_client=$(node -e 'const p = JSON.parse(require("node:fs").readFileSync("package.json", "utf8")); process.stdout.write(p.dsh?.client ? "1" : "0");')
     if [[ $name == dsh-better-sidebar ]]; then
       [[ -f lib/index.js && -f lib/clues.js && -f lib/client.js ]] || die "$name build output missing"
+      # Keep the upstream declaration build on its frozen SDK. At runtime
+      # alpha.4 exposes these functions through two public package roots.
+      echo 'dc13c9f66b878b0689a2b3ead7a9ab277226a1755b221c1fdd3db5c59a1909bd  src/sidechat-core.ts' | sha256sum -c -
+      node --input-type=module <<'NODE'
+import fs from 'node:fs'
+const code = fs.readFileSync('lib/index.js', 'utf8')
+const before = 'import { foldSurface, isSurfaceEligibleType } from "@deepseek-ai/dsh-session/surface";'
+const after = 'import { foldSurface } from "@deepseek-ai/dsh-session-store";\nimport { isSurfaceEligibleType } from "@deepseek-ai/dsh-session";'
+if (code.split(before).length !== 2) throw new Error('Review Better Sidebar session imports')
+fs.writeFileSync('lib/index.js', code.replace(before, after))
+NODE
     elif [[ $has_client == 1 ]]; then
       [[ -f lib/index.js && -f lib/client.js ]] || die "$name build output missing"
     else
       [[ -f lib/index.js ]] || die "$name build output missing"
     fi
   else
+    node "$repo/patches/dsh-market/apply-offline.mjs" "$dir"
     bounded npm ci --ignore-scripts "${offline_args[@]}"
     bounded npm run build
     node "$repo/patches/dsh-branding/patch-dshmarket-branding.mjs" "$dir"
@@ -453,9 +467,9 @@ build_plugin() (
   mv -- node_modules "$work/$name-dev"
   mv -- "$prod" node_modules
 
-  node - "$name" "$version" "$lifecycle_scripts" <<'NODE'
+  node - "$name" "$version" "$lifecycle_scripts" "$dsh_version" <<'NODE'
 const fs = require('node:fs');
-const [name, version, lifecycle] = process.argv.slice(2);
+const [name, version, lifecycle, dshVersion] = process.argv.slice(2);
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 if (pkg.name !== name || pkg.version !== version) {
   throw new Error('Unexpected plugin version: ' + pkg.name + '@' + pkg.version);
@@ -473,11 +487,11 @@ if (Object.hasOwn(descriptions, name)) {
   locale.meta.description = pkg.description;
   fs.writeFileSync('locale/zh.json', JSON.stringify(locale, null, 2) + '\n');
 }
-if (name === 'novosense-analog-canvas' || name === 'novosense-svg-preview') {
+if (['novosense-analog-canvas', 'novosense-svg-preview'].includes(name)) {
   pkg.description = JSON.parse(fs.readFileSync('locale/zh.json', 'utf8')).meta.description;
 }
 if (name === 'dshmarket') {
-  pkg.engines = { ...pkg.engines, dsh: '^0.2.3-alpha.3' };
+  pkg.engines = { ...pkg.engines, dsh: '^' + dshVersion };
   const undici = JSON.parse(fs.readFileSync('node_modules/undici/package.json', 'utf8'));
   if (undici.version !== '7.30.2') throw new Error('Unexpected undici version: ' + undici.version);
   pkg.dependencies.undici = undici.version;
@@ -608,7 +622,7 @@ build_genui() (
   ' "$version" "$genui_commit"
 )
 
-names=(dsh-better-sidebar dshmarket novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context @changfenhuang/dsh-genui novosense-svg-preview novosense-prompt-polish)
+names=(dsh-better-sidebar dshmarket novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context @changfenhuang/dsh-genui novosense-svg-preview)
 archives=()
 for name in "${names[@]}"; do
   version=$(locked_plugin_version "$name")
@@ -657,27 +671,33 @@ const entries = [
   ['dsh-context', 'bowenliang123', 'https://github.com/bowenliang123/dsh-context',
     'Balance and context usage'],
   ['@changfenhuang/dsh-genui', 'omdsh-dev', 'https://github.com/omdsh-dev/dsh-genui',
-    'Offline interactive charts, forms and 3D scenes'],
+    'Offline interactive charts and forms'],
   ['novosense-svg-preview', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-svg-preview',
     'Safe SVG preview and export'],
-  ['novosense-prompt-polish', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-prompt-polish',
-    'Preview and review suggested edits to analog IC prompts'],
 ];
+const hostDeps = deps => Object.fromEntries(Object.entries(deps ?? {}).filter(([key]) => key.startsWith('@deepseek-ai/')));
+if (tarballs.length !== entries.length) throw new Error('Offline archive count differs from plugin list');
 const plugins = entries.map(([name, owner, url, en], index) => {
   const tarball = tarballs[index];
   const manifest = JSON.parse(execFileSync('tar', ['-xzOf', path.join(dir, tarball), 'package/package.json']));
   const { version } = manifest;
+  // Keep only the declarations consumed by dshmarket's manifestFacts().
+  const offlineManifest = {
+    name: manifest.name, version, engines: { dsh: manifest.engines?.dsh },
+    dsh: { engines: { dsh: manifest.dsh?.engines?.dsh } },
+    peerDependencies: hostDeps(manifest.peerDependencies), dependencies: hostDeps(manifest.dependencies),
+  };
   const zh = name === '@changfenhuang/dsh-genui'
     ? JSON.parse(execFileSync('tar', ['-xzOf', path.join(dir, tarball), 'package/locale/zh.json'])).meta.description
     : manifest.description;
   if (manifest.name !== name || !zh) throw new Error('Invalid offline manifest: ' + tarball);
   return {
     name, owner, url, category: 'tools', description: { zh, en }, npm: name, install: name,
-    added: updated, version, tarball: './' + tarball,
+    added: updated, version, tarball: './' + tarball, offlineManifest,
   };
 });
 fs.writeFileSync(path.join(dir, 'installed-manifest.json'), JSON.stringify({ plugins }, null, 2) + '\n');
-const discoverable = new Set(['dsh-better-sidebar', 'novosense-design-library', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context', '@changfenhuang/dsh-genui', 'novosense-svg-preview', 'novosense-prompt-polish']);
+const discoverable = new Set(['dsh-better-sidebar', 'novosense-design-library', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context', '@changfenhuang/dsh-genui', 'novosense-svg-preview']);
 const marketPlugins = plugins.filter(plugin => discoverable.has(plugin.name));
 const catalog = {
   updated, count: marketPlugins.length, label: { zh: '纳芯智研离线插件库', en: 'Novosense offline plugins' },
@@ -701,6 +721,10 @@ if grep -Fq 'Issues with peer dependencies found' "$work/smoke-install.log"; the
   die 'Offline plugin install reported unresolved peer dependencies'
 fi
 profile="$work/smoke-home/dsh/profiles/web"
+# Resolve actual public DSH exports, including named ESM imports, before publishing.
+ln -s "$dist/dsh/node_modules" "$work/smoke-home/node_modules"
+env -i PATH="$PATH" HOME="$work/smoke-home" DSH_HOME="$work/smoke-home/dsh" \
+  timeout 30s node --input-type=module -e 'await import(process.argv[1])' "$profile/node_modules/dsh-better-sidebar/lib/index.js"
 node - "$profile" "$offline_dir/installed-manifest.json" <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
@@ -721,6 +745,7 @@ for (const { name, version } of read(catalog).plugins) {
 NODE
 
 install -m 755 -- "$repo/scripts/novosense-dsh" "$dist/bin/novalab"
+install -m 644 -- "$repo/scripts/cluster-admin.py" "$dist/bin/cluster-admin.py"
 install -m 755 -- "$repo/scripts/novosense-firefox" "$dist/bin/novalab-firefox"
 ln -s -- novalab "$dist/bin/novosense-dsh"
 ln -s -- novalab-firefox "$dist/bin/novosense-firefox"

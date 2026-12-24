@@ -2,7 +2,7 @@
 
 在 DSH 的「设计库」侧栏面板中绑定 Virtuoso 工作区的 `cds.lib`，分层浏览设计库与参考库、展开 Cell 与 View，并在对话中一键插入 `@clv[lib/cell/view]` 电路引用。
 
-本插件面向 DeepSeek Harness `0.2.3-alpha.3` 及兼容版本，侧栏基于 Better Sidebar 承载；运行态兼容 Node.js 20+，本地开发使用仓库锁定的 Node.js 24 与 pnpm 环境。
+本插件面向 DeepSeek Harness `0.2.3-alpha.4` 及兼容版本，侧栏基于 Better Sidebar 承载；运行态兼容 Node.js 20+，本地开发使用仓库锁定的 Node.js 24 与 pnpm 环境。
 
 ## 构建与打包
 

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "离线原理图编辑器及按会话授权的电路工具。",
   "type": "module",
-  "engines": { "dsh": "^0.2.3-alpha.3", "node": ">=26" },
+  "engines": { "dsh": "^0.2.3-alpha.4", "node": ">=26" },
   "dsh": {
     "manifestVersion": 1,
     "bundle": { "patch": "./cordis.patch.yml" },
@@ -30,7 +30,7 @@
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.2.0-alpha.2",
-    "@deepseek-ai/dsh-tools": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.4",
     "@types/node": "24.19.4",
     "@types/react": "18.3.32",
     "@types/react-dom": "18.3.7",

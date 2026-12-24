@@ -4,7 +4,7 @@
   "description": "在对话中安全预览、放大和下载 SVG 图形。",
   "type": "module",
   "engines": {
-    "dsh": "^0.2.3-alpha.3",
+    "dsh": "^0.2.3-alpha.4",
     "node": ">=20"
   },
   "dsh": {

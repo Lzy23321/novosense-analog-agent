@@ -4,7 +4,7 @@
 
 NOVOSENSE Advanced Lab
 
-此 Cordis Bundle 为 DSH 0.2.3-alpha.3 提供侧栏标志、会话首页徽标、标签页标题和网站图标。所有矢量图随包提供。浏览器使用宿主的 React 和主题服务。
+此 Cordis Bundle 为 DSH 0.2.3-alpha.4 提供侧栏标志、会话首页徽标、标签页标题和网站图标。所有矢量图随包提供。浏览器使用宿主的 React 和主题服务。
 
 ## 构建与验收
 

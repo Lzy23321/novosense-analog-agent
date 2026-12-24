@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 // importer rows used by the renderer and the compiler, never the host itself.
 const read = name => readFileSync(name, 'utf8')
 const manifest = JSON.parse(read('package.json'))
-const allowed = new Set('react react-dom katex mdast-util-from-markdown @floating-ui/react echarts echarts-wordcloud mermaid three tsdown lightningcss typescript'.split(' '))
+const allowed = new Set('react react-dom katex mdast-util-from-markdown @floating-ui/react echarts echarts-wordcloud mermaid tsdown lightningcss typescript'.split(' '))
 const lock = read('pnpm-lock.yaml')
 const split = lock.indexOf('\npackages:')
 if (split < 0) throw Error('Unexpected upstream lockfile')

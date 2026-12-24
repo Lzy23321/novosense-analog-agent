@@ -6,7 +6,7 @@ import zh from '../locale/zh.json'
 import { Config } from '../src/index'
 
 it('supports the DSH alpha marketplace and offline install', async () => {
-  expect(pkg.engines.dsh).toBe('^0.2.3-alpha.3')
+  expect(pkg.engines.dsh).toBe('^0.2.3-alpha.4')
   for (const k of ['dependencies','optionalDependencies','peerDependencies']) expect(pkg).not.toHaveProperty(k)
   for (const k of ['install','preinstall','postinstall','prepare']) expect(pkg.scripts).not.toHaveProperty(k)
   expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort())

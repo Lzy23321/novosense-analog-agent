@@ -5,7 +5,7 @@ import { chmodSync, readFileSync, realpathSync, renameSync, rmSync, statSync, wr
 import { dirname, extname, join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const release = '0.2.3-alpha.3'
+const release = '0.2.3-alpha.4'
 const read = file => readFileSync(file, 'utf8')
 
 function replaceOnce(source, original, branded) {
@@ -124,7 +124,7 @@ const changes = [
   ['dsh-client-ui-layout', 'lib/client.js', s => replaceOnce(s,
     'const productTitle=`DeepSeek Harness`;', 'const productTitle=`纳芯智研 · NovaLab`;')],
   ['dsh-web-frontend', undefined, s => replaceOnce(s,
-    'this.wordmark=di(fi.wordmark,"HARNESS")', 'this.wordmark=di(fi.wordmark,"NovaLab")')],
+    'this.wordmark=$e(he.wordmark,"HARNESS")', 'this.wordmark=$e(he.wordmark,"NovaLab")')],
   ['dsh-client-ui-settings-models', 'lib/client.js', welcome],
   ['dsh-client-remote-connection', 'lib/index.js', s => {
     s = replaceOnce(s, 'authenticationTitle: "连接到此 Host"', 'authenticationTitle: "连接到 纳芯智研"')
@@ -142,8 +142,8 @@ const changes = [
   }],
   ['dsh-client-ui-plugin-manager', 'lib/client.js', s => replaceOnce(
     hideVoiceBundles(s, true),
-    '`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`]);',
-    '`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`,`novosense-brand`,`novosense-account-admin`,`dshmarket`]);',
+    '`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`,`@deepseek-ai/dsh-client-ui-environment`]);',
+    '`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`,`@deepseek-ai/dsh-client-ui-environment`,`novosense-brand`,`novosense-account-admin`,`dshmarket`]);',
   )],
   ['dsh-official-bundles', 'lib/index.js', s => {
     s = hideVoiceBundles(s, false)
@@ -154,8 +154,8 @@ const changes = [
     )
     return replaceOnce(
       s,
-      '\t"@deepseek-ai/dsh-experimental-tool-worktree",\n\t"@deepseek-ai/dsh-cua-mcp"\n]);',
-      '\t"@deepseek-ai/dsh-experimental-tool-worktree",\n\t"@deepseek-ai/dsh-cua-mcp",\n\t"novosense-brand",\n\t"novosense-account-admin",\n\t"dshmarket"\n]);',
+      '\t"@deepseek-ai/dsh-experimental-tool-worktree",\n\t"@deepseek-ai/dsh-cua-mcp",\n\t"@deepseek-ai/dsh-client-ui-environment"\n]);',
+      '\t"@deepseek-ai/dsh-experimental-tool-worktree",\n\t"@deepseek-ai/dsh-cua-mcp",\n\t"@deepseek-ai/dsh-client-ui-environment",\n\t"novosense-brand",\n\t"novosense-account-admin",\n\t"dshmarket"\n]);',
     )
   }],
   ...['standard', 'ptc', 'cordis'].map(preset => ['dsh-web-app', `presets/${preset}.patch.yml`, disableWeb]),

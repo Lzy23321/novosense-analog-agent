@@ -36,14 +36,14 @@ try {
   cpSync(join(here,'skill'),pkg,{recursive:true})
   for (const file of ['lib','LICENSE','assets/genui-icon.svg','cordis.patch.yml']) cpSync(join(stage,file),join(pkg,file),{recursive:true})
   const notices = readFileSync(join(stage,'THIRD_PARTY_NOTICES.md'),'utf8').split('## KaTeX')[0]
-    + ['three/LICENSE','mermaid/LICENSE','echarts/LICENSE','echarts/NOTICE','katex/LICENSE','@floating-ui/react/LICENSE','mdast-util-from-markdown/license']
+    + ['mermaid/LICENSE','echarts/LICENSE','echarts/NOTICE','katex/LICENSE','@floating-ui/react/LICENSE','mdast-util-from-markdown/license']
       .map(path => '\n## '+path+'\n\n'+readFileSync(join(stage,'node_modules',path),'utf8')).join('\n')
   writeFileSync(join(pkg,'THIRD_PARTY_NOTICES.md'),notices)
   const manifest = JSON.parse(readFileSync(join(stage,'package.json')))
   const icon = './assets/genui-icon.svg'
   const patch = './cordis.patch.yml'
   writeFileSync(join(pkg,'package.json'),JSON.stringify({
-    name:manifest.name, version:manifest.version, description:'NovaLab 离线动态图表、表单与 3D 视图', license:'MIT',
+    name:manifest.name, version:manifest.version, description:'NovaLab 离线动态图表与表单', license:'MIT',
     type:'module', icon, main:'./lib/index.js', engines:{dsh:'^0.2.3-alpha.3'},
     dsh:{manifestVersion:1,bundle:{patch},client:{platform:'web',inject:['@deepseek-ai/dsh-client-ui-slots','@deepseek-ai/dsh-client-ui-session']}},
     exports:{'.':'./lib/index.js','./client':'./lib/client.js','./icon':icon,'./skill':'./SKILL.md','./package.json':'./package.json','./locale/*.json':'./locale/*.json'},
@@ -51,7 +51,7 @@ try {
     novosense:{revision,fenceSection:'minimal',usageStats:false,fenceFeedback:true}
   },null,2)+'\n')
   mkdirSync(join(pkg,'locale'))
-  for (const [lang,title,description] of [['zh','动态图表与 3D 视图','在对话中展示交互式动态图表、表单与 3D 视图。'],['en','Engineering graphics','Interactive charts, forms and 3D scenes in chat.']])
+  for (const [lang,title,description] of [['zh','动态图表与表单','在对话中展示交互式图表与表单。'],['en','Interactive charts and forms','Interactive charts and forms in chat.']])
     writeFileSync(join(pkg,'locale',lang+'.json'),JSON.stringify({meta:{title,description}}))
   run(stage,'tar',['--sort=name','--mtime=@0','--owner=0','--group=0','--numeric-owner','--mode=u+rwX,go+rX,go-w','-cf','package.tar','package'])
   writeFileSync(join(stage,name), gzipSync(readFileSync(join(stage,'package.tar'))))
