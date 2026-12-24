@@ -50,7 +50,7 @@ async function server(admit: (req: IncomingMessage) => Admission) {
 it('全部 HTTP 读写端点均先调用原生鉴权', async () => {
   const admit = vi.fn(() => ({ rejection: 401 }))
   const { url } = await server(admit)
-  const routes = ['snapshot','detail','file','submission','ws','toggle','submit','review/approve','review/reject','admin/tier','admin/restore-prev','delete','admin/unpublish','export','import','project-binding','admin/publish-project']
+  const routes = ['snapshot','detail','file','submission','ws','toggle','submit','review/approve','review/reject','admin/tier','admin/restore-prev','delete','admin/unpublish','export','import','project-binding','admin/publish-project','admin/initialize-project']
   for (const path of routes) {
     const res = await fetch(url + path, { method: routes.indexOf(path) < 5 ? 'GET' : 'POST' })
     expect(res.status).toBe(401)
@@ -189,3 +189,58 @@ it('Provider 分层、按需调用策略、个人过滤、清单变更与卸载'
   expect(registered.size).toBe(0)
 })
 
+it('仅打开面板也能监听，默认每 60 秒检查实际目录及回执，卸载释放定时器', async () => {
+  vi.stubEnv('NOVOSENSE_PROJECT_SKILLS_DIR', '')
+  const company = join(root, 'company'), project = join(root, 'project')
+  const live = join(company, 'current/ns-demo'), shared = join(project, 'env/novalab/skills/demo')
+  for (const path of [live, join(project, 'env'), join(project, 'user')]) await mkdir(path, { recursive: true })
+  await writeFile(join(project, 'env/project.lib'), '')
+  hub = new SkillHub({ sharedSkillsDir: company, dshHome: join(root, 'home') })
+  await hub.projectBinding({ action: 'set', path: project, cwd: root })
+  const invalidate = vi.fn()
+  const timers = new Map<() => Promise<void>, number>()
+  const interval = vi.spyOn(global, 'setInterval').mockImplementation(((fn: () => Promise<void>, delay: number) => {
+    timers.set(fn, delay)
+    return { unref() {} }
+  }) as typeof setInterval)
+  const dispose = registerProviders({ registerProvider(factory) {
+    const ctrl = new AbortController()
+    factory({ signal: ctrl.signal, invalidate })
+    return () => ctrl.abort()
+  } }, hub, e => { throw e })
+  cleanups.push(() => { dispose(); interval.mockRestore() })
+  await hub.snapshot(root)
+  await hub.snapshot(root)
+  expect([...timers.values()]).toEqual([60000, 60000])
+  const poll = async () => {
+    for (const run of timers.keys()) await run()
+  }
+  await poll()
+  expect(invalidate).not.toHaveBeenCalled()
+  await mkdir(shared, { recursive: true })
+  await poll()
+  expect(invalidate).toHaveBeenCalledOnce()
+  invalidate.mockClear()
+  await rm(live, { recursive: true })
+  await rm(shared, { recursive: true })
+  await poll()
+  expect(invalidate).toHaveBeenCalledTimes(2)
+  await mkdir(join(company, '.reviews'))
+  await poll()
+  expect(invalidate).toHaveBeenCalledTimes(3)
+  await poll()
+  expect(invalidate).toHaveBeenCalledTimes(3)
+  const queue = join(project, 'env/novalab/skills-submissions')
+  await mkdir(queue)
+  await poll()
+  expect(invalidate).toHaveBeenCalledTimes(4)
+  await writeFile(join(queue, 'member.submission.json'), '{}')
+  await mkdir(join(root, 'skills-submissions'))
+  await poll()
+  expect(invalidate).toHaveBeenCalledTimes(6)
+  dispose()
+  expect(hub.observers.size).toBe(0)
+  await mkdir(live)
+  await poll()
+  expect(invalidate).toHaveBeenCalledTimes(6)
+})

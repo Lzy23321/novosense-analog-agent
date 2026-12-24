@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { PersonalScope, SharedTargetScope } from '../shared/types'
+import { projectPolicy, checkProjectDir } from './project-inbox'
 import { resolveProject } from './project-binding'
 import { normalizeHome } from './project-discovery'
 import { siteAdminGroup } from '../shared/admin-group'
@@ -50,8 +51,18 @@ export async function resolvePaths(options: Options, cwd = process.cwd()) {
   // Resolve NSS once per operation, never across requests or membership changes.
   let group: ReturnType<typeof siteAdminGroup> | undefined
   const adminGroup = () => group ??= siteAdminGroup()
-  async function sharedDir(scope: SharedTargetScope, path: string, mode = 0o775) {
-    const policy = scope === 'corporate' && await adminGroup()
+  let authority: ReturnType<typeof projectPolicy> | undefined
+  const policyForProject = () => authority ??= projectPolicy(resolved.projectAuthority)
+  async function sharedDir(scope: SharedTargetScope, path: string, mode = 0o775): Promise<void> {
+    if (scope === 'project') {
+      const policy = await policyForProject()
+      requireValue(policy?.admin, '当前账号没有项目管理权限', 403)
+      const reviews = mode === 0o731
+      await dir(path, policy.group ? mode : mode & ~0o020)
+      await checkProjectDir(paths, path, reviews)
+      return
+    }
+    const policy = await adminGroup()
     await dir(path, mode, mode === 0o731 && !policy)
     if (policy) {
       const st = await info(path)
@@ -59,11 +70,12 @@ export async function resolvePaths(options: Options, cwd = process.cwd()) {
         (st.mode & 0o7777) === (0o2000 | mode), '共享目录权限或属组不符，请由原属主迁移', 403)
     }
   }
-  return { ...ctx, ...resolved, queues, personal, shared, adminGroup, sharedDir,
+  const paths = { ...ctx, ...resolved, queues, personal, shared, adminGroup, sharedDir, projectPolicy: policyForProject,
     prefs: join(home, 'novosense-skill-prefs.json'),
     current: (scope: SharedTargetScope) => scope === 'corporate' && companyRoot ? join(companyRoot, 'current') : shared(scope),
     backup: (scope: SharedTargetScope) => { const root = shared(scope); return root && join(root, scope === 'project' ? '.backup' : 'backup') },
   }
+  return paths
 }
 export type Paths = Awaited<ReturnType<typeof resolvePaths>>
 

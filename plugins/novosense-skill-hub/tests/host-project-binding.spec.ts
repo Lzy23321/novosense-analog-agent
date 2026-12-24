@@ -2,6 +2,7 @@ import { chmod, mkdir, mkdtemp, opendir, readFile, readdir, rm, stat, symlink, w
 import { tmpdir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { projectGroup } from '../src/shared/admin-group'
 import { SkillHub } from '../src/host/workflow'
 import { category } from '../src/host/catalog'
 import { pack } from '../src/host/tarball'
@@ -193,6 +194,13 @@ it('空只读目录允许绑定但禁止发布，仅存在可写提报箱才可�
     await hub.import({ ...pkg(), target: 'project-submission' })
     expect(await readdir(join(queue, userInfo().username))).toHaveLength(1)
     expect(await readdir(target)).toEqual([])
+    await chmod(target, 0o755)
+    const [pending] = (await hub.snapshot(cwd)).pendingReviews
+    expect(pending.targetScope).toBe('project')
+    await chmod(queue, 0o777)
+    expect((await hub.snapshot(cwd)).pendingReviews).toHaveLength(0)
+    await expect(hub.submission('project', pending.id, cwd)).rejects.toMatchObject({ status: 403 })
+    await expect(hub.approve({ cwd, ...pending })).rejects.toMatchObject({ status: 403 })
   } finally { await chmod(target, 0o755) }
 })
 
@@ -271,4 +279,141 @@ it('目录选择器只列出可读非隐藏子目录，提供快捷入口，并�
   await expect(hub.browseProject('/usr/bin', cwd)).rejects.toMatchObject({ code: 'projectConflict', status: 403 })
   await expect(hub.browseProject(join(root, '.dsh'), cwd)).rejects.toMatchObject({ code: 'projectConflict', status: 403 })
   await expect(hub.browseProject('relative/path', cwd)).rejects.toMatchObject({ code: 'projectInvalid', status: 400 })
+})
+
+it('仅当前会话可初始化，绑定本身不建目录，重复初始化不覆盖已有清单', async () => {
+  await set(project)
+  const session = new SkillHub(hub.options, id => id === 's1' ? cwd : undefined)
+  const input = { cwd, projectSkillsDir: target, sessionId: 's1' }
+  expect((await session.snapshot(cwd)).context).toMatchObject({ projectInbox: 'uninitialized', canSubmitProject: false })
+  await expect(session.initializeProject({ ...input, cwd: root })).rejects.toMatchObject({ status: 403 })
+  await expect(session.initializeProject({ ...input, sessionId: undefined })).rejects.toMatchObject({ status: 403 })
+  await expect(session.initializeProject({ ...input, projectSkillsDir: root })).rejects.toMatchObject({ status: 409 })
+  await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' })
+  await session.initializeProject(input)
+  expect((await session.snapshot(cwd)).context).toMatchObject({ projectInbox: 'ready', canSubmitProject: true })
+  const queue = join(dirname(target), 'skills-submissions')
+  expect((await stat(queue)).mode & 0o7777).toBe(0o3777)
+  expect((await stat(queue)).gid).toBe(userInfo().gid)
+  expect((await stat(join(target, '.reviews'))).mode & 0o777).toBe(0o731)
+  expect((await stat(join(target, '.backup'))).isDirectory()).toBe(true)
+  await session.import({ ...pkg(), projectSkillsDir: target })
+  const before = await readFile(join(target, 'registry.json'), 'utf8')
+  await session.initializeProject(input)
+  expect(await readFile(join(target, 'registry.json'), 'utf8')).toBe(before)
+})
+
+it('即使是公司管理员也不能利用全员可写目录获取项目管理权或初始化不安全提报箱', async () => {
+  vi.stubEnv('NOVOSENSE_ADMIN_USERS', userInfo().username)
+  await make(target)
+  await set(project)
+  await chmod(target, 0o777)
+  expect((await hub.snapshot(cwd)).identity).toMatchObject({ isCorporateAdmin: true, isProjectAdmin: false })
+  await expect(hub.import(pkg())).rejects.toMatchObject({ status: 403 })
+  await expect(hub.initializeProject({ cwd, projectSkillsDir: target })).rejects.toMatchObject({ status: 403 })
+  await chmod(target, 0o755)
+  const queue = join(dirname(target), 'skills-submissions')
+  await make(queue)
+  await chmod(queue, 0o3777)
+  expect((await hub.snapshot(cwd)).context).toMatchObject({ projectInbox: 'unsafe', canSubmitProject: false })
+  await expect(hub.initializeProject({ cwd, projectSkillsDir: target })).rejects.toMatchObject({ status: 403 })
+  await expect(hub.import({ ...pkg(), target: 'project-submission' })).rejects.toMatchObject({ status: 403 })
+  expect(await readdir(queue)).toEqual([])
+  expect(await readdir(target)).toEqual([])
+})
+
+it('用户私有组混入其他主组或附加成员时拒绝开箱，保留属主在 0755 的直发权限', async () => {
+  await make(target)
+  await chmod(target, 0o755)
+  await set(project)
+  const bin = join(root, 'bin'), cmd = join(bin, 'getent')
+  await make(bin)
+  vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+  const { username, gid } = userInfo()
+  for (const extra of ['extra', '']) {
+    await writeFile(cmd, '#!/bin/sh\nif [ "$1" = group ]; then echo "' + username + ':x:' + gid + ':' + extra +
+      '"; else /usr/bin/getent passwd; echo "extra:x:4000001:' + (extra ? 4000002 : gid) + '::/:/bin/bash"; fi\n', { mode: 0o755 })
+    const snap = await hub.snapshot(cwd)
+    expect(snap.identity.isProjectAdmin).toBe(true)
+    expect(snap.context.projectInbox).toBe('unsafe')
+    await expect(hub.initializeProject({ cwd, projectSkillsDir: target })).rejects.toMatchObject({ status: 403 })
+  }
+  await hub.import(pkg())
+  expect((await stat(join(target, 'demo'))).mode & 0o777).toBe(0o755)
+})
+
+it('手动绑定同一父目录下的另一技能目录时不能借用原提报箱或跨目录审核', async () => {
+  const a = join(root, 'siblings/a'), b = join(root, 'siblings/b')
+  await make(a); await make(b)
+  await set(a)
+  const session = new SkillHub(hub.options, () => cwd)
+  const input = { cwd, projectSkillsDir: a, sessionId: 's' }
+  await session.initializeProject(input)
+  const proposal = { ...pkg(), target: 'project-submission' as const, projectSkillsDir: a }
+  await session.import(proposal)
+  const { id } = (await session.snapshot(cwd)).pendingReviews[0]
+  await set(b)
+  const stale = { ...input, id, targetScope: 'project' as const }
+  await expect(session.initializeProject(input)).rejects.toMatchObject({ status: 409 })
+  await expect(session.import(proposal)).rejects.toMatchObject({ status: 409 })
+  await expect(session.submit({ ...stale, name: 'demo', sourceScope: 'global-personal', targetName: 'demo', category: 'other', note: '' })).rejects.toMatchObject({ status: 409 })
+  await expect(session.approve(stale)).rejects.toMatchObject({ status: 409 })
+  await expect(session.reject({ ...stale, reason: '退回' })).rejects.toMatchObject({ status: 409 })
+  const snapshot = await session.snapshot(cwd)
+  expect(snapshot.pendingReviews).toHaveLength(0)
+  expect(snapshot.context.projectInbox).toBe('unsafe')
+  await expect(session.submission('project', id, cwd)).rejects.toMatchObject({ status: 403 })
+  expect(await readdir(b)).toEqual([])
+})
+
+it('专用的多人管理组需要 SGID，拒绝借用公共组，同一提报箱不能混入目录式记录', async () => {
+  await make(target)
+  await set(project)
+  const bin = join(root, 'bin'), cmd = join(bin, 'getent')
+  await make(bin)
+  vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+  const { gid } = userInfo()
+  const group = (name: string) => writeFile(cmd, '#!/bin/sh\nif [ "$1" = group ]; then echo "' + name + ':x:' + gid +
+    ':peer"; else /usr/bin/getent passwd; echo "peer:x:4000001:4000002::/:/bin/bash"; fi\n', { mode: 0o755 })
+  await group('analog')
+  await chmod(target, 0o2775)
+  expect((await hub.snapshot(cwd)).identity.isProjectAdmin).toBe(false)
+  await group('novalab-demo-admins')
+  await chmod(target, 0o775)
+  expect((await hub.snapshot(cwd)).identity.isProjectAdmin).toBe(false)
+  await chmod(target, 0o2775)
+  await hub.initializeProject({ cwd, projectSkillsDir: target })
+  expect((await hub.snapshot(cwd)).context.projectInbox).toBe('ready')
+  const queue = join(dirname(target), 'skills-submissions')
+  const tag = join(queue, '.novalab-skills-dir')
+  await hub.import({ ...pkg(), target: 'project-submission' })
+  const pending = (await hub.snapshot(cwd)).pendingReviews[0]
+  expect(pending.id).toMatch(/^flat-v2\//)
+  const nested = userInfo().username + '/demo@1234567890000#' + 'a'.repeat(64)
+  await expect(hub.submission('project', nested, cwd)).rejects.toMatchObject({ status: 403 })
+  await chmod(tag, 0o666)
+  expect((await hub.snapshot(cwd)).context.projectInbox).toBe('unsafe')
+  await expect(hub.approve({ cwd, ...pending })).rejects.toMatchObject({ status: 403 })
+  await chmod(tag, 0o644)
+  await hub.approve({ cwd, ...pending })
+  expect((await stat(join(target, 'demo'))).mode & 0o7777).toBe(0o2775)
+  expect((await stat(join(target, 'registry.json'))).mode & 0o777).toBe(0o664)
+  await chmod(join(target, '.backup'), 0o755)
+  expect((await hub.snapshot(cwd)).context.projectInbox).toBe('unsafe')
+  await expect(hub.import(pkg())).rejects.toMatchObject({ status: 403 })
+})
+
+it('0755 职能组目录采用属主个人主组，只有涉及管理员的 UID 别名会阻止开箱', async () => {
+  const bin = join(root, 'bin'), cmd = join(bin, 'getent')
+  await make(bin)
+  vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+  const records = (duplicate: number) => writeFile(cmd, [
+    '#!/bin/sh', 'if [ "$1" = group ]; then', '  test "$2" = 7001 || exit 2', '  echo lead:x:7001:',
+    'else', '  echo lead:x:7001:7001::/:/bin/bash', '  echo svc:x:8001:8001::/:/bin/false',
+    '  echo alias:x:' + duplicate + ':8001::/:/bin/false', 'fi', '',
+  ].join('\n'), { mode: 0o755 })
+  await records(8001)
+  expect(await projectGroup(7001, 9001, false)).toMatchObject({ gid: 7001, personal: true })
+  await records(7001)
+  expect(await projectGroup(7001, 9001, false)).toBeUndefined()
 })

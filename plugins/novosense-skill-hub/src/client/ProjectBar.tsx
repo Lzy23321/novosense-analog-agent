@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { BrowseRoot, ProjectBindingRequest, ProjectBrowseResponse, SkillHubContextInfo } from '../shared/types'
 import { RequestError, type HubApi } from './api'
+import { projectAccess } from './helpers'
 import { useAction } from './hooks'
 import { useLocale, type Key } from './locales'
 import type { Toast } from './toast'
@@ -112,15 +113,25 @@ function ProjectDirBrowser({ api, path, busy, onNavigate }: BrowserProps) {
 }
 
 interface Props {
-  api: HubApi; context: SkillHubContextInfo; writable: boolean; toast: Toast; refresh(): void
+  api: HubApi; context: SkillHubContextInfo; writable: boolean; openPicker?: boolean; toast: Toast; refresh(): void
 }
-export function ProjectBar({ api, context, writable, toast, refresh }: Props) {
+export function ProjectBar({ api, context, writable, openPicker, toast, refresh }: Props) {
   const { t } = useLocale()
-  const [draft, setDraft] = useState<string>()
+  const [draft, setDraft] = useState<string | undefined>(openPicker ? '' : undefined)
+  const [initializeDir, setInitializeDir] = useState<string>()
+  const access = projectAccess(context, writable)
   const action = useAction()
   const { cwd, projectSource, projectSkillsDir, projectOverride, projectDisabled } = context
   const title = t(projectSkillsDir ? 'projectChange' : 'projectSet')
-  const close = () => { setDraft(undefined); action.clear() }
+  const close = () => { setDraft(undefined); setInitializeDir(undefined); action.clear() }
+  const confirming = access.initialize && !!initializeDir && initializeDir === projectSkillsDir
+  const initialize = () => action.run(async () => {
+    if (!confirming) return
+    await api.initializeProject({ projectSkillsDir: initializeDir })
+    setInitializeDir(undefined)
+    refresh()
+    toast('projectInitialized')
+  })
   const apply = (input: ProjectBindingRequest) => action.run(async () => {
     await api.projectBinding(input)
     setDraft(undefined)
@@ -131,18 +142,41 @@ export function ProjectBar({ api, context, writable, toast, refresh }: Props) {
   return <section className="nsh-project nsh-box" aria-label={t('project')}>
     <div className="nsh-tags">
       <span className="nsh-chip-tag">{t(projectSource === 'manual' ? 'projectManual' : projectSource === 'auto' ? 'projectAuto' : 'projectNone')}</span>
-      {projectSkillsDir && <span className={writable ? 'nsh-good' : 'nsh-muted'}>{t(writable ? 'projectWritable' : 'projectReadOnly')}</span>}
+      {access.linked && <>
+        <strong>{context.projectName}</strong>
+        <span className={writable ? 'nsh-good' : 'nsh-muted'}>{t(writable ? 'projectLead' : 'projectMember')}</span>
+        {!context.projectInbox && !access.submit && <span>{t(writable ? 'projectWritable' : 'projectReadOnly')}</span>}
+      </>}
     </div>
     {projectSkillsDir && <code dir="ltr">{projectSkillsDir}</code>}
-    {context.projectEmptyReadOnly && <span className="nsh-caution">{t('projectEmptyReadOnly')}</span>}
-    {projectSkillsDir && !writable && !context.canSubmitProject && <span className="nsh-muted">{t('projectExportHint')}</span>}
+    {access.publish && <span>{t('projectLeadRights')}</span>}
+    {!writable && access.submit && <span>{t('projectMemberRights')}</span>}
+    {access.linked && access.reason && context.projectInbox && <span className="nsh-caution">{t(access.reason)}</span>}
+    {access.initialize && projectSkillsDir && <div className="nsh-actions">
+      <button type="button" className="nsh-btn nsh-primary" disabled={action.busy}
+        onClick={() => { action.clear(); setInitializeDir(projectSkillsDir) }}>{t('projectInitialize')}</button>
+    </div>}
+    {context.projectEmptyReadOnly && !context.projectInbox && <span className="nsh-caution">{t('projectEmptyReadOnly')}</span>}
+    {access.linked && !writable && !access.submit && <span className="nsh-muted">{t('projectExportHint')}</span>}
     {projectOverride ? <span className="nsh-muted">{t('projectOverride')}</span> :
       <div className="nsh-actions">
         <button type="button" className="nsh-btn" disabled={action.busy} onClick={() => { action.clear(); setDraft(projectSkillsDir ?? '') }}>{title}</button>
         <button type="button" className="nsh-link" disabled={action.busy || projectSource === 'auto'} onClick={() => apply({ action: 'reset', cwd })}>{t('projectReset')}</button>
         <button type="button" className="nsh-link" disabled={action.busy || projectDisabled} onClick={() => apply({ action: 'clear', cwd })}>{t('projectClear')}</button>
       </div>}
-    {draft === undefined ? <>
+    {confirming ? <Modal title={t('projectInitialize')} close={close} busy={action.busy}>
+      <div className="nsh-form">
+        <p>{t('projectInitializeConfirm')}</p>
+        <strong>{context.projectName}</strong>
+        <code dir="ltr" className="nsh-project-path">{initializeDir}</code>
+        <Notice error={action.error === 'denied' ? 'projectInitializeDenied' : action.error} retry={initialize} disabled={action.busy}/>
+        {action.busy && <Progress/>}
+        <div className="nsh-actions">
+          <button type="button" className="nsh-btn" onClick={close} disabled={action.busy}>{t('cancel')}</button>
+          <button type="button" className="nsh-btn nsh-primary" onClick={initialize} disabled={action.busy}>{t('projectInitializeAction')}</button>
+        </div>
+      </div>
+    </Modal> : draft === undefined ? <>
       <Notice error={action.error} retry={action.retry} disabled={action.busy}/>{action.busy && <Progress/>}
     </> : <Modal title={title} close={close} busy={action.busy}>
       <form className="nsh-form" onSubmit={event => { event.preventDefault(); void save() }}>

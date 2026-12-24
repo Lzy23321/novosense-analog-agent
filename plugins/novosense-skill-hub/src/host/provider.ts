@@ -1,8 +1,9 @@
 import { dirname, join } from 'node:path'
 import { lstat } from 'node:fs/promises'
-import { PLUGIN_ID } from '../shared/constants'
+import { DEFAULT_POLL_INTERVAL_MS, PLUGIN_ID } from '../shared/constants'
 import type { SharedTargetScope } from '../shared/types'
 import { indexDocument, preferences, sharedCatalog } from './catalog'
+import { journalDir } from './publication'
 import { unavailable } from './project-discovery'
 import { atomicText, dir, pinnedDir, readText } from './files'
 import { parseFrontmatter } from './frontmatter'
@@ -23,14 +24,21 @@ interface Provider {
 }
 export interface SkillRegistry { registerProvider(factory: (control: Control) => Provider): () => void }
 async function fingerprint(path: string) {
-  try { const s = await lstat(path, { bigint: true }); return s.mtimeNs + ':' + s.size }
+  try { const s = await lstat(path, { bigint: true }); return [s.ino, s.mtimeNs, s.ctimeNs, s.size].join(':') }
   catch (e) { if (unavailable(e)) return ''; throw e }
 }
 export function registerProviders(registry: SkillRegistry, hub: SkillHub, warn: (error: unknown) => void) {
   const dispose: (() => void)[] = []
   function attach(scope: SharedTargetScope, control: Control): Provider {
     const name = PLUGIN_ID + '-' + scope
-    const observed = new Map<string, string>()
+    const observed = new Map<string, { live: string; queue?: string; stamp: string }>()
+    // A rejection updates only .reviews. Never enumerate receipts or skill files on a timer.
+    async function stamp(root: string, live: string, queue?: string) {
+      const [directory, registry, receipts, inbox] = await Promise.all([
+        fingerprint(live), fingerprint(join(root, 'registry.json')), fingerprint(join(root, '.reviews')), queue ? fingerprint(queue) : '',
+      ])
+      return scope === 'project' && !directory ? '' : [directory, registry, receipts, inbox].join('|')
+    }
     let timer: ReturnType<typeof setInterval> | undefined
     let polling = false, stopped = false
     async function poll() {
@@ -38,39 +46,45 @@ export function registerProviders(registry: SkillRegistry, hub: SkillHub, warn: 
       polling = true
       try {
         let changed = false
-        for (const [path, prev] of observed) {
-          const next = await fingerprint(path)
-          if (stopped) return
-          if (next !== prev) { observed.set(path, next); changed = true }
-          if (scope === 'project' && !next) {
-            try { await lstat(dirname(path)) }
-            catch (e) { if (!unavailable(e)) throw e; observed.delete(path); changed = true }
-          }
+        for (const [root, prev] of observed) {
+          try {
+            const next = await stamp(root, prev.live, prev.queue)
+            if (stopped) return
+            if (next === prev.stamp || await fingerprint(join(root, journalDir))) continue
+            if (!next && !await fingerprint(dirname(root))) observed.delete(root)
+            else prev.stamp = next
+            changed = true
+          } catch (e) { if (!stopped) warn(e) }
         }
         if (!observed.size) { clearInterval(timer); timer = undefined }
         if (changed && !stopped) control.invalidate()
       } catch (e) { if (!stopped) warn(e) } finally { polling = false }
     }
     async function observe(p: Paths) {
-      const root = p.shared(scope)
-      if (!root || stopped) return
-      const path = join(root, 'registry.json')
-      if (!observed.has(path)) {
-        const stamp = await fingerprint(path)
-        if (stopped) return
-        observed.set(path, stamp)
-      }
+      const root = p.shared(scope), live = p.current(scope)
+      if (!root || !live || stopped || observed.has(root)) return
+      try {
+        const initial = await stamp(root, live, p.queues[scope])
+        if (stopped || observed.has(root)) return
+        // An empty initial stamp is valid for a bound project awaiting its first publish.
+        // A panel opened mid-transaction needs another read after commit.
+        const busy = await fingerprint(join(root, journalDir))
+        if (stopped || observed.has(root)) return
+        observed.set(root, { live, queue: p.queues[scope], stamp: busy ? 'writing' : initial })
+      } catch (e) { if (!stopped) warn(e); return }
       if (!timer) {
-        timer = setInterval(() => { void poll() }, Math.max(1000, hub.options.pollIntervalMs || 5000))
+        timer = setInterval(poll, Math.max(1000, hub.options.pollIntervalMs || DEFAULT_POLL_INTERVAL_MS))
         timer.unref()
       }
     }
     const invalidate = () => control.invalidate()
+    hub.observers.add(observe)
     hub.invalidators.add(invalidate)
     function close() {
       stopped = true
       clearInterval(timer)
       observed.clear()
+      hub.observers.delete(observe)
       hub.invalidators.delete(invalidate)
       control.signal.removeEventListener('abort', close)
     }

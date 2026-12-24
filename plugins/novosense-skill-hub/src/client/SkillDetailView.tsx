@@ -2,12 +2,12 @@ import { useCallback, useState } from 'react'
 import { AUTHOR_SKILL_NAME, INDEX_SKILL_NAME, PROTECTED_SHARED_SKILLS } from '../shared/constants'
 import type { SkillFileEntry, SkillHubIdentity, SkillSummary } from '../shared/types'
 import { downloadSkill, type HubApi } from './api'
-import { detailMetadata, isAdmin, isPersonal } from './helpers'
+import { detailMetadata, isAdmin, isPersonal, submissionsFor } from './helpers'
 import { useAction, useResource } from './hooks'
 import { categoryName, useLocale } from './locales'
 import { MarkdownSection, ReferenceFile } from './MarkdownSection'
 import type { Toast } from './toast'
-import { Back, Code, Icon, LintStrip, Modal, Notice, Progress, Skeleton, Switch, Title } from './ui'
+import { Back, Code, Icon, LintStrip, Modal, Notice, Progress, Skeleton, SubmissionBadge, Switch, Title } from './ui'
 
 type SkillKey = Pick<SkillSummary, 'scope' | 'name'>
 const confirmation = {
@@ -46,7 +46,7 @@ export function SkillDetailView({ skill, api, revision, identity, exportForLead,
   const blocked = action.busy || detail.loading || !!detail.error
   const info = detail.data?.summary ?? skill
   const metadata = detailMetadata(info)
-  const submission = info.submission ?? skill.submission
+  const submissions = submissionsFor(skill.submissions || skill.submission ? skill : info)
   const personal = isPersonal(scope)
   const handoff = personal && exportForLead
   const exportLabel = t(handoff ? 'projectExport' : 'export')
@@ -81,6 +81,7 @@ export function SkillDetailView({ skill, api, revision, identity, exportForLead,
         <h2><Title {...info}/></h2>
         <div className="nsh-skill-sub">
           <code>/{name}</code>
+          {personal && submissions.map(item => <SubmissionBadge key={item.targetScope} submission={item} scoped={!!skill.submissions}/>)}
           {metadata.category && <span className="nsh-chip-tag">{categoryName(lang, metadata.category)}</span>}
           {metadata.version && <span className="nsh-chip-tag">{metadata.version}</span>}
         </div>
@@ -97,8 +98,9 @@ export function SkillDetailView({ skill, api, revision, identity, exportForLead,
           onClick={() => prompt('delete')}>{t('delete')}</button>}
       </div>
     </header>
-    {submission?.status === 'rejected' && <section className="nsh-box nsh-danger"><h3>{t('rejection')}</h3><p className="nsh-prose">{submission.rejectionNote}</p>
-      <small>{t('reviewer')} · {submission.reviewer} {submission.reviewedAt && <time dateTime={submission.reviewedAt}>{new Date(submission.reviewedAt).toLocaleString(lang)}</time>}</small></section>}
+    {submissions.map(submission => submission.status === 'rejected' && <section key={submission.targetScope} className="nsh-box nsh-danger">
+      <h3>{t(submission.targetScope)} · {t('rejection')}</h3><p className="nsh-prose">{submission.rejectionNote}</p>
+      <small>{t('reviewer')} · {submission.reviewer} {submission.reviewedAt && <time dateTime={submission.reviewedAt}>{new Date(submission.reviewedAt).toLocaleString(lang)}</time>}</small></section>)}
     <Notice error={detail.error} retry={detail.retry}/>{!confirm && <Notice error={action.error} retry={action.retry}/>}
     {action.busy && <Progress/>}{detail.loading && !detail.data && <Skeleton/>}
     {detail.data && <>

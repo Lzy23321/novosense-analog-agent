@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import { MAX_PACKAGE_BYTES, ROUTE_PREFIX } from '../shared/constants'
-import type { ApproveRequest, DeletePersonalRequest, ImportRequest, ProjectBindingRequest, PublishProjectRequest, RejectRequest, RestorePrevRequest, SetTierRequest, SharedTargetScope, SkillScope, SubmitRequest, ToggleRequest, UnpublishRequest } from '../shared/types'
+import type { ApproveRequest, DeletePersonalRequest, ImportRequest, InitializeProjectRequest, ProjectBindingRequest, PublishProjectRequest, RejectRequest, RestorePrevRequest, SetTierRequest, SharedTargetScope, SkillScope, SubmitRequest, ToggleRequest, UnpublishRequest } from '../shared/types'
 import { codeIs, HubError, requireValue } from './files'
 import type { SkillHub } from './workflow'
 
@@ -58,6 +58,7 @@ export function registerRoutes(web: WebServer, hub: SkillHub, admit: (req: Incom
     ['review/approve', v => hub.approve(v as ApproveRequest)], ['review/reject', v => hub.reject(v as RejectRequest)],
     ['admin/tier', v => hub.setTier(v as SetTierRequest)], ['admin/restore-prev', v => hub.restorePrev(v as RestorePrevRequest)],
     ['export', v => { const { scope, name, cwd } = v as ToggleRequest; return hub.export(scope, name, cwd) }],
+    ['admin/initialize-project', v => hub.initializeProject(v as InitializeProjectRequest)],
     ['admin/publish-project', v => hub.publishProject(v as PublishProjectRequest)],
     ['project-binding', v => hub.projectBinding(v as ProjectBindingRequest)],
     ['import', v => hub.import(v as ImportRequest)],

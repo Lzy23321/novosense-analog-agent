@@ -9,6 +9,7 @@ export type SkillScope =
 export type SharedTargetScope = 'corporate' | 'project'
 export type PersonalScope = 'workspace-personal' | 'global-personal'
 export type CorporateTier = 'core' | 'catalog'
+export type PublicationState = 'published' | 'removed' | 'superseded' | 'unknown'
 export type SubmissionStatus = 'pending' | 'approved' | 'rejected'
 
 export interface LintIssue {
@@ -57,11 +58,13 @@ export interface SkillSummary {
   hasScripts: boolean
   sourcePath: string
   updatedAt?: string
+  submissions?: Partial<Record<SharedTargetScope, NonNullable<SkillSummary['submission']>>>
   submission?: {
     id: string
     targetScope: SharedTargetScope
     targetName: string
     status: SubmissionStatus
+    publicationState?: PublicationState
     rejectionNote?: string
     reviewer?: string
     reviewedAt?: string
@@ -89,6 +92,7 @@ export interface SubmissionSummary {
   category: SkillCategoryId
   note: string
   status: SubmissionStatus
+  publicationState?: PublicationState
   isUpgrade: boolean
   currentVersion?: string
   hasScripts: boolean
@@ -101,6 +105,7 @@ export interface SubmissionSummary {
 }
 
 export interface SubmissionDetail {
+  currentTier?: CorporateTier
   submission: SubmissionSummary
   newRawMarkdown: string
   newBody: string
@@ -156,6 +161,7 @@ export interface SkillHubContextInfo {
   hasProjectSkillsDir: boolean
   canSubmitCorporate: boolean
   canSubmitProject: boolean
+  projectInbox?: 'unlinked' | 'uninitialized' | 'unsafe' | 'readonly' | 'ready'
 }
 
 export interface SkillHubSnapshot {
@@ -173,7 +179,14 @@ export interface ToggleRequest {
   cwd?: string
 }
 
+export interface InitializeProjectRequest {
+  cwd?: string
+  sessionId?: string
+  projectSkillsDir: string
+}
+
 export interface SubmitRequest {
+  projectSkillsDir?: string
   sourceScope: PersonalScope
   name: string
   targetScope: SharedTargetScope
@@ -193,6 +206,7 @@ export interface PublishProjectRequest {
 }
 
 export interface ApproveRequest {
+  projectSkillsDir?: string
   id: string
   targetScope: SharedTargetScope
   tier?: CorporateTier
@@ -200,6 +214,7 @@ export interface ApproveRequest {
 }
 
 export interface RejectRequest {
+  projectSkillsDir?: string
   id: string
   targetScope: SharedTargetScope
   reason: string

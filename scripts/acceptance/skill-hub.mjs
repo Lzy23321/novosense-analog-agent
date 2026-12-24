@@ -107,6 +107,7 @@ if (phase === 'skill-submit') {
   if (!isAdmin) {
     const mine = snap.skills.find(s => s.name === 'my-bandgap-cold-start' && s.scope === 'global-personal')
     assert.equal(mine?.submission?.status, 'approved', 'submitter did not sync approved receipt')
+    assert.equal(mine.submission.publicationState, 'published', 'shared publication did not match the approved receipt')
   }
   console.log('PASS：' + user + ' Skill 公司发布、ns-index 总目录只读路径与跨用户同步校验通过')
 } else {

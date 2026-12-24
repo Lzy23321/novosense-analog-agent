@@ -58,3 +58,40 @@ export async function siteAdminGroup() {
   return { gid, authorized, users }
 }
 // END standalone NSS policy
+
+// A project may use a Linux user-private group, or an explicitly named
+// SGID admin group. Never grant inbox read access to a generic design group.
+export async function projectGroup(uid: number, gid: number, sgid: boolean) {
+  if (!uid || !gid) return
+  const accounts = await lookup('passwd')
+  const owners = accounts.filter(row => Number(row[2]) === uid)
+  if (owners.length !== 1 || !numeric(owners[0][3])) return
+  // A 0755 env/ may belong to a functional group. New non-SGID children
+  // inherit the creator's primary group, never authorize the functional group.
+  if (!sgid) gid = Number(owners[0][3])
+  if (!gid) return
+  const groups = await lookup('group', String(gid))
+  const [group] = groups
+  if (groups.length !== 1 || group.length !== 4 || !numeric(group[2]) || Number(group[2]) !== gid) return
+  const members = new Set(group[3] ? group[3].split(',') : [])
+  const names = new Map<string, number>()
+  const ids = new Set<number>(), aliases = new Set<number>()
+  for (const [name, , id, primary, ...rest] of accounts) {
+    if (rest.length !== 3 || !numeric(id) || !numeric(primary) || names.has(name)) return
+    if (ids.has(Number(id))) aliases.add(Number(id))
+    ids.add(Number(id))
+    names.set(name, Number(id))
+    if (Number(primary) === gid) members.add(name)
+  }
+  const users = new Set<number>()
+  for (const member of members) {
+    const id = names.get(member)
+    if (!accountName.test(member) || !id || aliases.has(id)) return
+    users.add(id)
+  }
+  if (!users.has(uid)) return
+  const personal = names.get(group[0]) === uid && users.size === 1 &&
+    accounts.some(row => Number(row[2]) === uid && Number(row[3]) === gid)
+  if (!personal && !(sgid && /^novalab-[a-zA-Z0-9_-]+-admins$/.test(group[0]))) return
+  return { gid, users, personal }
+}

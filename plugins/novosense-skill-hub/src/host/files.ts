@@ -76,11 +76,13 @@ export async function dir(path: string, mode = 0o700, enforceMode = false) {
     await setDirMode(path, mode)
   }
 }
-export async function entries(path?: string) {
-  if (!path) return []
+export async function directoryEntries(path: string) {
   try {
     return await pinnedDir(path, p => readdir(p, { withFileTypes: true }))
-  } catch (error) { if (codeIs(error, 'ENOENT', 'EACCES', 'ENOTDIR', 'ELOOP')) return []; throw error }
+  } catch (error) { if (!codeIs(error, 'ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'ELOOP')) throw error }
+}
+export async function entries(path?: string) {
+  return path ? await directoryEntries(path) ?? [] : []
 }
 // Anchor every untrusted directory component on a live Linux directory descriptor.
 // Renaming a submission or replacing it with a symlink cannot redirect a later read.

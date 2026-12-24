@@ -160,7 +160,7 @@ test('shared and nested skill symlinks are rejected without moving current or ov
   const { root, shared, live, current, release, deploy } = fixture(t);
   const victim = join(root, 'victim');
   mkdirSync(victim, { mode: 0o700 });
-  for (const name of ['', 'shared-skills', 'skills-submissions', 'telemetry', 'site.env']) {
+  for (const name of ['', 'shared-skills', 'skills-submissions', 'telemetry', 'simulation', 'site.env']) {
     const link = join(shared, name);
     symlinkSync(victim, link);
     const result = release('bad');
@@ -175,6 +175,61 @@ test('shared and nested skill symlinks are rejected without moving current or ov
   assert.notEqual(release('v2', '--sync-builtin-skills', 'auto').status, 0);
   assert.equal(readlinkSync(current), 'releases/v1');
   assert.equal(mode(victim), 0o700);
+});
+
+test('simulation data survives deploy, stage and promotion, including sites without a previous simulation directory', t => {
+  const { shared, releases, deploy, run, current } = fixture(t);
+  const sim = join(shared, 'simulation'), history = join(sim, 'history');
+  deploy('v1');
+  assert.equal(mode(sim), 0o755);
+  assert.equal(mode(history), 0o755);
+  rmSync(sim, { recursive: true });
+  deploy('v2', '--stage');
+  assert.equal(existsSync(sim), false);
+  const promote = () => run('--releases-dir', releases, '--promote', '--sync-builtin-skills', 'skip');
+  const promoted = promote();
+  assert.equal(promoted.status, 0, promoted.stderr);
+  assert.equal(readlinkSync(current), 'releases/v2');
+  const files = [join(sim, 'site.json'), join(history, 'previous.json')];
+  const inodes = files.map(file => {
+    write(file, 'preserved', 0o600);
+    return statSync(file).ino;
+  });
+  deploy('v3');
+  const before = [sim, history, ...files].map(file => statSync(file, { bigint: true }).ctimeNs);
+  deploy('v4', '--stage');
+  assert.deepEqual([sim, history, ...files].map(file => statSync(file, { bigint: true }).ctimeNs), before);
+  assert.equal(promote().status, 0);
+  for (const [i, file] of files.entries()) {
+    assert.equal(read(file), 'preserved');
+    assert.equal(statSync(file).ino, inodes[i]);
+    assert.equal(mode(file), 0o644);
+  }
+});
+
+test('deploy, stage and promotion reject linked simulation entries without touching targets or switching current', t => {
+  const { root, shared, releases, release, deploy, current, run } = fixture(t);
+  const sim = join(shared, 'simulation'), history = join(sim, 'history');
+  const victim = join(root, 'victim');
+  write(victim, 'private', 0o600);
+  deploy('v1');
+  deploy('v2', '--stage');
+  for (const link of [join(sim, 'site.json'), join(history, 'previous.json')]) {
+    for (const makeLink of [symlinkSync, linkSync]) {
+      makeLink(victim, link);
+      assert.notEqual(release('bad').status, 0);
+      assert.notEqual(release('staged', '--stage').status, 0);
+      assert.notEqual(run('--releases-dir', releases, '--promote').status, 0);
+      rmSync(link);
+    }
+  }
+  rmSync(history, { recursive: true });
+  symlinkSync(root, history);
+  assert.notEqual(release('bad').status, 0);
+  assert.equal(mode(root), 0o700);
+  assert.equal(read(victim), 'private');
+  assert.equal(mode(victim), 0o600);
+  assert.equal(readlinkSync(current), 'releases/v1');
 });
 
 test('failed environment check keeps the previous release, and successful auto can exchange live directories using bundled Python', t => {
@@ -461,7 +516,15 @@ test('original owner can migrate an ACL site, including shared patch files, with
   write(site, read(site) + 'NOVOSENSE_ADMIN_GROUP="' + group + '"\n');
   const patch = join(shared, 'site-models.patch.yml');
   write(patch, '[]\n');
+  const sim = join(shared, 'simulation'), history = join(sim, 'history');
+  const records = [join(sim, 'site.json'), join(history, 'previous.json')];
+  for (const file of records) write(file, 'preserved');
   deploy('migrated', '--sync-builtin-skills', 'skip');
+  for (const dir of [sim, history]) assert.equal(mode(dir), 0o2775);
+  for (const file of records) {
+    assert.equal(read(file), 'preserved');
+    assert.equal(mode(file), 0o664);
+  }
   assert.equal(mode(patch), 0o664);
   assert.equal(mode(site), 0o664);
   assert.equal(mode(snapshot), 0o444);
@@ -471,6 +534,9 @@ test('original owner can migrate an ACL site, including shared patch files, with
     assert.equal(mode(path), 0o3777);
     assert.doesNotMatch(execFileSync('getfacl', ['-cp', '--', path], { encoding: 'utf8' }), /^(default:|user:[^:]|group:[^:])/m);
   }
+  chmodSync(records[0], 0o644);
+  deploy('next', '--stage', '--sync-builtin-skills', 'skip');
+  assert.equal(mode(records[0]), 0o644);
   assert.notEqual(release('bad', '--no-shared-dir').status, 0);
   assert.equal(readlinkSync(current), 'releases/migrated');
   assert.equal(mode(root), 0o700);

@@ -499,6 +499,59 @@ derive_shared_root_from_site() {
   printf '%s' "$candidate_root"
 }
 
+# Preserve site-owned simulation data across releases. Only migrate permissions on
+# the publisher's own inodes. Existing sites may predate simulation/ or history/.
+prepare_simulation() {
+  "$lock_node" --input-type=commonjs - "$shared_dir/simulation" "$admin_gid" "$admin_uids" "$stage_mode" "$sync_only" <<'NODE'
+const fs = require('node:fs');
+const { join } = require('node:path');
+const [root, group, users, staged, syncOnly] = process.argv.slice(2);
+const readonly = staged === 'true' || syncOnly === 'true';
+const gid = Number(group);
+const uid = process.getuid();
+const admins = new Set(group ? users.split(',').map(Number) : [uid]);
+const { O_RDONLY, O_DIRECTORY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+
+function visit(path, requiredDir = false) {
+  let entry = fs.lstatSync(path, { throwIfNoEntry: false });
+  if (!entry && requiredDir) {
+    if (readonly) return;
+    fs.mkdirSync(path, { mode: 0o700 });
+    entry = fs.lstatSync(path);
+  }
+  if (!entry && !requiredDir) return; // A concurrent publisher already renamed this entry.
+  const dir = entry.isDirectory();
+  if (!dir && (requiredDir || !entry.isFile() || entry.nlink !== 1))
+    throw Error('refusing symlink, hard link or invalid simulation entry: ' + path);
+  const fd = fs.openSync(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | (dir ? O_DIRECTORY : 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (entry.dev !== st.dev || entry.ino !== st.ino || (!dir && st.nlink !== 1) ||
+        !admins.has(st.uid) || (st.mode & 0o002) || ((st.mode & 0o020) && (!group || st.gid !== gid)))
+      throw Error('unsafe simulation ownership or mode: ' + path);
+    const expected = dir ? (group ? 0o2775 : 0o755) : (group ? 0o664 : 0o644);
+    if (!readonly && st.uid === uid) {
+      if (group && st.gid !== gid) fs.fchownSync(fd, -1, gid);
+      if ((st.mode & 0o7777) !== expected || (group && st.gid !== gid)) fs.fchmodSync(fd, expected);
+    }
+    const checked = fs.fstatSync(fd);
+    const groupReadable = group && !dir && (checked.mode & 0o7777) === 0o644;
+    if ((group && checked.gid !== gid) || (!groupReadable && (checked.mode & 0o7777) !== expected))
+      throw Error('simulation ownership or mode needs migration: ' + path);
+    if (dir) {
+      // Pin the parent directory throughout traversal, even if it is renamed.
+      const parent = '/proc/self/fd/' + fd;
+      if (path === root) visit(join(parent, 'history'), true);
+      for (const name of fs.readdirSync(parent)) {
+        if (path !== root || name !== 'history') visit(join(parent, name));
+      }
+    }
+  } finally { fs.closeSync(fd); }
+}
+visit(root, true);
+NODE
+}
+
 validate_shared_site_readonly() {
   local candidate_shared=$1 release_site=${2:-}
   local parent_dir mode path live_site home_canon key
@@ -523,7 +576,7 @@ validate_shared_site_readonly() {
   [[ -d $shared_dir && ! -L $shared_dir ]] || die "shared directory does not exist or is invalid: $shared_dir"
   parent_dir=$(dirname -- "$shared_dir")
   while [[ ! -e $parent_dir ]]; do parent_dir=$(dirname -- "$parent_dir"); done
-  for path in "$shared_dir/shared-skills" "$shared_dir/skills-submissions" "$shared_dir/telemetry"; do
+  for path in "$shared_dir/shared-skills" "$shared_dir/skills-submissions" "$shared_dir/telemetry" "$shared_dir/simulation"; do
     [[ ! -L $path ]] || die "refusing symlink: $path"
   done
   live_site="$shared_dir/site.env"
@@ -1310,6 +1363,7 @@ if [[ $promote_mode == true ]]; then
     resolved_shared=${explicit_shared:-${target_derived_shared:-$(dirname -- "$releases_dir")/dsh-shared}}
     if [[ -n $explicit_shared || -n $target_derived_shared || $any_group_managed == true || -e $resolved_shared || -L $resolved_shared ]]; then
       validate_shared_site_readonly "$resolved_shared" "$target_dir/config/site.env"
+      prepare_simulation
       prefix="$target_dir"
       sync_builtin_skills
     else
@@ -1473,6 +1527,7 @@ prepare_shared() {
     # Existing live site during --stage: strictly read-only verification of shared root & site.env;
     # never mutate permissions, ACLs, or shared directories before --promote.
     validate_shared_site_readonly "$shared_dir"
+    prepare_simulation
     if [[ -n $admin_group ]]; then
       for path in "$releases_dir" "$releases_root"; do
         admin_owned "$path" && [[ $(stat -c %a -- "$path") == 2775 ]] ||
@@ -1507,7 +1562,7 @@ prepare_shared() {
   acquire_local_lock "$shared_dir"
   parent_dir=$(dirname -- "$shared_dir")
   while [[ ! -e $parent_dir ]]; do parent_dir=$(dirname -- "$parent_dir"); done
-  for path in "$shared_dir/shared-skills" "$shared_dir/skills-submissions" "$shared_dir/telemetry"; do
+  for path in "$shared_dir/shared-skills" "$shared_dir/skills-submissions" "$shared_dir/telemetry" "$shared_dir/simulation"; do
     [[ ! -L $path ]] || die "refusing symlink: $path"
   done
   site="$shared_dir/site.env"
@@ -1642,20 +1697,8 @@ prepare_shared() {
     chmod 0644 -- "$site"
   fi
 
-  local skey
-  local expected_key expected_sub actual_val actual_norm expected_norm
-  for expected_key in NOVOSENSE_SHARED_SKILLS_DIR:shared-skills NOVOSENSE_SKILL_SUBMISSIONS_DIR:skills-submissions NOVOSENSE_TELEMETRY_DIR:telemetry; do
-    skey=${expected_key%%:*}
-    expected_sub=${expected_key#*:}
-    actual_val=${site_vals[$skey]:-}
-    expected_norm="$shared_dir/$expected_sub"
-    [[ -n $actual_val ]] ||
-      die "site.env is missing $skey (expected $expected_norm); align $site, pass --shared-dir, or use --no-shared-dir"
-    [[ $actual_val == /* && $actual_val != *//* && $actual_val != *[\$\~\`]* && $actual_val != */../* && $actual_val != */.. && $actual_val != */./* && $actual_val != */. ]] ||
-      die "site.env $skey must be a canonical static absolute path without dynamic variables, duplicate slashes or relative segments: '$actual_val'"
-    [[ $actual_val == "$expected_norm" ]] ||
-      die "site.env path mismatch: $skey='$actual_val' != '$expected_norm'; align $site, pass --shared-dir, or use --no-shared-dir"
-  done
+  verify_site_shared_alignment "$site" "$shared_dir"
+  prepare_simulation
 
   # Collect current publisher plus all resolvable local/NIS admins from NOVOSENSE_ADMIN_USERS for ACLs.
   local -a acl_users=("$current_user")

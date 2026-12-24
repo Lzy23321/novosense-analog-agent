@@ -2,7 +2,7 @@ import { Children, isValidElement, type ReactElement, type ReactNode } from 'rea
 import { beforeEach, expect, it, vi } from 'vitest'
 import { SkillDetailView } from '../src/client/SkillDetailView'
 import { createApi } from '../src/client/api'
-import { Modal } from '../src/client/ui'
+import { Modal, SubmissionBadge } from '../src/client/ui'
 import type { SkillScope, SkillSummary } from '../src/shared/types'
 
 // Exercise the detail component's action handlers without a browser or a live Host.
@@ -81,4 +81,28 @@ it('切换项目目录时自动失效旧确认框，不会对新项目同名技�
   setProjectDir('/proj/b/skills')
   expect(button('确认下线并移除')).toBeUndefined()
   expect(api.unpublish).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['published', '已发布'], ['removed', '已移除'], ['superseded', '已被替换'],
+  ['unknown', '发布状态未知'], [undefined, '发布状态未知'],
+] as const)('卡片和详情均保留通过记录并显示 %s', (publicationState, label) => {
+  const { view } = details('global-personal', 'bias', false)
+  skill.submission = { id: 'a', status: 'approved', publicationState, targetScope: 'corporate', targetName: 'ns-bias', submittedAt: '' }
+  const badge = view().find(el => el.type === SubmissionBadge)!
+  expect(SubmissionBadge(badge.props).props.children.join('')).toBe('审核已通过 · ' + label)
+})
+
+it('公司和当前项目的提报状态分别显示，切换项目后不会回退到旧项目的兼容字段', () => {
+  const { view } = details('global-personal', 'bias', false, '/a/skills')
+  const corporate = { id: 'a', status: 'approved', publicationState: 'superseded', targetScope: 'corporate', targetName: 'ns-bias', submittedAt: '' } as const
+  const project = { id: 'b', status: 'rejected', targetScope: 'project', targetName: 'bias', rejectionNote: '请补充参考', submittedAt: '' } as const
+  skill.submission = project
+  skill.submissions = { corporate, project }
+  const labels = () => view().filter(el => el.type === SubmissionBadge).map(el => SubmissionBadge(el.props).props.children.join(''))
+  expect(labels()).toEqual(['公司共享 · 审核已通过 · 已被替换', '项目共享 · 已退回'])
+  expect(view().some(el => el.props.children === project.rejectionNote)).toBe(true)
+  skill.submissions = { corporate }
+  expect(labels()).toEqual(['公司共享 · 审核已通过 · 已被替换'])
+  expect(view().some(el => el.props.children === project.rejectionNote)).toBe(false)
 })

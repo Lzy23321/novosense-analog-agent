@@ -120,6 +120,8 @@ describe('公司首批核心 Skill 静态门禁与全链路流转验收', () => 
       const corpProvider = providers.get('novosense-skill-hub-corporate')!
       const listed = await corpProvider.list({ cwd })
       const byName = new Map(listed.map(s => [s.name, s]))
+      expect([...byName.keys()].sort()).toEqual(corpNames)
+      expect(byName.get('ns-skill-creator-lite')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
       expect(byName.get('ns-index')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
       expect(byName.get('ns-analog-canvas')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })
       expect(byName.get('ns-spectre-run')?.invocation).toEqual({ modelInvocable: true, userInvocable: true })

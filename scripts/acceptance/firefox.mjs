@@ -300,6 +300,13 @@ async function verifyBrowser() {
     }
     await visibleText('引用电路')
     await visibleText('创建 Skill')
+    assert.equal(await evaluate("document.querySelectorAll('[data-testid=ns-polish-prompt],.npp-trigger,.npp-menu').length"), 0)
+    if (admin) {
+      await viewport(390, 844)
+      await widthCheck('button[aria-label="创建 Skill"]')
+      await screenshot('composer-390')
+      await viewport(1440, 900)
+    }
   }
   await viewport(1440, 900)
   await call('browsingContext.navigate', { context, url: login, wait: 'complete' })
@@ -329,6 +336,27 @@ async function verifyBrowser() {
     await visibleText('ns skill creator lite')
     assert.doesNotMatch(await evaluate('document.querySelector(".nsh-panel").innerText'), /审核台/, '普通同事不应看到技能审核台')
     await screenshot('member-skill-hub-light')
+    await click('.nsh-panel [role="tab"][id$="-personal"]')
+    await visibleText('审核已通过 · 已发布')
+    await widthCheck('.nsh-card-meta .nsh-status-published')
+    await screenshot('member-skill-publication')
+    await viewport(390, 844)
+    await widthCheck('.nsh-card-meta .nsh-status-published')
+    await widthCheck('.nsh-panel')
+    await screenshot('member-skill-publication-390')
+    await click('.nsh-card .nsh-card-btn', '提报')
+    await visibleText('当前工作区未关联项目')
+    await widthCheck('.nsh-dialog[open] .nsh-targets')
+    assert.ok(await evaluate(`document.querySelector('.nsh-targets input[value="corporate"]')?.checked &&
+      document.querySelector('.nsh-targets input[value="project"]')?.disabled`), '未绑定项目时保留两个选项并禁用项目提报')
+    await screenshot('member-skill-targets-390')
+    await click('.nsh-dialog[open] .nsh-header button')
+    await click('.nsh-card .nsh-card-btn', '详情')
+    await until('详情显示已发布', () => evaluate('document.querySelector(".nsh-drawer .nsh-badge")?.innerText.includes("已发布")'))
+    await widthCheck('.nsh-drawer')
+    await screenshot('member-skill-publication-detail-390')
+    await click('.nsh-drawer-bar button')
+    await viewport(1440, 900)
     await canvasSmoke('light')
     await call('session.end', {})
     return
@@ -357,8 +385,8 @@ async function verifyBrowser() {
   const readManifest = async file => JSON.parse(await readFile(join(base, 'plugins-offline', file), 'utf8'))
   const { plugins, count } = await readManifest('plugins.json')
   const { plugins: installed } = await readManifest('installed-manifest.json')
-  const names = ['@changfenhuang/dsh-genui', 'dsh-better-sidebar', 'dsh-context', 'novosense-analog-canvas', 'novosense-design-library', 'novosense-prompt-polish', 'novosense-sim', 'novosense-skill-hub', 'novosense-svg-preview']
-  assert.equal(count, 9)
+  const names = ['@changfenhuang/dsh-genui', 'dsh-better-sidebar', 'dsh-context', 'novosense-analog-canvas', 'novosense-design-library', 'novosense-sim', 'novosense-skill-hub', 'novosense-svg-preview']
+  assert.equal(count, 8)
   assert.deepEqual(plugins.map(p => p.name).sort(), names)
   assert.deepEqual(installed.map(p => p.name).sort(), [...names, 'dshmarket', 'novosense-account-admin', 'novosense-brand'].sort())
   for (const { description } of plugins) assert.match(description.zh, /\p{Script=Han}/u)
@@ -416,6 +444,10 @@ async function verifyBrowser() {
       return true
     })()`))
     await visibleText('ns bandgap cold start')
+    await widthCheck('.nsh-review-scopes')
+    assert.doesNotMatch(await evaluate('document.querySelector(".nsh-review-scopes").innerText'), /项目共享/)
+    await click('.nsh-review-scopes button:last-child')
+    await screenshot('skill-hub-review-filter')
     await until('打开审核详情', () => evaluate(`(() => {
       const btn = [...document.querySelectorAll('.nsh-list button')].find(el => el.innerText.includes('ns bandgap cold start'))
       if (!btn) return false

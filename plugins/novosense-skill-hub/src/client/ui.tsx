@@ -1,8 +1,16 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react'
 import { MAX_BODY_CHARS, MAX_DESCRIPTION_CHARS, SKILL_CATEGORIES } from '../shared/constants'
-import type { LintReport } from '../shared/types'
-import { skillTitle } from './helpers'
+import type { LintReport, SkillSummary } from '../shared/types'
+import { skillTitle, statusKey } from './helpers'
 import { lintMessage, useLocale, type Key } from './locales'
+
+export function SubmissionBadge({ submission, scoped }: { submission: NonNullable<SkillSummary['submission']>; scoped?: boolean }) {
+  const { t } = useLocale()
+  const state = submission.status === 'approved' ? submission.publicationState ?? 'unknown' : undefined
+  return <span className={'nsh-badge nsh-status-' + (state ?? submission.status)}>
+    {scoped && submission.status !== 'pending' ? t(submission.targetScope) + ' · ' : ''}{t(statusKey(submission))}{state && ' · ' + t(state === 'published' ? 'publicationLive' : state)}
+  </span>
+}
 
 const paths = {
   hub: 'M3 5.5 8.5 4l5.5 1.5v14L8.5 18 3 19.5z M8.5 4v14 M17 4.5l4 14.2-3 .8-4-14.2z',

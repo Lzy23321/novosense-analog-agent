@@ -1,10 +1,11 @@
 import { join, dirname } from 'node:path'
 import { readdir, rm } from 'node:fs/promises'
 import { AUTHOR_SKILL_NAME, CATEGORY_SET, INDEX_SKILL_NAME, MAX_BODY_CHARS, SKILL_CATEGORIES, SKILL_NAME_RE, type SkillCategoryId } from '../shared/constants'
-import type { CorporateTier, PersonalScope, SharedTargetScope, SkillDetail, SkillScope, SkillSummary } from '../shared/types'
-import { atomicText, codeIs, entries, failMissing, HubError, info, MAX_ENTRIES, pinnedDir, readJson, readText, readTree, type Tree } from './files'
+import type { CorporateTier, PersonalScope, PublicationState, SharedTargetScope, SkillDetail, SkillScope, SkillSummary } from '../shared/types'
+import { atomicText, codeIs, directoryEntries, failMissing, HubError, info, MAX_ENTRIES, pinnedDir, readJson, readText, readTree, type Tree } from './files'
 import { formatFrontmatter, parseFrontmatter, scalar } from './frontmatter'
 import { fileEntries, lengthOf, lintTree, scriptPath } from './linter'
+import { journalDir } from './publication'
 import type { Paths } from './paths'
 
 export interface RegistryRow {
@@ -51,11 +52,32 @@ async function counts(path: string) {
   await walk(path, '')
   return { refCount: refs, scriptCount: scripts, hasScripts: scripts > 0 }
 }
-async function scan(root: string | undefined, scope: SkillScope, enabled: boolean, rows: Registry, count: boolean, builtin = false) {
+// Only an enumerated live directory can prove absence. A hidden, broken or
+// unreadable entry is still present, even if scan() omits it from the catalog.
+const publicationId = (id: unknown) => typeof id === 'string' &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) ? id : undefined
+
+export class PublicationIndex {
+  readable = false
+  readonly ids = new Map<string, string | undefined>()
+  state(name: string, receiptId?: string): PublicationState {
+    if (!this.readable || !publicationId(receiptId)) return 'unknown'
+    if (!this.ids.has(name)) return 'removed'
+    const current = this.ids.get(name)
+    if (!current) return 'unknown'
+    return receiptId === current ? 'published' : 'superseded'
+  }
+}
+
+async function scan(root: string | undefined, scope: SkillScope, enabled: boolean, rows: Registry, count: boolean, builtin = false, live?: PublicationIndex) {
   const result: SkillSummary[] = []
   if (!root) return result
-  for (const item of await entries(root)) {
+  const items = await directoryEntries(root)
+  if (!items) return result
+  if (live) live.readable = true
+  for (const item of items) {
     const name = item.name
+    live?.ids.set(name, undefined)
     if (!item.isDirectory() || !SKILL_NAME_RE.test(name) || name.length > 200) continue
     if (!personalScope(scope) && (name === INDEX_SKILL_NAME || (scope === 'corporate') !== name.startsWith('ns-'))) continue
     const path = join(root, name), sourcePath = join(path, 'SKILL.md')
@@ -68,6 +90,7 @@ async function scan(root: string | undefined, scope: SkillScope, enabled: boolea
         catch (e) { if (!personalScope(scope) || !(e instanceof HubError)) throw e }
         const description = typeof data.description === 'string' ? data.description : ''
         if (!personalScope(scope) && (data.name !== name || !description.trim())) return
+        live?.ids.set(name, publicationId(metadata.novosensePublicationId))
         return { name, id: scope + ':' + name, scope, enabled, builtin, description, sourcePath, hasBackup: false,
           tier: scope !== 'corporate' ? 'direct' : alwaysCore(name) || (record?.tier || metadata.tier) === 'core' ? 'core' : 'catalog',
           category: category(record?.category || metadata.category), title: record?.title || scalar(metadata.title) || undefined,
@@ -103,7 +126,7 @@ export function indexDocument(items: SkillSummary[], disk = true) {
   return { raw: formatFrontmatter({ name: INDEX_SKILL_NAME, description, metadata }, overflow
     ? '# 公司技能总目录\n\n' + description + '\n完整分类目录见 references/catalog.md。\n' : body), body, overflow, description }
 }
-export async function sharedCatalog(paths: Paths, scope: SharedTargetScope, prefs: Prefs, count = true) {
+export async function sharedCatalog(paths: Paths, scope: SharedTargetScope, prefs: Prefs, count = true, live?: PublicationIndex) {
   // Keep the package baseline and individually readable entries available while
   // an administrator repairs an invalid registry. Publication still reads strictly.
   let rows: Registry
@@ -114,7 +137,15 @@ export async function sharedCatalog(paths: Paths, scope: SharedTargetScope, pref
   }
   const items = new Map<string, SkillSummary>()
   if (scope === 'corporate') for (const s of await scan(paths.builtinDir, scope, true, {}, count, true)) items.set(s.name, s)
-  for (const s of await scan(paths.current(scope), scope, true, rows, count)) items.set(s.name, s)
+  const root = paths.shared(scope)
+  const busy = async () => {
+    if (!root) return true
+    try { return !!await info(join(root, journalDir)) }
+    catch (e) { if (codeIs(e, 'EACCES', 'EPERM', 'ENOTDIR', 'ELOOP')) return true; throw e }
+  }
+  const index = live && !await busy() ? live : undefined
+  for (const s of await scan(paths.current(scope), scope, true, rows, count, false, index)) items.set(s.name, s)
+  if (index && await busy()) index.readable = false
   const result = [...items.values()]
   for (const s of result) {
     s.enabled = !prefs.disabled.includes(prefKey(paths, scope, s.name))

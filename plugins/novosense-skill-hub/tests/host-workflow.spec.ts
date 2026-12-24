@@ -5,6 +5,7 @@ import { pack, unpack } from '../src/host/tarball'
 import { createHash } from 'node:crypto'
 import { tmpdir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
+import * as submissions from '../src/host/submissions'
 import { SkillHub } from '../src/host/workflow'
 import { resolvePaths } from '../src/host/paths'
 import { identity } from '../src/host/identity'
@@ -109,7 +110,9 @@ describe('分层目录和审核发布', () => {
     await source(raw('第二版', '2'))
     const upgrade = (await submit()).submission
     expect(upgrade).toMatchObject({ isUpgrade: true, currentVersion: '1' })
+    expect((await hub.submission('corporate', upgrade.id, cwd)).currentTier).toBe('core')
     await approve(upgrade)
+    expect((await hub.detail('corporate', 'ns-bandgap', cwd)).summary.tier).toBe('core')
     expect((await hub.detail('corporate', 'ns-bandgap', cwd)).body).toContain('第二版')
     await hub.restorePrev({ scope: 'corporate', name: 'ns-bandgap', cwd })
     const restored = await hub.detail('corporate', 'ns-bandgap', cwd)
@@ -120,9 +123,107 @@ describe('分层目录和审核发布', () => {
     await hub.restorePrev({ scope:'corporate', name:'ns-bandgap', cwd })
     expect((await hub.detail('corporate','ns-bandgap',cwd)).summary).toMatchObject({ version:'2', hasBackup:false })
   })
+  it.each(['corporate', 'project'] as const)('%s 发布编号独立于名称、版本和个人启停，恢复沿用旧编号', async scope => {
+    await mkdir(project)
+    if (scope === 'project') await hub.initializeProject({ cwd, projectSkillsDir: project })
+    const fake = '11111111-1111-4111-8111-111111111111'
+    await source(raw().replace('metadata:', 'metadata:\n  novosensePublicationId: ' + fake))
+    const a = (await submit(scope)).submission
+    const name = a.targetName
+    const state = async (s = a) => (await hub.submission(scope, s.id, cwd)).submission.publicationState
+    const card = async () => (await hub.snapshot(cwd)).skills.find(s => s.scope === 'global-personal')?.submission
+    expect(await state()).toBeUndefined()
+    await approve(a)
+    const currentId = async () => parseFrontmatter((await hub.detail(scope, name, cwd)).rawMarkdown).metadata.novosensePublicationId
+    const id = await currentId()
+    expect(id).not.toBe(fake)
+    expect(await state()).toBe('published')
+    await hub.toggle({ scope, name, enabled: false, cwd })
+    expect(await card()).toMatchObject({ status: 'approved', publicationState: 'published' })
+    await hub.unpublish({ scope, name, cwd })
+    expect(await card()).toMatchObject({ status: 'approved', publicationState: 'removed' })
+    const b = (await submit(scope)).submission
+    expect((await card())?.status).toBe('pending')
+    await approve(b)
+    expect(await currentId()).not.toBe(id)
+    expect(await state()).toBe('superseded')
+    expect(await state(b)).toBe('published')
+    await hub.restorePrev({ scope, name, cwd })
+    expect(await currentId()).toBe(id)
+    expect(await state()).toBe('published')
+    expect(await card()).toMatchObject({ status: 'approved', publicationState: 'superseded' })
+    const live = join(scope === 'corporate' ? join(company, 'current') : project, name)
+    await rm(live, { recursive: true })
+    expect(await state()).toBe('removed')
+    expect((await card())?.publicationState).toBe('removed')
+  })
+  it('刷新中途刚批准的回执不会与批准前的目录比较', async () => {
+    await source(raw())
+    const a = (await submit()).submission
+    const original = submissions.proposals
+    const spy = vi.spyOn(submissions, 'proposals').mockImplementation(async (p, actor, scope) => {
+      if (scope === 'corporate') await approve(a)
+      return original(p, actor, scope)
+    })
+    try {
+      const snapshot = await hub.snapshot(cwd)
+      expect(snapshot.skills.find(s => s.scope === 'global-personal')?.submission?.publicationState).toBe('published')
+      expect(snapshot.revision).toBeLessThan(hub.revision)
+    } finally { spy.mockRestore() }
+  })
+  it('项目直发与重新导入导出的共享包均生成新编号，不能冒充旧发布', async () => {
+    await mkdir(project)
+    await source(raw())
+    await hub.initializeProject({ cwd, projectSkillsDir: project })
+    const a = (await submit('project')).submission
+    await approve(a)
+    const name = a.targetName
+    const pkg = await hub.export('project', name, cwd)
+    const state = async () => (await hub.submission('project', a.id, cwd)).submission.publicationState
+    await hub.publishProject({ sourceScope: 'global-personal', name: 'bandgap', targetName: name, category: 'circuit-design', cwd })
+    expect(await state()).toBe('superseded')
+    await hub.restorePrev({ scope: 'project', name, cwd })
+    expect(await state()).toBe('published')
+    await hub.import({ ...pkg, target: 'project', cwd })
+    expect(await state()).toBe('superseded')
+  })
+  it('缺少编号、文件损坏、目录失联或发布未完成时不误判移除', async () => {
+    await source(raw())
+    const a = (await submit()).submission
+    await approve(a)
+    const current = join(company, 'current')
+    const skill = join(current, a.targetName, 'SKILL.md')
+    const receipt = join(company, '.reviews', createHash('sha256').update(a.id).digest('hex') + '.json')
+    const saved = JSON.parse(await readFile(receipt, 'utf8'))
+    const original = await readFile(skill, 'utf8')
+    expect(parseFrontmatter(original).metadata.novosensePublicationId).toBe(saved.novosensePublicationId)
+    expect(saved.publicationState).toBeUndefined()
+    const unknown = async () => {
+      expect((await hub.snapshot(cwd)).skills.find(s => s.scope === 'global-personal')?.submission)
+        .toMatchObject({ status: 'approved', publicationState: 'unknown' })
+      expect((await hub.submission('corporate', a.id, cwd)).submission.publicationState).toBe('unknown')
+    }
+    await rename(current, current + '-offline')
+    await unknown()
+    await rename(current + '-offline', current)
+    const tx = await Publication.begin(company, async () => {})
+    await tx.move(join(current, a.targetName), join(tx.temp, 'staged'))
+    await unknown()
+    await tx.rollback()
+    await tx.clean()
+    await writeFile(skill, 'broken')
+    await unknown()
+    await writeFile(skill, original.replace(saved.novosensePublicationId, 'invalid'))
+    await unknown()
+    await writeFile(skill, original)
+    delete saved.novosensePublicationId
+    await writeFile(receipt, JSON.stringify(saved))
+    await unknown()
+  })
   it('项目按 Linux 权限收录，退回意见只回到对应个人卡片', async () => {
     await mkdir(project); await source(raw())
     vi.stubEnv('NOVOSENSE_ADMIN_USERS', '')
+    await hub.initializeProject({ cwd, projectSkillsDir: project })
     const rejected = (await submit('project')).submission
     await hub.reject({ id: rejected.id, targetScope: 'project', reason: '请补全脚本参数', cwd })
     expect((await hub.snapshot(cwd)).skills.find(s => s.scope === 'global-personal')?.submission).toMatchObject({
@@ -237,6 +338,7 @@ describe('分层目录和审核发布', () => {
   })
   it.each(['corporate', 'project'] as const)('管理员下线 %s，轮换备份、刷新清单并支持离线恢复', async scope => {
     await mkdir(project)
+    if (scope === 'project') await hub.initializeProject({ cwd, projectSkillsDir: project })
     await source(raw())
     const { submission } = await submit(scope)
     await approve(submission)
@@ -410,6 +512,8 @@ describe('SGID 公司队列 flat-v2', () => {
     expect(detail.submission).toMatchObject({ status: 'pending', reviewer: undefined, rejectionNote: undefined, hasScripts: true })
     expect(detail.scripts[0].content).toContain('print(123)')
     await approve(s)
+    expect((await hub.submission('corporate', s.id, cwd)).submission.publicationState).toBe('published')
+    expect((await hub.snapshot(cwd)).skills.find(v => v.scope === 'global-personal')?.submission?.publicationState).toBe('published')
     await expect(approve(s)).rejects.toMatchObject({ status: 409 })
     await hub.reject({ targetScope: 'corporate', id: legacy.id, reason: '使用新版', cwd })
     expect((await hub.submission('corporate', legacy.id, cwd)).submission.status).toBe('rejected')
@@ -465,4 +569,37 @@ describe('SGID 公司队列 flat-v2', () => {
     await writeFile(cmd, '#!/bin/sh\nexit 2\n')
     await expect(hub.snapshot(cwd)).rejects.toThrow(/NSS/)
   })
+})
+
+it('同一私有技能的两条提报分别跟踪审核和发布，项目切换后仅保留公司记录', async () => {
+  await mkdir(project)
+  await source(raw())
+  await expect(submit('project')).rejects.toMatchObject({ status: 403 })
+  await hub.initializeProject({ cwd, projectSkillsDir: project })
+  const corporate = (await submit()).submission
+  const first = (await submit('project')).submission
+  expect(first.id).toMatch(/^flat-v2\//)
+  const inbox = join(dirname(project), 'skills-submissions')
+  const file = join(inbox, first.id.split('/')[1].split('#')[0] + '.submission.json')
+  expect((await lstat(file)).mode & 0o7777).toBe(0o640)
+  expect((await hub.snapshot(cwd)).pendingReviews).toHaveLength(2)
+  await approve(corporate)
+  await hub.reject({ id: first.id, targetScope: 'project', reason: '补充测试', cwd })
+  const card = async (at = cwd) => (await hub.snapshot(at)).skills.find(s => s.scope === 'global-personal')!
+  expect((await card()).submissions).toMatchObject({
+    corporate: { id: corporate.id, status: 'approved', publicationState: 'published' },
+    project: { id: first.id, status: 'rejected', rejectionNote: '补充测试' },
+  })
+  const next = (await submit('project')).submission
+  await approve(next)
+  await hub.unpublish({ scope: 'project', name: next.targetName, cwd })
+  expect((await card()).submissions).toMatchObject({
+    corporate: { id: corporate.id, publicationState: 'published' },
+    project: { id: next.id, publicationState: 'removed' },
+  })
+  expect((await card(root)).submissions?.project).toBeUndefined()
+  expect((await card(root)).submission?.id).toBe(corporate.id)
+  await chmod(inbox, 0o1777)
+  expect((await hub.snapshot(cwd)).context.canSubmitProject).toBe(false)
+  await expect(submit('project')).rejects.toMatchObject({ status: 403 })
 })

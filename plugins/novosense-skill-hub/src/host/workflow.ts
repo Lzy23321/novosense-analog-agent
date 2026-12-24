@@ -1,16 +1,18 @@
+import { randomUUID } from 'node:crypto'
 import { basename, dirname, join, resolve } from 'node:path'
 import { realpath, rename, rm } from 'node:fs/promises'
 import { AUTHOR_SKILL_NAME, INDEX_SKILL_NAME, PROTECTED_SHARED_SKILLS } from '../shared/constants'
-import type { ApproveRequest, CorporateTier, DeletePersonalRequest, ImportRequest, LintIssue, ProjectBindingRequest, PublishProjectRequest, RejectRequest, RestorePrevRequest, SetTierRequest, SharedTargetScope, SkillHubIdentity, SkillHubSnapshot, SkillScope, SubmitRequest, ToggleRequest, UnpublishRequest } from '../shared/types'
-import { category, detail, findSkill, personalCatalog, personalScope, preferences, prefKey, registry, sharedCatalog, skillTree, writeIndex, type RegistryRow } from './catalog'
+import type { ApproveRequest, CorporateTier, DeletePersonalRequest, ImportRequest, InitializeProjectRequest, LintIssue, ProjectBindingRequest, PublishProjectRequest, RejectRequest, RestorePrevRequest, SetTierRequest, SharedTargetScope, SkillHubIdentity, SkillHubSnapshot, SkillScope, SubmitRequest, ToggleRequest, UnpublishRequest } from '../shared/types'
+import { category, detail, findSkill, personalCatalog, personalScope, preferences, prefKey, PublicationIndex, registry, sharedCatalog, skillTree, writeIndex, type RegistryRow } from './catalog'
 import { atomicText, codeIs, dir, failMissing, HubError, info, pinnedDir, readJson, readTree, relativeFile, requireValue, temporary, validName, writeTree, type Tree } from './files'
 import { parseFrontmatter, rewrite, scalar } from './frontmatter'
-import { admin, canSubmit, identity } from './identity'
+import { admin, canSubmit, identity, projectSubmissionState } from './identity'
 import { lengthOf, requireClean } from './linter'
 import { resolvePaths, type Options, type Paths } from './paths'
 import { createProposal, mirrorReview, noteText, proposals, readProposal, receiptPath, sharedScope, submissionDetail, type Proposal } from './submissions'
 import { pack, unpack } from './tarball'
 import { browseProjectDirs, updateBinding, verifyProjectTarget } from './project-binding'
+import { initializeInbox, projectInbox } from './project-inbox'
 import { normalizeHome } from './project-discovery'
 import { removePersonalSkill } from './personal'
 import { exclusive, Publication } from './publication'
@@ -45,8 +47,10 @@ async function manage<T>(p: Paths, actor: SkillHubIdentity, scope: SharedTargetS
     await p.sharedDir(scope, p.current(scope)!)
     await p.sharedDir(scope, p.backup(scope)!)
     const rebuild = async () => { if (scope === 'corporate') await writeIndex(p) }
-    const coManaged = scope === 'corporate' && !!process.env.NOVOSENSE_ADMIN_GROUP
-    const tx = await Publication.begin(root, rebuild, coManaged ? 0o664 : 0o644)
+    const group = scope === 'project' ? (await p.projectPolicy())?.group : undefined
+    const coManaged = scope === 'corporate' ? !!process.env.NOVOSENSE_ADMIN_GROUP : group && !group.personal
+    const groupWrite = scope !== 'project' || !!group
+    const tx = await Publication.begin(root, rebuild, coManaged ? 0o664 : 0o644, groupWrite)
     let result: T
     try {
       result = await action(tx)
@@ -89,7 +93,8 @@ async function savePrevious(tx: Publication, p: Paths, scope: SharedTargetScope,
   await tx.replaceText(backup + '.json', JSON.stringify(toRow(row)))
 }
 function reviewed(s: Proposal, actor: SkillHubIdentity, status: 'approved' | 'rejected', rejectionNote?: string): Proposal {
-  return { ...s, status, reviewer: actor.username, reviewedAt: new Date().toISOString(), rejectionNote }
+  const { publicationState, novosensePublicationId, ...proposal } = s
+  return { ...proposal, status, reviewer: actor.username, reviewedAt: new Date().toISOString(), rejectionNote }
 }
 
 async function publish(tx: Publication, p: Paths, actor: SkillHubIdentity, scope: SharedTargetScope,
@@ -104,9 +109,13 @@ async function publish(tx: Publication, p: Paths, actor: SkillHubIdentity, scope
   const tier = scope === 'project' ? 'direct' : name === AUTHOR_SKILL_NAME ? 'core' : requestedTier || (prev?.tier === 'core' ? 'core' : 'catalog')
   const row: RegistryRow = { name, title: scalar(meta.title) || undefined, category: s.category, tier, version, author: scalar(meta.author) || s.submitter,
     reviewedBy: actor.username, updatedAt: new Date().toISOString() }
-  tree.set('SKILL.md', rewrite(raw, name, { category: row.category, tier, version, author: row.author }))
+  // A new publication never inherits an ID from a submission or imported archive.
+  // restorePrev moves the original tree intact, retaining its publication identity.
+  const novosensePublicationId = randomUUID()
+  tree.set('SKILL.md', rewrite(raw, name, { category: row.category, tier, version, author: row.author, novosensePublicationId }))
   const stage = join(tx.temp, 'next')
-  const treeMode = scope === 'corporate' && !process.env.NOVOSENSE_ADMIN_GROUP ? 0o755 : 0o775
+  const groupWrite = scope === 'corporate' ? !!process.env.NOVOSENSE_ADMIN_GROUP : !!(await p.projectPolicy())?.group
+  const treeMode = groupWrite ? 0o775 : 0o755
   await writeTree(stage, tree, treeMode)
   const live = join(p.current(scope)!, name)
   if (await info(live)) {
@@ -119,7 +128,7 @@ async function publish(tx: Publication, p: Paths, actor: SkillHubIdentity, scope
   }
   await tx.move(stage, live)
   await updateRegistry(tx, p, scope, row)
-  return { publishedName: name, version }
+  return { publishedName: name, version, novosensePublicationId }
 }
 
 async function directPublish(p: Paths, tree: Tree, name: string, group: unknown, expected?: string, requireExpected = false) {
@@ -139,6 +148,7 @@ async function directPublish(p: Paths, tree: Tree, name: string, group: unknown,
 export class SkillHub {
   revision = 0
   readonly changes = new Set<(revision: number) => void>()
+  readonly observers = new Set<(p: Paths) => Promise<void>>()
   readonly invalidators = new Set<() => void>()
   constructor(readonly options: Options = {}, private readonly sessionCwd?: (id: string) => string | undefined) {}
   notify = () => {
@@ -151,33 +161,56 @@ export class SkillHub {
     return this.revision
   }
   async snapshot(cwd?: string, sessionId?: string): Promise<SkillHubSnapshot> {
+    const revision = this.revision
     const p = await resolvePaths(this.options, (sessionId && this.sessionCwd?.(sessionId)) || cwd)
     const actor = await identity(p), prefs = await preferences(p)
-    const [corp, project, ws, home, companyQ, projectQ] = await Promise.all([
-      sharedCatalog(p, 'corporate', prefs), sharedCatalog(p, 'project', prefs), personalCatalog(p, 'workspace-personal'),
-      personalCatalog(p, 'global-personal'), proposals(p, actor, 'corporate'), proposals(p, actor, 'project'),
+    await Promise.all(Array.from(this.observers, observe => observe(p)))
+    // A receipt is committed after its live tree. Never pair a fresh approval
+    // with a directory listing taken before that approval.
+    const shared = async (scope: SharedTargetScope) => {
+      const queue = await proposals(p, actor, scope)
+      const live = queue.some(q => q.status === 'approved' && q.submitter === actor.username) ? new PublicationIndex() : undefined
+      const skills = await sharedCatalog(p, scope, prefs, true, live)
+      if (queue.some(q => q.status === 'pending')) {
+        const versions = new Map(skills.map(s => [s.name, s.version]))
+        for (const q of queue) if (q.status === 'pending') {
+          q.currentVersion = versions.get(q.targetName)
+          q.isUpgrade = versions.has(q.targetName)
+        }
+      }
+      return { queue, skills, live }
+    }
+    const [corporate, project, ws, home] = await Promise.all([
+      shared('corporate'), shared('project'), personalCatalog(p, 'workspace-personal'), personalCatalog(p, 'global-personal'),
     ])
-    const queue = [...companyQ, ...projectQ].sort((a,b) => b.submittedAt.localeCompare(a.submittedAt) || b.id.localeCompare(a.id))
+    const queue = [...corporate.queue, ...project.queue].sort((a,b) => b.submittedAt.localeCompare(a.submittedAt) || b.id.localeCompare(a.id))
     for (const s of [...ws, ...home]) {
-      const proposal = queue.find(q => q.submitter === actor.username && q.sourceName === s.name && q.sourceScope === s.scope && (!q.workspace || q.workspace === p.cwd))
-      if (proposal) {
+      for (const proposal of queue) {
+        if (proposal.submitter !== actor.username || proposal.sourceName !== s.name || proposal.sourceScope !== s.scope ||
+            (proposal.workspace && proposal.workspace !== p.cwd) || s.submissions?.[proposal.targetScope]) continue
         const { id, targetScope, targetName, status, rejectionNote, reviewer, reviewedAt, submittedAt } = proposal
-        s.submission = { id, targetScope, targetName, status, rejectionNote, reviewer, reviewedAt, submittedAt }
+        const live = targetScope === 'corporate' ? corporate.live : project.live
+        const publicationState = status === 'approved' ? live?.state(targetName, proposal.novosensePublicationId) : undefined
+        s.submissions ??= {}
+        s.submissions[targetScope] = { id, targetScope, targetName, status, publicationState, rejectionNote, reviewer, reviewedAt, submittedAt }
+        s.submission ??= s.submissions[targetScope]
+        if (s.submissions.corporate && s.submissions.project) break
       }
     }
-    return { revision: this.revision, identity: actor, skills: [...corp, ...project, ...ws, ...home],
+    const inbox = await projectSubmissionState(p, actor.username)
+    return { revision, identity: actor, skills: [...corporate.skills, ...project.skills, ...ws, ...home],
       pendingReviews: queue.filter(q => q.status === 'pending' && (q.targetScope === 'corporate' ? actor.isCorporateAdmin : actor.isProjectAdmin)),
       context: { cwd: p.cwd, corporateSkillsDir: p.companyRoot, projectRoot: p.projectRoot, projectName: p.projectRoot && basename(p.projectRoot),
         projectSkillsDir: p.hasProjectSkillsDir ? p.project : undefined, hasProjectSkillsDir: p.hasProjectSkillsDir,
         projectSource: !p.hasProjectSkillsDir ? 'unlinked' : p.projectManual ? 'manual' : 'auto',
         projectOverride: p.projectOverride, projectDisabled: p.projectDisabled, projectEmptyReadOnly: p.projectEmptyReadOnly,
-        canSubmitCorporate: await canSubmit(p, 'corporate', actor.username), canSubmitProject: await canSubmit(p, 'project', actor.username) } }
+        canSubmitCorporate: await canSubmit(p, 'corporate', actor.username), projectInbox: inbox, canSubmitProject: inbox === 'ready' } }
   }
   async browseProject(path?: string, cwd?: string, sessionId?: string) {
     const p = await resolvePaths(this.options, (sessionId && this.sessionCwd?.(sessionId)) || cwd)
     return browseProjectDirs(p, path)
   }
-  async projectBinding(input: ProjectBindingRequest) {
+  private async boundPaths(input: ProjectBindingRequest | InitializeProjectRequest) {
     let effectiveCwd = input.cwd
     if (this.sessionCwd) {
       requireValue(typeof input.sessionId === 'string' && input.sessionId.length > 0, '请从当前会话工作区修改项目关联', 403)
@@ -190,7 +223,31 @@ export class SkillHub {
     } else {
       requireValue(typeof input.cwd === 'string' && input.cwd.length > 0, '请选择要关联的工作区')
     }
-    const p = await resolvePaths(this.options, effectiveCwd)
+    return resolvePaths(this.options, effectiveCwd)
+  }
+  async initializeProject(input: InitializeProjectRequest) {
+    const p = await this.boundPaths(input)
+    checkProjectTarget(p, input.projectSkillsDir, true)
+    const actor = await identity(p)
+    admin(actor, 'project')
+    const inbox = await projectInbox(p)
+    if (inbox.state === 'flat') return { ok: true, revision: this.revision }
+    requireValue(inbox.state === 'uninitialized', '请核对项目提报箱与管理员组，已有目录不会被覆盖', 403)
+    await manage(p, actor, 'project', async tx => {
+      const locked = await projectInbox(p)
+      if (locked.state === 'flat') return
+      requireValue(locked.state === 'uninitialized', '提报箱已变更，请刷新后重试', 409)
+      const root = p.shared('project')!
+      await p.sharedDir('project', join(root, '.reviews'), 0o731)
+      const registryPath = join(root, 'registry.json')
+      if (!await info(registryPath)) await tx.replaceText(registryPath, '[]')
+      else await registry(p, 'project')
+      await initializeInbox(p)
+    })
+    return { ok: true, revision: this.changed() }
+  }
+  async projectBinding(input: ProjectBindingRequest) {
+    const p = await this.boundPaths(input)
     const result = await updateBinding(p, input)
     return { ok: true, ...result, revision: this.changed() }
   }
@@ -268,11 +325,12 @@ export class SkillHub {
     const { tree } = await this.load(input.sourceScope, input.name, p.cwd)
     requireClean(tree, input.sourceScope, input.name)
     const result = await directPublish(p, tree, input.targetName, input.category, input.projectSkillsDir, Boolean(this.sessionCwd))
-    return { ok: true, ...result, revision: this.changed() }
+    return { ok: true, publishedName: result.publishedName, version: result.version, revision: this.changed() }
   }
   async submit(input: SubmitRequest) {
     requireValue(personalScope(input.sourceScope), '只可提报个人技能')
     const p = await resolvePaths(this.options, input.cwd)
+    if (input.targetScope === 'project') checkProjectTarget(p, input.projectSkillsDir, Boolean(this.sessionCwd))
     const { tree } = await this.load(input.sourceScope, input.name, input.cwd)
     requireClean(tree, input.sourceScope, input.name)
     const submission = await createProposal(p, await identity(p), tree, { ...input, sourceName: input.name, category: category(input.category) })
@@ -288,11 +346,12 @@ export class SkillHub {
     sharedScope(scope)
     if (input.tier !== undefined) validTier(input.tier)
     const p = await resolvePaths(this.options, input.cwd), actor = await identity(p)
+    if (scope === 'project') checkProjectTarget(p, input.projectSkillsDir, Boolean(this.sessionCwd))
     const result = await manage(p, actor, scope, async tx => {
       const { submission: s, tree } = await readProposal(p, actor, scope, id)
       requireValue(s.status === 'pending', '这条提报已经审核', 409)
       const published = await publish(tx, p, actor, scope, tree, s, input.tier)
-      const decision = reviewed(s, actor, 'approved')
+      const decision = { ...reviewed(s, actor, 'approved'), novosensePublicationId: published.novosensePublicationId }
       await saveDecision(tx, p, scope, decision)
       return { ...published, decision }
     })
@@ -303,6 +362,7 @@ export class SkillHub {
     sharedScope(input.targetScope)
     noteText(input.reason, true)
     const p = await resolvePaths(this.options, input.cwd), actor = await identity(p)
+    if (input.targetScope === 'project') checkProjectTarget(p, input.projectSkillsDir, Boolean(this.sessionCwd))
     const decision = await manage(p, actor, input.targetScope, async tx => {
       const { submission: s } = await readProposal(p, actor, input.targetScope, input.id, false)
       requireValue(s.status === 'pending', '这条提报已经审核', 409)
@@ -386,6 +446,7 @@ export class SkillHub {
     if (target === 'project') {
       await directPublish(p, tree, name, input.category, input.projectSkillsDir, Boolean(this.sessionCwd))
     } else if (target === 'corporate-submission' || target === 'project-submission') {
+      if (target === 'project-submission') checkProjectTarget(p, input.projectSkillsDir, Boolean(this.sessionCwd))
       await createProposal(p, await identity(p), tree, { sourceName: source, targetName: name, targetScope: target === 'corporate-submission' ? 'corporate' : 'project',
         category: category(input.category ?? parsed.metadata.category), note: input.note ?? '' })
     } else {

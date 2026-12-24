@@ -134,7 +134,7 @@
     },
     "plugins/novosense-skill-hub/tests/client-helpers.spec.ts": {
       "tests": 34,
-      "assertions": 127
+      "assertions": 130
     },
     "plugins/novosense-skill-hub/tests/client-project.spec.ts": {
       "tests": 3,
@@ -142,7 +142,7 @@
     },
     "plugins/novosense-skill-hub/tests/corporate-skills.spec.ts": {
       "tests": 2,
-      "assertions": 26
+      "assertions": 28
     },
     "plugins/novosense-skill-hub/tests/host-format.spec.ts": {
       "tests": 8,
@@ -193,8 +193,8 @@
       "assertions": 44
     },
     "scripts/tests/deploy-shared.test.mjs": {
-      "tests": 17,
-      "assertions": 249
+      "tests": 19,
+      "assertions": 271
     },
     "scripts/tests/eval-agent.test.mjs": {
       "tests": 15,

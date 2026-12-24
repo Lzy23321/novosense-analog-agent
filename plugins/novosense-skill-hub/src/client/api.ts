@@ -1,6 +1,6 @@
 import { HUB_ERROR_CODES, MAX_PACKAGE_BYTES, ROUTE_PREFIX } from '../shared/constants'
 import type {
-  ApproveRequest, CorporateTier, DeletePersonalRequest, ExportResponse, ImportRequest, ProjectBindingRequest, ProjectBrowseResponse, PublishProjectRequest, RejectRequest, RestorePrevRequest,
+  ApproveRequest, CorporateTier, DeletePersonalRequest, ExportResponse, ImportRequest, InitializeProjectRequest, ProjectBindingRequest, ProjectBrowseResponse, PublishProjectRequest, RejectRequest, RestorePrevRequest,
   SetTierRequest, SharedTargetScope, SkillDetail, SkillHubSnapshot, SkillScope, SubmissionDetail,
   SubmissionSummary, SubmitRequest, ToggleRequest, UnpublishRequest,
 } from '../shared/types'
@@ -44,6 +44,8 @@ export function createApi(session: SessionScope) {
     file: (skill: SkillKey, relPath: string, signal?: AbortSignal) => get<ResourceFile>('file', { scope: skill.scope, name: skill.name, relPath }, signal),
     submission: (id: string, targetScope: SharedTargetScope, signal?: AbortSignal) =>
       get<SubmissionDetail>('submission', { id, targetScope }, signal),
+    initializeProject: (data: Pick<InitializeProjectRequest, 'projectSkillsDir'>) =>
+      post<Mutation>('admin/initialize-project', { sessionId: session.sessionId, ...data }),
     publishProject: (data: PublishProjectRequest) => post<Mutation & { publishedName: string; version: string }>('admin/publish-project', data),
     browseProject: (path?: string, signal?: AbortSignal) => get<ProjectBrowseResponse>('project-browse', { path: path || undefined, sessionId: session.sessionId }, signal),
     projectBinding: (data: ProjectBindingRequest) => post<Mutation & { path?: string; warning?: string }>('project-binding', { sessionId: session.sessionId, ...data }),

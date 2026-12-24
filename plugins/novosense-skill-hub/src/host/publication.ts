@@ -24,14 +24,14 @@ export async function exclusive<T>(root: string, fn: () => Promise<T>) {
 }
 type Undo = { move: [string, string] } | { file: string; saved?: string }
 interface Journal { host: string; committed: boolean; actions: Undo[] }
-const journalDir = '.skill-hub-publication'
+export const journalDir = '.skill-hub-publication'
 const manifest = 'transaction.json'
 export class Publication {
   readonly temp: string
   private constructor(private root: string, private journal: Journal, private fileMode: number) {
     this.temp = join(root, journalDir)
   }
-  private persist() { return atomicText(join(this.temp, manifest), JSON.stringify(this.journal), 0o664) }
+  private persist() { return atomicText(join(this.temp, manifest), JSON.stringify(this.journal), this.fileMode) }
   private key(path: string) { return relativeFile(relative(this.root, path)) }
   private async path(key: string) {
     const path = join(this.root, relativeFile(key))
@@ -39,7 +39,7 @@ export class Publication {
     requireValue(parent === root || parent.startsWith(root + '/'), '发布记录的目标目录越界', 403)
     return path
   }
-  static async begin(root: string, rebuild: () => Promise<void>, fileMode = 0o644) {
+  static async begin(root: string, rebuild: () => Promise<void>, fileMode = 0o644, groupWrite = true) {
     const existing = join(root, journalDir)
     if (await info(existing)) {
       const saved = await readJson<Journal>(join(existing, manifest))
@@ -54,9 +54,9 @@ export class Publication {
     const journal = { host: hostname(), committed: false, actions: [] }
     const tx = new Publication(root, journal, fileMode)
     const staging = temporary(root)
-    await dir(staging, 0o775)
+    await dir(staging, groupWrite ? 0o775 : 0o755)
     try {
-      await atomicText(join(staging, manifest), JSON.stringify(journal), 0o664)
+      await atomicText(join(staging, manifest), JSON.stringify(journal), fileMode)
       // Both directories always contain a manifest. rename cannot overwrite a
       // competing nonempty journal, even when another NFS host owns it.
       await rename(staging, tx.temp)
@@ -77,7 +77,7 @@ export class Publication {
     let saved: string | undefined
     if (await info(path)) {
       const backup = temporary(this.temp)
-      await atomicText(backup, await readText(path), 0o664)
+      await atomicText(backup, await readText(path), this.fileMode)
       saved = this.key(backup)
     }
     this.journal.actions.push({ file: this.key(path), saved })

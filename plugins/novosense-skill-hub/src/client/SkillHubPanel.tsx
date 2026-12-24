@@ -1,23 +1,23 @@
 import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { SKILL_CATEGORIES } from '../shared/constants'
-import type { SkillSummary, SubmissionSummary } from '../shared/types'
+import type { SharedTargetScope, SkillSummary, SubmissionSummary } from '../shared/types'
 import type { ClientContext, SessionScope } from './client-context'
 import { service } from './client-context'
 import { createApi, type HubApi } from './api'
 import { citeSkill } from './composer-insert'
-import { detailMetadata, groupsFor, isAdmin, isPersonal, matchesFilter, statusKey, type LibraryTab } from './helpers'
+import { detailMetadata, groupsFor, isPersonal, matchesFilter, submissionsFor, type LibraryTab } from './helpers'
 import { useAction, useResource } from './hooks'
 import { ImportModal } from './ImportModal'
 import { categoryName, useLocale } from './locales'
 import { ProjectBar } from './ProjectBar'
-import { ReviewList, ReviewView } from './ReviewView'
+import { reviewQueue, ReviewList, ReviewView, type ReviewScope } from './ReviewView'
 import { SkillDetailView } from './SkillDetailView'
 import { SubmitModal } from './SubmitModal'
 import type { Toast } from './toast'
-import { Icon, IconButton, Notice, Skeleton, Switch, TabStrip, Title } from './ui'
+import { Icon, IconButton, Notice, Skeleton, SubmissionBadge, Switch, TabStrip, Title } from './ui'
 
 type Tab = LibraryTab | 'reviews'
-type Selection = { view: 'skill' | 'submit'; id: string } | { view: 'review'; id: string; target: string } | { view: 'import' }
+type Selection = { view: 'skill' | 'submit'; id: string } | { view: 'review'; id: string; target: SharedTargetScope } | { view: 'import' | 'bind' }
 interface PanelProps {
   ctx: ClientContext; scope: SessionScope; visible: boolean; toast: Toast
   subscribe(listener: (baseline?: number) => void): () => void
@@ -60,7 +60,7 @@ function SkillCard({ skill, api, open, submit, cite, toast, refresh }: {
     <div className="nsh-card-foot">
       <div className="nsh-card-meta">
         {meta.category && <span className="nsh-chip-tag">{categoryName(lang, meta.category)}</span>}
-        {privateSkill && skill.submission && <span className={'nsh-badge nsh-status-' + skill.submission.status}>{t(statusKey(skill.submission))}</span>}
+        {privateSkill && submissionsFor(skill).map(item => <SubmissionBadge key={item.targetScope} submission={item} scoped={!!skill.submissions}/>)}
       </div>
       <div className="nsh-card-foot-acts">
         {privateSkill && <button type="button" className="nsh-card-btn" onClick={submit}>{t('submit')}</button>}
@@ -105,24 +105,31 @@ function Hub({ ctx, scope, visible, subscribe, toast }: PanelProps) {
   const api = useMemo(() => createApi({ sessionId, cwd: effectiveCwd }), [sessionId, effectiveCwd])
   const tabsId = useId()
   const [selectedTab, setTab] = useState<Tab>('corporate')
-  const [selected, select] = useState<Selection>()
+  const projectSkillsDir = data?.context.projectSkillsDir
+  const [selection, setSelection] = useState<{ view: Selection; projectSkillsDir?: string }>()
+  // Never reuse a draft, file or review decision after the workspace is rebound.
+  const selected = selection?.projectSkillsDir === projectSkillsDir ? selection?.view : undefined
+  const select = (view: Selection) => setSelection({ view, projectSkillsDir })
+  const back = useCallback(() => setSelection(undefined), [])
+  useEffect(() => { if (selection && !selected) back() }, [selection, selected, back])
+  const [reviewScope, setReviewScope] = useState<ReviewScope>('reviewAll')
   const [query, setQuery] = useState('')
   const search = useRef<HTMLInputElement>(null)
   const [category, setCategory] = useState('')
-  const authorized = !!(data?.identity.isCorporateAdmin || data?.identity.isProjectAdmin)
+  const { pending, filters, active } = reviewQueue(data, reviewScope)
+  const authorized = filters.length > 1
   const tab = selectedTab === 'reviews' && !authorized ? 'corporate' : selectedTab
   const all = data?.skills ?? []
   const enabledCount = all.filter(s => s.enabled).length
-  const pending = data?.pendingReviews.filter(item => item.status === 'pending' && isAdmin(data.identity, item.targetScope)) ?? []
   const tabs: { key: Tab; count: number }[] = [{ key: 'corporate', count: all.filter(s => s.scope === 'corporate').length }]
   tabs.push({ key: 'project', count: all.filter(s => s.scope === 'project').length })
   tabs.push({ key: 'personal', count: all.filter(s => isPersonal(s.scope)).length })
   if (authorized) tabs.push({ key: 'reviews', count: pending.length })
   const matches = all.filter(s => matchesFilter(s, query, category))
-  const reviews = pending.filter(s => matchesFilter({ ...s, name: s.targetName }, query, category))
+  const reviews = pending.filter(s => (active === 'reviewAll' || active === s.targetScope) &&
+    matchesFilter({ ...s, name: s.targetName }, query, category))
   const skill = selected && (selected.view === 'skill' || selected.view === 'submit') ? all.find(s => s.id === selected.id) : undefined
   const review = selected?.view === 'review' ? pending.find(s => s.id === selected.id && s.targetScope === selected.target) : undefined
-  const back = useCallback(() => select(undefined), [])
   const cite = (name: string) => { if (!citeSkill(ctx, sessionId, name)) toast('insertError', true) }
   const openReview = (item: SubmissionSummary) => select({ view: 'review', id: item.id, target: item.targetScope })
   const filtered = !!query.trim() || !!category
@@ -131,7 +138,7 @@ function Hub({ ctx, scope, visible, subscribe, toast }: PanelProps) {
   return <section className="nsh-panel" aria-label={t('hub')}>
     <div className="nsh-panel-scroll">
       <Notice error={snapshot.error} retry={snapshot.retry}/>
-      {review ? <ReviewView key={review.id} item={review} {...{ api, revision, back, refresh, toast }}/>
+      {review && data ? <ReviewView key={review.targetScope + '/' + review.id} item={review} context={data.context} {...{ api, revision, back, refresh, toast }}/>
       : <>
         <header className="nsh-header">
           <div className="nsh-header-title">
@@ -149,7 +156,13 @@ function Hub({ ctx, scope, visible, subscribe, toast }: PanelProps) {
         {data && <>
           <TabStrip id={tabsId} label={t('hub')} active={tab} select={key => { setTab(key); back() }}
             items={tabs.map(item => ({ ...item, label: t(item.key), pending: item.key === 'reviews' && item.count > 0 }))}/>
-          {tab === 'project' && <ProjectBar {...{ api, refresh, toast }} context={data.context} writable={data.identity.isProjectAdmin}/>}
+          {tab === 'project' && <ProjectBar key={projectSkillsDir ?? ''} {...{ api, refresh, toast }} context={data.context}
+            openPicker={selected?.view === 'bind'} writable={data.identity.isProjectAdmin}/>}
+          {tab === 'reviews' && <div className="nsh-chips nsh-review-scopes" role="group" aria-label={t('reviewScope')}>
+            {filters.map(({ key, count }) => <button type="button" className="nsh-chip" key={key} aria-pressed={active === key}
+              onClick={() => setReviewScope(key)}>{t(key)}{key === 'project' && data.context.projectName && ' · ' + data.context.projectName}
+              <span>{count}</span></button>)}
+          </div>}
           <div className="nsh-filter">
             <div className="nsh-search">
               <Icon name="search" size={14}/>
@@ -164,7 +177,7 @@ function Hub({ ctx, scope, visible, subscribe, toast }: PanelProps) {
             </div>
           </div>
           <div className="nsh-list" id={tabsId + '-pane'} role="tabpanel" aria-labelledby={tabsId + '-' + tab}>
-            {tab === 'reviews' ? (filtered && !reviews.length ? <p className="nsh-empty">{t('noMatches')}</p> : <ReviewList items={reviews} select={openReview}/>) :
+            {tab === 'reviews' ? (filtered && !reviews.length ? <p className="nsh-empty">{t('noMatches')}</p> : <ReviewList items={reviews} select={openReview} projectName={data.context.projectName}/>) :
               groupsFor(tab, matches).map(group => {
                 const list = group.items.length ? group.items.map(s =>
                   <SkillCard key={s.id} skill={s} {...{ api, cite, toast, refresh }} open={() => select({ view: 'skill', id: s.id })} submit={() => select({ view: 'submit', id: s.id })}/>)
@@ -186,7 +199,8 @@ function Hub({ ctx, scope, visible, subscribe, toast }: PanelProps) {
         </div>
       </div>
     )}
-    {visible && selected?.view === 'submit' && skill && data && <SubmitModal key={skill.id + ':' + (data.context.projectSkillsDir ?? '')} {...{ api, skill, revision, refresh, toast }} context={data.context} projectAdmin={data.identity.isProjectAdmin} close={back}/>}
+    {visible && selected?.view === 'submit' && skill && data && <SubmitModal key={skill.id + ':' + (data.context.projectSkillsDir ?? '')} {...{ api, skill, revision, refresh, toast }} context={data.context} projectAdmin={data.identity.isProjectAdmin}
+      chooseProject={() => { setTab('project'); select({ view: 'bind' }) }} close={back}/>}
     {visible && selected?.view === 'import' && data && <ImportModal key={data.context.projectSkillsDir ?? ''} {...{ api, refresh, toast }} context={data.context} close={back}
       projectTab={tab === 'project'} projectAdmin={data.identity.isProjectAdmin}/>}
   </section>

@@ -106,14 +106,14 @@
 .nsh-count, .nsh-group-head small {
   color: var(--nsh-quiet); font: 500 .7rem/1.5 var(--nsh-mono); font-variant-numeric: tabular-nums;
 }
-.nsh-pending, .nsh-badge { border-radius: 4px; padding: .04rem .28rem; }
+.nsh-pending { border-radius: 4px; padding: .04rem .28rem; }
 .nsh-count.nsh-pending, .nsh-status-pending {
   color: var(--nsh-warn); background: color-mix(in srgb, var(--nsh-warn) 11%, transparent);
 }
 .nsh-project { display: grid; grid-template-columns: minmax(0, 1fr); gap: .45rem; margin-top: .75rem; overflow-wrap: anywhere; }
 .nsh-project > code, .nsh-project-path { font-size: .75rem; line-height: 1.5; overflow-wrap: anywhere; user-select: text; }
 .nsh-filter { display: flex; flex-direction: column; gap: .55rem; margin-block: .75rem .9rem; min-width: 0; }
-.nsh-search, .nsh-form input:not([type=checkbox]), .nsh-form select, .nsh-form textarea {
+.nsh-search, .nsh-form input:not([type=checkbox], [type=radio]), .nsh-form select, .nsh-form textarea {
   min-width: 0; min-height: 34px; border: 1px solid color-mix(in srgb, var(--nsh-text) 14%, transparent); border-radius: 9px;
   background: var(--nsh-surface); color: var(--nsh-text); font: inherit;
 }
@@ -122,7 +122,7 @@
   box-shadow: 0 1px 2px color-mix(in srgb, var(--nsh-text) 4%, transparent);
   transition: border-color .15s ease, box-shadow .15s ease;
 }
-.nsh-search:focus-within, .nsh-form input:not([type=checkbox]):focus, .nsh-form textarea:focus {
+.nsh-search:focus-within, .nsh-form input:not([type=checkbox], [type=radio]):focus, .nsh-form textarea:focus {
   border-color: color-mix(in srgb, var(--nsh-text) 48%, transparent);
 }
 .nsh-search svg { flex: none; }
@@ -232,14 +232,16 @@
 }
 .nsh-switch[aria-checked=true]::before { background: var(--nsh-accent); }
 .nsh-switch[aria-checked=true] span { transform: translateX(14px); }
-.nsh-badge { display: inline-block; margin-top: .3rem; font-size: .71rem; line-height: 1.5; }
-.nsh-card-meta .nsh-chip-tag, .nsh-card-meta .nsh-badge {
+.nsh-card-meta .nsh-chip-tag, .nsh-badge {
   display: inline-flex; align-items: center; height: 1.35rem; margin-top: 0; padding: 0 .5rem;
   border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 999px; corner-shape: round;
   font-size: .7rem; font-weight: 500; line-height: 1.5; white-space: nowrap;
 }
-.nsh-status-approved, .nsh-good { color: var(--nsh-good); }
-.nsh-status-rejected, .nsh-bad, .nsh-toast.nsh-bad { color: var(--nsh-bad); }
+.nsh-badge { height: auto; min-height: 1.35rem; padding-block: .08rem; white-space: normal; overflow-wrap: anywhere; }
+.nsh-status-unknown { color: var(--nsh-muted); }
+.nsh-status-superseded { color: var(--nsh-warn); }
+.nsh-status-published, .nsh-good { color: var(--nsh-good); }
+.nsh-status-removed, .nsh-status-rejected, .nsh-bad, .nsh-toast.nsh-bad { color: var(--nsh-bad); }
 .nsh-caution { color: var(--nsh-warn); }
 .nsh-empty { grid-column: 1 / -1; margin: .15rem 0; padding: .6rem .25rem; color: var(--nsh-muted); }
 .nsh-footer { margin-top: 1.1rem; padding-top: .65rem; border-top: 1px solid var(--nsh-line); color: var(--nsh-muted); font-size: .69rem; line-height: 1.5; }
@@ -329,8 +331,27 @@
 .nsh-dialog::backdrop { background: light-dark(color-mix(in srgb, var(--nsh-text) 25%, transparent), color-mix(in srgb, var(--nsh-surface) 62%, transparent)); }
 .nsh-dialog .nsh-header { border-bottom: 1px solid var(--nsh-line); margin-bottom: .7rem; }
 .nsh-form label { display: grid; grid-template-columns: minmax(0,1fr); gap: .25rem; font-weight: 550; color: var(--nsh-muted); }
-.nsh-form select, .nsh-form input:not([type=checkbox]), .nsh-form textarea { width: 100%; padding: .35rem .5rem; font-weight: 400; }
+.nsh-form select, .nsh-form input:not([type=checkbox], [type=radio]), .nsh-form textarea { width: 100%; padding: .35rem .5rem; font-weight: 400; }
 .nsh-form textarea { resize: vertical; }
+.nsh-targets { min-width: 0; padding: 0; margin: 0; border: 0; }
+.nsh-targets legend { padding: 0; color: var(--nsh-muted); font-weight: 550; }
+.nsh-target-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; margin-block: .3rem .45rem; }
+.nsh-form .nsh-target {
+  align-content: start; min-width: 0; padding: .55rem; border-radius: 8px; border: 1px solid var(--nsh-line);
+  background: var(--nsh-card-bg); overflow-wrap: anywhere; cursor: pointer;
+}
+.nsh-form .nsh-target:has(input:checked) {
+  border-color: var(--nsh-accent); background: color-mix(in srgb, var(--nsh-accent) 7%, var(--nsh-surface));
+}
+.nsh-form .nsh-target:has(input:disabled) { cursor: default; }
+.nsh-target > span { display: flex; align-items: center; gap: .4rem; }
+.nsh-target:has(input:enabled) > span { color: var(--nsh-text); }
+.nsh-target input[type=radio] { flex: none; margin: 0; accent-color: var(--nsh-accent); }
+.nsh-target small { font-size: .75rem; line-height: 1.45; font-weight: 400; }
+.nsh-targets .nsh-project-path { display: block; color: var(--nsh-muted); }
+.nsh-review-scopes { margin-top: .75rem; }
+.nsh-review-scopes .nsh-chip { max-width: 100%; gap: .4rem; overflow-wrap: anywhere; white-space: normal; text-align: start; }
+.nsh-review-scopes .nsh-chip span { font-variant-numeric: tabular-nums; }
 .nsh-form .nsh-actions, .nsh-dialog .nsh-actions { justify-content: flex-end; }
 .nsh-form p { margin: 0; }
 .nsh-check { margin-top: .7rem; align-items: flex-start; }
@@ -359,7 +380,7 @@
   outline: 2px solid var(--nsh-accent); outline-offset: -2px;
 }
 .nsh-search input:focus, .nsh-search input:focus-visible,
-.nsh-form input:not([type=checkbox]):focus, .nsh-form textarea:focus {
+.nsh-form input:not([type=checkbox], [type=radio]):focus, .nsh-form textarea:focus {
   outline: none;
   box-shadow: none;
 }

@@ -1,4 +1,4 @@
-import type { PersonalScope, SkillScope, SkillSummary, SharedTargetScope, SkillHubIdentity } from '../shared/types'
+import type { PersonalScope, SkillScope, SkillSummary, SharedTargetScope, SkillHubContextInfo, SkillHubIdentity } from '../shared/types'
 import type { SkillCategoryId } from '../shared/constants'
 
 export type LibraryTab = 'corporate' | 'project' | 'personal'
@@ -36,4 +36,20 @@ export function groupsFor(tab: LibraryTab, skills: SkillSummary[]) {
 export function statusKey(submission: NonNullable<SkillSummary['submission']>) {
   if (submission.status !== 'pending') return submission.status
   return submission.targetScope === 'corporate' ? 'pendingCorporate' : 'pendingProject'
+}
+
+export function submissionsFor(skill: SkillSummary) {
+  // A scoped snapshot is authoritative, even when the current project has no receipt.
+  if (!skill.submissions) return skill.submission ? [skill.submission] : []
+  return [skill.submissions.corporate, skill.submissions.project].filter(item => item !== undefined)
+}
+
+export function projectAccess(context: SkillHubContextInfo, admin: boolean) {
+  const { projectSkillsDir, hasProjectSkillsDir, projectInbox, canSubmitProject } = context
+  const linked = !!projectSkillsDir && hasProjectSkillsDir && projectInbox !== 'unlinked'
+  const submit = linked && canSubmitProject && (!projectInbox || projectInbox === 'ready')
+  const reason = !linked ? 'projectUnlinked' : projectInbox === 'unsafe' ? 'projectUnsafe'
+    : projectInbox === 'uninitialized' ? (admin ? 'projectInitializeHint' : 'projectNeedsLead')
+    : !submit ? 'projectInboxReadOnly' : undefined
+  return { linked, submit, publish: linked && admin, initialize: linked && admin && projectInbox === 'uninitialized', reason } as const
 }

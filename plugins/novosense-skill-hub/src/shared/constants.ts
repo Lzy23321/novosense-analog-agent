@@ -1,3 +1,4 @@
+export const DEFAULT_POLL_INTERVAL_MS = 60_000
 export const PLUGIN_ID = 'novosense-skill-hub'
 export const ROUTE_PREFIX = 'api/novosense-skill-hub'
 export const SKILL_HUB_TAB_ID = 'novosense-skill-hub'

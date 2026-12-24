@@ -231,6 +231,7 @@ describe('host HTTP contract', () => {
     await api.toggle({ scope, name: skill.name, enabled: false })
     await api.submit({ sourceScope: 'global-personal', name: 'bias', targetScope: scope, targetName: skill.name, category: skill.category, note: '' })
     await api.projectBinding({ action: 'set', path: '/skills', cwd: '/proj' })
+    await api.initializeProject({ projectSkillsDir: '/skills' })
     await api.publishProject({ sourceScope: 'workspace-personal', name: 'bias', targetName: 'bias', projectSkillsDir: '/skills' })
     await api.approve({ id: 's', targetScope: scope, tier: 'catalog' })
     await api.reject({ id: 's', targetScope: scope, reason: 'revise' })
@@ -241,11 +242,12 @@ describe('host HTTP contract', () => {
     await api.export(skill)
     await api.import({ target: 'workspace-personal', filename: 'b.tgz', base64: 'aaa' })
     expect(fetcher.mock.calls.map(([url]) => url.pathname.split('skill-hub/')[1])).toEqual(
-      ['toggle', 'submit', 'project-binding', 'admin/publish-project', 'review/approve', 'review/reject', 'admin/tier', 'admin/restore-prev', 'delete', 'admin/unpublish', 'export', 'import'])
+      ['toggle', 'submit', 'project-binding', 'admin/initialize-project', 'admin/publish-project', 'review/approve', 'review/reject', 'admin/tier', 'admin/restore-prev', 'delete', 'admin/unpublish', 'export', 'import'])
     for (const [url, init] of fetcher.mock.calls) {
       expect(init).toMatchObject({ method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' } })
       const payload = JSON.parse(String(init.body))
       if (url.pathname.endsWith('project-binding')) expect(payload).toEqual({ action: 'set', path: '/skills', cwd: '/proj', sessionId: 's' })
+      if (url.pathname.endsWith('admin/initialize-project')) expect(payload).toEqual({ cwd: '/proj', sessionId: 's', projectSkillsDir: '/skills' })
       if (url.pathname.endsWith('admin/tier')) expect(payload).toEqual({ name: skill.name, tier: 'core' })
       else expect(payload.cwd).toBe('/proj')
     }
@@ -412,10 +414,11 @@ describe('client module boundary', () => {
 })
 
 describe('client activation', () => {
-  it('mounts both entries, localization, one stylesheet and no idle sockets, then disposes them', async () => {
+  it('mounts only the creation button and the toast host, localization, one stylesheet and no idle sockets, then disposes them', async () => {
     const { apply } = await import('../src/client/index')
     const styles: { dataset: Record<string, string>; textContent: string; remove(): void }[] = []
     const doc = {
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
       head: { querySelector: () => styles[0], append: (style: typeof styles[number]) => styles.push(style) },
       createElement: () => {
         const el = { dataset: {}, textContent: '', remove: () => { styles.splice(styles.indexOf(el), 1) } }
@@ -441,11 +444,14 @@ describe('client activation', () => {
     apply(ctx)
     expect(register).toHaveBeenCalledWith(expect.objectContaining({ name: 'shell.overlay' }), expect.any(Function))
     expect(register).toHaveBeenCalledWith(expect.objectContaining({ name: 'conversation.input.left', order: 45 }), expect.any(Function))
+    expect(register).toHaveBeenCalledTimes(2)
     expect(registerTab).toHaveBeenCalledWith(expect.objectContaining({ id: 'novosense-skill-hub', single: true }))
     expect(styles.map(el => el.dataset.pluginCss)).toEqual(['novosense-skill-hub/styles.css'])
     cleanups.reverse().forEach(off => off())
     expect(styles).toHaveLength(0)
     expect(unmountSlot).toHaveBeenCalledTimes(2)
+    expect(doc.addEventListener).not.toHaveBeenCalled()
+    expect(doc.removeEventListener).not.toHaveBeenCalled()
     expect(unmountTab).toHaveBeenCalledTimes(1)
     expect(unmountLocale).toHaveBeenCalledTimes(2)
     expect(openWebSocket).not.toHaveBeenCalled()

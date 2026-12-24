@@ -1,7 +1,8 @@
 import { useCallback, useId, useMemo, useState } from 'react'
 import { AUTHOR_SKILL_NAME, MAX_NOTE_CHARS } from '../shared/constants'
-import type { CorporateTier, SubmissionDetail, SubmissionSummary } from '../shared/types'
+import type { CorporateTier, SharedTargetScope, SkillHubContextInfo, SkillHubSnapshot, SubmissionDetail, SubmissionSummary } from '../shared/types'
 import type { HubApi } from './api'
+import { isAdmin } from './helpers'
 import { useAction, useResource } from './hooks'
 import { categoryName, useLocale } from './locales'
 import { MarkdownSection, ReferenceFile } from './MarkdownSection'
@@ -21,28 +22,43 @@ export function scriptReview(detail: SubmissionDetail) {
   return { required, complete, signature }
 }
 
-export function ReviewList({ items, select }: { items: SubmissionSummary[]; select(item: SubmissionSummary): void }) {
+export type ReviewScope = 'reviewAll' | SharedTargetScope
+export function reviewQueue(data: SkillHubSnapshot | undefined, scope: ReviewScope) {
+  const allowed = (['corporate', 'project'] as const).filter(key => data && isAdmin(data.identity, key) &&
+    (key === 'corporate' || !!data.context.projectSkillsDir))
+  const pending = data?.pendingReviews.filter(item => item.status === 'pending' && allowed.includes(item.targetScope)) ?? []
+  const filters = [
+    { key: 'reviewAll' as const, count: pending.length },
+    ...allowed.map(key => ({ key, count: pending.filter(item => item.targetScope === key).length })),
+  ]
+  const active = scope !== 'reviewAll' && allowed.includes(scope) ? scope : 'reviewAll'
+  return { pending, filters, active }
+}
+
+export function ReviewList({ items, select, projectName }: { items: SubmissionSummary[]; select(item: SubmissionSummary): void; projectName?: string }) {
   const { t, lang } = useLocale()
   if (!items.length) return <p className="nsh-empty">{t('emptyReviews')}</p>
   return <div className="nsh-reviews">{items.map(item => <button className="nsh-review-card" key={item.targetScope + '/' + item.id} onClick={() => select(item)}>
     <Title title={item.title} name={item.targetName}/><span className="nsh-muted">{t('submitter')} · {item.submitter}</span>
-    <span className="nsh-tags"><span>{t(item.targetScope)}</span><span>{t(item.isUpgrade ? 'upgrade' : 'newEntry')}</span><span>{categoryName(lang, item.category)}</span>
+    <span className="nsh-tags"><span>{t(item.targetScope)}{item.targetScope === 'project' && projectName && ' · ' + projectName}</span><span>{t(item.isUpgrade ? 'upgrade' : 'newEntry')}</span><span>{categoryName(lang, item.category)}</span>
       {item.hasScripts && <span className="nsh-caution">{t('scriptsFlag')}</span>}<span className={item.lint.ok ? 'nsh-good' : 'nsh-bad'}>{t(item.lint.ok ? 'lintPass' : 'lintFailed')}</span></span>
   </button>)}</div>
 }
 
-export function ReviewView({ item, api, revision, back, refresh, toast }: {
-  item: SubmissionSummary; api: HubApi; revision: number; back(): void; refresh(): void; toast: Toast
+export function ReviewView({ item, context, api, revision, back, refresh, toast }: {
+  item: SubmissionSummary; context: SkillHubContextInfo; api: HubApi; revision: number; back(): void; refresh(): void; toast: Toast
 }) {
   const { t } = useLocale()
   const { id, targetScope } = item
+  const projectSkillsDir = targetScope === 'project' ? context.projectSkillsDir : undefined
   const load = useCallback((signal: AbortSignal) => api.submission(id, targetScope, signal), [api, id, targetScope])
   const detail = useResource(load, revision)
   const versionId = useId()
   const [version, setVersion] = useState<'submittedVersion' | 'liveVersion'>('submittedVersion')
   const [checked, setChecked] = useState<string>()
   const coreOnly = item.targetName === AUTHOR_SKILL_NAME
-  const [tier, setTier] = useState<CorporateTier>(coreOnly ? 'core' : 'catalog')
+  const [selectedTier, setTier] = useState<CorporateTier>()
+  const tier = coreOnly ? 'core' : selectedTier ?? detail.data?.currentTier ?? 'catalog'
   const [reason, setReason] = useState('')
   const [operation, setOperation] = useState<'approve' | 'reject'>()
   const action = useAction()
@@ -52,7 +68,8 @@ export function ReviewView({ item, api, revision, back, refresh, toast }: {
   const source = submitted ? data?.newRawMarkdown : data?.currentRawMarkdown
   const record = data?.submission ?? item
   const audit = useMemo(() => data && scriptReview(data), [data])
-  const blocked = !data || action.busy || detail.loading || !!detail.error || record.status !== 'pending'
+  const blocked = !data || action.busy || detail.loading || !!detail.error || record.status !== 'pending' ||
+    record.targetScope !== targetScope || record.id !== id || (targetScope === 'project' && !projectSkillsDir)
   const approveDisabled = blocked || !record.lint.ok || record.lint.issues.some(i => i.severity === 'error') ||
     !audit || !audit.complete || (audit.required && checked !== audit.signature)
   const rejectDisabled = blocked || !reason.trim()
@@ -61,15 +78,16 @@ export function ReviewView({ item, api, revision, back, refresh, toast }: {
     setOperation(decision)
     void action.run(async () => {
       if (decision === 'approve') {
-        await api.approve({ id, targetScope, ...(targetScope === 'corporate' ? { tier } : {}) }); toast('published')
+        await api.approve({ id, targetScope, ...(targetScope === 'corporate' ? { tier: selectedTier } : { projectSkillsDir }) }); toast('published')
       } else {
-        await api.reject({ id, targetScope, reason: reason.trim() }); toast('returned')
+        await api.reject({ id, targetScope, projectSkillsDir, reason: reason.trim() }); toast('returned')
       }
       back(); refresh()
     })
   }
   return <div className="nsh-view"><Back onClick={back}/><header className="nsh-detail-head"><h2><Title title={record.title} name={record.targetName} showCommand/></h2>
-    <div className="nsh-tags"><span>{t(record.targetScope)}</span><span>{t(record.isUpgrade ? 'upgrade' : 'newEntry')}</span><span>{t('submitter')} · {record.submitter}</span></div></header>
+    <div className="nsh-tags"><span>{t(record.targetScope)}{projectSkillsDir && context.projectName && ' · ' + context.projectName}</span><span>{t(record.isUpgrade ? 'upgrade' : 'newEntry')}</span><span>{t('submitter')} · {record.submitter}</span></div>
+    {projectSkillsDir && <code className="nsh-project-path" dir="ltr">{projectSkillsDir}</code>}</header>
     <Notice error={detail.error} retry={detail.retry}/>{detail.loading && !data && <Skeleton/>}
     {data && audit && <>
       {audit.required && <section className="nsh-box nsh-warning"><h3>{t('scriptsFlag')}</h3>

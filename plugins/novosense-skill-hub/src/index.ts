@@ -1,6 +1,6 @@
 import Schema from '@deepseek-ai/schemastery'
 import type { IncomingMessage } from 'node:http'
-import { PLUGIN_ID } from './shared/constants'
+import { DEFAULT_POLL_INTERVAL_MS, PLUGIN_ID } from './shared/constants'
 import { resolvePaths, type Options } from './host/paths'
 import { dir } from './host/files'
 import { registerProviders, type SkillRegistry } from './host/provider'
@@ -14,7 +14,7 @@ export const Config = Schema.object({
   sharedSkillsDir: Schema.string().default(''),
   submissionsDir: Schema.string().default(''),
   projectSkillsDir: Schema.string().default(''),
-  pollIntervalMs: Schema.number().default(5000),
+  pollIntervalMs: Schema.number().default(DEFAULT_POLL_INTERVAL_MS),
 })
 interface Session { header?: { cwd?: string } }
 interface Host {

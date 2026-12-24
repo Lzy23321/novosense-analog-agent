@@ -30,7 +30,7 @@ async function location(path: string) {
   let parent = resolve(path)
   while (!await info(parent)) parent = dirname(parent)
   const base = await realpath(parent)
-  return { real: join(base, path.slice(parent.length)), parent, exists: parent === path }
+  return { real: join(base, path.slice(parent.length)), authority: base, parent, exists: parent === path }
 }
 const SYSTEM_SUBTREES = ['/etc', '/usr', '/var', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/dev', '/proc', '/sys', '/run', '/root']
 const SYSTEM_EXACT = ['/tmp', '/nashome']
@@ -86,7 +86,7 @@ async function inspect(ctx: ProjectContext, candidate: Candidate, validate: bool
   }
   // Use a physical destination for I/O. A link retargeted after this check must
   // not redirect publication through the original logical parent.
-  return { path: loc.real, writable, emptyReadOnly: empty && !writable }
+  return { path: loc.real, authority: loc.authority, writable, emptyReadOnly: empty && !writable }
 }
 
 async function select(ctx: ProjectContext, value: unknown) {
@@ -151,7 +151,7 @@ export async function resolveProject(ctx: ProjectContext, override?: string) {
   }
   return { projectQueue: target && await projectQueue(ctx, target.path),
     project: target?.path ?? candidate?.path, projectRoot: candidate?.root, hasProjectSkillsDir: !!target,
-    projectWritable: target?.writable ?? false, projectEmptyReadOnly: target?.emptyReadOnly ?? false,
+    projectAuthority: target?.authority, projectWritable: target?.writable ?? false, projectEmptyReadOnly: target?.emptyReadOnly ?? false,
     projectOverride: !!override, projectDisabled: disabled, projectManual: manual }
 }
 
