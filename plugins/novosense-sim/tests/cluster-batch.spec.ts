@@ -202,8 +202,10 @@ it('reports a common nested include once, locates a symlink escape and leaves go
 })
 
 it('keeps a valid inline deck independent of the source search path and submits both inputs once', async () => {
-  const source = join(shared, 'source.scs')
-  const model = join(shared, 'model.scs')
+  const dir = join(shared, 'model+tt@v1(1)')
+  mkdirSync(dir)
+  const source = join(dir, 'source.scs')
+  const model = join(dir, 'model.scs')
   writeFileSync(source, 'include "model.scs"')
   writeFileSync(model, '// shared model')
   const result = await manager.batch(
@@ -216,11 +218,12 @@ it('keeps a valid inline deck independent of the source search path and submits 
     .split('\n')
     .map((dir) => readFileSync(join(dir, 'cluster-run.sh'), 'utf8'))
   expect(scripts).toHaveLength(2)
-  expect(scripts[0]).toContain('-I' + shared)
+  expect(scripts[0]).toContain('-I' + dir)
   expect(scripts[1]).not.toContain('-I' + shared)
   for (const script of scripts) {
     expect(script).toContain(model)
-    expect(script).toContain('sha256sum --check --status')
+    expect(script).toContain('/usr/bin/stat')
+    expect(script).not.toContain('sha256sum')
   }
 })
 
@@ -241,7 +244,7 @@ it('rejects untracked directives before committing and cleans up provisional sna
   await expectNoSubmission()
 })
 
-it('reports only the oversized source and duplicate point entry without publishing the valid deck', async () => {
+it('accepts a large source and reports only the duplicate point entry', async () => {
   const source = join(shared, 'large.scs')
   writeFileSync(source, 'a'.repeat((1 << 20) + 1))
   const result = await manager.batch(
@@ -253,18 +256,15 @@ it('reports only the oversized source and duplicate point entry without publishi
     ctx,
   )
   expect(result).toMatchObject({
-    affected: 2,
-    affected_items: [2, 3],
+    affected: 1,
+    affected_items: [3],
     dispatched: 0,
-    issues: [
-      { path: source, reason: expect.stringContaining('1 MiB') },
-      { reason: expect.stringContaining('point_id') },
-    ],
+    issues: [{ reason: expect.stringContaining('point_id') }],
   })
   await expectNoSubmission()
 })
 
-it('checks dependency fingerprints again after staging and before submission', async () => {
+it('checks dependency attributes again after staging and before submission', async () => {
   const model = join(shared, 'model.scs')
   writeFileSync(model, '// original')
   const stage = service.stage.bind(service)
@@ -281,7 +281,7 @@ it('checks dependency fingerprints again after staging and before submission', a
     status: 'blocked',
     dispatched: 0,
     affected_items: [1],
-    issues: [{ path: model, reason: expect.stringContaining('指纹已变更') }],
+    issues: [{ path: model, reason: expect.stringContaining('文件属性已变更') }],
   })
   await expectNoSubmission()
 })

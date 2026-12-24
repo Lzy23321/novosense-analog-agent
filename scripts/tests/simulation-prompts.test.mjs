@@ -140,3 +140,55 @@ test('登记前仅集群超过 15 秒才重查，拒绝、暂停和单项错误�
     assert.equal(r.path.includes('publish'),fault!==1)
   }
 })
+
+test('每个案例都有独立的 AI 输入输出示例，卡片不遮挡节点或改变分支', () => {
+  const issues = run('(' + (() => {
+    const issues = []
+    for (const item of catalog) {
+      selectCase(item)
+      showAI = true
+      const g = buildGraph()
+      const active = g.nodes.filter(n => n.on && n.ai && n.ai.when !== '仅出错时')
+      if (!active.length) issues.push(item.key + ' 缺少 AI 说明')
+      const boxes = g.nodes.map(n => ({ x: n.x - n.w / 2, y: n.y, w: n.w, h: n.h }))
+      for (const n of g.nodes) {
+        if (n.error && !n.ai) issues.push(item.key + ' ' + n.key + ' 错误无说明')
+        if (!n.ai) continue
+        const r = n.box
+        if (!n.ai.input || !n.ai.output || !n.ai.when || !n.ai.label || JSON.stringify(n.ai).includes('undefined'))
+          issues.push(item.key + ' ' + n.key + ' 缺少信息')
+        if (!r || r.x < 0 || r.x + r.w > g.width || r.y < 0 || r.y + r.h > g.height ||
+            boxes.some(b => r.x < b.x+b.w && b.x < r.x+r.w && r.y < b.y+b.h && b.y < r.y+r.h))
+          issues.push(item.key + ' ' + n.key + ' 卡片位置异常')
+        boxes.push(r)
+      }
+      showAI = false
+      const plain = buildGraph()
+      if (plain.nodes.some((n,i) => n.box || n.on !== g.nodes[i].on || n.key !== g.nodes[i].key))
+        issues.push(item.key + ' 隐藏卡片改变了流程')
+    }
+    showAI = true
+    return issues
+  }).toString() + ')()')
+  assert.deepEqual(Array.from(issues), [])
+})
+
+test('线程、点标签、日志失败和异步通知有不同来源及可见时间', () => {
+  const lookup = (key, fault = 0) => run('(' + ((key, fault) => {
+    selectCase(catalog.find(item => item.key === key), { fault })
+    const nodes = buildGraph().nodes.filter(n => n.on)
+    return Object.fromEntries(nodes.map(n => [n.key, { ai: n.ai, detail: detail(n) }]))
+  }).toString() + ')(' + JSON.stringify(key) + ',' + fault + ')')
+  const normal = lookup('sp')
+  assert.match(normal.goal.ai.output, /Rval=1k Cval=1p/)
+  assert.equal(normal.threadCheck.ai.when, '仅出错时')
+  assert.match(JSON.stringify(normal.threadCheck.detail), /extra_args/)
+  assert.match(JSON.stringify(normal.pointCheck.detail), /default.*1,201/)
+  assert.equal(normal.runner.ai, null)
+  assert.match(JSON.stringify(normal.solve.detail), /pdk_warning_count/)
+  const failed = lookup('sp', 8)
+  assert.match(failed.solveStop.ai.input, /failed/)
+  assert.ok(!failed.waveform && !failed.deliver)
+  assert.equal(lookup('single', 8).solveStop.ai.when, '查询后得知')
+  assert.match(lookup('batch30', 4).nodeStop.ai.input, /scheduler_log/)
+})

@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { constants, createReadStream, type Stats } from 'node:fs'
 import { copyFile, lstat, mkdir, open, readdir, realpath, rename, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
@@ -9,6 +9,7 @@ import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { definedFields } from './tool-output.ts'
 import { resolveEdaProfile } from './eda-profile.ts'
 import { allocateRunDir, buildEdaCommand, buildScrubbedEdaEnv, projectKey, withRunDirectory } from './paths.ts'
+import { scanDependencies, type CheckDependency, type Dependency, type InputScan } from './spectre-inputs.ts'
 import { Semaphore, spawnManaged } from './process.ts'
 
 export type SimMode = 'scratch' | 'experiment'
@@ -23,12 +24,7 @@ export interface ExpectedPoint {
   spec_criteria?: string
 }
 
-interface Dependency {
-  path: string
-  section?: string
-  sha256: string | null
-  status: 'ok' | 'missing' | 'unreadable'
-}
+export const RUN_RECORD_BYTES = 8 << 20
 
 export interface RunRecord {
   schema_version: 1
@@ -66,6 +62,7 @@ export interface RunRecord {
   dependencies_truncated: boolean
   source_netlist?: string
   input_sha256: string
+  input_scan?: InputScan
   exit_code: number | null
   paths: {
     heavy_dir: string
@@ -171,7 +168,6 @@ function validateExtraArgs(args: readonly string[]): void {
 
 function checkNetlistFile(info: Stats, path: string): void {
   if (!info.isFile()) throw new Error('netlist_path must be a regular file: ' + path)
-  if (info.size > 512 * 1024 * 1024) throw new Error('netlist_path exceeds the 512 MiB limit: ' + path)
 }
 
 async function hasNonEmptyRawOutput(dir: string): Promise<boolean> {
@@ -312,91 +308,6 @@ function activityChanged(prev: TreeActivity, next: TreeActivity): boolean {
   )
 }
 
-async function sha256File(filePath: string): Promise<string> {
-  const hash = createHash('sha256')
-  for await (const chunk of createReadStream(filePath)) hash.update(chunk as Buffer)
-  return hash.digest('hex')
-}
-
-const MAX_SCAN_BYTES = 1024 * 1024
-const MAX_DEPENDENCIES = 64
-const INCLUDE_DIRECTIVE = /^[\t ]*(?:include|ahdl_include)[\t ]+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"']+))(?:[\t ]+section[\t ]*=[\t ]*([^\s/]+))?/gim
-
-async function readScanFile(path: string, prefixOnly: boolean) {
-  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)
-  try {
-    const info = await file.stat()
-    if (!info.isFile() || (!prefixOnly && info.size > MAX_SCAN_BYTES)) {
-      throw new Error('Dependency is not a regular file within the scan size limit')
-    }
-    const data = Buffer.alloc(Math.min(info.size, MAX_SCAN_BYTES))
-    let offset = 0
-    while (offset < data.length) {
-      const { bytesRead } = await file.read(data, offset, data.length - offset, offset)
-      if (bytesRead === 0) throw new Error('File changed during dependency scan')
-      offset += bytesRead
-    }
-    return { data, partial: info.size > data.length }
-  } finally {
-    await file.close()
-  }
-}
-
-async function scanDependencies(inputScs: string, sourceDir: string) {
-  const heavyDir = dirname(inputScs)
-  const root = await readScanFile(inputScs, true)
-  let truncated = root.partial
-  let source = root.data.toString('utf8')
-  if (root.partial) source = source.slice(0, source.lastIndexOf('\n') + 1)
-  const queue = [{ source, directory: sourceDir, depth: 0 }]
-  const fingerprints = new Map<string, Omit<Dependency, 'section'>>()
-  const dependencies: Dependency[] = []
-  const recorded = new Set<string>()
-
-  for (const { source, directory, depth } of queue) {
-    // Verilog-A and Spectre both allow block comments containing whole directive lines.
-    const directives = source.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ').matchAll(INCLUDE_DIRECTIVE)
-    for (const match of directives) {
-      if (depth === 2) {
-        truncated = true
-        break
-      }
-      const target = match[1] ?? match[2] ?? match[3]
-      const section = match[4]?.replace(/^["']|["']$/g, '')
-      const candidates = new Set([directory, sourceDir, heavyDir].map(base => resolve(base, target)))
-      let chosen: Omit<Dependency, 'section'> | undefined
-      for (const path of candidates) {
-        let fingerprint = fingerprints.get(path)
-        if (!fingerprint) {
-          if (dependencies.length >= MAX_DEPENDENCIES) return { dependencies, truncated: true }
-          try {
-            const { data } = await readScanFile(path, false)
-            fingerprint = { path, sha256: createHash('sha256').update(data).digest('hex'), status: 'ok' }
-            queue.push({ source: data.toString('utf8'), directory: dirname(path), depth: depth + 1 })
-          } catch (error) {
-            const code = (error as NodeJS.ErrnoException).code
-            const missing = code === 'ENOENT' || code === 'ENOTDIR'
-            fingerprint = { path, sha256: null, status: missing ? 'missing' : 'unreadable' }
-          }
-          fingerprints.set(path, fingerprint)
-        }
-        chosen ??= fingerprint
-        if (fingerprint.status !== 'missing') {
-          chosen = fingerprint
-          break
-        }
-      }
-      const key = JSON.stringify([chosen!.path, section])
-      if (!recorded.has(key)) {
-        if (dependencies.length >= MAX_DEPENDENCIES) return { dependencies, truncated: true }
-        recorded.add(key)
-        dependencies.push({ ...chosen!, section })
-      }
-    }
-  }
-  return { dependencies, truncated }
-}
-
 const DEFAULT_SPECTRE_LIMITS = { maxConcurrent: 8, maxTimeoutSec: 0 }
 
 export function resolveSpectreLimits(env: NodeJS.ProcessEnv = process.env) {
@@ -421,6 +332,7 @@ export interface SpectreServiceOptions {
 }
 
 export interface RunContext {
+  checkDependency?: CheckDependency
   batchRoots?: readonly string[]
   sessionId: string
   workspaceDir: string
@@ -590,14 +502,9 @@ export class SpectreService {
     const srcPath = hasPath ? resolve(ctx.workspaceDir, input.netlist_path!) : undefined
     const sourceDir = srcPath && dirname(srcPath)
     // Spectre 26.1 requires -Idir as one argument and splits whitespace in the search path internally.
-    const sourceLink = sourceDir && /[^A-Za-z0-9_./-]/.test(sourceDir) ? '.source-dir' : undefined
-    if (execution === 'cluster' && sourceLink) throw new Error('Cluster netlist_path cannot require a .source-dir link')
-    const checkSource = (info: Stats) => {
-      checkNetlistFile(info, srcPath!)
-      if (execution === 'cluster' && ctx.batchRoots && info.size > MAX_SCAN_BYTES)
-        throw Error('集群网表超出完整扫描范围（1 MiB）')
-    }
-    if (srcPath) checkSource(await stat(srcPath))
+    const sourceLink = sourceDir && /\s/.test(sourceDir) ? '.source-dir' : undefined
+    if (execution === 'cluster' && sourceLink) throw new Error('网表所在目录含空白字符，Spectre 会拆开 -I 搜索路径，集群请改用不含空格的目录 ' + sourceDir)
+    if (srcPath) checkNetlistFile(await stat(srcPath), srcPath)
     const edaProfile = execution === 'cluster' ? undefined : resolveEdaProfile({
       profileName: input.eda_profile ?? this.opts.edaProfile,
       explicitScript: this.opts.edaEnvScript,
@@ -618,12 +525,12 @@ export class SpectreService {
     const logPath = join(heavyDir, 'spectre.out')
     const runJsonPath = join(recordDir, 'run.json')
 
-    let provenance, inputSha
+    let provenance
     try {
       if (srcPath) {
         const file = await open(srcPath, constants.O_RDONLY | constants.O_NONBLOCK)
         try {
-          checkSource(await file.stat())
+          checkNetlistFile(await file.stat(), srcPath)
           const actual = await realpath('/proc/self/fd/' + file.fd)
           const roots = ctx.batchRoots ?? await Promise.all([realpath(ctx.workspaceDir), realpath(this.opts.userSimDir)])
           if (!roots.some(root => actual.startsWith(root + '/')))
@@ -631,15 +538,21 @@ export class SpectreService {
           if (ctx.batchRoots && actual !== srcPath)
             throw Error('批次网表路径在准备期间发生变化')
           // Copy the validated inode even if the source path is replaced during setup.
-          await copyFile('/proc/self/fd/' + file.fd, inputScs)
+          await copyFile('/proc/self/fd/' + file.fd, inputScs, constants.COPYFILE_EXCL)
+          // Source files may be group-writable. Only change our own snapshot.
+          const snapshot = await open(inputScs, constants.O_RDONLY | constants.O_NOFOLLOW)
+          try {
+            await snapshot.chmod(0o600)
+          } finally {
+            await snapshot.close()
+          }
         } finally {
           await file.close()
         }
       } else {
-        await writeFile(inputScs, input.netlist_content!, 'utf8')
+        await writeFile(inputScs, input.netlist_content!, { flag: 'wx', mode: 0o600 })
       }
-      provenance = await scanDependencies(inputScs, sourceDir || heavyDir)
-      inputSha = await sha256File(inputScs)
+      provenance = await scanDependencies(inputScs, sourceDir || heavyDir, ctx.signal, ctx.checkDependency)
     } catch (error) {
       await discardSnapshot(heavyDir)
       throw error
@@ -660,7 +573,7 @@ export class SpectreService {
     )
 
     const startedAt = new Date().toISOString()
-    return {
+    const record: RunRecord = {
       schema_version: 1,
       run_id: runId,
       mode,
@@ -680,13 +593,14 @@ export class SpectreService {
       output_format: outputFormat,
       simulator_version: 'unknown',
       source_netlist: srcPath,
-      input_sha256: inputSha,
+      input_sha256: provenance.inputSha,
+      input_scan: provenance.scan,
       extra_args: [...(input.extra_args ?? [])],
       eda_profile: edaProfile?.name,
       eda_env_script: edaProfile?.scriptPath,
       spectre_args: spectreArgs,
       dependencies: provenance.dependencies,
-      dependencies_truncated: provenance.truncated,
+      dependencies_truncated: !!provenance.scan.untracked,
       error_count: 0,
       pdk_warning_count: 0,
       truncated: false,
@@ -704,6 +618,12 @@ export class SpectreService {
       errors: [],
       pdk_warnings: [],
     }
+    // The job store reads bounded JSON. Leave room for final log samples and point states.
+    if (Buffer.byteLength(JSON.stringify(record, null, 2)) > RUN_RECORD_BYTES - (128 << 10)) {
+      await discardSnapshot(heavyDir)
+      throw Error('依赖清单或测量点使 run.json 超出 8 MiB 存储预算，请拆分任务。此限制不针对网表文件大小。')
+    }
+    return record
   }
 
   async finish(

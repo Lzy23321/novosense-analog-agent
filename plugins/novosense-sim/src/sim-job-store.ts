@@ -5,7 +5,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { digest, identifier } from './cluster-storage.ts'
 import { projectKey } from './paths.ts'
-import type { RunRecord } from './spectre.ts'
+import { RUN_RECORD_BYTES, type RunRecord } from './spectre.ts'
 import { JobArchive, directory, archiveId as id, readBounded, type DateRange } from './sim-job-archive.ts'
 
 export { readBounded }
@@ -101,7 +101,7 @@ export function paths(job: Job) {
 // index so that recovery never executes arguments from an edited project run.json.
 export async function readRecord(job: Job, prepared = true): Promise<RunRecord> {
   const p = paths(job)
-  const record: RunRecord = JSON.parse(await readBounded(p.run_json_path, 8 << 20, p.record_dir))
+  const record: RunRecord = JSON.parse(await readBounded(p.run_json_path, RUN_RECORD_BYTES, p.record_dir))
   if (
     record.execution !== job.execution ||
     record.workspace !== job.workspace ||

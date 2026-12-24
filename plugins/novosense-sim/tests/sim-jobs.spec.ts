@@ -690,3 +690,11 @@ it('refuses to redispatch a pending index containing a previous submission recei
   await expect(manager.start()).rejects.toThrow(/已经派发/)
   expect(submitJob).toHaveBeenCalledTimes(1)
 })
+
+it('shows a node input failure in sim_job logs even before Spectre writes a log', async () => {
+  mockCluster()
+  const { run_id }: any = await manager.run({ netlist_content: 'deck', execution: 'cluster', threads: 2 }, ctx())
+  const message = 'Spectre input unavailable or changed: /shared/model.scs\n'
+  writeFileSync(join(scratch, 'scratch', run_id, 'qsub.log'), message)
+  expect(await manage({ action: 'logs', run_id })).toMatchObject({ log: '', scheduler_log: message })
+})

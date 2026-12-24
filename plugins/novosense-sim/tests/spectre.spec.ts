@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -305,41 +305,109 @@ mkdir spectre.raw && echo wave > spectre.raw/point
     expect(record.dependencies_truncated).toBe(false)
   })
 
-  it('limits static dependency discovery by depth, file size and number of references', async () => {
-    const dir = makeTemp()
-    const oversized = join(dir, 'large.scs')
-    writeFileSync(oversized, 'include "skipped.scs"\n')
-    truncateSync(oversized, 1024 * 1024 + 1)
-    writeFileSync(join(dir, 'root.scs'), 'include "large.scs"\ninclude "first.scs"')
-    writeFileSync(join(dir, 'first.scs'), 'include "second.scs"')
-    writeFileSync(join(dir, 'second.scs'), 'include "third.scs"')
-    const svc = new SpectreService({ userSimDir: dir, spectreBin: '/bin/true' })
-    const ctx = { sessionId: 's', workspaceDir: dir }
-    const limited = await svc.run({ netlist_path: 'root.scs' }, ctx)
-    const record = JSON.parse(readFileSync(limited.run_json_path, 'utf8'))
-    expect(record.dependencies_truncated).toBe(true)
-    expect(record.dependencies).toHaveLength(3)
-    expect(record.dependencies[0]).toEqual({ path: oversized, status: 'unreadable', sha256: null })
-
-    const inline = await svc.run({ netlist_content: Array.from({ length: 65 }, (_, i) => 'include "m' + i + '.scs"').join('\n') }, ctx)
-    const capped = JSON.parse(readFileSync(inline.run_json_path, 'utf8'))
-    expect(capped.dependencies).toHaveLength(64)
-    expect(capped.dependencies[63].path).toBe(join(inline.heavy_dir, 'm63.scs'))
-    expect(capped.dependencies_truncated).toBe(true)
-  })
-
-  it('rejects devices, directories and over-limit sparse netlists before copying or spawning', async () => {
+  it('streams through long lines and split comments, visits deep and cyclic decks once and keeps every section', async () => {
     const dir = makeTemp()
     const large = join(dir, 'large.scs')
-    writeFileSync(large, '')
-    truncateSync(large, 512 * 1024 * 1024 + 1)
+    const text = ' '.repeat((1 << 20) - 1) + '/*\ninclude "ignored.scs"\n*/\n' +
+      'R1 ' + '1'.repeat(2 << 20) + '\ninclude "first.scs"\n'
+    writeFileSync(large, text)
+    writeFileSync(join(dir, 'first.scs'), 'include "second.scs"')
+    writeFileSync(join(dir, 'second.scs'), 'include "third.scs"')
+    writeFileSync(join(dir, 'third.scs'), 'include "first.scs"')
+    const svc = new SpectreService({ userSimDir: dir })
+    const ctx = { sessionId: 's', workspaceDir: dir }
+    const record = await svc.stage({ netlist_path: large }, ctx)
+    expect(record.input_sha256).toBe(createHash('sha256').update(text).digest('hex'))
+    expect(record.dependencies_truncated).toBe(false)
+    expect(record.dependencies.map(d => d.path)).toEqual(['first.scs', 'second.scs', 'third.scs'].map(f => join(dir, f)))
+    const inline = await svc.stage({ netlist_content: Array.from({ length: 80 }, (_, i) => 'include "' + large + '" section=s' + i).join('\n') }, ctx)
+    expect(inline.dependencies).toHaveLength(83)
+    expect(inline.dependencies[79]).toMatchObject({ section: 's79', sha256: record.input_sha256, status: 'ok' })
+    expect(inline.dependencies_truncated).toBe(false)
+  })
+
+  it('follows a UTF-8 path split across chunks and preserves CR-only directives after a split comment', async () => {
+    const dir = makeTemp()
+    writeFileSync(join(dir, '模型.scs'), '// child')
+    const prefix = 'include "'
+    const first = ' '.repeat((1 << 20) - prefix.length - 1) + prefix + '模型.scs"\r'
+    const text = first + '/*'.padEnd((2 << 20) - Buffer.byteLength(first) - 1) +
+      '*/\rparameters value="/*"\rahDl_include "模型.scs" section=ss'
+    const service = new SpectreService({ userSimDir: dir })
+    writeFileSync(join(dir, 'source.scs'), text)
+    const record = await service.stage({ netlist_path: 'source.scs' }, { sessionId: 's', workspaceDir: dir })
+    expect(record.dependencies).toMatchObject([
+      { path: join(dir, '模型.scs'), status: 'ok' },
+      { path: join(dir, '模型.scs'), section: 'ss', status: 'ok' },
+    ])
+    expect(record.dependencies_truncated).toBe(false)
+  })
+
+  it('reads a shared model once per deck, including when two corners use the same path', async () => {
+    const dir = makeTemp()
+    const model = join(dir, 'model.scs')
+    const checkDependency = vi.fn()
+    const svc = new SpectreService({ userSimDir: dir })
+    const ctx = { sessionId: 's', workspaceDir: dir, checkDependency }
+    const input = { netlist_content: 'include "' + model + '" section=tt\ninclude "' + model + '" section=ss' }
+    writeFileSync(model, '// first')
+    const first = await svc.stage(input, ctx)
+    expect(checkDependency).toHaveBeenCalledTimes(1)
+    writeFileSync(model, '// other')
+    const second = await svc.stage(input, ctx)
+    expect(checkDependency).toHaveBeenCalledTimes(2)
+    expect(second.dependencies[0].sha256).not.toBe(first.dependencies[0].sha256)
+  })
+
+  it('tracks includes after star comments and separates comments from split quoted paths', async () => {
+    const dir = makeTemp()
+    mkdirSync(join(dir, 'lib'))
+    writeFileSync(join(dir, 'lib/model.scs'), '// model')
+    writeFileSync(join(dir, 'next.scs'), '// extra')
+    const start = '* /* PDK header\n  * /* ignored\nparameters a="/*"\n'
+    const text = start + ' '.repeat((1 << 20) - start.length - 16) +
+      'include "lib//model.scs" /* ignored\ninclude "ghost.scs"\n*/\ninclude next.scs//corner'
+    const service = new SpectreService({ userSimDir: dir })
+    const ctx = { sessionId: 's', workspaceDir: dir }
+    writeFileSync(join(dir, 'source.scs'), text)
+    const record = await service.stage({ netlist_path: 'source.scs' }, ctx)
+    expect(record.dependencies.map(d => d.path)).toEqual([join(dir, 'lib/model.scs'), join(dir, 'next.scs')])
+    expect(record.dependencies_truncated).toBe(false)
+    for (const netlist_content of ['* /* header\n.lib "unsupported" tt', '/* unterminated\ninclude "hidden"']) {
+      expect((await service.stage({ netlist_content }, ctx)).dependencies_truncated).toBe(true)
+    }
+  })
+
+  it('terminates directory symlink cycles while keeping each distinct alias for revalidation', async () => {
+    const dir = makeTemp()
+    symlinkSync(dir, join(dir, 'sub'))
+    const model = join(dir, 'a.scs')
+    writeFileSync(model, 'include "sub/a.scs"')
+    const service = new SpectreService({ userSimDir: dir })
+    const record = await service.stage({ netlist_content: 'include "' + model + '"' }, { sessionId: 's', workspaceDir: dir })
+    expect(record.dependencies.map(d => d.path)).toEqual([model, join(dir, 'sub/a.scs')])
+    expect(record.input_scan?.files.slice(1).map(f => f.actual)).toEqual([model, model])
+  })
+
+  it('does not publish a record that is too large for the job store to reopen', async () => {
+    const dir = makeTemp()
+    const svc = new SpectreService({ userSimDir: dir })
+    const input = {
+      netlist_content: 'test',
+      expected_points: [{ point_id: 'tt', spec_criteria: 'x'.repeat(8 << 20) }],
+    }
+    await expect(svc.prepare(input, { sessionId: 's', workspaceDir: dir })).rejects.toThrow(/run.json.*8 MiB/)
+    expect(readdirSync(join(dir, 'scratch'))).toEqual([])
+  })
+
+  it('rejects devices and directories before copying or spawning', async () => {
+    const dir = makeTemp()
     const svc = new SpectreService({ userSimDir: dir })
     const ctx = { sessionId: 's', workspaceDir: dir }
     const spawn = vi.spyOn(managed, 'spawnManaged')
     for (const path of [dir, '/dev/zero']) {
       await expect(svc.run({ netlist_path: path }, ctx)).rejects.toThrow(/regular file/)
     }
-    await expect(svc.run({ netlist_path: large }, ctx)).rejects.toThrow(/512 MiB/)
     expect(spawn).not.toHaveBeenCalled()
   })
 
@@ -508,7 +576,7 @@ mkdir spectre.raw && echo data > spectre.raw/dc
     for (const args of [{ extra_args: ['+aps'] }, { extra_args: [] }, { eda_profile: 'site' }]) {
       await expect(svc.prepare({ execution: 'cluster', netlist_content: 'test', ...args }, ctx)).rejects.toThrow(/extra_args|eda_profile/)
     }
-    await expect(svc.prepare({ execution: 'cluster', netlist_path: 'with spaces/input.scs' }, ctx)).rejects.toThrow(/source-dir/)
+    await expect(svc.prepare({ execution: 'cluster', netlist_path: 'with spaces/input.scs' }, ctx)).rejects.toThrow(/空白字符.*-I.*with spaces/)
     await expect(svc.run({ execution: 'cluster', netlist_content: 'test' }, ctx)).rejects.toThrow(/manager/)
     expect(readdirSync(dir)).toEqual([])
   })

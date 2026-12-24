@@ -18,7 +18,7 @@ DSH Host 提供独立 Spectre 单次、批次与作业管理，以及本机 `pdk
 
 仿真成功必须有非空波形输出。多点任务的 `point_states` 保持为 `unverified`，直到工程师或后处理程序逐点核对波形和测量结果。
 
-本机文件形式的 Spectre 网表最大为 512 MiB，相对 `include` 路径以源网表所在目录为基准。`run.json` 记录 Spectre 参数、站点环境脚本和最多两层 `include` 文件的静态指纹。最多抽查 64 个引用，每个文件最多读取 1 MiB；超限依赖标记为 `unreadable`，哈希值为 `null`。诊断计数包含重复日志，另附去重样例和完整日志路径。
+大网表使用 `netlist_path`。准备时分块读取快照和静态引用的 `include`、`ahdl_include`，同时计算 SHA-256。相对引用先从引用它的文件所在目录查找。每份网表内按真实路径去重，保留各个 section，循环引用不会导致扫描死循环。不同 Corner 分别检查。`run.json` 记录参数、环境脚本、文件摘要和用于复查的 `input_scan`。诊断计数包含重复日志，另附去重样例和完整日志路径。
 
 ## PDK 网表
 
@@ -36,4 +36,4 @@ DSH Host 提供独立 Spectre 单次、批次与作业管理，以及本机 `pdk
 
 `ctx.novosenseSim.environment.query` 和只读工具 `sim_environment` 共用快照、实时资源、个人刷新和预检逻辑。独立 Spectre 用 `execution="cluster"` 提交，仅允许本人同名账号，按 `threads` 限制求解器线程，禁止 `extra_args` 和 `eda_profile`。Maestro 仅支持现有会话预检，不纳入作业管理。
 
-管理员在 `site-config.json` 中配置 `sge_bin` 和 `spectre_bins`，后者仅有一个版本时可省略请求中的 `spectre`。共享热盘由兼容记录验证，`shared_roots` 可补充源网表和依赖目录。集群网表快照和每个静态依赖均须能完整扫描，单文件上限 1 MiB。站点旧版限制、身份核对和生产待验证项见[集群环境](../../docs/engineering/cluster-simulation.md)。
+管理员在 `site-config.json` 中配置 `sge_bin` 和 `spectre_bins`，后者仅有一个版本时可省略请求中的 `spectre`。共享热盘由兼容记录验证，`shared_roots` 可补充源网表和依赖目录。集群要求输入来源可查、路径可共享。派发前与计算节点启动时复查文件路径、可读性和属性，避免重复读取大文件。运行目录默认 0700，允许 0750 或 0755，拒绝同组或其他人可写的目录。站点旧版限制、身份核对和生产待验证项见[集群环境](../../docs/engineering/cluster-simulation.md)。

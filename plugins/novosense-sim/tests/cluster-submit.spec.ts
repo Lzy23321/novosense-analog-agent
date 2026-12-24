@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
@@ -182,15 +183,31 @@ it('uses one live preflight, a private script and only the site wrapper with mat
 })
 
 it('omits the parallel environment and leaves zero timeout to the scheduler', async () => {
-  const { submit, read } = await prepare()
+  const { submit, read, record, file } = await prepare()
   expect(await submit()).toBe('12345')
-  expect(read('args')).not.toMatch(/-pe|h_rt|-terse|-sync|-A/)
+  expect(read('args').trim().split('\n')).toEqual([
+    '-b',
+    'y',
+    '-V',
+    '-wd',
+    record.paths.heavy_dir,
+    '-q',
+    'lab',
+    '-N',
+    tag,
+    '-j',
+    'y',
+    '-o',
+    file('qsub.log'),
+    '/bin/bash ./cluster-run.sh',
+  ])
   expect(read('spectre.argv')).toContain('+mt=1\n')
 })
 
 it('matches nested relative includes to the frozen dependency list and preserves the source search path', async () => {
   const source = join(models, 'source.scs')
   writeFileSync(source, 'include "model.scs" section=tt')
+  chmodSync(source, 0o664)
   writeFileSync(join(models, 'model.scs'), 'ahdl_include "lib.va"')
   writeFileSync(join(models, 'lib.va'), '// private model')
   const target = await prepareCluster(environment, { threads: 1 }, signal)
@@ -204,6 +221,8 @@ it('matches nested relative includes to the frozen dependency list and preserves
     { sessionId: 'test', workspaceDir: root, signal },
   )
   expect(record.dependencies).toHaveLength(2)
+  expect(statSync(source).mode & 0o777).toBe(0o664)
+  expect(statSync(record.paths.input_scs).mode & 0o777).toBe(0o600)
   expect(await submitCluster(target, record, tag, signal, async () => {})).toBe('12345')
   expect(readFileSync(join(record.paths.heavy_dir, 'spectre.argv'), 'utf8')).toContain('-I' + models)
 })
@@ -245,11 +264,11 @@ it('blocks altered decks, unknown or truncated dependencies and changes to solve
   await expect(submit()).rejects.toThrow('未追踪')
   record.dependencies = deps
   writeFileSync(model, '// changed')
-  await expect(submit()).rejects.toThrow('指纹')
+  await expect(submit()).rejects.toThrow('文件属性已变更')
   writeFileSync(record.paths.input_scs, '// changed')
   await expect(submit()).rejects.toThrow('input.scs')
   expect(existsSync(file('calls'))).toBe(false)
-  await expect((await prepare(1, 'include "missing.scs"')).submit()).rejects.toThrow('依赖未知')
+  await expect((await prepare(1, 'include "missing.scs"')).submit()).rejects.toThrow('依赖文件不存在')
   await expect((await prepare(1, '.include "other.spi"')).submit()).rejects.toThrow('未追踪')
 })
 
@@ -287,13 +306,14 @@ it('refuses to replace an injected script and rechecks program trust at submissi
   expect(existsSync(file('calls'))).toBe(false)
 })
 
-it('rechecks fingerprints on the node when files change while queued', async () => {
+it('rechecks file attributes on the node when files change while queued', async () => {
   installQsub(`echo changed >> input.scs
-if /bin/bash ./cluster-run.sh; then exit 1; fi
+if /bin/bash ./cluster-run.sh >qsub.log 2>&1; then exit 1; fi
 echo '${receipt}'`)
   const { submit, file } = await prepare()
   expect(await submit()).toBe('12345')
   expect(existsSync(file('spectre.argv'))).toBe(false)
+  expect(readFileSync(file('qsub.log'), 'utf8')).toContain(file('input.scs'))
 })
 
 it.each([
@@ -318,4 +338,87 @@ it('distinguishes pre-spawn cancellation and errors after the call to spawn', as
   expect(existsSync(file('cluster-run.sh'))).toBe(false)
   writeFileSync(qsub, '#!/nonexistent-interpreter\n')
   expect(await submit()).toBeUndefined()
+})
+
+it('accepts a streamed PEX include and >64 distinct dependencies, but rejects changed files after queueing', async () => {
+  const model = join(models, 'pex.scs')
+  const refs = Array.from({ length: 68 }, (_, i) => {
+    writeFileSync(join(models, i + '.scs'), i === 67 ? 'include "0.scs"' : 'include "' + (i + 1) + '.scs"')
+    return 'include "' + i + '.scs"'
+  })
+  writeFileSync(model, '//'.padEnd((1 << 20) - 4) + '\n' + refs.join('\n'))
+  const deck = 'include "' + model + '"'
+  const { record, submit, read } = await prepare(1, deck)
+  expect(record.dependencies).toHaveLength(69)
+  expect(await submit()).toBe('12345')
+  expect(read('cluster-run.sh')).not.toContain('sha256sum')
+  installQsub('echo changed >> "' + model + '"\nif /bin/bash ./cluster-run.sh >qsub.log 2>&1; then exit 1; fi\necho ' + "'" + receipt + "'")
+  const next = await prepare(1, deck)
+  expect(await next.submit()).toBe('12345')
+  expect(existsSync(next.file('spectre.argv'))).toBe(false)
+  expect(next.read('qsub.log')).toContain(model)
+})
+
+it.each([0o700, 0o750, 0o755, 0o770, 0o777])('distinguishes read access from directory write access (%i)', async mode => {
+  const { record, submit, file } = await prepare()
+  chmodSync(record.paths.heavy_dir, mode)
+  if (mode & 0o022) {
+    await expect(submit()).rejects.toThrow('写')
+    expect(existsSync(file('calls'))).toBe(false)
+  } else {
+    expect(await submit()).toBe('12345')
+    expect(existsSync(file('spectre.argv'))).toBe(true)
+  }
+})
+
+it('stops before the solver when another user gains write access while queued', async () => {
+  installQsub("chmod 775 .\nif /bin/bash ./cluster-run.sh >qsub.log 2>&1; then exit 1; fi\necho '" + receipt + "'")
+  const { submit, file, read } = await prepare()
+  expect(await submit()).toBe('12345')
+  expect(existsSync(file('spectre.argv'))).toBe(false)
+  expect(read('qsub.log')).toContain('directory')
+})
+
+it('recovers old pending records only when their original SHA-256 values still match', async () => {
+  const model = join(models, 'old.scs')
+  writeFileSync(model, '// tt')
+  const deck = 'include "' + model + '"'
+  const first = await prepare(1, deck)
+  delete first.record.input_scan
+  expect(await first.submit()).toBe('12345')
+  const second = await prepare(1, deck)
+  delete second.record.input_scan
+  writeFileSync(model, '// ff')
+  await expect(second.submit()).rejects.toThrow('旧运行单')
+  expect(existsSync(second.file('calls'))).toBe(false)
+})
+
+it('blocks a new higher-priority include in the run directory before or after submission', async () => {
+  const source = join(models, 'source.scs')
+  writeFileSync(source, 'include "model.scs"')
+  writeFileSync(join(models, 'model.scs'), '// model')
+  const target = await prepareCluster(environment, { threads: 1 }, signal)
+  const stage = () => service.prepare(
+    { execution: 'cluster', netlist_path: source, threads: 1, spectre: target.spectre },
+    { sessionId: 'test', workspaceDir: root, signal },
+  )
+  const first = await stage()
+  writeFileSync(join(first.paths.heavy_dir, 'model.scs'), '// different')
+  await expect(submitCluster(target, first, tag, signal, async () => {})).rejects.toThrow('model.scs')
+  const second = await stage()
+  installQsub("touch model.scs\nif /bin/bash ./cluster-run.sh >qsub.log 2>&1; then exit 1; fi\necho '" + receipt + "'")
+  expect(await submitCluster(target, second, tag, signal, async () => {})).toBe('12345')
+  expect(readFileSync(join(second.paths.heavy_dir, 'qsub.log'), 'utf8')).toContain('model.scs')
+  expect(existsSync(join(second.paths.heavy_dir, 'spectre.argv'))).toBe(false)
+})
+
+it('protects the parent directory and old writable snapshots from replacement', async () => {
+  const { record, submit, file } = await prepare()
+  chmodSync(join(record.paths.heavy_dir, '..'), 0o775)
+  await expect(submit()).rejects.toThrow('父目录')
+  chmodSync(join(record.paths.heavy_dir, '..'), 0o755)
+  delete record.input_scan
+  chmodSync(record.paths.input_scs, 0o664)
+  await expect(submit()).rejects.toThrow('快照')
+  expect(existsSync(file('calls'))).toBe(false)
 })

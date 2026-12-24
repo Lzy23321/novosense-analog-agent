@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { fileStamp, scanDependencies } from './spectre-inputs.ts'
 import { constants } from 'node:fs'
 import { access, lstat, open, realpath, writeFile } from 'node:fs/promises'
 import { userInfo } from 'node:os'
@@ -81,9 +81,8 @@ export async function prepareCluster(
     threads: input.threads,
     siteKey: siteKey(site),
   }
-  if (!batchScratch) return Object.freeze(target)
   const roots = await verifiedRoots(site, target)
-  await sharedPath(batchScratch, roots)
+  if (batchScratch) await sharedPath(batchScratch, roots)
   return Object.freeze({ ...target, inputRoots: Object.freeze(inputRoots(site, roots)) })
 }
 
@@ -116,12 +115,17 @@ export class ClusterInputError extends Error {
   }
 }
 
-async function sharedPath(path: string, roots: readonly string[]) {
+export function checkSharedInput(path: string, actual: string, roots: readonly string[]) {
   const allowed = (p: string) =>
     !localPath.test(p) && !/[\x00-\x1f]/.test(p) && roots.some((root) => p === root || p.startsWith(root + '/'))
   if (!isAbsolute(path) || path !== resolve(path) || !allowed(path)) throw new ClusterInputError('未验证的共享路径', path)
-  const actual = await realpath(path)
   if (!allowed(actual)) throw new ClusterInputError('软链接指向未验证的共享路径', path, actual)
+}
+
+async function sharedPath(path: string, roots: readonly string[]) {
+  checkSharedInput(path, path, roots)
+  const actual = await realpath(path)
+  checkSharedInput(path, actual, roots)
   return actual
 }
 
@@ -132,24 +136,19 @@ export async function checkClusterSource(path: string, roots: readonly string[])
 
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'"
 
-// A matching hash alone does not prove every directive was covered by the preparation scan.
-function checkDirectives(data: Buffer, path: string, record: RunRecord, files: Map<string, string>) {
-  const source = data.toString('utf8').replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
-  const bases = [dirname(path), dirname(record.source_netlist ?? record.paths.input_scs), record.paths.heavy_dir]
-  for (const match of source.matchAll(
-    /^[ \t]*((?:[\w]+_)?include|\.(?:inc(?:lude)?|lib)|[`#]include)\b([^\r\n]*)/gim,
-  )) {
-    const name = match[1].toLowerCase()
-    const value = /^[ \t]+(?:"([^"]+)"|'([^']+)'|([^\s"']+))/.exec(match[2])
-    const file = value && (value[1] ?? value[2] ?? value[3])
-    if (
-      (name !== 'include' && name !== 'ahdl_include') ||
-      !file ||
-      /[\\$`]|^~/.test(file) ||
-      !bases.some((base) => files.has(resolve(base, file)))
-    )
-      throw new ClusterInputError('网表含未追踪的依赖指令', path)
-  }
+// Older pending batches have only SHA-256 values. Reconstruct stamps once,
+// accepting the scan only if the original content and dependency set agree.
+async function previousScan(record: RunRecord, signal: AbortSignal, roots: readonly string[]) {
+  const input = record.paths.input_scs
+  await sharedPath(input, roots)
+  const result = await scanDependencies(input, dirname(record.source_netlist ?? input), signal,
+    (path, actual) => checkSharedInput(path, actual, roots))
+  const entries = (deps: RunRecord['dependencies']) =>
+    deps.map(d => JSON.stringify([d.path, d.section, d.sha256, d.status])).sort()
+  if (result.inputSha !== record.input_sha256 ||
+      JSON.stringify(entries(result.dependencies)) !== JSON.stringify(entries(record.dependencies)))
+    throw Error('旧运行单的网表或依赖已变更，未提交')
+  return result.scan
 }
 
 async function checkInputs(
@@ -158,38 +157,86 @@ async function checkInputs(
   signal: AbortSignal,
   phase: 'staging' | 'submission',
 ) {
+  if (record.input_scan?.untracked)
+    throw new ClusterInputError('网表含未追踪的依赖指令', record.input_scan.untracked)
   if (record.dependencies_truncated !== false) throw Error('集群仿真不接受截断的依赖清单')
   const files = new Map([[record.paths.input_scs, record.input_sha256]])
   for (const dep of record.dependencies) {
-    if (dep.status !== 'ok' || !dep.sha256 || (files.has(dep.path) && files.get(dep.path) !== dep.sha256))
-      throw new ClusterInputError('依赖未知或指纹冲突', dep.path)
+    if (dep.status !== 'ok' || !dep.sha256)
+      throw new ClusterInputError(dep.status === 'missing' ? '依赖文件不存在' : '依赖文件不可读或不是普通文件', dep.path)
+    if (files.has(dep.path) && files.get(dep.path) !== dep.sha256)
+      throw new ClusterInputError('同一依赖有不同的内容摘要', dep.path)
     files.set(dep.path, dep.sha256)
   }
+  const scan = record.input_scan ?? await previousScan(record, signal, roots)
+  if (scan.untracked || scan.files.length !== files.size) throw Error('网表含未追踪的依赖指令')
   const checks: string[] = []
-  for (const [path, expected] of files) {
+  const uid = BigInt(userInfo().uid)
+  // A newly created file in an earlier search directory would shadow the
+  // recorded model even if that model's own attributes have not changed.
+  for (const path of scan.absent ?? []) {
     signal.throwIfAborted()
-    // During staging only the newly allocated snapshot comes from the already verified scratch.
-    // At submission revalidate every path against fresh site evidence, including the snapshot.
-    const actual = phase === 'staging' && path === record.paths.input_scs
-      ? await realpath(path)
-      : await sharedPath(path, roots)
-    if (path === record.paths.input_scs && path !== actual) throw Error('网表快照不能是软链接')
-    const file = await open(actual, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const found = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error
+    })
+    if (found) throw new ClusterInputError('出现优先加载的同名文件，请重新检查引用', path)
+    if (phase === 'submission') checks.push('check_absent ' + quote(path))
+  }
+  for (const { path, actual: original, stamp } of scan.files) {
+    signal.throwIfAborted()
+    if (!files.delete(path)) throw new ClusterInputError('未追踪的依赖', path)
+    const snapshot = path === record.paths.input_scs
     try {
-      const stat = await file.stat()
-      if (!stat.isFile() || stat.size > 1024 * 1024) throw new ClusterInputError('网表或依赖超出完整扫描范围', path)
-      if ((await realpath('/proc/self/fd/' + file.fd)) !== actual) throw new ClusterInputError('读取时共享路径已变更', path)
-      const data = await file.readFile({ signal })
-      if (createHash('sha256').update(data).digest('hex') !== expected) throw new ClusterInputError('网表或依赖指纹已变更', path)
-      checkDirectives(data, path, record, files)
-      checks.push(quote(expected + '  ' + path))
-    } finally {
-      await file.close()
+      const actual = phase === 'staging' && snapshot ? await realpath(path) : await sharedPath(path, roots)
+      if (snapshot && path !== actual) throw Error('网表快照不能是软链接')
+      if (actual !== original) throw new ClusterInputError('软链接指向已变更', path, actual)
+      const file = await open(actual, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      try {
+        const info = await file.stat({ bigint: true })
+        if (snapshot && (info.uid !== uid || info.mode & 0o022n))
+          throw new ClusterInputError('网表快照必须归本人且不能由同组或其他用户写入', path)
+        if (!info.isFile() || fileStamp(info) !== stamp)
+          throw new ClusterInputError('网表或依赖文件属性已变更', path)
+        if ((await realpath('/proc/self/fd/' + file.fd)) !== actual)
+          throw new ClusterInputError('读取时共享路径已变更', path)
+      } finally {
+        await file.close()
+      }
+      if (phase === 'submission') checks.push('check_input ' + [path, actual, stamp].map(quote).join(' '))
+    } catch (error) {
+      if (!(error as NodeJS.ErrnoException).code) throw error
+      throw new ClusterInputError('网表或依赖不可访问（' + (error as NodeJS.ErrnoException).code + '）', path)
     }
   }
-  // Shared files can change while queued. Verify again on the execution node.
-  return `printf '%s\\n' ${checks.join(' ')} | /usr/bin/sha256sum --check --status`
+  return checks.join('\n')
 }
+
+// Shell arguments are individually quoted. Keep the failing path in qsub.log
+// even if the solver could not start. GNU stat uses nanosecond precision.
+const checkInput = `mode=$(LC_ALL=C /usr/bin/stat -c '%a' -- .)
+if [[ ! -O . || ! -w . || ! -r . || ! -x . || "$PWD" != "$(pwd -P)" ]] || (( 8#$mode & 0022 )); then
+  printf 'Spectre run directory has unsafe permissions or changed path: %s\\n' "$PWD" >&2
+  exit 1
+fi
+parent_mode=$(LC_ALL=C /usr/bin/stat -c '%a' -- ..)
+if [[ ! -O .. && $(/usr/bin/stat -c '%u' -- ..) != 0 ]] || (( (8#$parent_mode & 0022) && !(8#$parent_mode & 01000) )); then
+  printf 'Unsafe parent directory: %s/..\\n' "$PWD" >&2
+  exit 1
+fi
+check_absent() {
+  if [[ -e "$1" || -L "$1" ]]; then
+    printf 'A new file would shadow a Spectre include: %s\\n' "$1" >&2
+    exit 1
+  fi
+}
+check_input() {
+  if [[ ! -f "$1" || ! -r "$1" ]] ||
+     [[ "$(/usr/bin/realpath -e -- "$1")" != "$2" ]] ||
+     [[ "$(LC_ALL=C /usr/bin/stat -Lc '%i:%s:%.9Y:%.9Z' -- "$1")" != "$3" ]]; then
+    printf 'Spectre input unavailable or changed: %s\\n' "$1" >&2
+    exit 1
+  fi
+}`
 
 function validateArguments(record: RunRecord, target: ClusterTarget) {
   const { heavy_dir, input_scs, raw_dir, log_path } = record.paths
@@ -259,9 +306,14 @@ export async function submitCluster(
   const { heavy_dir, raw_dir, log_path } = record.paths
   const roots = await verifiedRoots(site, target)
   const cwd = await sharedPath(heavy_dir, roots)
+  const parent = await lstat(dirname(cwd))
+  if ((parent.uid !== uid && parent.uid !== 0) || ((parent.mode & 0o022) && !(parent.mode & 0o1000)))
+    throw Error('运行目录的父目录允许他人替换作业目录，未提交 ' + dirname(cwd))
   const info = await lstat(cwd)
-  if (cwd !== heavy_dir || !info.isDirectory() || info.uid !== uid || info.mode & 0o077)
-    throw Error('集群运行目录必须是本人私有的真实目录')
+  if (cwd !== heavy_dir || !info.isDirectory() || info.uid !== uid)
+    throw Error('集群运行目录必须是本人拥有的真实目录，不能使用软链接 ' + heavy_dir)
+  if (info.mode & 0o022) throw Error('集群运行目录允许同组或其他用户写入，未提交 ' + heavy_dir)
+  await access(cwd, constants.R_OK | constants.W_OK | constants.X_OK)
   const dependencies = inputRoots(site, roots)
   if (record.source_netlist) await checkClusterSource(record.source_netlist, dependencies)
   const checks = await checkInputs(record, dependencies, signal, 'submission')
@@ -302,7 +354,7 @@ export async function submitCluster(
     if (process.env[key]) env[key] = process.env[key]
   }
   const command = [spectre, ...record.spectre_args].map(quote).join(' ')
-  const script = `#!/bin/bash\nset -euo pipefail\numask 077\ncd -- ${quote(cwd)}\n${checks}\nexec ${command}\n`
+  const script = `#!/bin/bash\nset -euo pipefail\numask 077\ncd -- ${quote(cwd)}\n${checkInput}\n${checks}\nexec ${command}\n`
   await writeFile(join(cwd, 'cluster-run.sh'), script, { mode: 0o700, flag: 'wx', signal })
   signal.throwIfAborted()
 

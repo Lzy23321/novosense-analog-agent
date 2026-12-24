@@ -7,11 +7,12 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import type { z } from 'zod'
 import { inRunRange } from './sim-job-archive.ts'
 import { HistoryPage, todayWindow, type Summary } from './sim-job-list.ts'
+import { fileStamp } from './spectre-inputs.ts'
 import { generateRunId } from './paths.ts'
 import { cancelCluster, queryCluster, type ClusterRef, type ClusterStatus } from './cluster-accounting.ts'
 import { discardSnapshots, stageClusterBatch } from './cluster-batch.ts'
 import { publishPrepared } from './spectre.ts'
-import { prepareCluster, submitCluster, type ClusterTarget } from './cluster-submit.ts'
+import { checkSharedInput, prepareCluster, submitCluster, type ClusterTarget } from './cluster-submit.ts'
 import type { RunContext, RunRecord, SpectreRunInput, SpectreRunResult, SpectreService } from './spectre.ts'
 import type { SimulationEnvironment } from './sim-environment.ts'
 import { batchInput, jobInput, readBatch, singleInput, type Request } from './sim-job-input.ts'
@@ -44,6 +45,11 @@ async function checkSnapshot(record: RunRecord) {
   try {
     if (!(await file.stat()).isFile() || (await realpath('/proc/self/fd/' + file.fd)) !== record.paths.input_scs)
       throw Error('运行目录或网表路径变更')
+    if (record.input_scan) {
+      if (fileStamp(await file.stat({ bigint: true })) !== record.input_scan.files[0]?.stamp)
+        throw Error('网表快照被修改')
+      return
+    }
     const hash = createHash('sha256')
     for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk)
     if (hash.digest('hex') !== record.input_sha256) throw Error('网表快照被修改')
@@ -462,8 +468,10 @@ export class SimulationJobs {
       spectre: target?.spectre,
       threads: target || isBatch ? threads : input.threads,
     }))
-    const context = {
+    const roots = target?.inputRoots
+    const context: RunContext & { signal: AbortSignal } = {
       ...ctx,
+      checkDependency: roots ? (path, actual) => checkSharedInput(path, actual, roots) : undefined,
       workspaceDir: workspace,
       signal,
       batchRoots: isBatch ? [workspace, this.scratch] : undefined,
