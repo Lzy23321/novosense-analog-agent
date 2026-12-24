@@ -15,6 +15,14 @@
 # （内置目录已有定义的模型保留其原始模态）。若某个模型在速石网关仅支持纯文本，在该模型条目下单独覆盖，例如：
 #   - id: deepseek/deepseek-v4-pro
 #     input: [text]
+#
+# 图片请求体预算（防内网网关 5 MB 墙触发 HTTP 413 导致上下文误压缩）：
+# - 实测内网网关在 ~5 MB 触发 413；为 839K token 文本峰值预留 ~2.8 MB，图片 Base64 总预算设为 2 MiB (2097152 B)
+# - requestImageBudgetCount: 8 使单图分摊 192 KiB raw (~256 KiB base64)；若常看极高密度整页原理图，
+#   可按需调为 requestImageBudgetCount: 4 + requestImageMaxBytes: 393216（单图 384 KiB raw，保留最近 4 张）
+# - 若后续确认端到端网关放开至 16 MB，可放宽为：
+#   maxRequestImageBytes: 8388608 / requestImageBudgetCount: 20 / requestImageMaxBytes: 393216 /
+#   requestImagePixelBudget: 4194304 / maxRequestImages: 20 / imageOffloadCountQuantum: 6
 - insert:
     - id: llm-pi-ai-novosense-openai-chat
       name: '@deepseek-ai/dsh-llm-pi-ai/provider'
@@ -25,6 +33,12 @@
         baseURL: http://192.168.6.44:8080/v1
         apiKeyEnv: NOVOSENSE_GATEWAY_KEY
         defaultInput: [text, image]
+        maxRequestImageBytes: 2097152
+        requestImageBudgetCount: 8
+        requestImageMaxBytes: 262144
+        requestImagePixelBudget: 2097152
+        maxRequestImages: 10
+        imageOffloadCountQuantum: 4
         models:
           - id: deepseek/deepseek-v4-pro
             contextWindow: 1048576
@@ -51,6 +65,12 @@
         baseURL: http://192.168.6.44:8080/v1
         apiKeyEnv: NOVOSENSE_GATEWAY_KEY
         defaultInput: [text, image]
+        maxRequestImageBytes: 2097152
+        requestImageBudgetCount: 8
+        requestImageMaxBytes: 262144
+        requestImagePixelBudget: 2097152
+        maxRequestImages: 10
+        imageOffloadCountQuantum: 4
         models:
           - id: openai/gpt-6-sol
             contextWindow: 1050000
@@ -65,6 +85,12 @@
         baseURL: http://192.168.6.44:8080
         apiKeyEnv: NOVOSENSE_GATEWAY_KEY
         defaultInput: [text, image]
+        maxRequestImageBytes: 2097152
+        requestImageBudgetCount: 8
+        requestImageMaxBytes: 262144
+        requestImagePixelBudget: 2097152
+        maxRequestImages: 10
+        imageOffloadCountQuantum: 4
         models:
           - id: anthropic/claude-opus-5
             contextWindow: 1000000
