@@ -87,6 +87,9 @@
    - 界面/SVG 看起来正确 ≠ 电气网表正确；涉及真实电路行为的结论必须提供网表回读或仿真证据，并在验收记录中分别标注“拓扑展示”与“电气验证”。
 5. **用真实引擎测试，不弱化断言**
    - 能通过真实 `edit-engine` 或公开接口验证的行为，不用手写假替身替代证据；未解决问题如实保留记录，严禁通过删除旧边界用例或降低断言标准假装通过。
+6. **子助手复用、并发排队与乐观锁红线**
+   - 子助手访问画布须通过底座权威 `subagents.rootOf()` 校验归属，开画布与人工配对由主会话独占，子助手 `canvas_open` 严格只读静默。
+   - 多画布按 `editorInstanceId` 独立并行，同画布走有界 FIFO 排队（关闭/交接排空防饿死）；写入须经入口同步基线快照与离线补丁 [runtime-overlay.mjs](../../patches/analog-canvas/runtime-overlay.mjs) 的原子版本校验（`expectedRevision`、`expectedStructureRevision`、`expectedDocumentRevisions`，覆盖拆分批次与跨文档结构编辑），写入取消或回执不确定时须保持写锁至落定并失效基线，禁止静默重放。
 
 ## 6. 通用后端防翻车铁律（5 条）
 

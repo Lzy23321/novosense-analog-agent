@@ -7,8 +7,9 @@ import { ContextPanoramaModal, type ContextPreviewRequest } from '../components/
 const CORE_MODE_KEYS = ['ab', 'with-skill', 'without-skill', 'custom'] as const
 
 const DEFAULT_SKILLS = [
-  { id: 'ns-spectre-run', label: 'Spectre 仿真技能 (ns-spectre-run)', description: '网表生成、器件参数核验、Spectre 仿真与目录留痕规范' },
-  { id: 'ns-virtuoso-gui', label: 'Virtuoso 画图与查库技能 (ns-virtuoso-gui)', description: '原理图绘制、SKILL 查询、多会话管理与防误操作规范' },
+  { id: 'ns-spectre-run', label: 'Spectre 仿真技能 (ns-spectre-run)', description: '网表生成、器件参数核验、Spectre/集群仿真与目录留痕规范' },
+  { id: 'ns-virtuoso-gui', label: 'Virtuoso 画图与查库技能 (ns-virtuoso-gui)', description: '原理图/Maestro 实机操作、SKILL 检索、多会话管理与防误操作规范' },
+  { id: 'ns-analog-canvas', label: '模拟电路画布技能 (ns-analog-canvas)', description: '离线 Analog Canvas 批量绘图、多画布并行、子助手协作与防覆盖规范' },
 ]
 
 function pickDefaultModel(models: ModelOption[]): ModelOption | null {

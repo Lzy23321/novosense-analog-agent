@@ -60,7 +60,7 @@ unset LD_LIBRARY_PATH
 - `unset LD_LIBRARY_PATH`：**非常重要**！防止当前终端加载了 Cadence 旧版动态库，把脚本里的 Node/Python/curl 冲坏。
 - `--archive <压缩包>`：指定刚上传的离线底座压缩包路径。
 - `--releases-dir /nashome/ns503/novalab/novalab`：指定底座发布根目录。脚本会在里面自动创建 `releases/<版本号>/`（只读）和一个指向最新版的软链 `current`。以后所有人统一用 `/nashome/ns503/novalab/novalab/current/bin/novalab`，升级时不用改任何人的路径！
-- `--shared-dir /nashome/ns503/novalab/dsh-shared`：指定团队固定共享目录（如果不写，默认也会建在发布目录同级的 `../dsh-shared`）。脚本会自动初始化里面的 `site.env`、`shared-skills/`、`skills-submissions/`、`telemetry/` 并把权限和 ACL 配好；同时把 `site.env` 复制进本次只读版本的 `config/site.env`。
+- `--shared-dir /nashome/ns503/novalab/dsh-shared`：指定团队固定共享目录（如果不写，默认也会建在发布目录同级的 `../dsh-shared`）。脚本会自动初始化里面的 `site.env`、`shared-skills/`、`skills-submissions/`、`telemetry/` 并把权限和 ACL 配好；同时把 `site.env` 复制进本次只读版本的 `<BASE>/config/site.env`。
 - `--sync-builtin-skills auto`：首次部署自动把内置公司技能（`ns-analog-canvas`、`ns-spectre-run`、`ns-virtuoso-gui`、`ns-index`）初始化进共享技能目录；以后升级时也会自动按 SHA-256 同步新增或有官方更新的内置技能（并把旧版保留在 `.prev`，不会覆盖同事自己发布的公司技能）。如果不希望自动同步、想每次人工确认，可改成 `prompt`（默认）或 `skip`。
 - `--keep 5`：保留最近 5 个版本并清理自己发布的更早版本。其他管理员的只读旧版本会告警跳过，核对日志中的 `keep`、`cleaned` 和 `skipped` 清单。
 - `--check`：部署完成后自动跑一遍内置体检（检查 `current` 软链、可执行文件、权限、共享目录结构是否全部正常）。
@@ -357,7 +357,7 @@ unset FH_KEY
 
 ### 5.1 配置生效优先级（从高到低）
 
-管理员名单（`NOVOSENSE_ADMIN_USERS`）、管理员组（`NOVOSENSE_ADMIN_GROUP`）和多版本 EDA 环境映射（`NOVOSENSE_EDA_PROFILES`）属于站点信任边界，**只**从部署到只读底座的 `config/site.env` 加载，终端环境和个人 `user.env` 均不可覆盖（且不做 `$HOME` 或命令替换展开）。修改 `site.env`（重新部署后）或个人 `user.env` 后，须执行 `novalab restart` 重启个人 DSH 服务方可生效。其他常规配置按下图选择。
+管理员名单（`NOVOSENSE_ADMIN_USERS`）、管理员组（`NOVOSENSE_ADMIN_GROUP`）和多版本 EDA 环境映射（`NOVOSENSE_EDA_PROFILES`）属于站点信任边界，**只**从部署到只读底座的 `<BASE>/config/site.env` 加载，终端环境和个人 `user.env` 均不可覆盖（且不做 `$HOME` 或命令替换展开）。修改 `site.env`（重新部署后）或个人 `user.env` 后，须执行 `novalab restart` 重启个人 DSH 服务方可生效。其他常规配置按下图选择。
 
 ```text
 1. 启动命令行里临时传的环境变量（最高，例如 NOVOSENSE_PORT=17005 novalab start）

@@ -25,7 +25,7 @@ import {
   listGraderCatalog,
 } from '../lib/eval-grader-registry.mjs'
 import { buildContextPreview, describeFixtureTree } from '../lib/eval-context-preview.mjs'
-import { BUILTIN_FIXTURE_TYPES } from '../lib/eval-schema.mjs'
+import { BUILTIN_FIXTURE_TYPES, HEADLESS_EVAL_TOOLS, SIM_PLUGIN_TOOLS, buildMetricsToolGroups } from '../lib/eval-schema.mjs'
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
@@ -373,6 +373,28 @@ test('eval-context-preview: pure zero-side-effect preview covers all builtin fix
   const toolIds = preview.toolGroups.flatMap(g => g.tools).map(t => t.id)
   assert.ok(toolIds.includes('capture_screenshot'), 'capture_screenshot must be in tools list')
   assert.ok(toolIds.includes('spectre_run'))
+  assert.ok(toolIds.includes('spectre_batch'))
+  assert.ok(toolIds.includes('maestro_run'))
+  assert.ok(toolIds.includes('sim_job'))
+  assert.ok(toolIds.includes('sim_environment'))
+  assert.ok(toolIds.includes('eda_api'))
+  assert.ok(toolIds.includes('virtuoso_check_locks'))
+  const allPreviewTools = preview.toolGroups.flatMap(g => g.tools)
+  for (const canvasTool of ['canvas_status', 'canvas_open', 'canvas_read', 'canvas_edit', 'canvas_export', 'canvas_describe']) {
+    const entry = allPreviewTools.find(t => t.id === canvasTool)
+    assert.ok(entry, `${canvasTool} must be in Eval Studio context preview tools list`)
+    assert.equal(entry.allowed, false, `${canvasTool} is Web-only and must not report allowed in headless eval`)
+    assert.ok(entry.statusLabel.includes('Web'), `${canvasTool} statusLabel must clarify Web-only availability`)
+    assert.ok(!HEADLESS_EVAL_TOOLS.includes(canvasTool), `${canvasTool} must not be selectable in headless customTools`)
+  }
+  const metricsToolIds = buildMetricsToolGroups().flatMap(g => g.tools.map(t => t.id))
+  for (const simTool of ['spectre_batch', 'maestro_run', 'sim_job', 'sim_environment', 'eda_api', 'virtuoso_check_locks', 'capture_screenshot']) {
+    assert.ok(SIM_PLUGIN_TOOLS.includes(simTool), `${simTool} must trigger novosense-sim loading`)
+    assert.ok(metricsToolIds.includes(simTool), `${simTool} must be selectable in metrics toolGroups`)
+  }
+  for (const ghostTool of ['spectre_waveform', 'design_library_list', 'design_library_search', 'design_library_info', 'virtuoso_schematic_build', 'virtuoso_schematic_inspect']) {
+    assert.ok(!toolIds.includes(ghostTool), `retired ghost tool ${ghostTool} must not appear in context preview`)
+  }
   assert.ok(toolIds.includes('bash'))
 
   const noSkillPreview = buildContextPreview({

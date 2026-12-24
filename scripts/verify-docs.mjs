@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, globSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, globSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -16,6 +16,7 @@ const engineering = 'docs/engineering/'
 const ledger = engineering + 'rules-ledger.md'
 const featureMap = 'docs/feature-map.yaml'
 const toolContract = 'config/tool-doc-contract.json'
+const evalSchemaFile = 'scripts/lib/eval-schema.mjs'
 const lockFile = 'config/versions.lock.yaml'
 const versionDocs = new Set([...indexes, ...['server-baseline', 'firefox-ime', 'backend-and-plugins'].map(name => engineering + name + '.md')])
 const knownDir = /^(?:scripts|docs|config|plugins|patches|\.agents|\.githooks)\//
@@ -159,8 +160,9 @@ function checkLedger(lines) {
   }
   const pendingCheckers = new Set(['scripts/check-architecture.mjs', 'scripts/check-test-integrity.mjs', 'scripts/verify-docs.mjs'])
   const implemented = new Set()
+  const realRoot = realpathSync(root)
   for (const source of globSync('scripts/**/*', { cwd: root, exclude: ['**/node_modules/**', '**/.runtime/**'] }).sort()) {
-    if (!/\/(?:[^/.]+|[^/]+\.(?:[cm]?[jt]s|sh|py))$/.test(source) || !stat(source)?.isFile()) continue
+    if (!/\/(?:[^/.]+|[^/]+\.(?:[cm]?[jt]s|sh|py))$/.test(source) || !featureFile(source, realRoot)) continue
     const checker = pendingCheckers.delete(source)
     const text = read(source).replace(/(?:^|\s)(?:\/\*[\s\S]*?\*\/|(?:\/\/|#).*?$)/gm, ' ')
     for (const code of new Set(text.match(codePattern))) {
@@ -715,10 +717,162 @@ function extractDefinedTools() {
   return tools
 }
 
+function checkEvalCatalogSync(definedByName) {
+  const evalLstat = lstatSync(join(root, evalSchemaFile), { throwIfNoEntry: false })
+  if (!evalLstat && root !== repo) return
+  const realRoot = realpathSync(root)
+  if (!featureFile(evalSchemaFile, realRoot)) {
+    report('E_TOOL_SKILL_SYNC', evalSchemaFile, 1, 'Eval Studio 清单文件缺失、越界或为失效软链接。',
+      'DOCS-03 要求 Eval Studio 工具与技能清单位于仓库内真实文件。', `恢复仓库内真实文件 ${evalSchemaFile}。`)
+    return
+  }
+  const ts = loadTypeScript()
+  const text = read(evalSchemaFile)
+  const sf = ts.createSourceFile(evalSchemaFile, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const lineOf = pos => sf.getLineAndCharacterOfPosition(pos).line + 1
+  const propName = node => (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node)) ? node.text : null
+
+  const extractCatalog = varName => {
+    let decl
+    for (const stmt of sf.statements) {
+      if (!ts.isVariableStatement(stmt)) continue
+      const exported = stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)
+      if (!exported) continue
+      for (const d of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.name.text === varName) { decl = d; break }
+      }
+      if (decl) break
+    }
+    if (!decl || !decl.initializer || !ts.isArrayLiteralExpression(decl.initializer)) {
+      report('E_TOOL_SKILL_SYNC', evalSchemaFile, decl ? lineOf(decl.getStart(sf)) : 1,
+        `缺少可静态审计的数组导出 ${varName}。`,
+        'DOCS-03 要求 Eval Studio 工具与技能全景清单与仓库源码保持单点同步，避免静态表漂移。',
+        `在 ${evalSchemaFile} 中以静态字面量数组导出 ${varName}。`)
+      return null
+    }
+    const items = new Map()
+    const declLine = lineOf(decl.getStart(sf))
+    for (const el of decl.initializer.elements) {
+      if (!ts.isObjectLiteralExpression(el)) {
+        report('E_TOOL_SKILL_SYNC', evalSchemaFile, lineOf(el.getStart(sf)),
+          `${varName} 包含非字面量对象条目，无法静态核验。`,
+          'DOCS-03 禁止在清单数组中使用不可静态展开的动态表达式。',
+          `在 ${varName} 中显式写出 { id: '...' } 字面量对象。`)
+        continue
+      }
+      let idProp = null
+      let invalidObj = false
+      for (const pr of el.properties) {
+        if (ts.isSpreadAssignment(pr)) {
+          report('E_TOOL_SKILL_SYNC', evalSchemaFile, lineOf(pr.getStart(sf)),
+            `${varName} 条目包含对象展开（...），无法静态确认最终 id。`,
+            'DOCS-03 禁止在清单条目中使用对象展开以防运行时覆盖 id。',
+            `将 ${varName} 的该条目改写为显式字面量属性。`)
+          invalidObj = true
+          continue
+        }
+        if (!ts.isPropertyAssignment(pr)) {
+          report('E_TOOL_SKILL_SYNC', evalSchemaFile, lineOf(pr.getStart(sf)),
+            `${varName} 条目包含简写属性或访问器，无法静态核验。`,
+            'DOCS-03 要求清单条目仅使用显式键值字面量属性。',
+            `将 ${varName} 的该条目改写为显式键值属性。`)
+          invalidObj = true
+          continue
+        }
+        if (ts.isComputedPropertyName(pr.name)) {
+          report('E_TOOL_SKILL_SYNC', evalSchemaFile, lineOf(pr.name.getStart(sf)),
+            `${varName} 条目包含计算属性名，无法静态确认最终 id。`,
+            'DOCS-03 禁止在清单条目中使用计算属性名以防覆盖 id。',
+            `将 ${varName} 中的计算属性名改为静态字面量键名。`)
+          invalidObj = true
+          continue
+        }
+        if (propName(pr.name) === 'id') {
+          if (idProp) {
+            report('E_TOOL_SKILL_SYNC', evalSchemaFile, lineOf(pr.getStart(sf)),
+              `${varName} 同一条目中存在重复的 id 属性。`,
+              '同名属性会覆盖前面的 id，导致静态审计与运行时值不一致。',
+              `删除 ${varName} 该条目中重复的 id 属性。`)
+            invalidObj = true
+            continue
+          }
+          idProp = pr
+        }
+      }
+      if (invalidObj) continue
+      if (!idProp || !ts.isStringLiteralLike(idProp.initializer)) {
+        report('E_TOOL_SKILL_SYNC', evalSchemaFile, lineOf(el.getStart(sf)),
+          `${varName} 条目缺少字符串字面量 id。`,
+          'DOCS-03 需要唯一静态 id 对照插件工具与企业技能。',
+          `为 ${varName} 的该条目补齐字符串字面量 id。`)
+        continue
+      }
+      const id = idProp.initializer.text
+      const line = lineOf(idProp.initializer.getStart(sf))
+      if (items.has(id)) {
+        report('E_TOOL_SKILL_SYNC', evalSchemaFile, line, `${varName} 中存在重复 id：${id}。`,
+          '重复条目会导致 Eval Studio 展示与权限过滤不一致。', `移除 ${varName} 中重复的 ${id}。`)
+        continue
+      }
+      items.set(id, line)
+    }
+    return { items, declLine }
+  }
+
+  const toolCatalog = extractCatalog('NOVOSENSE_TOOL_CATALOG')
+  if (toolCatalog) {
+    for (const [name, tool] of definedByName) {
+      if (!toolCatalog.items.has(name)) {
+        report('E_TOOL_SKILL_SYNC', evalSchemaFile, toolCatalog.declLine,
+          `Eval Studio 工具清单 NOVOSENSE_TOOL_CATALOG 缺少自研工具 ${name}（定义于 ${tool.file}:${tool.line}）。`,
+          '新增或改名自研工具后必须同步 Eval Studio 上下文全景清单（DOCS-03）。',
+          `将 ${name} 加入 ${evalSchemaFile} 的 NOVOSENSE_TOOL_CATALOG。`)
+      }
+    }
+    for (const [id, line] of toolCatalog.items) {
+      if (!definedByName.has(id)) {
+        report('E_TOOL_SKILL_SYNC', evalSchemaFile, line,
+          `Eval Studio 工具清单 NOVOSENSE_TOOL_CATALOG 包含不存在或已下线的工具 ${id}。`,
+          '残留旧工具名会导致 Eval Studio 上下文全景与真实插件能力脱节（DOCS-03）。',
+          `从 ${evalSchemaFile} 的 NOVOSENSE_TOOL_CATALOG 移除或更正 ${id}。`)
+      }
+    }
+  }
+
+  const skillCatalog = extractCatalog('CORPORATE_SKILL_CATALOG')
+  const skillDirs = new Set(
+    globSync('skills/corporate/*/SKILL.md', { cwd: root })
+      .filter(file => featureFile(file, realRoot))
+      .map(file => file.split('/')[2])
+      .filter(Boolean)
+  )
+  if (skillCatalog) {
+    for (const dir of [...skillDirs].sort()) {
+      if (!skillCatalog.items.has(dir)) {
+        report('E_TOOL_SKILL_SYNC', evalSchemaFile, skillCatalog.declLine,
+          `Eval Studio 技能清单 CORPORATE_SKILL_CATALOG 缺少企业技能 ${dir}。`,
+          '新增或改名企业技能后必须同步 Eval Studio 技能清单（DOCS-03）。',
+          `将 ${dir} 加入 ${evalSchemaFile} 的 CORPORATE_SKILL_CATALOG。`)
+      }
+    }
+    for (const [id, line] of skillCatalog.items) {
+      if (!skillDirs.has(id)) {
+        report('E_TOOL_SKILL_SYNC', evalSchemaFile, line,
+          `Eval Studio 技能清单 CORPORATE_SKILL_CATALOG 包含不存在的企业技能 ${id}。`,
+          '残留已下线技能名会导致 Eval Studio 展示与仓库脱节（DOCS-03）。',
+          `从 ${evalSchemaFile} 的 CORPORATE_SKILL_CATALOG 移除或更正 ${id}。`)
+      }
+    }
+  }
+}
+
 function checkToolDocSync() {
   const definedTools = extractDefinedTools()
   const contractStat = stat(toolContract)
-  if (!definedTools.length && !contractStat) return
+  if (!definedTools.length && !contractStat) {
+    checkEvalCatalogSync(new Map())
+    return
+  }
   if (!contractStat?.isFile()) {
     report('E_TOOL_SKILL_SYNC', toolContract, 1, '缺少工具与文档同步契约文件。',
       `仓库源码定义了 ${definedTools.length} 个自研工具，必须通过 ${toolContract} 核验 Skill 与手册覆盖（DOCS-03）。`,
@@ -847,6 +1001,8 @@ function checkToolDocSync() {
     }
   }
 
+  checkEvalCatalogSync(byName)
+
   const retired = contract.retiredPhrases ?? []
   if (!Array.isArray(retired)) {
     report('E_TOOL_SKILL_SYNC', toolContract, findJsonLine(rawLines, 'retiredPhrases'),
@@ -908,7 +1064,17 @@ for (const file of globSync('skills/corporate/**/*.md', { cwd: root }).sort()) {
     '所有企业 Skill 文档必须位于仓库根目录内，避免读取仓库外文件。', '移除越界软链接并恢复仓库内真实 Markdown 文件。')
 }
 const skills = [...globSync('.agents/skills/*/SKILL.md', { cwd: root }), ...corporateSkills].sort()
-for (const file of [...indexes, ...engineeringDocs, ...skills]) {
+const opsAndPluginDocs = []
+for (const file of [
+  ...globSync('docs/ops/*.md', { cwd: root }),
+  ...globSync('plugins/novosense-*/README.md', { cwd: root }),
+  ...globSync('plugins/novosense-*/docs/DETAIL.md', { cwd: root }),
+].sort()) {
+  if (featureFile(file, realRootForSkills)) opsAndPluginDocs.push(file)
+  else report('E_DOC_DEAD_PATH', file, 1, '运维或插件文档路径越界或指向仓库外软链接。',
+    '所有运维与插件文档必须位于仓库根目录内，避免读取仓库外文件。', '移除越界软链接并恢复仓库内真实 Markdown 文件。')
+}
+for (const file of [...indexes, ...engineeringDocs, ...skills, ...opsAndPluginDocs]) {
   if (stat(file)?.isFile()) docs.set(file, linesOf(file))
   else report('E_DOC_UNREGISTERED', file, 1, '缺少工程文档目录表。', '读者无法从此入口查找工程规范。', '恢复目录表并登记工程文档。')
 }

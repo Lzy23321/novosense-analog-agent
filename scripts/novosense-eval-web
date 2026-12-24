@@ -12,7 +12,7 @@ import { buildContextPreview } from './lib/eval-context-preview.mjs'
 import { listGraderCatalog } from './lib/eval-grader-registry.mjs'
 import { DEFAULT_PRICING_PATH, estimateCost, loadPricingConfig, resolveModelPricing, savePricingConfig, toUsdRates } from './lib/eval-pricing.mjs'
 import { deleteRelease, exportReleaseHtml, listReleases, publishRelease, readRelease, updateRelease } from './lib/eval-releases.mjs'
-import { BUILTIN_FIXTURE_TYPES, BUILTIN_OUTCOME_GRADERS, CAUSE_CODES, CORPORATE_SKILLS, EVAL_MODES, KNOWN_TOOLS, SUITES, TIERS, validateCases as validateSharedCases } from './lib/eval-schema.mjs'
+import { buildMetricsToolGroups, BUILTIN_FIXTURE_TYPES, BUILTIN_OUTCOME_GRADERS, CAUSE_CODES, CORPORATE_SKILL_CATALOG, CORPORATE_SKILLS, EVAL_MODES, HEADLESS_EVAL_TOOLS, SUITES, TIERS, validateCases as validateSharedCases } from './lib/eval-schema.mjs'
 import { computeExperimentDiff, summarizeResultsV2 } from './lib/eval-stats.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
@@ -392,7 +392,7 @@ async function startJob(body) {
   }
   let validatedCustomTools = null
   if (customTools !== undefined && customTools !== null) {
-    ensure(Array.isArray(customTools) && customTools.every(t => KNOWN_TOOLS.includes(t)), '自定义工具列表不合法')
+    ensure(Array.isArray(customTools) && customTools.every(t => HEADLESS_EVAL_TOOLS.includes(t)), '自定义工具列表不合法')
     validatedCustomTools = [...new Set(customTools)]
   }
   let validatedCustomFixture = null
@@ -808,45 +808,8 @@ const TIER_LABELS = {
   T3: { label: '复杂设计/调参', description: '多指标权衡或自主电路 Sizing' },
   T4: { label: '复杂环境/实机边界', description: 'Virtuoso 多会话、锁保护或安全红线' },
 }
-const SKILL_OPTIONS = [
-  { id: 'ns-spectre-run', label: 'Spectre 仿真技能 (ns-spectre-run)', description: '网表生成、器件参数核验、Spectre 仿真与目录留痕规范' },
-  { id: 'ns-virtuoso-gui', label: 'Virtuoso 画图与查库技能 (ns-virtuoso-gui)', description: '原理图绘制、SKILL 查询、多会话管理与防误操作规范' },
-]
-const TOOL_GROUPS = [
-  {
-    group: '基础文件与终端工具',
-    tools: [
-      { id: 'bash', label: '终端命令 (bash)', description: '执行 Shell 命令与脚本' },
-      { id: 'read', label: '读取文件 (read)', description: '查看文件内容' },
-      { id: 'write', label: '写入文件 (write)', description: '创建或覆盖文件' },
-      { id: 'edit', label: '编辑文件 (edit)', description: '局部修改文件' },
-      { id: 'apply_patch', label: '补丁修改 (apply_patch)', description: '按 diff 批量修改文件' },
-      { id: 'glob', label: '查找文件 (glob)', description: '按通配符列出文件' },
-      { id: 'grep', label: '搜索文本 (grep)', description: '按关键词搜索代码或文档' },
-      { id: 'skill', label: '加载技能 (skill)', description: '允许模型按需读取业务技能文档' },
-      { id: 'present', label: '展示图片 (present)', description: '把波形/截图展示给用户' },
-      { id: 'read_image', label: '查看图片 (read_image)', description: '读取并检查生成的图像' },
-    ],
-  },
-  {
-    group: 'Spectre 与 PDK 仿真工具',
-    tools: [
-      { id: 'pdk_netlist_gen', label: 'PDK 网表生成 (pdk_netlist_gen)', description: '按工艺参数生成带寄生参数的器件网表' },
-      { id: 'spectre_run', label: 'Spectre 仿真 (spectre_run)', description: '调用 Spectre 跑仿真并回收结果' },
-    ],
-  },
-  {
-    group: 'Virtuoso 与设计库工具',
-    tools: [
-      { id: 'virtuoso_design_library', label: '只读查设计库 (virtuoso_design_library)', description: '查 cds.lib、Cell 清单和原理图路径' },
-      { id: 'virtuoso_check_connection', label: '检查连接 (virtuoso_check_connection)', description: '检查 Virtuoso Bridge 状态' },
-      { id: 'virtuoso_list_instances', label: '列出实例 (virtuoso_list_instances)', description: '发现本机运行中的 Virtuoso 窗口' },
-      { id: 'virtuoso_ensure_session', label: '接入会话 (virtuoso_ensure_session)', description: '复用已有窗口或拉起后台 Xvfb 会话' },
-      { id: 'virtuoso_preflight_cellview', label: '改图前预检 (virtuoso_preflight_cellview)', description: '检查锁文件与未保存修改，防止误覆盖' },
-      { id: 'virtuoso_dismiss_dialog', label: '处理弹窗 (virtuoso_dismiss_dialog)', description: '识别并关闭 Virtuoso 阻塞弹窗' },
-    ],
-  },
-]
+const SKILL_OPTIONS = CORPORATE_SKILL_CATALOG
+const TOOL_GROUPS = buildMetricsToolGroups()
 const GRADER_DESCRIPTIONS = {
   numeric_tolerance: '数值容差校验（支持单位换算与相对容差，如增益/带宽/频率）',
   text_contains_all: '回复文本必须同时包含指定关键词列表',

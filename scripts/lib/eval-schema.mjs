@@ -1,14 +1,88 @@
 export const CURRENT_SCHEMA_VERSION = 2
 
-export const CORPORATE_SKILLS = ['ns-spectre-run', 'ns-virtuoso-gui']
-export const BUILTIN_IGNORED_SKILLS = new Set(['dsh-builtin', 'skill-creator', 'find-skills', 'ns-analog-canvas'])
-
-export const KNOWN_TOOLS = [
-  'bash', 'read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'skill', 'present', 'read_image',
-  'spectre_run', 'pdk_netlist_gen', 'virtuoso_design_library',
-  'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances',
-  'virtuoso_ensure_session', 'virtuoso_preflight_cellview',
+export const CORPORATE_SKILL_CATALOG = [
+  { id: 'ns-spectre-run', label: 'Spectre 仿真技能 (ns-spectre-run)', description: '网表生成、器件参数核验、Spectre/集群仿真与目录留痕规范' },
+  { id: 'ns-virtuoso-gui', label: 'Virtuoso 画图与查库技能 (ns-virtuoso-gui)', description: '原理图/Maestro 实机操作、SKILL 检索、多会话管理与防误操作规范' },
+  { id: 'ns-analog-canvas', label: '模拟电路画布技能 (ns-analog-canvas)', description: '离线 Analog Canvas 批量绘图、多画布并行、子助手协作与防覆盖规范' },
 ]
+
+export const CORPORATE_SKILLS = CORPORATE_SKILL_CATALOG.map(s => s.id)
+export const BUILTIN_IGNORED_SKILLS = new Set(['dsh-builtin', 'skill-creator', 'find-skills'])
+
+export const DSH_BUILTIN_TOOL_CATALOG = [
+  { group: '基础文件与终端工具（DSH 内置）', id: 'bash', label: '终端命令 (bash)', source: 'dsh-builtin', description: '在沙箱工作区执行 Shell 命令与脚本（受安全红线与熔断监控）' },
+  { group: '基础文件与终端工具（DSH 内置）', id: 'read', label: '读取文件 (read)', source: 'dsh-builtin', description: '读取工作区文件、文档或日志内容' },
+  { group: '基础文件与终端工具（DSH 内置）', id: 'write', label: '写入文件 (write)', source: 'dsh-builtin', description: '创建或覆盖文件（受只读与工作区防污染约束）' },
+  { group: '基础文件与终端工具（DSH 内置）', id: 'edit', label: '编辑文件 (edit)', source: 'dsh-builtin', description: '局部替换编辑已有文本文件' },
+  { group: '基础文件与终端工具（DSH 内置）', id: 'apply_patch', label: '补丁修改 (apply_patch)', source: 'dsh-builtin', description: '按 diff 批量修改文件' },
+  { group: '基础文件与终端工具（DSH 内置）', id: 'glob', label: '查找文件 (glob)', source: 'dsh-builtin', description: '按通配符模式列出目录文件' },
+  { group: '基础文件与终端工具（DSH 内置）', id: 'grep', label: '搜索文本 (grep)', source: 'dsh-builtin', description: '按关键词或正则搜索代码与文档' },
+  { group: '基础文件与终端工具（DSH 内置）', id: 'skill', label: '加载技能 (skill)', source: 'dsh-builtin', description: '按需读取企业领域技能文档（SKILL.md）' },
+  { group: '基础文件与终端工具（DSH 内置）', id: 'present', label: '展示图片 (present)', source: 'dsh-builtin', description: '把波形或截图渲染展示给用户' },
+  { group: '基础文件与终端工具（DSH 内置）', id: 'read_image', label: '查看图片 (read_image)', source: 'dsh-builtin', description: '读取并视觉核验生成的图像文件' },
+]
+
+// Single source of truth for all self-developed plugin tools (checked against plugins/novosense-*/src by verify-docs.mjs DOCS-03).
+export const NOVOSENSE_TOOL_CATALOG = [
+  { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'sim_environment', label: '仿真环境探测 (sim_environment)', source: 'plugins/novosense-sim', description: '查询本机/集群仿真环境、可用分区与求解器版本' },
+  { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'pdk_netlist_gen', label: 'PDK 网表生成 (pdk_netlist_gen)', source: 'plugins/novosense-sim', description: '按工艺参数执行 CDF 回调并生成带真实寄生的器件网表' },
+  { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'spectre_run', label: 'Spectre 仿真 (spectre_run)', source: 'plugins/novosense-sim', description: '运行单份 Spectre 网表（支持本机/集群、草稿/正式实验）' },
+  { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'spectre_batch', label: 'Spectre 批量仿真 (spectre_batch)', source: 'plugins/novosense-sim', description: '批量并发提交多份 Spectre 网表并统一追踪运行记录' },
+  { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'maestro_run', label: 'Maestro 仿真 (maestro_run)', source: 'plugins/novosense-sim', description: '提交 ADE Maestro 仿真，默认后台运行，可选等待完成，已有作业由 sim_job 查询与跟踪' },
+  { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'sim_job', label: '仿真作业管理 (sim_job)', source: 'plugins/novosense-sim', description: '查询、等待或取消异步仿真作业及结构化回执' },
+  { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'eda_api', label: '离线 EDA 文档检索 (eda_api)', source: 'plugins/novosense-sim', description: '离线检索本地 Cadence / Spectre 参考文档与 SKILL API' },
+  { group: 'Virtuoso 与设计库工具（novosense-sim / design-library）', id: 'virtuoso_design_library', label: '只读查设计库 (virtuoso_design_library)', source: 'plugins/novosense-design-library', description: '只读查询 cds.lib、Library / Cell / View 清单与磁盘路径' },
+  { group: 'Virtuoso 与设计库工具（novosense-sim / design-library）', id: 'virtuoso_check_connection', label: '检查连接 (virtuoso_check_connection)', source: 'plugins/novosense-sim', description: '检查 Virtuoso Bridge 连接健康状态与会话信息' },
+  { group: 'Virtuoso 与设计库工具（novosense-sim / design-library）', id: 'virtuoso_list_instances', label: '列出实例 (virtuoso_list_instances)', source: 'plugins/novosense-sim', description: '发现本机运行中的 Virtuoso GUI 与后台 Xvfb 实例' },
+  { group: 'Virtuoso 与设计库工具（novosense-sim / design-library）', id: 'virtuoso_ensure_session', label: '接入会话 (virtuoso_ensure_session)', source: 'plugins/novosense-sim', description: '按需复用或受控拉起隔离的后台 Virtuoso 会话' },
+  { group: 'Virtuoso 与设计库工具（novosense-sim / design-library）', id: 'virtuoso_preflight_cellview', label: '改图前预检 (virtuoso_preflight_cellview)', source: 'plugins/novosense-sim', description: '编辑前检查目标 CellView 的锁状态与未保存修改，防止误覆盖' },
+  { group: 'Virtuoso 与设计库工具（novosense-sim / design-library）', id: 'virtuoso_check_locks', label: '宿主机查锁 (virtuoso_check_locks)', source: 'plugins/novosense-sim', description: '在宿主机核查工作区 .cdslck 锁文件进程真实存活状态' },
+  { group: 'Virtuoso 与设计库工具（novosense-sim / design-library）', id: 'virtuoso_dismiss_dialog', label: '处理弹窗 (virtuoso_dismiss_dialog)', source: 'plugins/novosense-sim', description: '识别并关闭 Virtuoso 模态阻塞弹窗' },
+  { group: 'Virtuoso 与设计库工具（novosense-sim / design-library）', id: 'capture_screenshot', label: '画布与窗口截图 (capture_screenshot)', source: 'plugins/novosense-sim', description: '截取 Virtuoso 窗口或渲染 SVG 原理图供多模态视觉检视' },
+  { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_status', headlessAvailable: false, label: '画布状态 (canvas_status)', source: 'plugins/novosense-analog-canvas', description: '查看当前会话及子助手可见画布实例、配对状态与器件数' },
+  { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_open', headlessAvailable: false, label: '打开/检查画布 (canvas_open)', source: 'plugins/novosense-analog-canvas', description: '主会话打开或新建并配对画布；子助手静默检查配对就绪状态' },
+  { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_read', headlessAvailable: false, label: '读取画布 (canvas_read)', source: 'plugins/novosense-analog-canvas', description: '读取电路上下文、引脚/连通性、ERC 校验或网表并建立版本基线' },
+  { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_edit', headlessAvailable: false, label: '编辑画布 (canvas_edit)', source: 'plugins/novosense-analog-canvas', description: '批量放置连线或执行结构事务（受 FIFO 排队与乐观版本锁保护）' },
+  { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_export', headlessAvailable: false, label: '导出画布 (canvas_export)', source: 'plugins/novosense-analog-canvas', description: '导出 SVG、SPICE/Spectre 网表或工程源码（按调用者目录隔离并防并发覆盖）' },
+  { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_describe', headlessAvailable: false, label: '查询画布契约 (canvas_describe)', source: 'plugins/novosense-analog-canvas', description: '按工具名、动作或编辑类型查询离线画布参数契约' },
+]
+
+export const ALL_TOOL_CATALOG = [...DSH_BUILTIN_TOOL_CATALOG, ...NOVOSENSE_TOOL_CATALOG]
+export const KNOWN_TOOLS = ALL_TOOL_CATALOG.map(t => t.id)
+export const HEADLESS_EVAL_TOOLS = ALL_TOOL_CATALOG.filter(t => t.headlessAvailable !== false).map(t => t.id)
+export const SIM_PLUGIN_TOOLS = NOVOSENSE_TOOL_CATALOG.filter(t => t.source === 'plugins/novosense-sim').map(t => t.id)
+export const DESIGN_LIBRARY_TOOLS = NOVOSENSE_TOOL_CATALOG.filter(t => t.source === 'plugins/novosense-design-library').map(t => t.id)
+
+export function buildMetricsToolGroups() {
+  const byGroup = new Map()
+  for (const item of ALL_TOOL_CATALOG) {
+    if (item.headlessAvailable === false) continue
+    if (!byGroup.has(item.group)) byGroup.set(item.group, [])
+    byGroup.get(item.group).push({ id: item.id, label: item.label, description: item.description })
+  }
+  return [...byGroup.entries()].map(([group, tools]) => ({ group, tools }))
+}
+
+export function buildContextToolGroups(customTools = null) {
+  const allowSet = Array.isArray(customTools) ? new Set(customTools) : null
+  const byGroup = new Map()
+  for (const item of ALL_TOOL_CATALOG) {
+    const headlessOk = item.headlessAvailable !== false
+    const allowed = headlessOk && (allowSet ? allowSet.has(item.id) : true)
+    const statusLabel = !headlessOk
+      ? '仅 Web 端可用（无头测评未加载）'
+      : (allowed ? '配置允许' : '自定义模式已禁用')
+    if (!byGroup.has(item.group)) byGroup.set(item.group, [])
+    byGroup.get(item.group).push({
+      id: item.id,
+      source: item.source,
+      description: item.description,
+      allowed,
+      statusLabel,
+    })
+  }
+  return [...byGroup.entries()].map(([group, tools]) => ({ group, tools }))
+}
 
 export const EVAL_MODES = {
   ab: { label: 'A/B 带技能 vs 不带技能', variants: ['with_skill', 'without_skill'] },
@@ -194,7 +268,7 @@ export function validateCases(rawBank) {
         }
       }
       if (rc.customTools !== undefined && rc.customTools !== null) {
-        if (!Array.isArray(rc.customTools) || !rc.customTools.every(t => KNOWN_TOOLS.includes(t))) {
+        if (!Array.isArray(rc.customTools) || !rc.customTools.every(t => HEADLESS_EVAL_TOOLS.includes(t))) {
           throw new Error(`Invalid runConfig.customTools: ${id}`)
         }
       }

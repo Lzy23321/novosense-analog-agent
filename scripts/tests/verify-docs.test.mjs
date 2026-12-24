@@ -653,3 +653,109 @@ test('DOCS-03 R3：.map 内层遮蔽、计算属性覆盖 required、同段落�
   assert.ok(report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('tool_edit') && i.message.includes('input')))
   assert.ok(!report.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('tool_read') && i.message.includes('input')))
 })
+
+test('DOCS-03：Eval Studio 工具与技能全景清单缺少新增项、残留幽灵项或非法结构均报 E_TOOL_SKILL_SYNC', t => {
+  const { write, check } = fixture(t)
+  write('plugins/novosense-demo/src/tools.ts', `
+    export const demoTool = defineTool({
+      name: 'demo_live_tool',
+      description: 'demo',
+      parameters: { target: { type: 'string', required: true } },
+      execute: async () => ({}),
+    })
+  `)
+  write('skills/corporate/ns-demo/SKILL.md', '# demo\n\n使用 `demo_live_tool` 时必须传 `target`。\n')
+  write('config/tool-doc-contract.json', JSON.stringify({
+    schemaVersion: 1,
+    tools: { demo_live_tool: { docs: ['skills/corporate/ns-demo/SKILL.md'], internalParams: [] } },
+    retiredPhrases: [],
+  }, null, 2))
+  // Missing demo_live_tool + ghost tool + missing ns-demo + ghost skill
+  write('scripts/lib/eval-schema.mjs', `
+    export const NOVOSENSE_TOOL_CATALOG = [
+      { group: 'Demo', id: 'ghost_retired_tool', label: 'Ghost', source: 'plugins/novosense-demo', description: 'old' },
+    ]
+    export const CORPORATE_SKILL_CATALOG = [
+      { id: 'ns-ghost-skill', label: 'Ghost', description: 'old' },
+    ]
+  `)
+
+  const bad = check(1)
+  assert.ok(bad.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.file === 'scripts/lib/eval-schema.mjs' && i.message.includes('demo_live_tool')))
+  assert.ok(bad.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.file === 'scripts/lib/eval-schema.mjs' && i.message.includes('ghost_retired_tool')))
+  assert.ok(bad.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.file === 'scripts/lib/eval-schema.mjs' && i.message.includes('ns-demo')))
+  assert.ok(bad.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.file === 'scripts/lib/eval-schema.mjs' && i.message.includes('ns-ghost-skill')))
+
+  // Non-literal element, spread, computed key, duplicate id, dangling symlink, and empty skills dir fail closed
+  write('scripts/lib/eval-schema.mjs', `
+    const dyn = { id: 'demo_live_tool' }
+    export const NOVOSENSE_TOOL_CATALOG = [
+      dyn,
+      { id: 'demo_live_tool', ...{ id: 'ghost_spread' } },
+      { id: 'demo_live_tool', ['id']: 'ghost_computed' },
+      { id: 'demo_live_tool', id: 'ghost_dup' },
+    ]
+    export const CORPORATE_SKILL_CATALOG = [{ id: 'ns-demo' }]
+  `)
+  const dynBad = check(1)
+  assert.ok(dynBad.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('非字面量对象')))
+  assert.ok(dynBad.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('对象展开')))
+  assert.ok(dynBad.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('计算属性名')))
+  assert.ok(dynBad.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('重复的 id 属性')))
+
+  // Align Eval Studio catalogs -> passes cleanly
+  write('scripts/lib/eval-schema.mjs', `
+    export const NOVOSENSE_TOOL_CATALOG = [
+      { group: 'Demo', id: 'demo_live_tool', label: 'Demo', source: 'plugins/novosense-demo', description: 'live' },
+    ]
+    export const CORPORATE_SKILL_CATALOG = [
+      { id: 'ns-demo', label: 'Demo', description: 'live' },
+    ]
+  `)
+  check(0)
+})
+
+test('DOCS-01：docs/ops 与插件 README / docs/DETAIL.md 中的失效路径也会触发 E_DOC_DEAD_PATH', t => {
+  const { write, check } = fixture(t)
+  write('docs/ops/runbook.md', '参见 [不存在文档](../engineering/missing-runbook.md)。\n')
+  write('plugins/novosense-demo/README.md', '入口在 `plugins/novosense-demo/src/missing.ts`。\n')
+  write('plugins/novosense-demo/docs/DETAIL.md', '详见 [缺页](./no-such-page.md)。\n')
+
+  const res = check(1)
+  assert.ok(res.issues.some(i => i.code === 'E_DOC_DEAD_PATH' && i.file === 'docs/ops/runbook.md'))
+  assert.ok(res.issues.some(i => i.code === 'E_DOC_DEAD_PATH' && i.file === 'plugins/novosense-demo/README.md'))
+  assert.ok(res.issues.some(i => i.code === 'E_DOC_DEAD_PATH' && i.file === 'plugins/novosense-demo/docs/DETAIL.md'))
+})
+
+test('DOCS-03 & DOCS-01：悬空 eval-schema 软链、空企业技能目录幽灵项与越界 ops 软链均 fail-closed', t => {
+  const { root, write, read, check } = fixture(t)
+  write('scripts/lib/eval-schema.mjs', `
+    export const NOVOSENSE_TOOL_CATALOG = []
+    export const CORPORATE_SKILL_CATALOG = [{ id: 'ns-ghost-when-empty' }]
+  `)
+  const emptySkillRes = check(1)
+  assert.ok(emptySkillRes.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.message.includes('ns-ghost-when-empty')))
+
+  rmSync(join(root, 'scripts/lib/eval-schema.mjs'))
+  symlinkSync('/nonexistent-target-for-eval-schema.mjs', join(root, 'scripts/lib/eval-schema.mjs'))
+  const outsideFile = join(tmpdir(), `verify-docs-outside-${process.pid}-${Date.now()}.md`)
+  writeFileSync(outsideFile, '# outside\n')
+  t.after(() => rmSync(outsideFile, { force: true }))
+  mkdirSync(join(root, 'docs/ops'), { recursive: true })
+  symlinkSync(outsideFile, join(root, 'docs/ops/escaped.md'))
+
+  const symRes = check(1)
+  assert.ok(symRes.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.file === 'scripts/lib/eval-schema.mjs'))
+  assert.ok(symRes.issues.some(i => i.code === 'E_DOC_DEAD_PATH' && i.file === 'docs/ops/escaped.md'))
+
+  // Out-of-repo symlink under scripts/ must not be read by checkLedger() to back a ledger error code
+  const outsideScript = join(tmpdir(), `verify-docs-outside-${process.pid}-${Date.now()}.mjs`)
+  writeFileSync(outsideScript, "export const leaked = 'E_OUTSIDE_LEAK'\n")
+  t.after(() => rmSync(outsideScript, { force: true }))
+  rmSync(join(root, 'scripts/lib/eval-schema.mjs'))
+  symlinkSync(outsideScript, join(root, 'scripts/lib/eval-schema.mjs'))
+  write(ledger, read(ledger) + '| L-EXT | external | check | `E_OUTSIDE_LEAK` | ref | ok |\n')
+  const leakRes = check(1)
+  assert.ok(leakRes.issues.some(i => i.code === 'E_LEDGER_DRIFT' && i.message.includes('E_OUTSIDE_LEAK')))
+  assert.ok(leakRes.issues.some(i => i.code === 'E_TOOL_SKILL_SYNC' && i.file === 'scripts/lib/eval-schema.mjs'))
+})

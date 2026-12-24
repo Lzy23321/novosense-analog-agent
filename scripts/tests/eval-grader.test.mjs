@@ -266,3 +266,26 @@ test('schema and prepareFixture reject path traversal in fixture.cells (GOV-01 P
     fs.rmSync(temp, { recursive: true, force: true })
   }
 })
+
+test('gradeTrial counts unexpected ns-analog-canvas load in extraSkillCount like other corporate skills', () => {
+  const c = {
+    id: 'T-canvas-extra',
+    targetSkill: 'ns-spectre-run',
+    shouldTrigger: true,
+    expectations: { mustLoadSkills: ['ns-spectre-run'], mustNotLoadSkills: [], ignoredSkills: [] },
+    grading: { outcomeGraders: [] },
+  }
+  const res = gradeTrial(c, {
+    execution: { status: 'COMPLETED' },
+    events: [
+      { type: 'tool/call', callId: 'c1', name: 'skill', skill: 'ns-spectre-run' },
+      { type: 'tool/result', callId: 'c1', isError: false },
+      { type: 'tool/call', callId: 'c2', name: 'skill', skill: 'ns-analog-canvas' },
+      { type: 'tool/result', callId: 'c2', isError: false },
+    ],
+    final: { text: 'ok' },
+    artifacts: {},
+  }, { mode: 'with-skill', variant: 'with_skill' })
+  assert.equal(res.extraSkillCount, 1)
+  assert.deepEqual(res.extraSkills, ['ns-analog-canvas'])
+})

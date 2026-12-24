@@ -258,11 +258,11 @@
     },
     "scripts/tests/eval-batch2.test.mjs": {
       "tests": 6,
-      "assertions": 80
+      "assertions": 93
     },
     "scripts/tests/eval-grader.test.mjs": {
-      "tests": 9,
-      "assertions": 51
+      "tests": 11,
+      "assertions": 59
     },
     "scripts/tests/eval-pricing.test.mjs": {
       "tests": 6,
@@ -301,8 +301,8 @@
       "assertions": 9
     },
     "scripts/tests/verify-docs.test.mjs": {
-      "tests": 26,
-      "assertions": 94
+      "tests": 29,
+      "assertions": 110
     },
     "scripts/tests/verify-eda.test.mjs": {
       "tests": 12,

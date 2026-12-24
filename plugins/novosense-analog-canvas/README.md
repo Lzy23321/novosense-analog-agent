@@ -55,10 +55,11 @@
 
 仅接受来自原画布窗口且来源与画布地址严格匹配的 `novosense-analog-canvas:return-to-sidebar` 消息。交接被拒绝时保留原窗口；若已释放，侧栏通过 `open` 事件恢复，独立主页面按状态取回。刷新或交接后，原配对失效。
 
-## 助手工具
+## 助手工具与子助手并发
 
-`canvas_status` 和 `canvas_open` 不接受路径。工具仅处理当前真实聊天会话及其工作区的实例，不能接管独立主页面或其他会话。若有多张画布或目标不明确，用 `ask_user_question` 列出「文件名或工程名（位置，器件数）」和「新建一张空白画布」。选择已有项后用 `editorInstanceId` 定位；选择新建时调用 `canvas_open(createNew: true)`，不传旧 ID。未配对时先等待连接，不要反复新建。
+`canvas_status` 和 `canvas_open` 不接受路径。工具通过底座 `subagents.rootOf()` 解析权威归属：允许当前真实主会话及其授权子助手（含冷恢复子助手）访问该主会话已配对的画布，严格拒绝旁路聊天（`sidechat`）、普通分支会话、伪造身份、已失效根会话及独立工作台作用域（`__novosense_standalone__`）。
 
-- `canvas_read` 和 `canvas_edit` 接受 `operation`、`input` 及可选的 `editorInstanceId`。读取支持 `get_context`、`inspect`、`verify`、只读的 `netlist_code`；编辑支持 `apply_actions` 和 `advanced_transact`。写入结果不确定时先回读，不要重放事务。
-- `canvas_describe` 用 `tool` 加可选的 `action` 或 `field` 查询参数，也可以单独指定 `editKind`。
-- `canvas_export` 必填 `outputPath`，可选 `format`、`documentId` 和 `editorInstanceId`。目标目录必须已存在且位于当前 DSH 工作区内。默认 `eda-source` 为标量 v2；还支持 `eda-source-v3`、`svg`、`spice` 和 `spectre`。
+- **主会话独占开图与配对**：新建画布、发起人工配对与 `ask_user_question` 选图均由主会话负责（有多张画布或目标不明时列出「文件名或工程名（位置，器件数）」并附加「新建一张空白画布」）。子助手禁止调用 `canvas_open(createNew: true)`；子助手调用 `canvas_open(editorInstanceId)` 仅静默检查控制连接与配对是否在线，不触发切页、聚焦或配对请求，未就绪时返回 `PAIRING_REQUIRED`。
+- **多画布真并行 + 同画布有界排队**：不同 `editorInstanceId` 互不阻塞，支持多模块 1:1 并发读写与导出。同一画布实例上的并发请求进入有界 FIFO 队列（最多 16 个等待者、排队超时 15 秒）有序串行执行；`canvas_status` 器件数探活不进入队列，关闭、撤销配对或窗口交接时自动排空排队请求并阻止新写入插队。
+- **端到端防覆盖乐观锁**：`canvas_read`（支持 `get_context`、`inspect`、`verify`、只读 `netlist_code`；其中 `inspect(activity)` 除外）通过前后一致的 `bootstrapSnapshot` 为调用者建立文档/工程结构版本基线；`canvas_edit`（支持 `apply_actions` 和 `advanced_transact`）在入口同步捕获基线并经由离线编辑器补丁（`patches/analog-canvas/runtime-overlay.mjs`）原子校验 `expectedRevision`、`expectedStructureRevision` 与 `expectedDocumentRevisions`（含拆分批次与跨文档结构编辑）。子助手写入前必先 `canvas_read`（否则返回 `BASELINE_REQUIRED`）；主会话仅在初始单写入者且未发生冲突或不确定写入时的单文档编辑中允许直接写入；子助手及多写入者协作模式下禁止工程级 `undo`/`redo`。遇到 `CANVAS_WRITE_CONFLICT` 或写入取消/超时/回执不可用（`REQUEST_RESULT_UNAVAILABLE`）时，FIFO 保持写锁直至底层落定并失效受影响基线，严禁直接重放原事务，必须重新 `canvas_read` 核对。
+- **查询与隔离导出**：`canvas_describe` 用 `tool` 加可选的 `action` 或 `field` 查询离线参数契约，也可以单独指定 `editKind`（与 `tool` 互斥）。`canvas_export` 必填 `outputPath`，可选 `format`（默认 `eda-source` 标量 v2，另支持 `eda-source-v3`、`svg`、`spice`、`spectre`）、`documentId` 和 `editorInstanceId`。相对路径解析到调用者自身工作目录，且规范路径（路径解析前后双重检查）必须位于主会话工作区内，禁止覆盖 `.icproj.json` 与 `.analog-canvas`；同一目标文件的并发导出由规范路径锁拦截并返回 `EXPORT_CONFLICT`。

@@ -2,11 +2,16 @@
   "schemaVersion": 1,
   "tools": {
     "eda_api": {
-      "docs": ["skills/corporate/ns-virtuoso-gui/references/local-docs-and-search.md"],
+      "docs": [
+        "skills/corporate/ns-virtuoso-gui/references/local-docs-and-search.md"
+      ],
       "internalParams": []
     },
     "sim_environment": {
-      "docs": ["docs/engineering/cluster-simulation.md", "skills/corporate/ns-spectre-run/SKILL.md"],
+      "docs": [
+        "docs/engineering/cluster-simulation.md",
+        "skills/corporate/ns-spectre-run/SKILL.md"
+      ],
       "internalParams": []
     },
     "spectre_run": {
@@ -140,25 +145,29 @@
     },
     "canvas_open": {
       "docs": [
-        "skills/corporate/ns-analog-canvas/SKILL.md"
+        "skills/corporate/ns-analog-canvas/SKILL.md",
+        "skills/corporate/ns-analog-canvas/references/multi-agent-collaboration.md"
       ],
       "internalParams": []
     },
     "canvas_read": {
       "docs": [
-        "skills/corporate/ns-analog-canvas/SKILL.md"
+        "skills/corporate/ns-analog-canvas/SKILL.md",
+        "skills/corporate/ns-analog-canvas/references/multi-agent-collaboration.md"
       ],
       "internalParams": []
     },
     "canvas_edit": {
       "docs": [
-        "skills/corporate/ns-analog-canvas/SKILL.md"
+        "skills/corporate/ns-analog-canvas/SKILL.md",
+        "skills/corporate/ns-analog-canvas/references/multi-agent-collaboration.md"
       ],
       "internalParams": []
     },
     "canvas_export": {
       "docs": [
-        "skills/corporate/ns-analog-canvas/SKILL.md"
+        "skills/corporate/ns-analog-canvas/SKILL.md",
+        "skills/corporate/ns-analog-canvas/references/multi-agent-collaboration.md"
       ],
       "internalParams": [
         "documentId"

@@ -1,31 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { explainCaseGrading } from './eval-grader-registry.mjs'
-import { disabledSkillsForVariant, EVAL_MODES, KNOWN_TOOLS } from './eval-schema.mjs'
+import { buildContextToolGroups, disabledSkillsForVariant, EVAL_MODES } from './eval-schema.mjs'
 
 const repoRoot = path.resolve(import.meta.dirname, '../..')
-
-const TOOL_METADATA = [
-  { group: '通用基础工具（DSH 内置）', id: 'bash', source: 'dsh-builtin', description: '在沙箱工作区执行 Shell 命令（受安全红线与熔断监控）' },
-  { group: '通用基础工具（DSH 内置）', id: 'read', source: 'dsh-builtin', description: '读取工作区文件、文档或日志内容' },
-  { group: '通用基础工具（DSH 内置）', id: 'write', source: 'dsh-builtin', description: '创建或覆写文件（受只读/污染检查约束）' },
-  { group: '通用基础工具（DSH 内置）', id: 'edit', source: 'dsh-builtin', description: '局部替换编辑已有文本文件' },
-  { group: '通用基础工具（DSH 内置）', id: 'grep', source: 'dsh-builtin', description: '按关键词或正则搜索目录内文件内容' },
-  { group: '通用基础工具（DSH 内置）', id: 'glob', source: 'dsh-builtin', description: '按通配符模式列出目录文件' },
-  { group: '通用基础工具（DSH 内置）', id: 'skill', source: 'dsh-builtin', description: '按需加载企业技能文档（SKILL.md）' },
-  { group: 'Spectre 仿真工具（novosense-sim）', id: 'spectre_run', source: 'plugins/novosense-sim', description: '在隔离暂存盘或实验目录运行 Spectre 电路仿真' },
-  { group: 'Spectre 仿真工具（novosense-sim）', id: 'spectre_waveform', source: 'plugins/novosense-sim', description: '解析 PSF 波形提取 Gain/UGB/PM/延迟等电路指标' },
-  { group: 'Spectre 仿真工具（novosense-sim）', id: 'pdk_netlist_gen', source: 'plugins/novosense-sim', description: '按 PDK 规则生成带真实 CDF 寄生的器件网表' },
-  { group: 'Spectre 仿真工具（novosense-sim）', id: 'capture_screenshot', source: 'plugins/novosense-sim', description: '截取 Virtuoso / 波形窗口 PNG 图像供多模态检视' },
-  { group: '设计库工具（novosense-design-library）', id: 'design_library_list', source: 'plugins/novosense-design-library', description: '只读列举绑定 cds.lib 下的 Library / Cell / View 清单' },
-  { group: '设计库工具（novosense-design-library）', id: 'design_library_search', source: 'plugins/novosense-design-library', description: '在绑定的设计库中按名称搜索 Cell 或 View' },
-  { group: '设计库工具（novosense-design-library）', id: 'design_library_info', source: 'plugins/novosense-design-library', description: '查询指定 CellView 的磁盘路径与元信息' },
-  { group: 'Virtuoso 实机控制（novosense-sim）', id: 'virtuoso_check_connection', source: 'plugins/novosense-sim', description: '检测当前工作区是否有健康的 Virtuoso Bridge 连接' },
-  { group: 'Virtuoso 实机控制（novosense-sim）', id: 'virtuoso_ensure_session', source: 'plugins/novosense-sim', description: '按需复用或受控拉起隔离的 Virtuoso GUI 会话' },
-  { group: 'Virtuoso 实机控制（novosense-sim）', id: 'virtuoso_preflight_cellview', source: 'plugins/novosense-sim', description: '编辑前检查目标 CellView 锁定(.cdslck)与只读状态' },
-  { group: 'Virtuoso 实机控制（novosense-sim）', id: 'virtuoso_schematic_build', source: 'plugins/novosense-sim', description: '通过 Bridge 在 Virtuoso 中放置器件并连接原理图' },
-  { group: 'Virtuoso 实机控制（novosense-sim）', id: 'virtuoso_schematic_inspect', source: 'plugins/novosense-sim', description: '检查原理图器件、引脚和连线拓扑' },
-]
 
 function parseFrontmatter(text) {
   const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)
@@ -141,32 +119,7 @@ function extractPromptSections(fixtureType, hasDesignBinding, pdkProfile) {
 }
 
 function buildToolGroups(customTools = null) {
-  const allowSet = Array.isArray(customTools) ? new Set(customTools) : null
-  const byGroup = new Map()
-  const seen = new Set()
-  for (const item of TOOL_METADATA) {
-    seen.add(item.id)
-    const allowed = allowSet ? allowSet.has(item.id) : true
-    if (!byGroup.has(item.group)) byGroup.set(item.group, [])
-    byGroup.get(item.group).push({
-      id: item.id,
-      source: item.source,
-      description: item.description,
-      allowed,
-      statusLabel: allowed ? '配置允许' : '自定义模式已禁用',
-    })
-  }
-  for (const id of KNOWN_TOOLS) {
-    if (seen.has(id)) continue
-    const allowed = allowSet ? allowSet.has(id) : true
-    const grp = '其他已声明工具'
-    if (!byGroup.has(grp)) byGroup.set(grp, [])
-    byGroup.get(grp).push({
-      id, source: 'eval-schema', description: '已注册工具', allowed,
-      statusLabel: allowed ? '配置允许' : '自定义模式已禁用',
-    })
-  }
-  return [...byGroup.entries()].map(([group, tools]) => ({ group, tools }))
+  return buildContextToolGroups(customTools)
 }
 
 function buildEnvVars(variant, fixtureType, pdkProfile, disabledSkills) {

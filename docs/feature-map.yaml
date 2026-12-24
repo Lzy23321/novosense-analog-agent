@@ -1,13 +1,16 @@
 schemaVersion: 1
 features:
   - id: novosense-analog-canvas
-    name: 离线原理图侧栏、本地工程与会话授权电路工具
+    name: 离线原理图侧栏、本地工程、子助手并发与乐观锁电路工具
     status: active
     sources:
       - patches/analog-canvas/build-offline-analog-canvas.mjs
+      - patches/analog-canvas/runtime-overlay.mjs
       - patches/analog-canvas/overlay/node-agent-relay.mjs
       - plugins/novosense-analog-canvas/src/index.ts
       - plugins/novosense-analog-canvas/src/host/canvas-listener.ts
+      - plugins/novosense-analog-canvas/src/host/canvas-service.ts
+      - plugins/novosense-analog-canvas/src/host/ownership.ts
       - plugins/novosense-analog-canvas/src/host/tools.ts
       - plugins/novosense-analog-canvas/src/client/index.tsx
       - scripts/build-base.sh
@@ -20,6 +23,9 @@ features:
       - scripts/acceptance/firefox.mjs
     docs:
       - plugins/novosense-analog-canvas/README.md
+      - plugins/novosense-analog-canvas/docs/DETAIL.md
+      - skills/corporate/ns-analog-canvas/SKILL.md
+      - skills/corporate/ns-analog-canvas/references/multi-agent-collaboration.md
       - docs/engineering/backend-and-plugins.md
       - docs/engineering/server-baseline.md
     verify:

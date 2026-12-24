@@ -14,7 +14,7 @@ import { classifyResourceClass, normalizeConcurrency, runScheduledPlan } from '.
 import { GRADER_VERSION, gradeTrial } from './lib/eval-grader.mjs'
 import { buildContextPreview } from './lib/eval-context-preview.mjs'
 import {
-  BUILTIN_FIXTURE_TYPES, CORPORATE_SKILLS, disabledSkillsForVariant, EVAL_MODES, isId, KNOWN_TOOLS, validateCases,
+  BUILTIN_FIXTURE_TYPES, CORPORATE_SKILLS, DESIGN_LIBRARY_TOOLS, disabledSkillsForVariant, EVAL_MODES, HEADLESS_EVAL_TOOLS, isId, KNOWN_TOOLS, SIM_PLUGIN_TOOLS, validateCases,
 } from './lib/eval-schema.mjs'
 import { summarizeResultsV2 } from './lib/eval-stats.mjs'
 
@@ -652,11 +652,10 @@ export function apply(ctx) {
 }\n`)
   const inserts = []
   const toolAllowSet = Array.isArray(customTools) ? new Set(customTools) : null
-  const simTools = ['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances', 'virtuoso_ensure_session', 'virtuoso_preflight_cellview']
-  if (!toolAllowSet || toolAllowSet.has('virtuoso_design_library')) {
+  if (!toolAllowSet || DESIGN_LIBRARY_TOOLS.some(t => toolAllowSet.has(t))) {
     inserts.push(`    - id: novosense-design-library\n      name: ${JSON.stringify(adapter)}`)
   }
-  if (!toolAllowSet || simTools.some(t => toolAllowSet.has(t))) {
+  if (!toolAllowSet || SIM_PLUGIN_TOOLS.some(t => toolAllowSet.has(t))) {
     inserts.push(`    - id: novosense-sim\n      name: ${JSON.stringify(simulation)}`)
   }
   if (toolAllowSet) {
@@ -894,7 +893,7 @@ export async function runEvaluation(options, signal) {
     return items
   }
   const customSkills = parseCsvOpt(options['custom-skills'], new Set(CORPORATE_SKILLS), 'custom-skills')
-  const customTools = parseCsvOpt(options['custom-tools'], new Set(KNOWN_TOOLS), 'custom-tools')
+  const customTools = parseCsvOpt(options['custom-tools'], new Set(HEADLESS_EVAL_TOOLS), 'custom-tools')
   const rawFixture = options['custom-fixture'] ? String(options['custom-fixture']).trim() : null
   const customFixture = rawFixture && rawFixture !== 'default' ? rawFixture : null
   if (customFixture && !BUILTIN_FIXTURE_TYPES.has(customFixture)) throw new Error(`Invalid custom-fixture: ${customFixture}`)
