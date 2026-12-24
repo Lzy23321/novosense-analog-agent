@@ -33,7 +33,7 @@ beforeEach(async () => {
     sessions: { get: id => ({ id }) }, workingDirectory: { get: () => root },
     workspaceRegistry: { list: () => [{ path: root }, { path: other }] },
   }
-  options = { report, stateDirectory, env: { NOVOSENSE_BASE_DIR: baseDirectory }, shutdownGraceMs: 800 }
+  options = { report, stateDirectory, env: { NOVOSENSE_BASE_DIR: baseDirectory, ...(process.env.NOVOSENSE_ANALOG_CANVAS_DIST ? { NOVOSENSE_ANALOG_CANVAS_DIST: process.env.NOVOSENSE_ANALOG_CANVAS_DIST } : {}) }, shutdownGraceMs: 800 }
   service = new CanvasService(host, options)
   tools = new Map()
   unregister = registerTools({ register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } }, service)
@@ -1138,4 +1138,1282 @@ test('roots.browse extensions and project.readImport filter allowed files and re
 
   await expect(service.readImport({ sessionId, paths: [join(root, 'notes.txt')] }))
     .rejects.toMatchObject({ code: 'INVALID_FILE', status: 400 })
+})
+
+// ---------------------------------------------------------------------------
+// Subagent ownership, multi-canvas parallelism, FIFO queueing, optimistic
+// baselines, decoupled write settlement, and export conflict tests
+// ---------------------------------------------------------------------------
+
+function createSubagentHarness(initialRoot) {
+  const sessionsMap = new Map([[sessionId, { id: sessionId }]])
+  const cwds = new Map([[sessionId, initialRoot]])
+  const rootAgent = { id: 'agent-root', session: { id: sessionId, header: { origin: 'user' } } }
+  const liveAgents = new Map([[rootAgent.id, rootAgent]])
+  const owners = new Map([[rootAgent.id, rootAgent]])
+
+  function registerSession(id, dir, { origin = 'user', managedBy = null, alive = true } = {}) {
+    const sess = { id, header: { origin } }
+    sessionsMap.set(id, sess)
+    cwds.set(id, dir)
+    const ag = { id: `agent-${id}`, session: sess }
+    if (alive) liveAgents.set(ag.id, ag)
+    if (managedBy) owners.set(ag.id, managedBy)
+    return ag
+  }
+
+  host.sessions = { get: id => sessionsMap.get(id) }
+  host.workingDirectory = { get: sess => cwds.get(sess.id) }
+  host.subagents = {
+    rootOf(caller) {
+      if (!caller || liveAgents.get(caller.id) !== caller) throw new Error('UNAUTHORIZED')
+      const owner = owners.get(caller.id)
+      if (owner) {
+        if (liveAgents.get(owner.id) !== owner) throw new Error('UNAUTHORIZED')
+        return owner
+      }
+      if (caller.session.header?.origin === 'subagent') throw new Error('UNAUTHORIZED')
+      return caller
+    },
+  }
+  const execFor = (ag, customSignal = signal) => ({ signal: customSignal, agent: ag })
+  const callAs = (ag, name, args = {}, customSignal = signal) => tools.get('canvas_' + name).execute(args, execFor(ag, customSignal))
+  return { rootAgent, sessionsMap, cwds, liveAgents, owners, registerSession, execFor, callAs }
+}
+
+async function pairInstance(project, { route = 'socket', opened, hostCallbacks } = {}) {
+  const page = await connect(opened)
+  const pending = message(page.socket)
+  if (!opened) {
+    expect(await call('open', { editorInstanceId: page.target.editorInstanceId })).toMatchObject({ ok: false, code: 'PAIRING_REQUIRED' })
+  } else {
+    page.instance.requestPairing()
+  }
+  const request = await pending
+  expect(request.type).toBe('pairing-pending')
+  const session = await agent(page, project)
+  const resolver = new runtime.InMemorySymbolResolver(runtime.builtInSymbols)
+  const circuit = runtime.agentAdapter.createAgentCircuitService({
+    agentId: 'canvas-subagent-test',
+    permissions: { snapshot: true, render: true, sourceSpans: false, semanticControl: false,
+      edit: { geometry: true, connectivity: true, presentation: true } },
+    ...(hostCallbacks
+      ? { host: hostCallbacks(project, resolver) }
+      : {
+          resolver,
+          store: {
+            getDocument: id => project.documents.find(doc => doc.id === id) ?? project.documents[0],
+            getProject: () => project,
+            commitDocument: next => { project.documents = project.documents.map(doc => doc.id === next.id ? next : doc) },
+            commitProject: next => {
+              project.structureRevision = next.structureRevision
+              project.documents = next.documents
+              project.topDocumentId = next.topDocumentId
+            },
+          },
+        }),
+  })
+  const calls = []
+  page.send('pairing-claim', { requestId: request.requestId, claimCode: session.claimCode, workspaceId, projectId: project.id })
+  const editor = editorSocket(page, session, route)
+  editor.on('message', raw => {
+    const frame = JSON.parse(raw)
+    if (!frame.kind.endsWith('-request')) return
+    calls.push({ kind: frame.kind, operation: frame.payload.operation, payload: frame.payload })
+    const { apiVersion, requestId, operation, artifact, documentId, format } = frame.payload
+    let payload = { apiVersion, requestId, operation, ok: true }
+    if (operation === 'workspace') {
+      payload.result = { action: 'list', activeWorkspaceId: workspaceId, projects: [{
+        workspaceId, projectId: project.id, name: project.name, cloudProjectId: null, dirty: false, structureRevision: project.structureRevision,
+        cells: project.documents.map(doc => ({ documentId: doc.id, name: doc.name, revision: doc.revision })),
+      }] }
+    } else if (operation === 'download') {
+      const exported = runtime.exportEdaSourceFile(project, documentId, artifact)
+      const content = Buffer.from(exported.file.text)
+      payload.artifact = { name: exported.file.name, mediaType: exported.file.mediaType, encoding: 'base64', data: content.toString('base64'),
+        byteLength: content.length, sha256: createHash('sha256').update(content).digest('hex') }
+    } else if (operation === 'read-netlist') {
+      payload.structureRevision = project.structureRevision
+      payload.cells = []
+      payload.netlist = { format: format ?? 'spice', text: 'transport-' + (format ?? 'spice'), diagnostics: [], status: 'ready' }
+    } else {
+      payload = circuit.handle(frame.payload)
+    }
+    editor.send(JSON.stringify({
+      protocolVersion: runtime.agentAdapter.AGENT_SESSION_PROTOCOL_VERSION,
+      sessionId: session.sessionId, messageId: randomUUID(), requestId: frame.requestId,
+      sentAt: new Date().toISOString(), kind: frame.kind.replace('-request', '-response'), payload,
+    }))
+  })
+  await once(editor, 'open')
+  await vi.waitFor(() => expect(page.instance.info().pairing).toBe('paired'))
+  return { ...page, session, editor, calls, project, resolver }
+}
+
+const makeEdit = (id, x = 200, y = 120) => ({
+  kind: 'add_instance', instance: { id, reference: id, symbolId: 'resistor',
+    placement: { position: { x, y }, rotation: 0, mirror: 'none' } },
+})
+
+test('subagent ownership uses subagents.rootOf(), supports cold-restored descendants, and rejects sidechat/forks/forged/dead/standalone', async () => {
+  const h = createSubagentHarness(root)
+  const subDir = join(root, 'sub-work')
+  await mkdir(subDir)
+  const child = h.registerSession('sub-1', subDir, { origin: 'subagent', managedBy: h.rootAgent })
+  const grandchild = h.registerSession('sub-grand', root, { origin: 'subagent', managedBy: h.rootAgent })
+  const sidechat = h.registerSession('sidechat-1', root, { origin: 'subagent', managedBy: null })
+  const fork = h.registerSession('fork-1', root, { origin: 'user', managedBy: null })
+  const forged = { id: 'agent-forged', session: { id: 'sub-1', header: { origin: 'subagent' } } }
+  const standalone = { id: 'agent-standalone', session: { id: STANDALONE_SESSION_ID, header: { origin: 'user' } } }
+
+  const project = runtime.model.createEmptyProject('p-own', 'Owner Canvas')
+  const opened = await service.open({ sessionId })
+  const page = await pairInstance(project, { opened })
+  const id = page.target.editorInstanceId
+
+  expect(await h.callAs(child, 'status')).toMatchObject({ ok: true, data: { instances: [{ editorInstanceId: id, pairing: 'paired' }] } })
+  expect(await h.callAs(child, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: true, data: { revision: 0 } })
+  expect(await h.callAs(grandchild, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: true, data: { revision: 0 } })
+
+  expect(await h.callAs(sidechat, 'status')).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+  expect(await h.callAs(sidechat, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+  expect(await h.callAs(forged, 'status')).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+  expect(await h.callAs(standalone, 'status')).toMatchObject({ ok: false, code: 'SESSION_REQUIRED' })
+
+  expect(await h.callAs(fork, 'status')).toMatchObject({ ok: true, data: { instances: [] } })
+  expect(await h.callAs(fork, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: false, code: 'INSTANCE_NOT_FOUND' })
+
+  h.liveAgents.delete(h.rootAgent.id)
+  expect(await h.callAs(child, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+
+  h.liveAgents.set(h.rootAgent.id, h.rootAgent)
+  host.subagents = undefined
+  expect(await h.callAs(child, 'status')).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+  expect(await h.callAs(h.rootAgent, 'status')).toMatchObject({ ok: true })
+})
+
+test('delegated canvas_open is strictly read-only, never emits focus/open or requests pairing, and forbids createNew', async () => {
+  const h = createSubagentHarness(root)
+  const child = h.registerSession('sub-open', root, { origin: 'subagent', managedBy: h.rootAgent })
+  const events = []
+  const unsub = service.subscribe(event => events.push(event))
+  try {
+    expect(await h.callAs(child, 'open')).toMatchObject({ ok: false, code: 'PAIRING_REQUIRED' })
+    expect(await h.callAs(child, 'open', { createNew: true })).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+    expect(events).toEqual([])
+
+    const opened = await service.open({ sessionId })
+    const page = await connect(opened)
+    const id = page.target.editorInstanceId
+    const sockMessages = []
+    page.socket.on('message', raw => sockMessages.push(JSON.parse(raw)))
+    expect(await h.callAs(child, 'open', { editorInstanceId: id })).toMatchObject({ ok: false, code: 'PAIRING_REQUIRED' })
+    await delay(20)
+    expect(events).toEqual([])
+    expect(sockMessages.some(m => m.type === 'pairing-pending')).toBe(false)
+
+    const pending = message(page.socket)
+    page.instance.requestPairing()
+    const req = await pending
+    const project = runtime.model.createEmptyProject('p-del', 'Delegated')
+    const session = await agent(page, project)
+    page.send('pairing-claim', { requestId: req.requestId, claimCode: session.claimCode, workspaceId, projectId: project.id })
+    const editor = editorSocket(page, session)
+    editor.on('message', raw => {
+      const frame = JSON.parse(raw)
+      if (!frame.kind.endsWith('-request')) return
+      const { apiVersion, requestId, operation } = frame.payload
+      let payload = { apiVersion, requestId, operation, ok: true }
+      if (operation === 'workspace') {
+        payload.result = { action: 'list', activeWorkspaceId: workspaceId, projects: [{
+          workspaceId, projectId: project.id, name: project.name, cloudProjectId: null, dirty: false, structureRevision: 0,
+          cells: project.documents.map(doc => ({ documentId: doc.id, name: doc.name, revision: doc.revision })),
+        }] }
+      }
+      editor.send(JSON.stringify({
+        protocolVersion: runtime.agentAdapter.AGENT_SESSION_PROTOCOL_VERSION,
+        sessionId: session.sessionId, messageId: randomUUID(), requestId: frame.requestId,
+        sentAt: new Date().toISOString(), kind: frame.kind.replace('-request', '-response'), payload,
+      }))
+    })
+    await once(editor, 'open')
+    await vi.waitFor(() => expect(page.instance.info().pairing).toBe('paired'))
+    events.length = 0
+    sockMessages.length = 0
+
+    expect(await h.callAs(child, 'open', { editorInstanceId: id })).toMatchObject({ ok: true, data: { editorInstanceId: id, pairing: 'paired' } })
+    expect(events).toEqual([])
+    expect(sockMessages).toEqual([])
+
+    await service.open({ sessionId, newInstance: true })
+    expect(await h.callAs(child, 'open')).toMatchObject({ ok: false, code: 'INSTANCE_REQUIRED' })
+  } finally {
+    unsub()
+  }
+})
+
+test('subagent export resolves inside callerRoot, enforces workspace containment, rejects normalized protected paths, and locks concurrent writes', async () => {
+  const h = createSubagentHarness(root)
+  const subDir = join(root, 'sub-exp')
+  const siblingPrefix = `${root}-sibling`
+  await Promise.all([mkdir(subDir), mkdir(siblingPrefix)])
+  const child = h.registerSession('sub-exp-1', subDir, { origin: 'subagent', managedBy: h.rootAgent })
+  const child2 = h.registerSession('sub-exp-2', subDir, { origin: 'subagent', managedBy: h.rootAgent })
+  const escapedSibling = h.registerSession('sub-esc', siblingPrefix, { origin: 'subagent', managedBy: h.rootAgent })
+
+  const project = runtime.model.createEmptyProject('p-exp', 'Export Test')
+  const opened = await service.open({ sessionId })
+  const page = await pairInstance(project, { opened })
+  const id = page.target.editorInstanceId
+  const docId = project.documents[0].id
+
+  expect(await h.callAs(escapedSibling, 'export', { editorInstanceId: id, format: 'spice', outputPath: 'a.sp', documentId: docId }))
+    .toMatchObject({ ok: false, code: 'FORBIDDEN' })
+
+  expect(await h.callAs(child, 'export', { editorInstanceId: id, format: 'spice', outputPath: 'net.sp', documentId: docId }))
+    .toMatchObject({ ok: true, data: { path: join(subDir, 'net.sp') } })
+  expect(await readFile(join(subDir, 'net.sp'), 'utf8')).toBe('transport-spice')
+
+  expect(await h.callAs(child, 'export', { editorInstanceId: id, format: 'spectre', outputPath: 'net.sp', documentId: docId }))
+    .toMatchObject({ ok: true, data: { path: join(subDir, 'net.sp') } })
+  expect(await readFile(join(subDir, 'net.sp'), 'utf8')).toBe('transport-spectre')
+
+  for (const badPath of ['../root.sp', 'foo.ICPROJ.JSON', './sub/../bar.icproj.json', '.analog-canvas/a.sp']) {
+    expect(await h.callAs(child, 'export', { editorInstanceId: id, format: 'spice', outputPath: badPath, documentId: docId }))
+      .toMatchObject({ ok: false, code: 'OUTPUT_PATH_INVALID' })
+  }
+
+  const gate = Promise.withResolvers()
+  const originalFetch = page.listener.relay.fetch
+  let blockedFirst = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!blockedFirst && url.endsWith('/projects') && init?.body?.includes('read-netlist')) {
+      blockedFirst = true
+      await gate.promise
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    const first = h.callAs(child, 'export', { editorInstanceId: id, format: 'spice', outputPath: 'shared.sp', documentId: docId })
+    await vi.waitFor(() => expect(blockedFirst).toBe(true))
+    const second = await h.callAs(child2, 'export', { editorInstanceId: id, format: 'spice', outputPath: './shared.sp', documentId: docId })
+    expect(second).toMatchObject({ ok: false, code: 'EXPORT_CONFLICT' })
+    gate.resolve()
+    expect(await first).toMatchObject({ ok: true, data: { path: join(subDir, 'shared.sp') } })
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+
+  const holdGate = Promise.withResolvers()
+  let held = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!held && url.endsWith('/circuit')) {
+      held = true
+      await holdGate.promise
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    const holder = h.callAs(h.rootAgent, 'read', { editorInstanceId: id, operation: 'get_context' })
+    await vi.waitFor(() => expect(held).toBe(true))
+    const queuedExport = h.callAs(child, 'export', { editorInstanceId: id, format: 'spice', outputPath: 'after-cwd.sp', documentId: docId })
+    await delay(15)
+    h.cwds.set('sub-exp-1', other)
+    holdGate.resolve()
+    await holder
+    expect(await queuedExport).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+})
+
+test('two canvases execute in true parallel while same canvas serializes via FIFO without liveCount blocking', async () => {
+  const h = createSubagentHarness(root)
+  const subA = h.registerSession('sub-a', root, { origin: 'subagent', managedBy: h.rootAgent })
+  const subB = h.registerSession('sub-b', root, { origin: 'subagent', managedBy: h.rootAgent })
+
+  const projA = runtime.model.createEmptyProject('p-par-a', 'Canvas A')
+  const projB = runtime.model.createEmptyProject('p-par-b', 'Canvas B')
+  const pageA = await pairInstance(projA, { opened: await service.open({ sessionId, newInstance: true }) })
+  const pageB = await pairInstance(projB, { opened: await service.open({ sessionId, newInstance: true }) })
+  const idA = pageA.target.editorInstanceId
+  const idB = pageB.target.editorInstanceId
+
+  const gateA = Promise.withResolvers()
+  const originalFetch = pageA.listener.relay.fetch
+  let aBlocked = false
+  pageA.listener.relay.fetch = async (url, init) => {
+    if (!aBlocked && url.includes(pageA.session.sessionId) && url.endsWith('/circuit')) {
+      aBlocked = true
+      await gateA.promise
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    const readA1 = h.callAs(subA, 'read', { editorInstanceId: idA, operation: 'get_context' })
+    await vi.waitFor(() => expect(aBlocked).toBe(true))
+
+    expect(await h.callAs(subB, 'read', { editorInstanceId: idB, operation: 'get_context' })).toMatchObject({ ok: true, data: { projectId: 'p-par-b' } })
+
+    const st = await h.callAs(h.rootAgent, 'status')
+    expect(st.ok).toBe(true)
+    const edA = st.data.editors.find(e => e.editorInstanceId === idA)
+    const edB = st.data.editors.find(e => e.editorInstanceId === idB)
+    expect(edA.partCount).toBeNull()
+    expect(edB.partCount).toBe(0)
+
+    const readA2 = h.callAs(subB, 'read', { editorInstanceId: idA, operation: 'get_context' })
+    const ac = new AbortController()
+    const readA3 = h.callAs(h.rootAgent, 'read', { editorInstanceId: idA, operation: 'get_context' }, ac.signal)
+    await delay(10)
+    ac.abort(new Error('caller cancelled'))
+    await expect(readA3).rejects.toThrow('caller cancelled')
+
+    gateA.resolve()
+    expect(await readA1).toMatchObject({ ok: true, data: { projectId: 'p-par-a' } })
+    expect(await readA2).toMatchObject({ ok: true, data: { projectId: 'p-par-a' } })
+  } finally {
+    pageA.listener.relay.fetch = originalFetch
+  }
+})
+
+test('optimistic baselines block unread/stale/concurrent writes, enforce sticky root baseline after subagent, and protect multi-doc structureEdits', async () => {
+  const h = createSubagentHarness(root)
+  const sub1 = h.registerSession('sub-w1', root, { origin: 'subagent', managedBy: h.rootAgent })
+  const sub2 = h.registerSession('sub-w2', root, { origin: 'subagent', managedBy: h.rootAgent })
+
+  const project = runtime.model.createEmptyProject('p-opt', 'Optimistic')
+  const docA = project.documents[0].id
+  const docB = 'doc-sheet-b'
+  const secondDoc = runtime.model.createEmptyDocument(docB, 'Sheet B')
+  project.documents = [...project.documents, secondDoc]
+  const page = await pairInstance(project, { opened: await service.open({ sessionId }) })
+  const id = page.target.editorInstanceId
+
+  expect(await h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('R1')] } }))
+    .toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+  expect(await h.callAs(sub1, 'status')).toMatchObject({ ok: true })
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'inspect', input: { target: { kind: 'activity' } } }))
+    .toMatchObject({ ok: true })
+  expect(await h.callAs(sub1, 'export', { editorInstanceId: id, format: 'spice', outputPath: 's1.sp', documentId: docA }))
+    .toMatchObject({ ok: true })
+  expect(await h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('R1')] } }))
+    .toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+
+  expect(await h.callAs(h.rootAgent, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { dryRun: true, edits: [makeEdit('R0')] } }))
+    .toMatchObject({ ok: true, data: { applied: false } })
+  expect(page.instance.binding.baselines.has(sessionId)).toBe(false)
+  expect(await h.callAs(h.rootAgent, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('R0', 100, 100)] } }))
+    .toMatchObject({ ok: true, data: { applied: true, revision: 1 } })
+
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } }))
+    .toMatchObject({ ok: true, data: { revision: 1 } })
+  expect(await h.callAs(sub2, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } }))
+    .toMatchObject({ ok: true, data: { revision: 1 } })
+
+  const [r1, r2] = await Promise.all([
+    h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [makeEdit('R1', 200, 120)] } }),
+    h.callAs(sub2, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [makeEdit('R2', 300, 120)] } }),
+  ])
+  expect([r1.ok, r2.ok].sort()).toEqual([false, true])
+  const failedRace = r1.ok ? r2 : r1
+  expect(failedRace.code).toBe('CANVAS_WRITE_CONFLICT')
+  expect(project.documents[0].revision).toBe(2)
+
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } }))
+    .toMatchObject({ ok: true, data: { revision: 2 } })
+  const [s1a, s1b] = await Promise.all([
+    h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [makeEdit('R3', 400, 120)] } }),
+    h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [makeEdit('R4', 500, 120)] } }),
+  ])
+  expect(s1a).toMatchObject({ ok: true, data: { applied: true, revision: 3 } })
+  expect(s1b).toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+
+  expect(await h.callAs(h.rootAgent, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [makeEdit('R5', 600, 120)] } }))
+    .toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+  page.instance.binding.baselines.delete(sessionId)
+  expect(await h.callAs(h.rootAgent, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [makeEdit('R5', 600, 120)] } }))
+    .toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docB } }))
+    .toMatchObject({ ok: true, data: { revision: 0 } })
+  const humanOnB = runtime.executeTransaction(project.documents[1], {
+    transactionId: 'human-docb', documentId: docB, expectedRevision: 0, actor: { kind: 'human', id: 'human' }, edits: [makeEdit('RB1', 120, 120)],
+  }, { symbolResolver: page.resolver })
+  expect(humanOnB.ok).toBe(true)
+  project.documents = [project.documents[0], humanOnB.document]
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } }))
+    .toMatchObject({ ok: true, data: { revision: 3 } })
+  expect(await h.callAs(sub1, 'edit', {
+    editorInstanceId: id, operation: 'advanced_transact',
+    input: { documentId: docA, structureEdits: [{ kind: 'transact_document', documentId: docB, edits: [makeEdit('RB2', 220, 120)] }] },
+  })).toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+  expect(await h.callAs(sub2, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } }))
+    .toMatchObject({ ok: true, data: { revision: 3 } })
+  expect(await h.callAs(sub2, 'edit', {
+    editorInstanceId: id, operation: 'advanced_transact',
+    input: { documentId: docA, structureEdits: [{ kind: 'transact_document', documentId: docB, edits: [makeEdit('RB2', 220, 120)] }] },
+  })).toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+})
+
+test('human edit between preflight and editor execution returns CANVAS_WRITE_CONFLICT, and mid-read human edit does not advance baseline', async () => {
+  const h = createSubagentHarness(root)
+  const sub1 = h.registerSession('sub-human', root, { origin: 'subagent', managedBy: h.rootAgent })
+  const project = runtime.model.createEmptyProject('p-hum', 'Human Race')
+  const docId = project.documents[0].id
+  const page = await pairInstance(project, { opened: await service.open({ sessionId }) })
+  const id = page.target.editorInstanceId
+
+  const originalFetch = page.listener.relay.fetch
+  let injectedDuringRead = false
+  page.listener.relay.fetch = async (url, init) => {
+    const res = await originalFetch(url, init)
+    if (!injectedDuringRead && url.endsWith('/circuit') && typeof init?.body === 'string' && init.body.includes('"projection":"state"')) {
+      injectedDuringRead = true
+      const human = runtime.executeTransaction(project.documents[0], {
+        transactionId: 'human-mid-read', documentId: docId, expectedRevision: 0, actor: { kind: 'human', id: 'human' }, edits: [makeEdit('RH0', 100, 100)],
+      }, { symbolResolver: page.resolver })
+      expect(human.ok).toBe(true)
+      project.documents = [human.document]
+    }
+    return res
+  }
+  try {
+    expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: true, data: { revision: 0 } })
+    expect(injectedDuringRead).toBe(true)
+    expect(await h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('R1', 200, 120)] } }))
+      .toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: true, data: { revision: 1 } })
+  let injectedBeforeTransact = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!injectedBeforeTransact && url.endsWith('/circuit') && typeof init?.body === 'string' && init.body.includes('"operation":"transact"')) {
+      injectedBeforeTransact = true
+      const human = runtime.executeTransaction(project.documents[0], {
+        transactionId: 'human-race-tx', documentId: docId, expectedRevision: 1, actor: { kind: 'human', id: 'human' }, edits: [makeEdit('RH1', 150, 120)],
+      }, { symbolResolver: page.resolver })
+      expect(human.ok).toBe(true)
+      project.documents = [human.document]
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    expect(await h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('R1', 200, 120)] } }))
+      .toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+    expect(injectedBeforeTransact).toBe(true)
+    expect(project.documents[0].revision).toBe(2)
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+})
+
+test('cancelled write keeps FIFO write-busy until settlement, clears baselines, and unresolvable timeout revokes binding', async () => {
+  const h = createSubagentHarness(root)
+  const sub1 = h.registerSession('sub-c1', root, { origin: 'subagent', managedBy: h.rootAgent })
+  const sub2 = h.registerSession('sub-c2', root, { origin: 'subagent', managedBy: h.rootAgent })
+  const project = runtime.model.createEmptyProject('p-cancel', 'Cancel Write')
+  const page = await pairInstance(project, { opened: await service.open({ sessionId }) })
+  const id = page.target.editorInstanceId
+
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: true, data: { revision: 0 } })
+  expect(await h.callAs(sub2, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: true, data: { revision: 0 } })
+
+  const commitGate = Promise.withResolvers()
+  const originalFetch = page.listener.relay.fetch
+  let writeIntercepted = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!writeIntercepted && url.endsWith('/circuit') && typeof init?.body === 'string' && init.body.includes('"operation":"transact"')) {
+      writeIntercepted = true
+      await commitGate.promise
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    const ac = new AbortController()
+    const abortedWrite = h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('RC1')] } }, ac.signal)
+    await vi.waitFor(() => expect(writeIntercepted).toBe(true))
+
+    let sub2Settled = false
+    const queuedRead = h.callAs(sub2, 'read', { editorInstanceId: id, operation: 'get_context' }).then(res => { sub2Settled = true; return res })
+    await delay(15)
+
+    ac.abort(new Error('sub1 aborted'))
+    await expect(abortedWrite).rejects.toThrow('sub1 aborted')
+
+    await delay(30)
+    expect(sub2Settled).toBe(false)
+    expect(page.instance.busy).toBe(true)
+    expect(page.instance.editing).toBe(true)
+    expect(page.instance.binding.baselines.size).toBe(0)
+    expect(page.instance.binding.otherWriterTouched).toBe(true)
+    await expect(service.close({ ...page.target, force: true }, signal)).rejects.toMatchObject({ code: 'EDITOR_BUSY' })
+
+    commitGate.resolve()
+    const readRes = await queuedRead
+    expect(readRes).toMatchObject({ ok: true, data: { revision: 1 } })
+    expect(page.instance.busy).toBe(false)
+    expect(await h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('RC2', 300, 120)] } }))
+      .toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: true, data: { revision: 1 } })
+  const timeoutGate = Promise.withResolvers()
+  let timeoutIntercepted = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!timeoutIntercepted && url.endsWith('/circuit') && typeof init?.body === 'string' && init.body.includes('"operation":"transact"')) {
+      timeoutIntercepted = true
+      await timeoutGate.promise
+      return Response.json({ ok: false, error: { code: 'RELAY_TIMEOUT', message: 'timeout' } }, { status: 504 })
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    const ac = new AbortController()
+    const abortedWrite = h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('RC3', 400, 120)] } }, ac.signal)
+    await vi.waitFor(() => expect(timeoutIntercepted).toBe(true))
+    ac.abort(new Error('sub1 timeout abort'))
+    await expect(abortedWrite).rejects.toThrow('sub1 timeout abort')
+    expect(page.instance.info().pairing).toBe('paired')
+    timeoutGate.resolve()
+    await vi.waitFor(() => expect(page.instance.info().pairing).toBe('unpaired'))
+    expect(page.instance.busy).toBe(false)
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+})
+
+test('lifecycle transitions (revokeAll, disconnect, queue overflow) reject queued waiters cleanly', async () => {
+  const h = createSubagentHarness(root)
+  const sub1 = h.registerSession('sub-lc1', root, { origin: 'subagent', managedBy: h.rootAgent })
+  const project = runtime.model.createEmptyProject('p-lc', 'Lifecycle Drain')
+  const page = await pairInstance(project, { opened: await service.open({ sessionId }) })
+  const id = page.target.editorInstanceId
+
+  const gate = Promise.withResolvers()
+  const originalFetch = page.listener.relay.fetch
+  let blocked = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!blocked && url.endsWith('/circuit')) {
+      blocked = true
+      await gate.promise
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    const active = h.callAs(h.rootAgent, 'read', { editorInstanceId: id, operation: 'get_context' })
+    await vi.waitFor(() => expect(blocked).toBe(true))
+    const queued = h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })
+    const extras = Array.from({ length: 15 }, () => h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' }))
+    // Wait until all 16 waiters have reached the FIFO queue before testing the 17th overflow
+    await vi.waitFor(() => expect(page.instance.waiters.length).toBe(16))
+    const overflow = await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })
+    expect(overflow).toMatchObject({ ok: false, code: 'EDITOR_BUSY' })
+
+    page.instance.revokeAll()
+    expect(await queued).toMatchObject({ ok: false, code: 'PAIRING_REQUIRED' })
+    const drained = await Promise.all(extras)
+    expect(drained.every(item => item.ok === false && item.code === 'PAIRING_REQUIRED')).toBe(true)
+    gate.resolve()
+    await active
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+})
+
+test('end-to-end apply_actions readSnapshot human race returns CANVAS_WRITE_CONFLICT and close/disconnect drains queued waiters', async () => {
+  const h = createSubagentHarness(root)
+  const sub1 = h.registerSession('sub-act1', root, { origin: 'subagent', managedBy: h.rootAgent })
+  const project = runtime.model.createEmptyProject('p-act', 'Actions Race')
+  const docId = project.documents[0].id
+  const seed = runtime.executeTransaction(project.documents[0], {
+    transactionId: 'seed-act', documentId: docId, expectedRevision: 0, actor: { kind: 'human', id: 'seed' }, edits: [makeEdit('R1', 200, 120)],
+  }, { symbolResolver: new runtime.InMemorySymbolResolver(runtime.builtInSymbols) })
+  expect(seed.ok).toBe(true)
+  project.documents = [seed.document]
+
+  const page = await pairInstance(project, {
+    opened: await service.open({ sessionId }),
+    hostCallbacks: (proj, resolver) => ({
+      getDocument: id => proj.documents.find(doc => doc.id === id),
+      getProject: () => proj,
+      getResolver: () => resolver,
+      dispatchTransaction(tx) {
+        const { expectedStructureRevision: _s, ...docTx } = tx
+        const doc = proj.documents.find(d => d.id === tx.documentId)
+        const res = runtime.executeTransaction(doc, docTx, { symbolResolver: resolver })
+        if (res.ok && res.applied && !tx.dryRun) {
+          proj.documents = proj.documents.map(d => (d.id === doc.id ? res.document : d))
+        }
+        return res
+      },
+      planAuthoringCommand(_docId, command) {
+        if (command.kind === 'set-properties') {
+          return { edits: [{ kind: 'move_instance', instanceId: command.instanceId, position: command.placement.position }] }
+        }
+        throw new Error(`Unexpected command ${command.kind}`)
+      },
+      atomically(run, shouldCommit) {
+        const snap = proj.documents
+        const out = run()
+        if (!shouldCommit(out)) proj.documents = snap
+        return out
+      },
+    }),
+  })
+  const id = page.target.editorInstanceId
+
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: true, data: { revision: 1 } })
+
+  // Inject human edit after Host preflight before editor handles apply_actions (plan.readSnapshot=true path)
+  const originalFetch = page.listener.relay.fetch
+  let injected = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!injected && url.endsWith('/circuit') && typeof init?.body === 'string' && init.body.includes('"operation":"transact"')) {
+      injected = true
+      const human = runtime.executeTransaction(project.documents[0], {
+        transactionId: 'human-before-actions', documentId: docId, expectedRevision: 1, actor: { kind: 'human', id: 'human' }, edits: [makeEdit('R2', 320, 120)],
+      }, { symbolResolver: page.resolver })
+      expect(human.ok).toBe(true)
+      project.documents = [human.document]
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    expect(await h.callAs(sub1, 'edit', {
+      editorInstanceId: id, operation: 'apply_actions',
+      input: { actions: [{ kind: 'move', target: { kind: 'instance', reference: 'R1' }, position: { x: 240, y: 120 } }] },
+    })).toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+    expect(injected).toBe(true)
+    expect(project.documents[0].revision).toBe(2)
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+
+  // Re-read at rev=2 -> apply_actions succeeds cleanly
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: true, data: { revision: 2 } })
+  expect(await h.callAs(sub1, 'edit', {
+    editorInstanceId: id, operation: 'apply_actions',
+    input: { actions: [{ kind: 'move', target: { kind: 'instance', reference: 'R1' }, position: { x: 260, y: 120 } }] },
+  })).toMatchObject({ ok: true, data: { applied: true, revision: 3 } })
+
+  // Control socket disconnect drains queued waiters immediately with TAB_NOT_ACTIVE
+  const gate = Promise.withResolvers()
+  let blocked = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!blocked && url.endsWith('/circuit')) {
+      blocked = true
+      await gate.promise
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    const active = h.callAs(h.rootAgent, 'read', { editorInstanceId: id, operation: 'get_context' })
+    await vi.waitFor(() => expect(blocked).toBe(true))
+    const queued = h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })
+    await vi.waitFor(() => expect(page.instance.waiters.length).toBe(1))
+    page.socket.close()
+    expect(await queued).toMatchObject({ ok: false, code: 'TAB_NOT_ACTIVE' })
+    gate.resolve()
+    await active
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+})
+
+test('cross-doc deletion, undo/redo fencing, repeated nested transact_document, nested STALE_REVISION, and multi-doc baseline merge', async () => {
+  const h = createSubagentHarness(root)
+  const sub1 = h.registerSession('sub-p1fix', root, { origin: 'subagent', managedBy: h.rootAgent })
+
+  const project = runtime.model.createEmptyProject('p-p1fix', 'P1 Fixes')
+  const docA = project.documents[0].id
+  const docB = 'doc-p1-b'
+  project.documents = [...project.documents, runtime.model.createEmptyDocument(docB, 'Sheet B')]
+  const page = await pairInstance(project, { opened: await service.open({ sessionId }) })
+  const id = page.target.editorInstanceId
+
+  // 1. Subagent reads docA only -> cross-doc remove_document(docB) and delete-cell(docB) blocked with BASELINE_REQUIRED
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } }))
+    .toMatchObject({ ok: true, data: { revision: 0 } })
+  expect(await h.callAs(sub1, 'edit', {
+    editorInstanceId: id, operation: 'advanced_transact',
+    input: { documentId: docA, structureEdits: [{ kind: 'remove_document', documentId: docB }] },
+  })).toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+  expect(await h.callAs(sub1, 'edit', {
+    editorInstanceId: id, operation: 'apply_actions',
+    input: { documentId: docA, actions: [{ kind: 'delete-cell', id: docB }] },
+  })).toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+
+  // 2. Delegated undo/redo is strictly FORBIDDEN via both edits and actions
+  expect(await h.callAs(sub1, 'edit', {
+    editorInstanceId: id, operation: 'advanced_transact',
+    input: { documentId: docA, edits: [{ kind: 'undo' }] },
+  })).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+  expect(await h.callAs(sub1, 'edit', {
+    editorInstanceId: id, operation: 'apply_actions',
+    input: { documentId: docA, actions: [{ kind: 'redo' }] },
+  })).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+
+  // 3. Repeated nested transact_document on docB (omitted revisions auto-pinned 0, 1; explicit 2, 3 also valid)
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docB } }))
+    .toMatchObject({ ok: true, data: { revision: 0 } })
+  expect(await h.callAs(sub1, 'edit', {
+    editorInstanceId: id, operation: 'advanced_transact',
+    input: {
+      documentId: docA,
+      structureEdits: [
+        { kind: 'transact_document', documentId: docB, edits: [makeEdit('RB1', 100, 100)] },
+        { kind: 'transact_document', documentId: docB, edits: [makeEdit('RB2', 200, 100)] },
+      ],
+    },
+  })).toMatchObject({ ok: true, data: { applied: true } })
+  expect(project.documents[1].revision).toBe(2)
+
+  // Re-read docA & docB -> explicit sequential revisions 2 and 3 work too
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } })).toMatchObject({ ok: true })
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docB } })).toMatchObject({ ok: true, data: { revision: 2 } })
+  expect(await h.callAs(sub1, 'edit', {
+    editorInstanceId: id, operation: 'advanced_transact',
+    input: {
+      documentId: docA,
+      structureEdits: [
+        { kind: 'transact_document', documentId: docB, expectedRevision: 2, edits: [makeEdit('RB3', 300, 100)] },
+        { kind: 'transact_document', documentId: docB, expectedRevision: 3, edits: [makeEdit('RB4', 400, 100)] },
+      ],
+    },
+  })).toMatchObject({ ok: true, data: { applied: true } })
+  expect(project.documents[1].revision).toBe(4)
+
+  // Once subagent has committed, root owner is ALSO forbidden from project-wide undo/redo
+  expect(await h.callAs(h.rootAgent, 'edit', {
+    editorInstanceId: id, operation: 'advanced_transact',
+    input: { documentId: docA, edits: [{ kind: 'undo' }] },
+  })).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+
+  // 4. P2-1: Queued writes by same caller to docA and docB both succeed without rolling back docA's recorded baseline
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } })).toMatchObject({ ok: true })
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docB } })).toMatchObject({ ok: true, data: { revision: 4 } })
+  const [wa, wb] = await Promise.all([
+    h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [makeEdit('RA1', 100, 100)] } }),
+    h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docB, edits: [makeEdit('RB5', 500, 100)] } }),
+  ])
+  expect(wa).toMatchObject({ ok: true, data: { applied: true, revision: 1 } })
+  expect(wb).toMatchObject({ ok: true, data: { applied: true, revision: 5 } })
+  expect(page.instance.binding.baselines.get('sub-p1fix').docs.get(docA).revision).toBe(1)
+  expect(page.instance.binding.baselines.get('sub-p1fix').docs.get(docB).revision).toBe(5)
+
+  // 5. Human edits docB AFTER Host preflight BEFORE remove_document(docB) executes -> CANVAS_WRITE_CONFLICT (not deleted!)
+  const originalFetch = page.listener.relay.fetch
+  let raced = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!raced && url.endsWith('/circuit') && typeof init?.body === 'string' && init.body.includes('"remove_document"')) {
+      raced = true
+      const human = runtime.executeTransaction(project.documents[1], {
+        transactionId: 'human-before-remove', documentId: docB, expectedRevision: 5, actor: { kind: 'human', id: 'human' }, edits: [makeEdit('RBH', 600, 100)],
+      }, { symbolResolver: page.resolver })
+      expect(human.ok).toBe(true)
+      project.documents = [project.documents[0], human.document]
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    expect(await h.callAs(sub1, 'edit', {
+      editorInstanceId: id, operation: 'advanced_transact',
+      input: { documentId: docA, structureEdits: [{ kind: 'remove_document', documentId: docB }] },
+    })).toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+    expect(raced).toBe(true)
+    expect(project.documents).toHaveLength(2)
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+})
+
+test('REQUEST_RESULT_UNAVAILABLE invalidates baselines & bypass, blocked/mismatched netlist never advances baseline, and handoff drains FIFO without starvation', async () => {
+  const h = createSubagentHarness(root)
+  const sub1 = h.registerSession('sub-p1b', root, { origin: 'subagent', managedBy: h.rootAgent })
+  const project = runtime.model.createEmptyProject('p-p1b', 'P1 Settlement & Handoff')
+  const docA = project.documents[0].id
+  const page = await pairInstance(project, { opened: await service.open({ sessionId }) })
+  const id = page.target.editorInstanceId
+
+  // 1. P1-5: Blocked netlist_code read or mismatched netlist.documentId MUST NOT establish baseline
+  const originalFetch = page.listener.relay.fetch
+  let netlistMode = 'blocked'
+  page.listener.relay.fetch = async (url, init) => {
+    if (url.endsWith('/projects') && typeof init?.body === 'string' && init.body.includes('"read-netlist"')) {
+      const body = JSON.parse(init.body)
+      return Response.json({
+        apiVersion: body.apiVersion, requestId: body.requestId, operation: 'read-netlist', ok: true,
+        structureRevision: project.structureRevision, cells: [],
+        netlist: netlistMode === 'blocked'
+          ? { documentId: docA, format: 'spice', status: 'blocked', text: null, diagnostics: [] }
+          : { documentId: 'wrong-doc', format: 'spice', status: 'ready', text: '* netlist', diagnostics: [] },
+      })
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'netlist_code', input: { format: 'spice' } })).toMatchObject({ ok: true })
+    expect(await h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('RN1')] } }))
+      .toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+    netlistMode = 'mismatch'
+    expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'netlist_code', input: { format: 'spice' } })).toMatchObject({ ok: true })
+    expect(await h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('RN1')] } }))
+      .toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+
+  // 2. P1-4: HTTP 409 REQUEST_RESULT_UNAVAILABLE clears all baselines and permanently disables root bypass on this binding
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: true })
+  page.listener.relay.fetch = async (url, init) => {
+    if (url.endsWith('/circuit') && typeof init?.body === 'string' && init.body.includes('"operation":"transact"')) {
+      return Response.json({ ok: false, error: { code: 'REQUEST_RESULT_UNAVAILABLE', message: 'receipt too large' } }, { status: 409 })
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    expect(await h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('RU1')] } }))
+      .toMatchObject({ ok: false, code: 'REQUEST_RESULT_UNAVAILABLE' })
+    expect(page.instance.binding.baselines.size).toBe(0)
+    expect(page.instance.binding.otherWriterTouched).toBe(true)
+    // Root owner had never read yet, but bypass is now disabled because an uncertain commit occurred
+    expect(await h.callAs(h.rootAgent, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('RU2')] } }))
+      .toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+
+  // 3. P1-6: Handoff sets pending barrier, immediately drains FIFO waiters, rejects new admissions, and starts once active op finishes
+  const gate = Promise.withResolvers()
+  let blocked = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!blocked && url.endsWith('/circuit')) {
+      blocked = true
+      await gate.promise
+    }
+    return originalFetch(url, init)
+  }
+  try {
+    const active = h.callAs(h.rootAgent, 'read', { editorInstanceId: id, operation: 'get_context' })
+    await vi.waitFor(() => expect(blocked).toBe(true))
+    const w1 = h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })
+    const w2 = h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })
+    await vi.waitFor(() => expect(page.instance.waiters.length).toBe(2))
+
+    const prepareMsg = message(page.socket)
+    const handoffPromise = service.handoff(page.target, 'standalone', signal)
+    // Queued waiters drain immediately with HANDOFF_BUSY
+    expect(await w1).toMatchObject({ ok: false, code: 'HANDOFF_BUSY' })
+    expect(await w2).toMatchObject({ ok: false, code: 'HANDOFF_BUSY' })
+    // New traffic arriving while handoff is draining is immediately blocked
+    expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: false })
+
+    // Releasing the single active op immediately unblocks handoff-prepare without starvation
+    gate.resolve()
+    await active
+    const prep = await prepareMsg
+    expect(prep.type).toBe('handoff-prepare')
+    page.send('handoff-ready', { requestId: prep.requestId })
+    const ticket = await handoffPromise
+    expect(ticket.requestId).toBe(prep.requestId)
+  } finally {
+    page.listener.relay.fetch = originalFetch
+  }
+})
+
+test('R2 invariants: baselineEpoch blocks queued writes after uncertain write, root undo never regains bypass, post-commit throw records delegated writer, and delegated open rejects handoffPending', async () => {
+  const h = createSubagentHarness(root)
+  const sub1 = h.registerSession('sub-r2', root, { origin: 'subagent', managedBy: h.rootAgent })
+  const project = runtime.model.createEmptyProject('p-r2', 'R2 Invariants')
+  const docA = project.documents[0].id
+  const docB = 'doc-r2-b'
+  project.documents = [...project.documents, runtime.model.createEmptyDocument(docB, 'Sheet B')]
+  const page = await pairInstance(project, { opened: await service.open({ sessionId }) })
+  const id = page.target.editorInstanceId
+
+  // 1. R2 P1-2: Root reads docA (disables rootBypassAllowed), performs cross-doc undo clearing its baseline -> MUST NOT regain bypass!
+  expect(await h.callAs(h.rootAgent, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } }))
+    .toMatchObject({ ok: true, data: { revision: 0 } })
+  expect(page.instance.binding.rootBypassAllowed).toBe(false)
+  const origExec = runtime.executeOperation
+  const spyExec = vi.spyOn(runtime, 'executeOperation').mockImplementation(async (op, fields, sessionArg) => {
+    if (op === 'advanced_transact' && Array.isArray(fields?.edits) && fields.edits.some(e => e.kind === 'undo')) {
+      return { ok: true, applied: true, documentId: docB, revision: 1 }
+    }
+    return origExec.call(runtime, op, fields, sessionArg)
+  })
+  try {
+    expect(await h.callAs(h.rootAgent, 'edit', {
+      editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [{ kind: 'undo' }] },
+    })).toMatchObject({ ok: true, data: { applied: true, documentId: docB } })
+    expect(page.instance.binding.baselines.has(sessionId)).toBe(false)
+    expect(page.instance.binding.rootBypassAllowed).toBe(false)
+    // Subsequent root edit without reading docB MUST fail with BASELINE_REQUIRED
+    expect(await h.callAs(h.rootAgent, 'edit', {
+      editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docB, edits: [makeEdit('RU_BLOCK')] },
+    })).toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+  } finally {
+    spyExec.mockRestore()
+  }
+
+  // 2. R2 P1-3: Delegated commit succeeds on wire (applied:true) then client post-processing throws -> otherWriterTouched STILL flips true & baselines invalidate!
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } }))
+    .toMatchObject({ ok: true, data: { revision: 0 } })
+  const origFetch = page.listener.relay.fetch
+  const spyPostThrow = vi.spyOn(runtime, 'executeOperation').mockImplementation(async (op, fields, sessionArg) => {
+    const res = await origExec.call(runtime, op, fields, sessionArg)
+    if (op === 'advanced_transact' && Array.isArray(fields?.edits) && fields.edits.some(e => e.instance?.id === 'R_POST_THROW')) {
+      throw new Error('simulated post-commit client processing error')
+    }
+    return res
+  })
+  try {
+    expect(page.instance.binding.otherWriterTouched).toBe(false)
+    const res = await h.callAs(sub1, 'edit', {
+      editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [makeEdit('R_POST_THROW', 120, 120)] },
+    })
+    expect(res.ok).toBe(false)
+    expect(project.documents[0].revision).toBe(1)
+    expect(page.instance.binding.otherWriterTouched).toBe(true)
+    expect(page.instance.binding.baselines.size).toBe(0)
+    // Root owner is now forbidden from undo because delegated commit was recorded on the wire!
+    expect(await h.callAs(h.rootAgent, 'edit', {
+      editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [{ kind: 'undo' }] },
+    })).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+  } finally {
+    spyPostThrow.mockRestore()
+  }
+
+  // 3. R2 P1-1: Queued write to docB enqueued BEFORE docA's uncertain REQUEST_RESULT_UNAVAILABLE MUST be rejected via baselineEpoch!
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } }))
+    .toMatchObject({ ok: true, data: { revision: 1 } })
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docB } }))
+    .toMatchObject({ ok: true, data: { revision: 0 } })
+  const gateA = Promise.withResolvers()
+  let interceptedA = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!interceptedA && url.endsWith('/circuit') && typeof init?.body === 'string' && init.body.includes('"operation":"transact"')) {
+      interceptedA = true
+      await gateA.promise
+      return Response.json({ ok: false, error: { code: 'REQUEST_RESULT_UNAVAILABLE', message: 'oversized receipt' } }, { status: 409 })
+    }
+    return origFetch(url, init)
+  }
+  try {
+    const writeA = h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [makeEdit('RA_UNC', 200, 120)] } })
+    await vi.waitFor(() => expect(interceptedA).toBe(true))
+    const queuedWriteB = h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docB, edits: [makeEdit('RB_QUEUED', 200, 120)] } })
+    await vi.waitFor(() => expect(page.instance.waiters.length).toBe(1))
+    gateA.resolve()
+    expect(await writeA).toMatchObject({ ok: false, code: 'REQUEST_RESULT_UNAVAILABLE' })
+    expect(await queuedWriteB).toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+    expect(project.documents[1].revision).toBe(0)
+  } finally {
+    page.listener.relay.fetch = origFetch
+  }
+
+  // 4. R2 P2-5: Delegated canvas_open returns PAIRING_REQUIRED while handoffPending is true
+  const readGate = Promise.withResolvers()
+  let readBlocked = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!readBlocked && url.endsWith('/circuit')) {
+      readBlocked = true
+      await readGate.promise
+    }
+    return origFetch(url, init)
+  }
+  try {
+    const activeRead = h.callAs(h.rootAgent, 'read', { editorInstanceId: id, operation: 'get_context' })
+    await vi.waitFor(() => expect(readBlocked).toBe(true))
+    const prepMsg = message(page.socket)
+    const handoffPromise = service.handoff(page.target, 'standalone', signal)
+    await vi.waitFor(() => expect(page.instance.handoffBusy).toBe(true))
+    expect(await h.callAs(sub1, 'open', { editorInstanceId: id })).toMatchObject({ ok: false, code: 'PAIRING_REQUIRED' })
+    readGate.resolve()
+    await activeRead
+    const prep = await prepMsg
+    page.send('handoff-ready', { requestId: prep.requestId })
+    await handoffPromise
+  } finally {
+    page.listener.relay.fetch = origFetch
+  }
+})
+
+test('R3 invariants: stale root read disables bypass, initial root bypass forbids unread cross-doc edits, and queued root write fails after cross-doc undo', async () => {
+  // 1. R3 P1-1: Stale initial root read (human edits mid-read) disables rootBypassAllowed -> next root edit gets BASELINE_REQUIRED
+  {
+    const h = createSubagentHarness(root)
+    const project = runtime.model.createEmptyProject('p-r3-1', 'Stale Root Read')
+    const docA = project.documents[0].id
+    const page = await pairInstance(project, { opened: await service.open({ sessionId, newInstance: true }) })
+    const id = page.target.editorInstanceId
+    const origFetch = page.listener.relay.fetch
+    let injected = false
+    page.listener.relay.fetch = async (url, init) => {
+      const res = await origFetch(url, init)
+      if (!injected && url.endsWith('/circuit') && typeof init?.body === 'string' && init.body.includes('"projection":"state"')) {
+        injected = true
+        const human = runtime.executeTransaction(project.documents[0], {
+          transactionId: 'human-r3-root-read', documentId: docA, expectedRevision: 0, actor: { kind: 'human', id: 'human' }, edits: [makeEdit('RR0', 100, 100)],
+        }, { symbolResolver: page.resolver })
+        expect(human.ok).toBe(true)
+        project.documents = [human.document]
+      }
+      return res
+    }
+    try {
+      expect(await h.callAs(h.rootAgent, 'read', { editorInstanceId: id, operation: 'get_context' })).toMatchObject({ ok: true, data: { revision: 0 } })
+      expect(injected).toBe(true)
+      expect(page.instance.binding.rootBypassAllowed).toBe(false)
+      expect(await h.callAs(h.rootAgent, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('RR1', 200, 100)] } }))
+        .toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+    } finally {
+      page.listener.relay.fetch = origFetch
+    }
+  }
+
+  // 2. R3 P1-2: Initial root bypass is single-document only and forbids removing/editing unread docB
+  {
+    const h = createSubagentHarness(root)
+    const project = runtime.model.createEmptyProject('p-r3-2', 'Single Doc Bypass')
+    const docA = project.documents[0].id
+    const docB = 'doc-r3-unread-b'
+    project.documents = [...project.documents, runtime.model.createEmptyDocument(docB, 'Unread B')]
+    const page = await pairInstance(project, { opened: await service.open({ sessionId, newInstance: true }) })
+    const id = page.target.editorInstanceId
+    expect(page.instance.binding.rootBypassAllowed).toBe(true)
+    expect(await h.callAs(h.rootAgent, 'edit', {
+      editorInstanceId: id, operation: 'advanced_transact',
+      input: { documentId: docA, structureEdits: [{ kind: 'remove_document', documentId: docB }] },
+    })).toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+    expect(await h.callAs(h.rootAgent, 'edit', {
+      editorInstanceId: id, operation: 'apply_actions',
+      input: { documentId: docA, actions: [{ kind: 'delete-cell', id: docB }] },
+    })).toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+    expect(project.documents).toHaveLength(2)
+  }
+
+  // 3. R3 P2-1: Queued root write behind cross-doc undo is rejected on dequeue via per-caller baseline epoch
+  {
+    const h = createSubagentHarness(root)
+    const project = runtime.model.createEmptyProject('p-r3-3', 'Queued Undo')
+    const docA = project.documents[0].id
+    const docB = 'doc-r3-undo-b'
+    project.documents = [...project.documents, runtime.model.createEmptyDocument(docB, 'Undo B')]
+    const page = await pairInstance(project, { opened: await service.open({ sessionId, newInstance: true }) })
+    const id = page.target.editorInstanceId
+    expect(await h.callAs(h.rootAgent, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } }))
+      .toMatchObject({ ok: true, data: { revision: 0 } })
+    const undoGate = Promise.withResolvers()
+    let undoEntered = false
+    const origExec = runtime.executeOperation
+    const spyExec = vi.spyOn(runtime, 'executeOperation').mockImplementation(async (op, fields, sessionArg) => {
+      if (op === 'advanced_transact' && Array.isArray(fields?.edits) && fields.edits.some(e => e.kind === 'undo')) {
+        undoEntered = true
+        await undoGate.promise
+        return { ok: true, applied: true, documentId: docB, revision: 1 }
+      }
+      return origExec.call(runtime, op, fields, sessionArg)
+    })
+    try {
+      const undoCall = h.callAs(h.rootAgent, 'edit', {
+        editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [{ kind: 'undo' }] },
+      })
+      await vi.waitFor(() => expect(undoEntered).toBe(true))
+      const queuedWriteA = h.callAs(h.rootAgent, 'edit', {
+        editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [makeEdit('RQ_AFTER_UNDO', 120, 120)] },
+      })
+      await vi.waitFor(() => expect(page.instance.waiters.length).toBe(1))
+      undoGate.resolve()
+      expect(await undoCall).toMatchObject({ ok: true, data: { applied: true, documentId: docB } })
+      expect(await queuedWriteA).toMatchObject({ ok: false, code: 'BASELINE_REQUIRED' })
+      expect(project.documents[0].revision).toBe(0)
+    } finally {
+      spyExec.mockRestore()
+    }
+  }
+})
+
+test('R4 invariants: root write conflict disables bypass for queued edits, and concurrent edit delayed during workspace resolution never inherits newer commit', async () => {
+  // 1. R4 P1: Two queued root edits on a fresh binding; human edit causes first to return CANVAS_WRITE_CONFLICT -> second MUST also fail (not bypass against new rev!)
+  {
+    const h = createSubagentHarness(root)
+    const project = runtime.model.createEmptyProject('p-r4-1', 'Root Conflict Bypass')
+    const docA = project.documents[0].id
+    const page = await pairInstance(project, { opened: await service.open({ sessionId, newInstance: true }) })
+    const id = page.target.editorInstanceId
+    const origFetch = page.listener.relay.fetch
+    const firstGate = Promise.withResolvers()
+    let intercepted = false
+    page.listener.relay.fetch = async (url, init) => {
+      if (!intercepted && url.endsWith('/circuit') && typeof init?.body === 'string' && init.body.includes('"operation":"transact"')) {
+        intercepted = true
+        await firstGate.promise
+        const human = runtime.executeTransaction(project.documents[0], {
+          transactionId: 'human-r4-conflict', documentId: docA, expectedRevision: 0, actor: { kind: 'human', id: 'human' }, edits: [makeEdit('RH4', 100, 100)],
+        }, { symbolResolver: page.resolver })
+        expect(human.ok).toBe(true)
+        project.documents = [human.document]
+      }
+      return origFetch(url, init)
+    }
+    try {
+      const edit1 = h.callAs(h.rootAgent, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('RE1', 200, 100)] } })
+      await vi.waitFor(() => expect(intercepted).toBe(true))
+      const edit2 = h.callAs(h.rootAgent, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { edits: [makeEdit('RE2', 300, 100)] } })
+      await vi.waitFor(() => expect(page.instance.waiters.length).toBe(1))
+      firstGate.resolve()
+      expect(await edit1).toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+      expect(await edit2).toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+      expect(page.instance.binding.rootBypassAllowed).toBe(false)
+      expect(project.documents[0].revision).toBe(1)
+    } finally {
+      page.listener.relay.fetch = origFetch
+    }
+  }
+
+  // 2. R4 P2: Second concurrent edit delayed during workspace resolution MUST still keep rev=0 pre-await baseline and fail with CANVAS_WRITE_CONFLICT
+  {
+    const h = createSubagentHarness(root)
+    const sub1 = h.registerSession('sub-r4-delay', root, { origin: 'subagent', managedBy: h.rootAgent })
+    const project = runtime.model.createEmptyProject('p-r4-2', 'Pre-Await Snapshot')
+    const docA = project.documents[0].id
+    const page = await pairInstance(project, { opened: await service.open({ sessionId, newInstance: true }) })
+    const id = page.target.editorInstanceId
+
+    expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } }))
+      .toMatchObject({ ok: true, data: { revision: 0 } })
+
+    const origWorkspaceForCaller = service.workspaceForCaller.bind(service)
+    const delayGate = Promise.withResolvers()
+    let workspaceCalls = 0
+    let delayedEntered = false
+    const spyWs = vi.spyOn(service, 'workspaceForCaller').mockImplementation(async callerArg => {
+      const callNum = ++workspaceCalls
+      if (callNum === 2) {
+        delayedEntered = true
+        await delayGate.promise
+      }
+      return origWorkspaceForCaller(callerArg)
+    })
+    try {
+      const p1 = h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [makeEdit('RD1', 100, 100)] } })
+      const p2 = h.callAs(sub1, 'edit', { editorInstanceId: id, operation: 'advanced_transact', input: { documentId: docA, edits: [makeEdit('RD2', 200, 100)] } })
+      await vi.waitFor(() => expect(delayedEntered).toBe(true))
+      // Let edit 1 completely finish and advance rev 0 -> 1 while edit 2 is STILL paused in workspaceForCaller
+      expect(await p1).toMatchObject({ ok: true, data: { applied: true, revision: 1 } })
+      delayGate.resolve()
+      expect(await p2).toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+      expect(project.documents[0].revision).toBe(1)
+    } finally {
+      spyWs.mockRestore()
+    }
+  }
+})
+
+test('R5 invariant: preflight nested conflict on initial root write disables bypass for queued writes', async () => {
+  const h = createSubagentHarness(root)
+  const project = runtime.model.createEmptyProject('p-r5-preflight', 'Root Preflight Conflict')
+  const docA = project.documents[0].id
+  const page = await pairInstance(project, { opened: await service.open({ sessionId, newInstance: true }) })
+  const id = page.target.editorInstanceId
+
+  // Human advances docA 0 -> 1 before edit1 runs preflight
+  const human = runtime.executeTransaction(project.documents[0], {
+    transactionId: 'human-r5', documentId: docA, expectedRevision: 0, actor: { kind: 'human', id: 'human' }, edits: [makeEdit('RH5', 100, 100)],
+  }, { symbolResolver: page.resolver })
+  expect(human.ok).toBe(true)
+  project.documents = [human.document]
+
+  // Hold edit1 inside bootstrapSnapshot so edit2 queues while rootBypassAllowed is still true
+  const origFetch = page.listener.relay.fetch
+  const snapGate = Promise.withResolvers()
+  let heldSnap = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!heldSnap && url.endsWith('/circuit') && typeof init?.body === 'string' && init.body.includes('"projection":"bootstrap"')) {
+      heldSnap = true
+      await snapGate.promise
+    }
+    return origFetch(url, init)
+  }
+  try {
+    const edit1 = h.callAs(h.rootAgent, 'edit', {
+      editorInstanceId: id, operation: 'advanced_transact',
+      input: {
+        documentId: docA,
+        structureEdits: [{ kind: 'transact_document', documentId: docA, expectedRevision: 0, edits: [makeEdit('R5_1', 200, 100)] }],
+      },
+    })
+    await vi.waitFor(() => expect(heldSnap).toBe(true))
+    const edit2 = h.callAs(h.rootAgent, 'edit', {
+      editorInstanceId: id, operation: 'advanced_transact',
+      input: { documentId: docA, edits: [makeEdit('R5_2', 300, 100)] },
+    })
+    await vi.waitFor(() => expect(page.instance.waiters.length).toBe(1))
+    snapGate.resolve()
+
+    expect(await edit1).toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+    expect(await edit2).toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+    expect(page.instance.binding.rootBypassAllowed).toBe(false)
+    expect(project.documents[0].revision).toBe(1)
+  } finally {
+    page.listener.relay.fetch = origFetch
+  }
+})
+
+test('R6 invariant: subagent preflight conflict disables root bypass for queued root edit', async () => {
+  const h = createSubagentHarness(root)
+  const sub1 = h.registerSession('sub-r6', root, { origin: 'subagent', managedBy: h.rootAgent })
+  const project = runtime.model.createEmptyProject('p-r6-sub-conflict', 'Subagent Conflict Blocks Root Bypass')
+  const docA = project.documents[0].id
+  const page = await pairInstance(project, { opened: await service.open({ sessionId, newInstance: true }) })
+  const id = page.target.editorInstanceId
+
+  // Subagent establishes baseline at rev 0 (root has not read yet, so rootBypassAllowed stays true)
+  expect(await h.callAs(sub1, 'read', { editorInstanceId: id, operation: 'get_context', input: { documentId: docA } })).toMatchObject({ ok: true })
+  expect(page.instance.binding.rootBypassAllowed).toBe(true)
+
+  // Human advances docA 0 -> 1
+  const human = runtime.executeTransaction(project.documents[0], {
+    transactionId: 'human-r6', documentId: docA, expectedRevision: 0, actor: { kind: 'human', id: 'human' }, edits: [makeEdit('RH6', 100, 100)],
+  }, { symbolResolver: page.resolver })
+  expect(human.ok).toBe(true)
+  project.documents = [human.document]
+
+  // Hold subagent edit inside bootstrapSnapshot so root edit queues while rootBypassAllowed is still true
+  const origFetch = page.listener.relay.fetch
+  const snapGate = Promise.withResolvers()
+  let heldSnap = false
+  page.listener.relay.fetch = async (url, init) => {
+    if (!heldSnap && url.endsWith('/circuit') && typeof init?.body === 'string' && init.body.includes('"projection":"bootstrap"')) {
+      heldSnap = true
+      await snapGate.promise
+    }
+    return origFetch(url, init)
+  }
+  try {
+    const subEdit = h.callAs(sub1, 'edit', {
+      editorInstanceId: id, operation: 'advanced_transact',
+      input: { documentId: docA, edits: [makeEdit('RS6', 200, 100)] },
+    })
+    await vi.waitFor(() => expect(heldSnap).toBe(true))
+    const rootEdit = h.callAs(h.rootAgent, 'edit', {
+      editorInstanceId: id, operation: 'advanced_transact',
+      input: { documentId: docA, edits: [makeEdit('RR6', 300, 100)] },
+    })
+    await vi.waitFor(() => expect(page.instance.waiters.length).toBe(1))
+    snapGate.resolve()
+
+    expect(await subEdit).toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+    expect(await rootEdit).toMatchObject({ ok: false, code: 'CANVAS_WRITE_CONFLICT' })
+    expect(page.instance.binding.rootBypassAllowed).toBe(false)
+    expect(project.documents[0].revision).toBe(1)
+  } finally {
+    page.listener.relay.fetch = origFetch
+  }
 })

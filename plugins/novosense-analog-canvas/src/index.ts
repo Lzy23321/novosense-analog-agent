@@ -25,6 +25,7 @@ export function apply(context: Context) {
   const service = new CanvasService({
     sessions: ctx.sessions, workingDirectory: ctx.workingDirectory,
     get workspaceRegistry() { return ctx.get('workspaceRegistry') as WorkspaceAccess['workspaceRegistry'] },
+    get subagents() { return ctx.get('subagents') as WorkspaceAccess['subagents'] },
   }, { report })
   ctx.effect(() => () => service.dispose())
   ctx.provide('analogCanvas', service)

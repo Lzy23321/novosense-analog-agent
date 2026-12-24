@@ -1,8 +1,8 @@
 {
   "files": {
     "patches/analog-canvas/test-analog-canvas-runtime.mjs": {
-      "tests": 9,
-      "assertions": 95
+      "tests": 12,
+      "assertions": 134
     },
     "patches/dsh-branding/test-dsh-branding.mjs": {
       "tests": 2,
@@ -37,8 +37,8 @@
       "assertions": 47
     },
     "plugins/novosense-analog-canvas/tests/canvas.test.mjs": {
-      "tests": 40,
-      "assertions": 292
+      "tests": 56,
+      "assertions": 510
     },
     "plugins/novosense-analog-canvas/tests/client-api.spec.ts": {
       "tests": 9,

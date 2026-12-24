@@ -399,3 +399,308 @@ test('withAuthorization never refreshes and replays a rejected write', { timeout
   assert.deepEqual(calls, ['snapshot']);
   assert.equal(project.documents[0].revision, 0);
 });
+
+test('agentAdapter enforces incoming expectedRevision and expectedStructureRevision on actions and split batches', { timeout: 10_000 }, () => {
+  const resolver = new api.InMemorySymbolResolver(api.builtInSymbols);
+  let project = api.model.createEmptyProject('p-rev', 'Revision Guard');
+  const documentId = project.documents[0].id;
+  // Seed R1 so revision=1 and reference-targeted actions read snapshot
+  const seed = api.executeTransaction(project.documents[0], {
+    transactionId: 'seed-r1', documentId, expectedRevision: 0, actor: { kind: 'human', id: 'seed' }, edits: [edit],
+  }, { symbolResolver: resolver });
+  assert.equal(seed.ok, true);
+  project = { ...project, documents: [seed.document], structureRevision: 2 };
+
+  let plannedCalls = 0;
+  let atomicCalls = 0;
+  const host = {
+    getDocument: id => project.documents.find(doc => doc.id === id),
+    getProject: () => project,
+    getResolver: () => resolver,
+    dispatchTransaction(tx) {
+      const { expectedStructureRevision: _s, ...docTx } = tx;
+      const doc = host.getDocument(tx.documentId);
+      const res = api.executeTransaction(doc, docTx, { symbolResolver: resolver });
+      if (res.ok && res.applied && !tx.dryRun) {
+        project = { ...project, documents: project.documents.map(d => (d.id === doc.id ? res.document : d)) };
+      }
+      return res;
+    },
+    planAuthoringCommand(docId, command) {
+      plannedCalls++;
+      if (command.kind === 'place-components') {
+        return {
+          edits: command.instances.map(item => ({
+            kind: 'add_instance',
+            instance: {
+              id: item.id, symbolId: item.symbolId, reference: item.reference,
+              placement: { position: item.placement.position, rotation: item.placement.rotation ?? 0, mirror: item.placement.mirror ?? 'none' },
+            },
+          })),
+        };
+      }
+      if (command.kind === 'set-properties') {
+        return {
+          edits: [
+            { kind: 'move_instance', instanceId: command.instanceId, position: command.placement.position },
+          ],
+        };
+      }
+      throw new Error(`Unexpected command: ${command.kind}`);
+    },
+    atomically(run, shouldCommit) {
+      atomicCalls++;
+      const before = project;
+      const result = run();
+      if (!shouldCommit(result)) project = before;
+      return result;
+    },
+  };
+  const service = api.agentAdapter.createAgentCircuitService({
+    agentId: 'rev-guard-test',
+    permissions: { snapshot: true, render: true, sourceSpans: false, semanticControl: false,
+      edit: { geometry: true, connectivity: true, presentation: true } },
+    host,
+  });
+
+  const base = (txId, extra) => ({
+    apiVersion: api.agentAdapter.AGENT_API_VERSION,
+    requestId: crypto.randomUUID(),
+    operation: 'transact',
+    documentId,
+    transactionId: txId,
+    ...extra,
+  });
+
+  // 1. plan.readSnapshot=true path (move by reference): stale doc rev must fail before planning
+  const readSnapAction = [{ kind: 'move', target: { kind: 'instance', reference: 'R1' }, position: { x: 240, y: 120 } }];
+  const staleDoc = service.handle(base('tx-stale-doc', { expectedRevision: 0, expectedStructureRevision: 2, actions: readSnapAction }));
+  assert.equal(staleDoc.ok, false);
+  assert.equal(staleDoc.error.code, 'STALE_REVISION');
+  assert.equal(plannedCalls, 0);
+
+  // 2. plan.readSnapshot=true path: stale structure rev must fail before planning
+  const staleStruct = service.handle(base('tx-stale-struct', { expectedRevision: 1, expectedStructureRevision: 1, actions: readSnapAction }));
+  assert.equal(staleStruct.ok, false);
+  assert.equal(staleStruct.error.code, 'STALE_STRUCTURE_REVISION');
+  assert.equal(plannedCalls, 0);
+
+  // 3. Matching both revisions succeeds on plan.readSnapshot=true path (revision 1 -> 2)
+  const freshMove = service.handle(base('tx-fresh-move', { expectedRevision: 1, expectedStructureRevision: 2, actions: readSnapAction }));
+  assert.equal(freshMove.ok, true, JSON.stringify(freshMove));
+  assert.equal(freshMove.revision, 2);
+  assert.equal(plannedCalls, 1);
+
+  // 4. Split action batch (place-component + connect): stale rev rejected before atomically()
+  const splitActions = [
+    { kind: 'place-component', symbol: 'resistor', id: 'R2', reference: 'R2', position: { x: 400, y: 120 } },
+    { kind: 'connect', from: { kind: 'pin', instance: { kind: 'instance', id: 'R2' }, pin: '1' },
+      to: { kind: 'pin', instance: 'R1', pin: '2' } },
+  ];
+  const staleSplit = service.handle(base('tx-stale-split', { expectedRevision: 1, expectedStructureRevision: 2, actions: splitActions }));
+  assert.equal(staleSplit.ok, false);
+  assert.equal(staleSplit.error.code, 'STALE_REVISION');
+  assert.equal(atomicCalls, 0);
+
+  const staleSplitStruct = service.handle(base('tx-stale-split-struct', { expectedRevision: 2, expectedStructureRevision: 0, actions: splitActions }));
+  assert.equal(staleSplitStruct.ok, false);
+  assert.equal(staleSplitStruct.error.code, 'STALE_STRUCTURE_REVISION');
+  assert.equal(atomicCalls, 0);
+
+  // 5. Matching both revisions on split batch succeeds atomically across multiple parts
+  const freshSplit = service.handle(base('tx-fresh-split', { expectedRevision: 2, expectedStructureRevision: 2, actions: splitActions }));
+  assert.equal(freshSplit.ok, true, JSON.stringify(freshSplit));
+  assert.equal(atomicCalls, 1);
+  assert.ok(project.documents[0].revision > 2);
+
+  // 6. Direct edits transact also rejects stale expectedStructureRevision
+  const directStaleStruct = service.handle(base('tx-direct-stale-struct', {
+    expectedRevision: project.documents[0].revision,
+    expectedStructureRevision: 1,
+    edits: [{ kind: 'move_instance', instanceId: 'R1', position: { x: 260, y: 120 } }],
+  }));
+  assert.equal(directStaleStruct.ok, false);
+  assert.equal(directStaleStruct.error.code, 'STALE_STRUCTURE_REVISION');
+});
+
+test('agentAdapter enforces expectedDocumentRevisions on remove_document/delete-cell and preserves nested STALE_REVISION', { timeout: 10_000 }, () => {
+  const resolver = new api.InMemorySymbolResolver(api.builtInSymbols);
+  let project = api.model.createEmptyProject('p-xdoc', 'Cross Doc Guard');
+  const docA = project.documents[0].id;
+  const docB = 'doc-child-b';
+  project = {
+    ...project,
+    documents: [...project.documents, api.model.createEmptyDocument(docB, 'Child B')],
+  };
+  // Advance docB revision 0 -> 1 without bumping structureRevision
+  const editB = api.executeTransaction(project.documents[1], {
+    transactionId: 'seed-docb', documentId: docB, expectedRevision: 0, actor: { kind: 'human', id: 'human' }, edits: [edit],
+  }, { symbolResolver: resolver });
+  assert.equal(editB.ok, true);
+  project = { ...project, documents: [project.documents[0], editB.document] };
+
+  const host = {
+    getDocument: id => project.documents.find(doc => doc.id === id),
+    getProject: () => project,
+    getResolver: () => resolver,
+    dispatchTransaction(tx) {
+      const { expectedStructureRevision: _s, ...docTx } = tx;
+      const doc = host.getDocument(tx.documentId);
+      const res = api.executeTransaction(doc, docTx, { symbolResolver: resolver });
+      if (res.ok && res.applied && !tx.dryRun) {
+        project = { ...project, documents: project.documents.map(d => (d.id === doc.id ? res.document : d)) };
+      }
+      return res;
+    },
+    dispatchProjectTransaction(tx) {
+      const res = api.executeProjectTransaction(project, tx);
+      if (res.ok && res.applied && !tx.dryRun) project = res.project;
+      return res;
+    },
+    planAuthoringCommand(_docId, command) {
+      if (command.kind === 'delete-cell') {
+        return { structureEdits: [{ kind: 'remove_document', documentId: command.id }] };
+      }
+      throw new Error(`Unexpected command ${command.kind}`);
+    },
+  };
+  const service = api.agentAdapter.createAgentCircuitService({
+    agentId: 'xdoc-guard-test',
+    permissions: { snapshot: true, render: true, sourceSpans: false, semanticControl: false,
+      edit: { geometry: true, connectivity: true, presentation: true } },
+    host,
+  });
+  const base = (txId, extra) => ({
+    apiVersion: api.agentAdapter.AGENT_API_VERSION,
+    requestId: crypto.randomUUID(),
+    operation: 'transact',
+    documentId: docA,
+    transactionId: txId,
+    expectedRevision: 0,
+    expectedStructureRevision: 0,
+    ...extra,
+  });
+
+  // 1. Direct remove_document(docB) with stale expectedDocumentRevisions[docB]=0 fails with STALE_REVISION
+  const staleRemove = service.handle(base('tx-rem-stale', {
+    expectedDocumentRevisions: { [docA]: 0, [docB]: 0 },
+    structureEdits: [{ kind: 'remove_document', documentId: docB }],
+  }));
+  assert.equal(staleRemove.ok, false);
+  assert.equal(staleRemove.error.code, 'STALE_REVISION');
+  assert.equal(project.documents.length, 2);
+
+  // 2. Command-generated delete-cell(docB) when docB is omitted from expectedDocumentRevisions fails with STALE_REVISION
+  const unobservedDeleteCell = service.handle(base('tx-delcell-unobserved', {
+    expectedDocumentRevisions: { [docA]: 0 },
+    command: { kind: 'delete-cell', id: docB },
+  }));
+  assert.equal(unobservedDeleteCell.ok, false);
+  assert.equal(unobservedDeleteCell.error.code, 'STALE_REVISION');
+  assert.equal(project.documents.length, 2);
+
+  // 3. Nested transact_document with stale revision propagates STALE_REVISION (not DOCUMENT_TRANSACTION_REJECTED)
+  const nestedStale = service.handle(base('tx-nested-stale', {
+    structureEdits: [{ kind: 'transact_document', documentId: docB, expectedRevision: 0, edits: [{ kind: 'move_instance', instanceId: 'R1', position: { x: 240, y: 120 } }] }],
+  }));
+  assert.equal(nestedStale.ok, false);
+  assert.equal(nestedStale.error.code, 'STALE_REVISION');
+
+  // 4. Matching expectedDocumentRevisions[docB]=1 allows delete-cell(docB) to succeed
+  const okDeleteCell = service.handle(base('tx-delcell-ok', {
+    expectedDocumentRevisions: { [docA]: 0, [docB]: 1 },
+    command: { kind: 'delete-cell', id: docB },
+  }));
+  assert.equal(okDeleteCell.ok, true, JSON.stringify(okDeleteCell));
+  assert.equal(project.documents.length, 1);
+});
+
+test('agentAdapter split batch preserves expectedDocumentRevisions on subsequent parts and rolls back unobserved cross-doc edits', { timeout: 10_000 }, () => {
+  const resolver = new api.InMemorySymbolResolver(api.builtInSymbols);
+  let project = api.model.createEmptyProject('p-split-xdoc', 'Split Cross Doc');
+  const docA = project.documents[0].id;
+  const docB = 'doc-unobserved-b';
+  project = {
+    ...project,
+    documents: [...project.documents, api.model.createEmptyDocument(docB, 'Unobserved B')],
+  };
+
+  const host = {
+    getDocument: id => project.documents.find(doc => doc.id === id),
+    getProject: () => project,
+    getResolver: () => resolver,
+    dispatchTransaction(tx) {
+      const { expectedStructureRevision: _s, ...docTx } = tx;
+      const doc = host.getDocument(tx.documentId);
+      const res = api.executeTransaction(doc, docTx, { symbolResolver: resolver });
+      if (res.ok && res.applied && !tx.dryRun) {
+        project = { ...project, documents: project.documents.map(d => (d.id === doc.id ? res.document : d)) };
+      }
+      return res;
+    },
+    dispatchProjectTransaction(tx) {
+      const res = api.executeProjectTransaction(project, tx);
+      if (res.ok && res.applied && !tx.dryRun) project = res.project;
+      return res;
+    },
+    planAuthoringCommand(_docId, command) {
+      if (command.kind === 'place-components') {
+        return {
+          edits: command.instances.map(item => ({
+            kind: 'add_instance',
+            instance: {
+              id: item.id, symbolId: item.symbolId, reference: item.reference,
+              placement: { position: item.placement.position, rotation: item.placement.rotation ?? 0, mirror: item.placement.mirror ?? 'none' },
+            },
+          })),
+        };
+      }
+      if (command.kind === 'delete-cell') {
+        return { structureEdits: [{ kind: 'remove_document', documentId: command.id }] };
+      }
+      throw new Error(`Unexpected command ${command.kind}`);
+    },
+    atomically(run, shouldCommit) {
+      const snap = structuredClone(project);
+      const result = run();
+      if (!shouldCommit(result)) project = snap;
+      return result;
+    },
+  };
+  const service = api.agentAdapter.createAgentCircuitService({
+    agentId: 'split-xdoc-test',
+    permissions: { snapshot: true, render: true, sourceSpans: false, semanticControl: false,
+      edit: { geometry: true, connectivity: true, presentation: true } },
+    host,
+  });
+
+  // Two-part split batch: Part 1 places R1 on docA (advancing docA 0 -> 1), Part 2 runs delete-cell(docB)
+  const actions = [
+    { kind: 'place-component', symbol: 'resistor', id: 'R1', reference: 'R1', position: { x: 200, y: 120 } },
+    { kind: 'delete-cell', id: docB },
+  ];
+  const base = (txId, expectedDocumentRevisions) => ({
+    apiVersion: api.agentAdapter.AGENT_API_VERSION,
+    requestId: crypto.randomUUID(),
+    operation: 'transact',
+    documentId: docA,
+    transactionId: txId,
+    expectedRevision: 0,
+    expectedStructureRevision: 0,
+    expectedDocumentRevisions,
+    actions,
+  });
+
+  // Part 2 targets unobserved docB -> rejected with STALE_REVISION and Part 1 is rolled back!
+  const refused = service.handle(base('tx-split-unobserved', { [docA]: 0 }));
+  assert.equal(refused.ok, false);
+  assert.equal(refused.error.code, 'STALE_REVISION');
+  assert.equal(project.documents[0].revision, 0);
+  assert.equal(project.documents.length, 2);
+
+  // When both docA and docB are observed, Part 1 advances docA (evolved 0 -> 1) and Part 2 succeeds cleanly!
+  const accepted = service.handle(base('tx-split-observed', { [docA]: 0, [docB]: 0 }));
+  assert.equal(accepted.ok, true, JSON.stringify(accepted));
+  assert.equal(project.documents.length, 1);
+  assert.equal(project.documents[0].instances.length, 1);
+});

@@ -4,16 +4,18 @@ import { lstat, open, realpath } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { defineTool, type ParameterSchemaSpec, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { tools as messages } from '../../locale/zh.json' with { type: 'json' }
-import { STANDALONE_SESSION_ID } from '../shared/types.ts'
-import type { AgentClient, CanvasRuntime } from './artifact-locator.ts'
-import type { CanvasService } from './canvas-service.ts'
+import type { AgentClient, BootstrapSnapshot, CanvasRuntime } from './artifact-locator.ts'
+import type { AgentLike, CallerContext, CanvasService } from './canvas-service.ts'
 import { abortable, CanvasError, codeOf, isRecord, requireThat } from './errors.ts'
+import { hasHistoryEdit, type OrderedNestedGuard } from './ownership.ts'
 import { inside } from './project-store.ts'
 
 export interface ToolRegistry { register(tool: ToolDefinition): () => void }
 const reads = ['get_context', 'inspect', 'verify', 'netlist_code'] as const
 const writes = ['apply_actions', 'advanced_transact'] as const
 const formats = ['eda-source', 'eda-source-v3', 'svg', 'spice', 'spectre'] as const
+const CONFLICT_CODES = new Set(['STATE_CHANGED', 'STALE_REVISION', 'STALE_STRUCTURE_REVISION'])
+const CELL_TARGET_COMMANDS = new Set(['delete-cell', 'rename-cell', 'set-top-cell'])
 const target = { editorInstanceId: { type: 'string', description: '同时打开多张画布时，必须指定目标实例 ID。' } } as const
 const input = { type: 'object', additionalProperties: true, description: '操作参数，格式见 canvas_describe。' } as const
 const declarations = [
@@ -39,6 +41,7 @@ const declarations = [
 ] as const satisfies readonly { name: string; description: string; parameters: ParameterSchemaSpec }[]
 
 type Args = Record<string, unknown>
+
 function describe(runtime: CanvasRuntime, { tool, field, action, editKind }: Args) {
   if (typeof editKind === 'string') {
     requireThat(!tool && /^[a-z][a-z_]{0,80}$/.test(editKind) && !/cloud|simulation|gallery|auth/.test(editKind))
@@ -61,23 +64,82 @@ function describe(runtime: CanvasRuntime, { tool, field, action, editKind }: Arg
 function checked(value: unknown) {
   if (isRecord(value) && (value.ok === false || isRecord(value.error))) {
     const error = isRecord(value.error) ? value.error : value
-    throw new CanvasError(codeOf(error), typeof error.message === 'string' ? error.message.slice(0, 400) : '画布操作失败，请检查当前项目')
+    const rawCode = codeOf(error)
+    const code = CONFLICT_CODES.has(rawCode) ? 'CANVAS_WRITE_CONFLICT' : rawCode
+    throw new CanvasError(code, typeof error.message === 'string' ? error.message.slice(0, 400) : '画布操作失败，请检查当前项目')
   }
   return value
 }
 
-async function exportFile(runtime: CanvasRuntime, client: AgentClient, root: string, args: Args, documents: string[], signal: AbortSignal) {
-  const { format = 'eda-source', outputPath, documentId = documents[0] } = args
-  requireThat(typeof outputPath === 'string' && outputPath.length > 0 && !outputPath.includes('\0') && !outputPath.split('/').includes('..') &&
-    !outputPath.endsWith('.icproj.json') && !outputPath.split('/').includes('.analog-canvas'), 'OUTPUT_PATH_INVALID')
-  const path = resolve(root, outputPath)
-  requireThat(path !== root && inside(root, path), 'OUTPUT_PATH_INVALID')
-  const parent = await realpath(dirname(path))
-  requireThat(inside(root, parent) && !parent.split('/').includes('.analog-canvas'), 'OUTPUT_PATH_INVALID')
-  const directory = await open(parent, constants.O_DIRECTORY | constants.O_NOFOLLOW)
+function collectCommandCellTargets(fields: Args): string[] {
+  const ids = new Set<string>()
+  const inspectCommand = (cmd: unknown) => {
+    if (!isRecord(cmd) || typeof cmd.kind !== 'string') return
+    if (CELL_TARGET_COMMANDS.has(cmd.kind) && typeof cmd.id === 'string') {
+      ids.add(cmd.id)
+    } else if (cmd.kind === 'batch' && Array.isArray(cmd.commands)) {
+      for (const nested of cmd.commands) inspectCommand(nested)
+    }
+  }
+  if (Array.isArray(fields.actions)) {
+    for (const action of fields.actions) inspectCommand(action)
+  }
+  if (fields.command !== undefined) inspectCommand(fields.command)
+  return [...ids]
+}
+
+interface ResolvedExportTarget {
+  outputPath: string
+  parent: string
+  name: string
+  canonical: string
+}
+
+async function resolveExportTarget(ownerRoot: string, callerRoot: string, outputPath: unknown): Promise<ResolvedExportTarget> {
+  requireThat(
+    typeof outputPath === 'string' &&
+    outputPath.length > 0 &&
+    !outputPath.includes('\0') &&
+    !outputPath.includes('\\') &&
+    !outputPath.split('/').includes('..'),
+    'OUTPUT_PATH_INVALID',
+  )
+  const resolved = resolve(callerRoot, outputPath)
+  const name = basename(resolved)
+  requireThat(
+    resolved !== callerRoot &&
+    inside(callerRoot, resolved) &&
+    name.length > 0 &&
+    name !== '.' &&
+    name !== '..' &&
+    !name.toLowerCase().endsWith('.icproj.json') &&
+    !resolved.split('/').includes('.analog-canvas'),
+    'OUTPUT_PATH_INVALID',
+  )
+  const parent = await realpath(dirname(resolved))
+  const canonical = join(parent, name)
+  requireThat(
+    inside(callerRoot, parent) &&
+    inside(ownerRoot, parent) &&
+    !canonical.split('/').includes('.analog-canvas'),
+    'OUTPUT_PATH_INVALID',
+  )
+  return { outputPath, parent, name, canonical }
+}
+
+async function writeExportFile(
+  runtime: CanvasRuntime,
+  client: AgentClient,
+  targetInfo: ResolvedExportTarget,
+  args: Args,
+  documents: string[],
+  signal: AbortSignal,
+) {
+  const { format = 'eda-source', documentId = documents[0] } = args
+  const directory = await open(targetInfo.parent, constants.O_DIRECTORY | constants.O_NOFOLLOW)
   try {
     const pinned = `/proc/self/fd/${directory.fd}`
-    const file = join(pinned, basename(path))
+    const file = join(pinned, targetInfo.name)
     const previous = await lstat(file).catch(error => {
       if (codeOf(error) !== 'ENOENT') throw error
       return null
@@ -96,28 +158,48 @@ async function exportFile(runtime: CanvasRuntime, client: AgentClient, root: str
       bytes = Buffer.from(result.artifact.data, 'base64')
       requireThat(bytes.length === result.artifact.byteLength && createHash('sha256').update(bytes).digest('hex') === result.artifact.sha256, 'EXPORT_INVALID')
     }
-    requireThat(await realpath(pinned) === parent, 'OUTPUT_PATH_INVALID')
+    requireThat(await realpath(pinned) === targetInfo.parent, 'OUTPUT_PATH_INVALID')
     signal.throwIfAborted()
     await runtime.writeDurable(file, bytes)
-    return { path: join(parent, basename(path)), format, bytes: bytes.length }
+    return { path: targetInfo.canonical, format, bytes: bytes.length }
   } finally {
     await directory.close()
   }
 }
 
-async function invoke(service: CanvasService, name: string, args: Args, sessionId: string, signal: AbortSignal) {
-  if (name === 'canvas_status') return service.status(sessionId, signal, false)
+function snapshotsMatchAllDocs(before: BootstrapSnapshot, after: BootstrapSnapshot) {
+  if (before.project.documents.length !== after.project.documents.length) return false
+  const afterMap = new Map(after.project.documents.map(doc => [doc.id, doc.revision]))
+  return before.project.documents.every(doc => afterMap.get(doc.id) === doc.revision)
+}
+
+async function verifyLiveAccess(service: CanvasService, agent: AgentLike, expectedOwnerSessionId: string, expectedOwnerRoot: string) {
+  const live = service.resolveCallerContext(agent)
+  requireThat(live.ownerSessionId === expectedOwnerSessionId, 'FORBIDDEN', '会话归属已变更', 403)
+  const ws = await service.workspaceForCaller(live)
+  requireThat(ws.ownerRoot === expectedOwnerRoot, 'FORBIDDEN', '工作区已变更', 403)
+  return { caller: live, ...ws }
+}
+
+async function invoke(service: CanvasService, name: string, args: Args, caller: CallerContext, signal: AbortSignal) {
+  const entrySnapshots = name === 'canvas_edit' ? service.captureEditEntrySnapshots(caller) : undefined
+  const { ownerRoot, callerRoot } = await service.workspaceForCaller(caller)
+  if (name === 'canvas_status') return service.status(caller.ownerSessionId, signal, false)
   const runtime = await service.runtime()
   signal.throwIfAborted()
   if (name === 'canvas_describe') return describe(runtime, args)
   let editorInstanceId = typeof args.editorInstanceId === 'string' ? args.editorInstanceId : undefined
   if (name === 'canvas_open') {
     requireThat(args.createNew === undefined || typeof args.createNew === 'boolean')
-    let instance = await service.open({ sessionId, editorInstanceId, newInstance: args.createNew === true }, true, signal)
+    if (caller.delegated) {
+      requireThat(args.createNew !== true, 'FORBIDDEN', '子助手不能新建画布，请由主会话打开并配对后传入 editorInstanceId', 403)
+      return service.inspectDelegatedOpen(caller, editorInstanceId)
+    }
+    let instance = await service.open({ sessionId: caller.ownerSessionId, editorInstanceId, newInstance: args.createNew === true }, true, signal)
     if (instance.pairing === 'pending' && instance.connected) {
       const deadline = Date.now() + 600
       while (Date.now() < deadline && !signal.aborted) {
-        const current = (await service.status(sessionId, undefined, false)).instances.find(item => item.editorInstanceId === instance.editorInstanceId)
+        const current = (await service.status(caller.ownerSessionId, undefined, false)).instances.find(item => item.editorInstanceId === instance.editorInstanceId)
         if (!current || current.pairing !== 'pending') {
           if (current) instance = current
           break
@@ -129,25 +211,301 @@ async function invoke(service: CanvasService, name: string, args: Args, sessionI
     return { ...instance, ...(instance.pairing === 'paired' ? {} : { code: 'PAIRING_REQUIRED' }) }
   }
   if (!editorInstanceId) {
-    const { instances } = await service.status(sessionId, undefined, false)
+    const { instances } = await service.status(caller.ownerSessionId, undefined, false)
     requireThat(instances.length <= 1, 'INSTANCE_REQUIRED', '请指定编辑器实例')
     editorInstanceId = instances[0]?.editorInstanceId
   }
   requireThat(editorInstanceId, 'PAIRING_REQUIRED', '请先打开画布并授权')
-  const { listener, instance } = await service.target({ sessionId, editorInstanceId })
+  const { listener, instance } = await service.target({ sessionId: caller.ownerSessionId, editorInstanceId })
+
+  if (name === 'canvas_export') {
+    const exportTarget = await resolveExportTarget(ownerRoot, callerRoot, args.outputPath)
+    const releaseExport = service.reserveExportPath(exportTarget.canonical)
+    try {
+      return await listener.track(instance.execute(signal, false, async ({ client }, current, documents) => {
+        const live = await verifyLiveAccess(service, caller.agent, caller.ownerSessionId, ownerRoot)
+        const rechecked = await resolveExportTarget(live.ownerRoot, live.callerRoot, exportTarget.outputPath)
+        requireThat(rechecked.canonical === exportTarget.canonical, 'FORBIDDEN', '导出期间工作目录已变更', 403)
+        return writeExportFile(runtime, client, exportTarget, args, documents, current)
+      }))
+    } finally {
+      releaseExport()
+    }
+  }
+
   const edit = name === 'canvas_edit'
-  return listener.track(instance.execute(signal, edit, async ({ client }, current, documents) => {
-    if (name === 'canvas_export') return exportFile(runtime, client, instance.root, args, documents, current)
-    const operation = args.operation
-    requireThat(typeof operation === 'string' && (edit ? writes : reads).some(value => value === operation))
-    const fields = isRecord(args.input) ? { ...args.input } : {}
-    requireThat(!('taskRef' in fields) && !('outputPath' in fields))
+  const operation = args.operation
+  requireThat(typeof operation === 'string' && (edit ? writes : reads).some(value => value === operation))
+  const fields = isRecord(args.input) ? { ...args.input } : {}
+  requireThat(!('taskRef' in fields) && !('outputPath' in fields))
+
+  if (!edit) {
     if (operation === 'netlist_code') {
       requireThat(fields.action === undefined || fields.action === 'read')
       fields.action = 'read'
       delete fields.refresh
-    } else if (!edit) fields.refresh = true
-    return checked(await runtime.executeOperation(operation, fields, { client }))
+    } else {
+      fields.refresh = true
+    }
+    const isActivityInspect = operation === 'inspect' && isRecord(fields.target) && fields.target.kind === 'activity'
+    const explicitNetlistDoc = typeof fields.documentId === 'string'
+      ? fields.documentId
+      : typeof fields.rootDocumentId === 'string' ? fields.rootDocumentId : undefined
+    const requestedDocId = operation === 'netlist_code'
+      ? explicitNetlistDoc
+      : (typeof fields.documentId === 'string' ? fields.documentId : undefined)
+
+    return listener.track(instance.execute(signal, false, async (binding, current) => {
+      await verifyLiveAccess(service, caller.agent, caller.ownerSessionId, ownerRoot)
+      if (isActivityInspect) {
+        return checked(await runtime.executeOperation(operation, fields, { client: binding.client }))
+      }
+      const probe = await binding.client.bootstrapSnapshot(requestedDocId)
+      current.throwIfAborted()
+      // For netlist_code without an explicit document/root, align both bootstrap and netlist to project.topDocumentId.
+      const before = operation === 'netlist_code' && !explicitNetlistDoc && probe.document.id !== probe.project.topDocumentId
+        ? await binding.client.bootstrapSnapshot(probe.project.topDocumentId)
+        : probe
+      current.throwIfAborted()
+      const readFields: Args = operation === 'netlist_code'
+        ? (typeof fields.rootDocumentId === 'string' ? fields : { ...fields, documentId: before.document.id })
+        : (typeof fields.documentId === 'string' ? fields : { ...fields, documentId: before.document.id })
+      const result = checked(await runtime.executeOperation(operation, readFields, { client: binding.client }))
+      current.throwIfAborted()
+      const after = await binding.client.bootstrapSnapshot(before.document.id)
+      const sameHeader = before.project.id === binding.projectId &&
+        after.project.id === binding.projectId &&
+        before.project.structureRevision === after.project.structureRevision &&
+        before.document.id === after.document.id &&
+        before.document.revision === after.document.revision
+      const nestedDoc = isRecord(result) && isRecord(result.document) ? result.document : undefined
+      const resultMatches = !isRecord(result) || (
+        (typeof result.revision !== 'number' || result.revision === before.document.revision) &&
+        (typeof result.documentId !== 'string' || result.documentId === before.document.id) &&
+        (typeof result.structureRevision !== 'number' || result.structureRevision === before.project.structureRevision) &&
+        (!nestedDoc || (
+          (typeof nestedDoc.id !== 'string' || nestedDoc.id === before.document.id) &&
+          (typeof nestedDoc.revision !== 'number' || nestedDoc.revision === before.document.revision)
+        ))
+      )
+      let netlistCoherent = true
+      if (operation === 'netlist_code') {
+        const netlist = isRecord(result) && isRecord(result.netlist) ? result.netlist : undefined
+        netlistCoherent = Boolean(
+          netlist &&
+          netlist.status === 'ready' &&
+          typeof netlist.text === 'string' &&
+          (typeof netlist.documentId !== 'string' || netlist.documentId === before.document.id) &&
+          snapshotsMatchAllDocs(before, after),
+        )
+      }
+      if (sameHeader && resultMatches && netlistCoherent) {
+        instance.recordReadBaseline(
+          binding, caller.callerSessionId, before.project.id,
+          before.project.structureRevision, before.document.id, before.document.revision,
+        )
+      } else {
+        instance.disableRootBypass(binding)
+      }
+      return result
+    }))
+  }
+
+  // canvas_edit: use the synchronous pre-await snapshot captured before workspace resolution
+  // so concurrent calls from the same caller never inherit a newer commit during async admission.
+  const entry = entrySnapshots?.get(instance.id)
+  requireThat(entry, 'PAIRING_REQUIRED', '请先在编辑器中允许助手连接', 409)
+  const enqueuedBinding = entry.binding
+  const enqueuedBaseline = entry.baseline
+  const enqueuedBaselineEpoch = entry.baselineEpoch
+  const enqueuedCallerEpoch = entry.callerEpoch
+  const enqueuedAllowRootBypass = entry.allowRootBypass
+
+  return listener.track(instance.execute(signal, true, async (binding, current) => {
+    try {
+    requireThat(binding === enqueuedBinding, 'PAIRING_REQUIRED', '画布连接已变更，请重新读取后再编辑', 409)
+    requireThat(
+      binding.baselineEpoch === enqueuedBaselineEpoch &&
+      instance.callerBaselineEpoch(binding, caller.callerSessionId) === enqueuedCallerEpoch,
+      'BASELINE_REQUIRED',
+      '排队期间画布基线已失效，请先调用 canvas_read 重新读取后再编辑',
+      409,
+    )
+    await verifyLiveAccess(service, caller.agent, caller.ownerSessionId, ownerRoot)
+    const isDryRun = fields.dryRun === true || fields.dryRunOnly === true
+    const containsHistory = hasHistoryEdit(fields)
+    const disallowHistory = caller.delegated || binding.otherWriterTouched
+    requireThat(!(containsHistory && disallowHistory), 'FORBIDDEN', '多助手或子助手协作模式下禁止使用工程级撤销/重做（undo/redo），请改用显式编辑指令', 403)
+
+    const requestedDocId = typeof fields.documentId === 'string' ? fields.documentId : undefined
+    const live = await binding.client.bootstrapSnapshot(requestedDocId)
+    current.throwIfAborted()
+    requireThat(live.project.id === binding.projectId, 'PROJECT_BINDING_MISMATCH', '项目已切换，请重新配对', 409)
+
+    const targetDocId = live.document.id
+    const liveDocRev = live.document.revision
+    const liveStructRev = live.project.structureRevision
+    const liveDocs = new Map(live.project.documents.map(doc => [doc.id, doc.revision]))
+    const rootBypass = enqueuedAllowRootBypass && binding.rootBypassAllowed && !binding.otherWriterTouched && !binding.baselineBlocked
+
+    const assertObservedDocument = (docId: string, missingMessage: string, conflictMessage: string) => {
+      if (rootBypass && docId === targetDocId) return
+      if (!enqueuedBaseline || enqueuedBaseline.projectId !== live.project.id) {
+        throw new CanvasError('BASELINE_REQUIRED', missingMessage, 409)
+      }
+      const observed = enqueuedBaseline.docs.get(docId)
+      if (!observed) throw new CanvasError('BASELINE_REQUIRED', missingMessage, 409)
+      const liveRev = liveDocs.get(docId)
+      if (liveRev === undefined || observed.revision !== liveRev || observed.structureRevision !== liveStructRev) {
+        throw new CanvasError('CANVAS_WRITE_CONFLICT', conflictMessage, 409)
+      }
+    }
+
+    if (!rootBypass) {
+      if (!enqueuedBaseline || enqueuedBaseline.projectId !== live.project.id) {
+        if (!caller.delegated && enqueuedAllowRootBypass && !binding.rootBypassAllowed) {
+          throw new CanvasError('CANVAS_WRITE_CONFLICT', '画布在排队期间已被修改，请先调用 canvas_read 读取最新状态后再编辑', 409)
+        }
+        throw new CanvasError('BASELINE_REQUIRED', '编辑前请先调用 canvas_read 读取当前画布状态', 409)
+      }
+      assertObservedDocument(
+        targetDocId,
+        `编辑前请先调用 canvas_read 读取文档 ${targetDocId}`,
+        '画布内容或结构已发生变化，请先调用 canvas_read 读取最新状态后再编辑',
+      )
+    }
+    if (typeof fields.expectedStructureRevision === 'number' && fields.expectedStructureRevision !== liveStructRev) {
+      throw new CanvasError('CANVAS_WRITE_CONFLICT', '工程结构已发生变化，请先调用 canvas_read 读取最新状态后再编辑', 409)
+    }
+
+    // Validate cross-document cell commands (delete-cell / rename-cell / set-top-cell) in actions or command payloads
+    for (const cellDocId of collectCommandCellTargets(fields)) {
+      requireThat(liveDocs.has(cellDocId), 'DOCUMENT_NOT_FOUND', `未找到文档 ${cellDocId}`, 404)
+      assertObservedDocument(
+        cellDocId,
+        `跨文档操作前请先调用 canvas_read 读取文档 ${cellDocId}`,
+        `文档 ${cellDocId} 已发生变化，请先调用 canvas_read 重新读取后再操作`,
+      )
+    }
+
+    const orderedNestedGuards: OrderedNestedGuard[] = []
+    const editFields: Args = { ...fields, documentId: targetDocId }
+    if (operation === 'advanced_transact' && Array.isArray(editFields.structureEdits)) {
+      const candidateDocRevs = new Map<string, number>(liveDocs)
+      const addedDocs = new Set<string>()
+      const checkedDocs = new Set<string>()
+      const normalizedEdits: unknown[] = []
+      for (let index = 0; index < editFields.structureEdits.length; index++) {
+        const item = editFields.structureEdits[index]
+        if (isRecord(item) && item.kind === 'add_document' && isRecord(item.document) && typeof item.document.id === 'string') {
+          addedDocs.add(item.document.id)
+          candidateDocRevs.set(item.document.id, typeof item.document.revision === 'number' ? item.document.revision : 0)
+          normalizedEdits.push(item)
+          continue
+        }
+        if (
+          isRecord(item) &&
+          (item.kind === 'remove_document' || item.kind === 'rename_document' || item.kind === 'set_top_document') &&
+          typeof item.documentId === 'string'
+        ) {
+          const docId = item.documentId
+          requireThat(candidateDocRevs.has(docId), 'DOCUMENT_NOT_FOUND', `未找到文档 ${docId}`, 404)
+          if (!addedDocs.has(docId) && !checkedDocs.has(docId)) {
+            assertObservedDocument(
+              docId,
+              `跨文档操作前请先调用 canvas_read 读取文档 ${docId}`,
+              `文档 ${docId} 已发生变化，请先调用 canvas_read 重新读取后再操作`,
+            )
+            checkedDocs.add(docId)
+          }
+          if (item.kind === 'remove_document') candidateDocRevs.delete(docId)
+          normalizedEdits.push(item)
+          continue
+        }
+        if (isRecord(item) && item.kind === 'transact_document' && typeof item.documentId === 'string') {
+          const nestedDocId = item.documentId
+          const candidateRev = candidateDocRevs.get(nestedDocId)
+          requireThat(candidateRev !== undefined, 'DOCUMENT_NOT_FOUND', `未找到文档 ${nestedDocId}`, 404)
+          if (!addedDocs.has(nestedDocId) && !checkedDocs.has(nestedDocId)) {
+            assertObservedDocument(
+              nestedDocId,
+              `跨文档编辑前请先调用 canvas_read 读取文档 ${nestedDocId}`,
+              `文档 ${nestedDocId} 已发生变化，请先调用 canvas_read 重新读取后再编辑`,
+            )
+            checkedDocs.add(nestedDocId)
+          }
+          if (item.expectedRevision !== undefined && item.expectedRevision !== candidateRev) {
+            throw new CanvasError('CANVAS_WRITE_CONFLICT', `文档 ${nestedDocId} 版本已过期，请先调用 canvas_read 重新读取后再编辑`, 409)
+          }
+          orderedNestedGuards.push({ index, documentId: nestedDocId, expectedRevision: candidateRev })
+          normalizedEdits.push({ ...item, expectedRevision: candidateRev })
+          if (Array.isArray(item.edits) && item.edits.length > 0) {
+            candidateDocRevs.set(nestedDocId, candidateRev + 1)
+          }
+          continue
+        }
+        normalizedEdits.push(item)
+      }
+      editFields.structureEdits = normalizedEdits
+    }
+
+    // Build authoritative expectedDocumentRevisions for atomic editor-side checking across
+    // direct structureEdits AND command-generated structural edits (e.g. delete-cell, rename-cell, replace-cell).
+    const expectedDocumentRevisions = new Map<string, number>()
+    if (rootBypass) {
+      expectedDocumentRevisions.set(targetDocId, liveDocRev)
+    } else if (enqueuedBaseline) {
+      for (const [docId, observed] of enqueuedBaseline.docs) {
+        const liveRev = liveDocs.get(docId)
+        if (liveRev !== undefined && observed.revision === liveRev && observed.structureRevision === liveStructRev) {
+          expectedDocumentRevisions.set(docId, liveRev)
+        }
+      }
+    }
+
+    instance.setWriteGuards({
+      documentId: targetDocId,
+      expectedRevision: liveDocRev,
+      expectedStructureRevision: liveStructRev,
+      expectedDocumentRevisions,
+      orderedNestedGuards,
+      disallowHistory,
+      delegated: caller.delegated,
+    })
+    const result = checked(await runtime.executeOperation(operation, editFields, { client: binding.client }))
+
+    if (!isDryRun && isRecord(result) && result.applied === true) {
+      if (caller.delegated) binding.otherWriterTouched = true
+      const receiptDocId = typeof result.documentId === 'string' ? result.documentId : targetDocId
+      const receiptRev = typeof result.revision === 'number' ? result.revision : undefined
+      const struct = isRecord(result.projectStructure) ? result.projectStructure : undefined
+      if (containsHistory && (struct !== undefined || receiptDocId !== targetDocId)) {
+        // Project-wide undo/redo may have altered another document: clear caller baseline rather than trusting it.
+        instance.clearCallerBaseline(binding, caller.callerSessionId)
+      } else if (struct) {
+        const nextStructRev = typeof struct.toRevision === 'number' ? struct.toRevision : undefined
+        const survivingDocIds = Array.isArray(struct.documentIds)
+          ? new Set(struct.documentIds.filter((item): item is string => typeof item === 'string'))
+          : undefined
+        instance.recordStructuralWriteBaseline(
+          binding, caller.callerSessionId, binding.projectId, nextStructRev, receiptDocId, receiptRev, survivingDocIds,
+        )
+      } else if (receiptRev !== undefined) {
+        instance.recordWriteBaseline(
+          binding, caller.callerSessionId, binding.projectId, liveStructRev, receiptDocId, receiptRev,
+        )
+      } else {
+        instance.invalidateDocumentBaseline(binding, caller.callerSessionId, receiptDocId)
+      }
+    }
+    return result
+    } catch (error) {
+      const code = codeOf(error)
+      if (code === 'CANVAS_WRITE_CONFLICT' || CONFLICT_CODES.has(code)) {
+        instance.disableRootBypass(binding)
+      }
+      throw error
+    }
   }))
 }
 
@@ -156,6 +514,7 @@ function toolFailure(error: unknown) {
   if (['PROJECT_CONTEXT_STALE', 'NO_ACTIVE_PROJECT', 'EDITOR_DISCONNECTED', 'EDITOR_OFFLINE'].includes(code)) code = 'TAB_NOT_ACTIVE'
   if (['WORKSPACE_NOT_FOUND', 'PROJECT_MISMATCH'].includes(code)) code = 'PROJECT_BINDING_MISMATCH'
   if (['CLAIM_REQUIRED', 'TOKEN_INVALID', 'TOKEN_EXPIRED', 'SESSION_REVOKED', 'SESSION_EXPIRED'].includes(code)) code = 'PAIRING_REQUIRED'
+  if (CONFLICT_CODES.has(code)) code = 'CANVAS_WRITE_CONFLICT'
   return { ok: false, code, message: error instanceof CanvasError ? error.message : '请检查画布连接、项目和操作参数' }
 }
 
@@ -173,9 +532,8 @@ export function registerTools(tools: ToolRegistry, service: CanvasService) {
       const { signal } = exec
       signal.throwIfAborted()
       try {
-        const sessionId = exec.agent?.session.id
-        requireThat(sessionId && sessionId !== STANDALONE_SESSION_ID, 'SESSION_REQUIRED')
-        const result = await abortable(invoke(service, declaration.name, args, sessionId, signal), signal)
+        const caller = service.resolveCallerContext(exec.agent as AgentLike | undefined)
+        const result = await abortable(invoke(service, declaration.name, args, caller, signal), signal)
         const text = JSON.stringify(result, (key, value) => ['timing', 'taskRef', 'filePath', 'defaultLibraryPath'].includes(key) ? undefined : value)
         if (text.length > 12_000) return { ok: true, data: { preview: text.slice(0, 6000), length: text.length }, truncated: true }
         if (isRecord(result) && result.code === 'PAIRING_REQUIRED') return { ok: false, code: result.code, data: JSON.parse(text) }

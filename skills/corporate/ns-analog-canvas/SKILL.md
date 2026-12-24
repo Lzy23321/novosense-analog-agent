@@ -8,45 +8,42 @@ metadata:
 ---
 # 模拟电路画布绘制与检查
 
-Analog Canvas 是 DSH 的离线原理图编辑器。会话画布保存在工作区的 `.analog-canvas` 或用户选择的文件中。左侧主页面可独立作图，默认目录为 `~/AnalogCanvas`；聊天工具只访问本会话画布，不能跨会话接管独立工作台。
+Analog Canvas 是 DSH 的离线原理图编辑器。会话画布保存在工作区的 `.analog-canvas` 或用户选择的文件中；左侧主页面可独立作图（默认 `~/AnalogCanvas`），聊天工具只访问本会话画布，不跨会话接管独立工作台。
 
 ## 1. 边界与防走弯路
 
-- 画布不会自动同步到 Virtuoso。查连接用 `virtuoso_list_instances` / `virtuoso_check_connection`。
-- 高级动作的参数按 `action` 查 `canvas_describe`。
-- **视觉检查**：`canvas_export(format="svg", outputPath="circuit.svg")` 后直接调用 `capture_screenshot(source="svg", svg_path=导出返回的路径)` 检查遮挡、走线与标注，不用 bash 转图或启动浏览器。截图不能代替连通性检查。
+- 画布不同步到 Virtuoso；查连接用 `virtuoso_list_instances` / `virtuoso_check_connection`。
+- 高级动作参数按 `action` 查 `canvas_describe`。
+- **视觉检查**：`canvas_export(format="svg", outputPath="circuit.svg")` 后直接调 `capture_screenshot(source="svg", svg_path=导出路径)` 查遮挡、走线与标注，不用 bash 转图或启浏览器；截图不能代替连通性检查。
 
 ## 2. 标准 3 步高效绘图法
 
 1. **连接画布并确认目标实例**
    - 先调 `canvas_status` 看 `data.editors`。无画布时用 `canvas_open`；只有一张且目标明确时直接选它。
-   - **有 2 张及以上画布或目标不明确时**，必须用 `ask_user_question` 展示按钮：文件名 `fileName` / 工程名 `projectTitle`（都缺失则「未命名画布」），附位置 `surface`（sidebar 侧栏、main 主页面、tab 独立标签页）和 `partCount`，例如「bandgap_core.icproj.json（侧栏，12 个器件）」。数量为 null 时省略，不写成 0；重名加序号，不用原始 UUID 当标题。
-   - **始终附加「新建一张空白画布」**，选中后调用 `canvas_open(createNew: true)`，不传旧 ID。选择已有画布则用对应的 `editorInstanceId` 调 `canvas_open`；后续 `canvas_read`、`canvas_edit`、`canvas_export` 均带该 `editorInstanceId`。遇到 `PAIRING_REQUIRED` 等待连接并重新查状态，切勿重复新建。
-   - 配对后先用 `canvas_read(operation="get_context")` 确认当前电路。
+   - **主会话有 2 张及以上画布或目标不明时**，用 `ask_user_question` 展示按钮：`fileName` / `projectTitle`（缺失写「未命名画布」），附 `surface`（侧栏/主页面/独立标签页）与 `partCount`（为 null 省略），如「bandgap_core.icproj.json（侧栏，12 个器件）」；重名加序号，不用 UUID。**始终附加「新建一张空白画布」**（选中调 `canvas_open(createNew: true)`）。
+   - 选定已有画布后携带该 `editorInstanceId` 调 `canvas_open` 及后续 `canvas_read` / `canvas_edit` / `canvas_export`。遇 `PAIRING_REQUIRED` 等待配对再查状态，勿重复新建；配对后先调 `canvas_read(operation="get_context")`。
 
-2. **按需批量放置与连线（典型小电路 2 次 `canvas_edit` 完成）**
-   - 首次 `canvas_edit(operation="apply_actions", input={"actions": [...]})` 批量放置器件、供电和端口，指定唯一 `id` 和网格坐标 `position`。大图可按模块分批。
-   - **如需对齐或核对引脚坐标**：调一次 `canvas_read(operation="inspect", input={"target":{"kind":"pins","instanceIds":[...]}})`。
-   - **第 2 次 `canvas_edit(operation="apply_actions")`** 把全部 `connect` 连线、`add-power-rail`、`set-port-direction`、`set-property` 打包提交。
+2. **按需批量放置与连线（小电路通常 2 次 `canvas_edit`）**
+   - 第 1 次 `canvas_edit(operation="apply_actions", input={"actions":[...]})` 批量放器件、供电和端口，指定唯一 `id` 与网格 `position`；大图按模块分批。
+   - 需核对引脚坐标时调一次 `canvas_read(operation="inspect", input={"target":{"kind":"pins","instanceIds":[...]}})`。
+   - 第 2 次 `canvas_edit(operation="apply_actions")` 打包提交 `connect`、`add-power-rail`、`set-port-direction`、`set-property`。
 
 3. **结构校验与交付**
-   - 调 `canvas_read(operation="verify")` 检查 ERC/悬空引脚，再按需调 `canvas_read(operation="inspect", input={"target":{"kind":"connectivity"}})` 确认关键网络（如下例的 `IN`、`OUT`、`VDD`、`0`）连通正确。
-   - 如需导出 SVG 或 SPICE/Spectre 网表，调 `canvas_export(format="svg"|"spice"|"spectre"|"eda-source"|"eda-source-v3", outputPath="<工作区相对路径>")`；仅读取网表文本可调 `canvas_read(operation="netlist_code", input={"action":"read","format":"spectre"})`。
+   - 调 `canvas_read(operation="verify")` 查 ERC/悬空引脚，再调 `canvas_read(operation="inspect", input={"target":{"kind":"connectivity"}})` 核对关键网络连通性。
+   - 导出调 `canvas_export(format="svg"|"spice"|"spectre"|"eda-source"|"eda-source-v3", outputPath="<相对路径>")`；仅读网表调 `canvas_read(operation="netlist_code", input={"action":"read","format":"spectre"})`。
 
 ## 3. 常用符号与实测批量模板（CMOS 反相器示例）
 
-**最常用内置 `symbol` 名与引脚**（注意地符号叫 `ground`，不是 `gnd`）：
-- 有源器件：`nmos` `[D,G,S,B]`、`pmos` `[D,G,S,B]`、`npn` `[C,B,E]`、`pnp` `[C,B,E]`、`diode` `[A,K]`、`opamp` `[IN+,IN-,OUT,VDD,VSS]`、`comparator` `[IN+,IN-,OUT,VDD,VSS]`
-- 无源器件：`resistor` `[1,2]`、`capacitor` `[1,2]`、`inductor` `[1,2]`
-- 电源、地与端口：`ground` `[0]`、`named-ground` `[P]`、`vdd-port` `[P]`、`port` `[P]`、`voltage-source` `[+,-]`、`current-source` `[+,-]`、`pulse-voltage-source` `[+,-]`
+**最常用内置 `symbol` 名与引脚**（地符号叫 `ground`，不是 `gnd`）：
+- 有源：`nmos` `[D,G,S,B]`、`pmos` `[D,G,S,B]`、`npn` `[C,B,E]`、`pnp` `[C,B,E]`、`diode` `[A,K]`、`opamp` `[IN+,IN-,OUT,VDD,VSS]`、`comparator` `[IN+,IN-,OUT,VDD,VSS]`
+- 无源：`resistor` `[1,2]`、`capacitor` `[1,2]`、`inductor` `[1,2]`
+- 电源/地/端口：`ground` `[0]`、`named-ground` `[P]`、`vdd-port` `[P]`、`port` `[P]`、`voltage-source` `[+,-]`、`current-source` `[+,-]`、`pulse-voltage-source` `[+,-]`
 
-**放置时区分 `id` 和 `reference`**。后续连线用实例 `id` 定位。`reference` 的含义随符号变化。
+**区分 `id` 与 `reference`**（连线用实例 `id`）：
+- 普通器件用 `reference` 指定位号（可省）；`port` / `port-filled` 必写端口名；`vdd-port` / `named-ground` 可写网名（默认 `VDD`/`VSS`）。
+- `ground` 接全局地 `0`，**省略 `reference`**，连线引脚写 `"0"`；需命名地端口用 `named-ground` 的 `P` 脚。
 
-- MOS、电阻等普通器件用它指定唯一位号，省略时由编辑器分配。
-- `port` 和 `port-filled` 必须用它指定端口名，如 `IN`。`vdd-port` 和 `named-ground` 可用它指定供电网名，如 `AVDD` 和 `VSSA`，省略时分别默认 `VDD` 和 `VSS`。
-- `ground` 接全局地 `0`，**省略 `reference`**。即使实例 `id` 是 `GND1`，连线时引脚仍写 `"0"`。需要有名字的地端口时用 `named-ground` 的 `P` 脚。
-
-以下两段分别作为两次 `canvas_edit(operation="apply_actions")` 的 `input`，在 Analog Canvas 0.9.2（`660e36cb`）空白工程中回放验证。
+以下两段作为两次 `canvas_edit(operation="apply_actions")` 的 `input`（Analog Canvas 0.9.2 `660e36cb` 实测）：
 
 **第 1 次批量放置器件**
 ```json
@@ -62,9 +59,7 @@ Analog Canvas 是 DSH 的离线原理图编辑器。会话画布保存在工作�
 }
 ```
 
-**第 2 次批量连线、设置端口方向与 MOS 宽长**
-
-内置 MOS 已有小写参数 `w`、`l`。用 `set-property` 更新时沿用原键名，写成 `W`、`L` 会与已有参数重名，导致整批回滚。
+**第 2 次批量连线、端口方向与 MOS 宽长**（内置 MOS 键为小写 `w`/`l`，写大写会重名回滚）：
 ```json
 {
   "actions": [
@@ -84,10 +79,17 @@ Analog Canvas 是 DSH 的离线原理图编辑器。会话画布保存在工作�
 }
 ```
 
-回读时核对两管栅极接 `IN`、漏极接 `OUT`，MP1 的源极和体端接 `VDD`，MN1 的源极和体端接 `0`。本例只设置拓扑和尺寸，未绑定 MOS 模型。空白工程会报告 `MISSING_MODEL_TARGET`，导出 SPICE / Spectre 网表前需按目标工艺补齐模型并重新验证。
+回读核对栅极接 `IN`、漏极接 `OUT`、MP1 源体接 `VDD`、MN1 源体接 `0`。未绑 MOS 模型会报 `MISSING_MODEL_TARGET`，导出网表前按工艺补齐模型再验。
 
-## 4. 深入参考（按需读取）
+## 4. 多画布与子助手协作
+
+- **主会话开画布与配对**：子助手禁止调 `ask_user_question` 或 `canvas_open(createNew: true)`；子助手调 `canvas_open(editorInstanceId)` 仅静默验就绪，未配对返回 `PAIRING_REQUIRED`。
+- **并发与基线**：多模块推荐 1:1 独立画布真并行；同画布自动 FIFO 排队，子助手（及多写入后的主会话）须先 `canvas_read` 建立基线再 `canvas_edit`，禁止工程级 `undo`/`redo`，遇 `CANVAS_WRITE_CONFLICT` 必须重读重算、严禁盲目重放。
+- **导出隔离**：子助手相对路径解析至自身工作目录（须在主会话工作区内），避免并发覆盖冲突（`EXPORT_CONFLICT`）。
+
+## 5. 深入参考（按需读取）
 
 | 遇到什么问题再读 | 文件 |
 |---|---|
 | 更多内置符号（全差分运放、逻辑门、开关、传感器）、高级动作字段与网表导出参数 | [references/actions-and-symbols.md](references/actions-and-symbols.md) |
+| 多画布并行、同画布乐观锁基线、冲突/不确定回执恢复与子助手导出隔离细则 | [references/multi-agent-collaboration.md](references/multi-agent-collaboration.md) |

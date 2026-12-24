@@ -3,14 +3,38 @@ import { client as messages } from '../../locale/zh.json' with { type: 'json' }
 import { STANDALONE_SESSION_ID, type BridgeSurface, type CanvasEvent, type CanvasRequest, type EditorInfo, type OpenResult } from '../shared/types.ts'
 import { locateArtifacts } from './artifact-locator.ts'
 import { CanvasListener, type ListenerOptions } from './canvas-listener.ts'
-import { codeOf, isRecord, requireThat } from './errors.ts'
-import type { EditorInstance } from './ownership.ts'
-import { ProjectStore } from './project-store.ts'
+import { CanvasError, codeOf, isRecord, requireThat } from './errors.ts'
+import type { Binding, CallerBaseline, EditorInstance } from './ownership.ts'
+import { inside, ProjectStore } from './project-store.ts'
 
+export interface AgentLike {
+  readonly id?: string
+  readonly session: {
+    readonly id: string
+    readonly header?: { readonly origin?: string }
+  }
+}
+export interface SubagentsAccess {
+  rootOf(caller: AgentLike): AgentLike
+}
+export interface CallerContext {
+  readonly agent: AgentLike
+  readonly callerSessionId: string
+  readonly ownerSessionId: string
+  readonly delegated: boolean
+}
+export interface EditEntrySnapshot {
+  readonly binding: Binding
+  readonly baseline?: CallerBaseline
+  readonly baselineEpoch: number
+  readonly callerEpoch: number
+  readonly allowRootBypass: boolean
+}
 export interface WorkspaceAccess {
   sessions: { get(id: string): { id: string } | undefined }
   workingDirectory: { get(session: { id: string }): string }
   workspaceRegistry?: { list(): readonly { path: string }[] }
+  subagents?: SubagentsAccess
 }
 type Options = Omit<ListenerOptions, 'emit'> & { stateDirectory?: string }
 
@@ -20,6 +44,7 @@ export class CanvasService {
   private current?: CanvasListener
   private starting?: Promise<CanvasListener>
   private subscribers = new Set<(event: CanvasEvent) => void>()
+  private activeExportPaths = new Set<string>()
   private disposed = false
   constructor(private host: WorkspaceAccess, private options: Options) {}
 
@@ -32,6 +57,32 @@ export class CanvasService {
 
   async runtime() { return (await this.load()).runtime }
 
+  resolveCallerContext(agent?: AgentLike): CallerContext {
+    const callerSessionId = agent?.session?.id
+    requireThat(agent && typeof callerSessionId === 'string' && callerSessionId.length > 0 && callerSessionId !== STANDALONE_SESSION_ID,
+      'SESSION_REQUIRED', '请先在工作区会话中操作画布', 403)
+    const subagents = this.host.subagents
+    if (subagents) {
+      let ownerAgent: AgentLike
+      try {
+        ownerAgent = subagents.rootOf(agent)
+      } catch {
+        throw new CanvasError('FORBIDDEN', '当前子助手无权访问主会话画布', 403)
+      }
+      const ownerSessionId = ownerAgent?.session?.id
+      requireThat(typeof ownerSessionId === 'string' && ownerSessionId.length > 0 && ownerSessionId !== STANDALONE_SESSION_ID,
+        'FORBIDDEN', '当前子助手无权访问主会话画布', 403)
+      return {
+        agent,
+        callerSessionId,
+        ownerSessionId,
+        delegated: ownerAgent !== agent || ownerSessionId !== callerSessionId,
+      }
+    }
+    requireThat(agent.session.header?.origin !== 'subagent', 'FORBIDDEN', '当前子助手无权访问主会话画布', 403)
+    return { agent, callerSessionId, ownerSessionId: callerSessionId, delegated: false }
+  }
+
   async workspace(sessionId: string) {
     let path: string | undefined
     if (sessionId !== STANDALONE_SESSION_ID) {
@@ -43,6 +94,25 @@ export class CanvasService {
     const runtime = await this.runtime()
     const store = this.store ??= new ProjectStore(runtime, { stateDirectory: this.options.stateDirectory, baseDirectory: this.options.env?.NOVOSENSE_BASE_DIR })
     return { root: path ? await store.workspace(path) : await store.standaloneWorkspace(), store }
+  }
+
+  async workspaceForCaller(caller: CallerContext) {
+    const { root: ownerRoot, store } = await this.workspace(caller.ownerSessionId)
+    if (!caller.delegated) return { ownerRoot, callerRoot: ownerRoot, store }
+    const { root: callerRoot } = await this.workspace(caller.callerSessionId)
+    requireThat(inside(ownerRoot, callerRoot), 'FORBIDDEN', '子助手工作目录不在主会话工作区内', 403)
+    return { ownerRoot, callerRoot, store }
+  }
+
+  reserveExportPath(canonicalPath: string): () => void {
+    requireThat(!this.activeExportPaths.has(canonicalPath), 'EXPORT_CONFLICT', '目标导出路径正在被另一个操作写入，请稍后重试或换用不同文件名', 409)
+    this.activeExportPaths.add(canonicalPath)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.activeExportPaths.delete(canonicalPath)
+    }
   }
 
   private registered() {
@@ -93,17 +163,17 @@ export class CanvasService {
   }
 
   private async liveCount(instance: EditorInstance, signal: AbortSignal) {
-    if (!this.current || !instance.binding?.session.online || !instance.control || instance.handoff) return null
+    if (!this.current || !instance.binding?.session.online || !instance.control || instance.handoffBusy || instance.closing || instance.busy) return null
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(450)])
     try {
       const runtime = await this.runtime()
       const context = await this.current.track(instance.execute(deadline, false, ({ client }) =>
-        runtime.executeOperation('get_context', { refresh: true }, { client })))
+        runtime.executeOperation('get_context', { refresh: true }, { client }), { queue: false }))
       if (isRecord(context) && context.projectId === instance.binding?.projectId && typeof context.instanceCount === 'number' &&
           Number.isSafeInteger(context.instanceCount) && context.instanceCount >= 0) return context.instanceCount
     } catch (error) {
       signal.throwIfAborted()
-      if (!deadline.aborted && !['TAB_NOT_ACTIVE', 'PAIRING_REQUIRED', 'PROJECT_BINDING_MISMATCH'].includes(codeOf(error))) this.options.report(error)
+      if (!deadline.aborted && !['TAB_NOT_ACTIVE', 'PAIRING_REQUIRED', 'PROJECT_BINDING_MISMATCH', 'EDITOR_BUSY'].includes(codeOf(error))) this.options.report(error)
     }
     return null
   }
@@ -131,11 +201,43 @@ export class CanvasService {
     return { workspaceRoot: root, defaultLibraryPath: exposePaths ? join(root, '.analog-canvas') : undefined, instances, editors }
   }
 
+  captureEditEntrySnapshots(caller: CallerContext): Map<string, EditEntrySnapshot> {
+    const snapshots = new Map<string, EditEntrySnapshot>()
+    if (!this.current || this.current.stopped) return snapshots
+    for (const instance of this.current.instances.values()) {
+      if (instance.sessionId !== caller.ownerSessionId || !instance.binding) continue
+      const binding = instance.binding
+      snapshots.set(instance.id, {
+        binding,
+        baseline: instance.snapshotBaseline(binding, caller.callerSessionId),
+        baselineEpoch: binding.baselineEpoch,
+        callerEpoch: instance.callerBaselineEpoch(binding, caller.callerSessionId),
+        allowRootBypass: !caller.delegated && binding.rootBypassAllowed && !binding.otherWriterTouched && !binding.baselineBlocked,
+      })
+    }
+    return snapshots
+  }
+
   async target({ sessionId, editorInstanceId }: CanvasRequest<'handoff.start'>) {
     const { root } = await this.workspace(sessionId)
     const instance = this.list(sessionId, root).find(item => item.id === editorInstanceId)
     requireThat(instance && this.current, 'INSTANCE_NOT_FOUND', '编辑器不属于此会话或工作区', 404)
     return { listener: this.current, instance }
+  }
+
+  async inspectDelegatedOpen(caller: CallerContext, editorInstanceId?: string) {
+    const { ownerRoot } = await this.workspaceForCaller(caller)
+    const instances = this.list(caller.ownerSessionId, ownerRoot)
+    if (!editorInstanceId) {
+      requireThat(instances.length <= 1, 'INSTANCE_REQUIRED', '请指定编辑器实例')
+      requireThat(instances.length === 1, 'PAIRING_REQUIRED', '请先由主会话打开画布并完成配对', 409)
+    }
+    const instance = instances.find(item => !editorInstanceId || item.id === editorInstanceId)
+    requireThat(instance, 'INSTANCE_NOT_FOUND', '编辑器不属于此会话或工作区', 404)
+    requireThat(!instance.closing, 'EDITOR_BUSY', '编辑器正在关闭', 409)
+    const ready = instance.isAgentReady()
+    const info = instance.info()
+    return { ...info, ...(ready ? {} : { code: 'PAIRING_REQUIRED' as const }) }
   }
 
   async open(input: CanvasRequest<'open'>, fromTool = false, signal?: AbortSignal): Promise<OpenResult> {
@@ -214,7 +316,7 @@ export class CanvasService {
     requireThat(!instance.handoff, 'HANDOFF_BUSY', '窗口正在交接', 409)
     requireThat(!instance.closing && !instance.editing && !instance.saving, 'EDITOR_BUSY', '编辑器忙，请稍后重试', 409)
     requireThat(instance.surface !== 'standalone', 'STANDALONE_ACTIVE', '请先返回原窗口', 409)
-    instance.closing = true
+    instance.beginClosing()
     let prepared = false
     try {
       if (!force && instance.control) {
@@ -244,7 +346,7 @@ export class CanvasService {
           this.options.report(error)
         }
       }
-      instance.closing = false
+      instance.endClosing()
     }
   }
 
@@ -262,6 +364,7 @@ export class CanvasService {
   async dispose() {
     this.disposed = true
     this.subscribers.clear()
+    this.activeExportPaths.clear()
     if (this.starting) await this.starting
     await this.current?.close()
   }

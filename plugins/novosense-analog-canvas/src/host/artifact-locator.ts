@@ -11,6 +11,28 @@ export interface Relay {
   close(): Promise<void>
   stats(): { sessions: number; sockets: number; timers: number; pending: number }
 }
+export interface BootstrapSnapshot {
+  project: {
+    id: string
+    name: string
+    structureRevision: number
+    topDocumentId: string
+    documents: readonly {
+      id: string
+      name: string
+      revision: number
+      instanceCount: number
+      netCount: number
+    }[]
+  }
+  document: {
+    id: string
+    name: string
+    revision: number
+    instanceCount: number
+    netCount: number
+  }
+}
 export interface AgentClient {
   redeem(code: string): Promise<void>
   status(options: { refresh: true }): Promise<{
@@ -18,6 +40,7 @@ export interface AgentClient {
     observation: { editor: string; projectId: string } | null
   }>
   bindWorkspace(workspaceId: string, projectId: string): Promise<{ workspaceId: string; projectId: string; name: string | null }>
+  bootstrapSnapshot(documentId?: string): Promise<BootstrapSnapshot>
   fileResource(request: Record<string, unknown>): Promise<unknown>
 }
 export interface Library {
