@@ -46,10 +46,12 @@ metadata:
 
 1. **获取真实的 PDK 器件网表行**
    - 有现成的原理图种子网表且用户允许复用时，优先复用。需要新增 PDK 有源或无源器件（MOS、BJT、电阻、电容、二极管、电感等）时，先从当前 `cds.lib` 确认库名，用 `virtuoso_design_library` 查实际 Cell 名。
-   - 批量调用 `pdk_netlist_gen`（可按需传 `cds_lib` 显式指定工程 `cds.lib`），在隔离的临时库中用无界面 OCEAN 执行完整 CDF 回调，用 `si -batch` 导出真实实例行。直接使用返回的 `netlist_line`，避免手写时漏掉源漏面积和周长（`as/ad/ps/pd`）、分段或寄生参数。
+   - 批量调用 `pdk_netlist_gen`（用 `cds_lib` 指定工程 `cds.lib`，需要特定 Cadence 环境时可从工具列出的名称中选填 `eda_profile`），在隔离的临时库中用无界面 OCEAN 执行完整 CDF 回调，用 `si -batch` 导出真实实例行。直接使用返回的 `netlist_line`，避免手写时漏掉源漏面积和周长（`as/ad/ps/pd`）、分段或寄生参数。
    - 核对 `clamped_params`，向用户报告受影响的实例、参数、请求值和实际值，包括工艺最小尺寸钳位。若 `truncated` 为真，从 `netlist_path` 和 `report_path` 查完整网表及 CDF 回读记录。
 2. **按网表数量选择仿真工具**
-   - 拼好完整网表（写上 `save <关键信号>` 和 `saveOptions options save=selected` 控制波形体积），单份传给 `spectre_run`（传 `netlist_path`，或草稿模式直接用 `netlist_content` 内联传入，连临时 `.scs` 文件都不用在工作区建）；本机多版本工艺站点可在 `pdk_netlist_gen`、`spectre_run` 或 `spectre_batch` 中传 `eda_profile` 指定档位。
+   - 单份主网表用 `spectre_run`，已有文件传 `netlist_path`，简单临时电路可直接传 `netlist_content`。用 `save <关键信号>` 和 `saveOptions options save=selected` 控制波形体积。
+   - 复杂电路可分模块编写，先独立验证，再用 `include` 组装测试网表。多份子电路文件可以共用一份主网表。按测量结果修改相关模块，保留设计版本，复测受影响的模块和整机。运行中的引用文件不要原地改写。
+   - 本机按工具参数说明中的已配置名称选择 `eda_profile`，用户未指定时省略，优先使用工程设置。名称不代表实际 Spectre 版本或许可证可用。指定的环境无效时先说明原因，勿自行换版。
    - 如果本机长仿真有较长时间不刷日志的求解阶段，可在 `spectre_run` 中把 `stall_timeout_sec` 调大或设为 `0`（总时长上限 `timeout_sec` 默认为 `0`，仍受站点上限约束）。
 3. **怎么判断仿真真的成功了 + 后处理画图**
    - 异步任务先用 `sim_job` 查本次结果。逐个确认 `run_id` 对应的仿真终态为 `status: "ok"`，同步 `spectre_run` 还应返回 `ok: true`。报错后不要读取残留的 `.raw`。即使有波形，指标仍须逐点测量。

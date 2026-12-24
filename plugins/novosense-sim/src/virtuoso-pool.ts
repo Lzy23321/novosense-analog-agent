@@ -10,7 +10,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { defineTool, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { resolveEdaProfile, type EdaProfileSource, type ResolvedEdaProfile } from './eda-profile.ts'
+import { describeEdaProfile, resolveEdaProfile, type EdaProfileSource, type ResolvedEdaProfile } from './eda-profile.ts'
 import { buildEdaCommand, buildScrubbedEdaEnv } from './paths.ts'
 import { probeVirtuosoConnection, virtuosoVersionSchema, type VirtuosoProbeResult, type VirtuosoVersion } from './virtuoso-guard.ts'
 import {
@@ -1545,7 +1545,7 @@ export function createVirtuosoEnsureSessionTool(options: {
     isConcurrencySafe: () => false,
     parameters: {
       cds_lib_path: { type: 'string', description: '目标工程的 cds.lib 路径。省略时优先使用工作区内绑定的 cds.lib，再就近查找。' },
-      eda_profile: { type: 'string', description: '可选：指定站点 NOVOSENSE_EDA_PROFILES 中已配置的命名 EDA 环境（如 ic618、ic251），优先于项目 .novalab/eda-profile 与默认环境。' },
+      eda_profile: { type: 'string', description: describeEdaProfile() },
     },
     output: {
       schema: {

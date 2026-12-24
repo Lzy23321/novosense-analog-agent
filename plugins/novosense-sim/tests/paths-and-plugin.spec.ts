@@ -121,6 +121,8 @@ describe('paths and plugin lifecycle', () => {
   it('registers the tools and Chinese prompt and scopes writable roots to each session', async () => {
     const base = makeTemp()
     vi.stubEnv('DSH_HOME', base)
+    vi.stubEnv('NOVOSENSE_EDA_PROFILES', 'legacy=/private/older.csh,prod_26=/private/current.sh')
+    vi.stubEnv('NOVOSENSE_EDA_PROFILE', 'prod_26')
     vi.stubEnv('NOVOSENSE_SIM_SCRATCH', join(base, 'sim'))
     vi.stubEnv('VB_CACHE_DIR', undefined)
     vi.stubEnv('VB_REMOTE_SCRATCH_ROOT', undefined)
@@ -172,6 +174,16 @@ describe('paths and plugin lifecycle', () => {
 
       await apply(fakeCtx as never)
       expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances', 'virtuoso_check_locks', 'virtuoso_ensure_session', 'virtuoso_preflight_cellview', 'capture_screenshot', 'sim_environment', 'spectre_batch', 'sim_job', 'maestro_run', 'eda_api'])
+      const profileTools = registeredTools.filter(t => Object.hasOwn(t.parameters.properties ?? {}, 'eda_profile'))
+      expect(profileTools.map(t => t.name).sort()).toEqual([
+        'pdk_netlist_gen', 'spectre_batch', 'spectre_run', 'virtuoso_ensure_session',
+      ])
+      for (const tool of profileTools) {
+        const field = Reflect.get(tool.parameters.properties ?? {}, 'eda_profile')
+        expect(field).toMatchObject({ description: expect.stringContaining('legacy、prod_26。进程默认环境为 prod_26') })
+        expect(JSON.stringify(field)).not.toMatch(/private|ic618|ic251/)
+        if (tool.name.startsWith('spectre_')) expect(JSON.stringify(field)).toContain('集群请省略')
+      }
       for (const tool of registeredTools) {
         expect(tool.description, tool.name).toMatch(/\p{Script=Han}/u)
         checkParameterDescriptions(tool.name, tool.parameters)

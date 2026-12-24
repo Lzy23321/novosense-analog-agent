@@ -17,7 +17,7 @@
 | `execution` | 默认 `local`，集群用 `cluster`。 |
 | `mode`、`experiment_name` | 默认 `scratch`，正式留痕用 `experiment`。可附实验名。 |
 | `solver_mode`、`output_format` | 求解器默认 `spectre`，也可选 `aps`、`ax`、`cx`、`mx`。默认 `psfascii` 适合内置波形解析器。 |
-| `eda_profile` | 仅本机可指定站点 EDA 档位。 |
+| `eda_profile` | 仅本机可选。名称见工具说明，未指定时省略。 |
 | `queue`、`account`、`spectre` | 本机不传这三项。集群用分区原名或 `auto`。账号限本人 Linux 同名账号。版本填站点配置的精确标签，仅配置一个版本时可省略。 |
 | `threads` | 单作业核数。批次和集群默认 1，显式限制求解器线程数。多核时集群申请相同数量的单节点槽位。 |
 | `timeout_sec`、`stall_timeout_sec` | 总时限默认 0，仍受站点上限约束。集群正时限交由调度器执行。本机日志和波形均无更新默认 600 秒后终止，可用 0 关闭停滞检测。 |

@@ -122,6 +122,9 @@ dialog{width:min(820px,96%);max-height:90%;border:1px solid var(--line);padding:
 #board .node.focus:not(.q){outline-width:2px}
 #board .aiNote.current{outline-offset:2px}
 @media(max-width:580px){#dock:not(.max) .flowline .diamond{padding-inline:20%}.aiHead em{font-size:11px}}
+nav{flex-wrap:wrap}
+@media(max-width:1120px){header{flex-wrap:wrap}nav{order:3;width:100%;gap:4px}}
+@media(max-width:580px){nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}nav button{font-size:12px;padding:4px 0}}
 </style></head>
 <body>
 <div id="app">
@@ -317,6 +320,7 @@ function adminTest(section='all'){
  })[section]
 }
 function testCase(part='all'){
+ if(demo.family===4)return bgPrompt
  if(siteMode)return adminTest(part)
  return demo.family===0?spectreTest():demo.family===1?maestroTest():checkTest(demo.key)
 }
@@ -1913,7 +1917,7 @@ const actions={
   "input": "sim_job 动作、原运行或批次编号，以及列表筛选、等待期限或取消范围。",
   "steps": [
    [
-    "sim-job-tools.ts:123 · execute",
+    "sim-job-tools.ts:124 · execute",
     "今天的列表查询未指定时区时，取本轮会话时区"
    ],
    [
@@ -1938,7 +1942,7 @@ const actions={
   "input": "list 的 period=today、可选 time_zone、本轮用户或重试消息的浏览器时区、当前时刻。",
   "steps": [
    [
-    "sim-job-tools.ts:73 · jobTimeZoneProjection.apply",
+    "sim-job-tools.ts:74 · jobTimeZoneProjection.apply",
     "从本轮用户或重试消息记录时区，冲突时标为需显式指定"
    ],
    [
@@ -2786,7 +2790,8 @@ const actions={
 const catalog=examples.concat(['install','topology','launch','resources'].map((part,i)=>({
  key:'site'+i,title:['底座、安装与版本索引','发现分区与发布拓扑','个人服务启动与复用','首次查询与并发额度'][i],part,family:3,defaults:{}
 })))
-const domains=['独立 Spectre','ADE Maestro','检查与作业','部署与启动']
+catalog.push({key:'bg',title:'带隙基准分模块设计与迭代',defaults:{},family:4})
+const domains=['独立 Spectre','ADE Maestro','检查与作业','部署与启动','BG 分模块']
 function selectCase(x,opts={}){demo=x;siteMode=x.family===3;state={...x.defaults,...opts}}
 const task=()=>testCase(demo.part||'all')
 const A=(key,title,sub='',opts={})=>({key,title,sub,...opts})
@@ -2797,6 +2802,41 @@ const B=(label,on,...items)=>({label,on:!!on,items})
 const pick=(key,val)=>({pick:{[key]:val}})
 const jump=key=>({jump:key})
 const acExample=()=>['sp','keep'].includes(demo.key)&&v('source')===1
+// One design may require many solver calls. Each stage below is an illustrative choice.
+const bgPrompt=['用当前工艺设计一个 1.8 V 供电、输出 1.2 V 的带隙基准，静态电流低于 10 μA，−40 到 125 °C 温漂小于 20 ppm/°C。检查上电启动，保留设计和验证结果供评审。','需有可用的工艺库、BJT、电阻和 MOS 模型。以下是运放型 BG 的设计推演，未实跑。','分清模块文件、每次提交的主网表和新的运行编号。只有实测结果才能支持达标结论。']
+function bandgapTree(){
+ const base='ai_sim/experiments/BG/netlist/'
+ const revised=!!v('revised')
+ function bg(node,when,label,input,output,steps,files=[],runs=false){
+  const runsByStep={bgCore:['核心'],bgOta:['运放'],bgJoin:['启动'],bgTemp:['温扫'],bgCheck:['启动','温扫'],bgRevise:['复测启动','复测温扫']}
+  const paths=files.map(name=>base+name)
+  if(runs)for(const name of runsByStep[node.key]){
+   const id='<'+name+' run_id>'
+   paths.push('ai_sim/runs/'+id+'/run.json',hot+'/<项目键>/'+id+'/input.scs',hot+'/<项目键>/'+id+'/spectre.out',hot+'/<项目键>/'+id+'/spectre.raw/')
+  }
+  node.bg={note:{when,label,input,output},steps,paths,runs}
+  return node
+ }
+ return [
+ bg(A('bgGoal','设计带隙基准 · BG','1.8 V 供电 · 1.2 V 输出'),'收到任务','拆解指标，确认工艺',bgPrompt[0],'先核对当前工程的 BJT、电阻和 MOS。以下以运放型结构为例，真实架构要结合工艺和输入范围确定。',
+ [['读取工程','从 cds.lib 查实际器件库，核对 BJT 类型、端子和模型角。'],['pdk_netlist_gen · 获取实例行','用 netlist_line 和 clamped_params 核对实际尺寸。模型缺失时先补齐，不能凭空编器件名。']]),
+ bg(A('bgCore','先搭核心电路','bg_core.scs + tb_core.scs'),'写文件并调用','用理想运放检查核心','工艺器件行、目标电压和电流预算。','先用理想运放验证偏置和温度趋势。提交 tb_core.scs，检查两个 BJT 的工作点和电流密度比。',
+ [['编写模块','把 BJT 和电阻网络封装成子电路，统一定义电源、输出和反馈端口。'],['spectre_run · 本机单次','测试网表 include "bg_core.scs"，加入激励和分析。用 netlist_path 提交测试网表。理想运放的结果只用于初步设计。']],['bg_core.scs','tb_core.scs'],true),
+ bg(A('bgOta','单独验证晶体管级运放','ota.scs + tb_ota.scs'),'读结果再写文件','检查偏置、增益和稳定性','上一步的输入共模、负载和剩余电流预算。','编写 ota.scs 和匹配实际反馈条件的测试电路。按结果调整尺寸，再测工作点和增益。',
+ [['spectre_run · 分次验证','用 tb_ota.scs 验证工作点和增益。环路裕度需结合实际反馈环路、探针位置和负载确认。'],['读取结果','核对 status 和谱线或波形。求解失败先读日志。修改后重新运行，保留不同编号。']],['ota.scs','tb_ota.scs'],true),
+ bg(A('bgJoin','接入启动支路，集成整机','bg_top.scs → tb_start.scs'),'组装并调用','检查上电和启动支路退出','核心与运放的端口、偏置点和启动要求。','移除理想运放，接入 ota 和 startup。按电源斜坡跑瞬态，检查参考电压能否建立，稳态时启动支路是否退出。',
+ [['AI 写入','bg_top.scs 连接核心、运放和启动支路。tb_start.scs 提供电源斜坡。不要用强制初值掩盖零电流状态。'],['spectre_run · 提交一份主网表','调用 netlist_path="'+base+'tb_start.scs"。多个子模块共用这一次求解。']],['startup.scs','bg_top.scs','tb_start.scs'],true),
+ bg(A('bgTemp','用整机测试网表扫温度','tb_temp.scs · −40 至 125 °C'),'提交主网表','只给路径，复用已写好的模块','各模块源文件和启动波形。','spectre_run(netlist_path="'+base+'tb_temp.scs", mode="experiment")。用不同温度下的 Vref 和供电电流核对目标。',
+ [['主网表 · 引用同目录文件','在测试网表引入工艺模型、各子电路定义和顶层，加入电源、温扫和保存语句。每个定义只引入一次。'],['spectre.ts:541 · stage','复制主网表为 input.scs，用 -I 加入源目录，记录引用文件的摘要。模块文件留在原位置。'],['spectre.ts:649 · finish','求解成功且有波形后再测量。缺失温度点或求解失败不能判定通过。']],['tb_temp.scs','bg_top.scs','bg_core.scs','ota.scs','startup.scs'],true),
+ bg(Q('bgCheck','整机测量满足要求吗？',
+ B('否 · 例如温漂超标',!revised,bg(T('bgRevise','修改相关模块，重新验证','点击右侧按钮查看下一轮'),'迭代设计','调整电阻比，复跑整机','假设温漂超标，先核对温度范围、供电和取值是否正确。','若主要是一阶温度偏差，可调整核心电阻比。保留原设计版本，复查工作点、启动和温扫，不必重写运放。',
+ [['AI 修改','修改 bg_core.scs 后，复用测试网表。若运放已不满足偏置要求，还要返回运放验证。'],['spectre_run · 新一轮','每份重新提交的测试网表获得新的 run_id。对比两轮波形，实际测量决定继续还是结束。']],['bg_core.scs','tb_start.scs','tb_temp.scs'],true)),
+ B('是 · 已核对全部指标',revised,bg(T('bgReport','整理设计与验证结果','记录条件、曲线及运行编号'),'回复用户','说明验证范围与缺项','假设复测已有完整证据，且全部要求通过。','按运行编号列出启动波形、输出偏差、静态电流与温漂。注明工艺角和未验证范围。',
+ [['评审材料','保存对应的模块版本、测试条件、波形和测量结果。图中未执行任何仿真。']],['bg_top.scs','tb_temp.scs']))),
+ '读取波形','核对电气指标','每次运行的日志、实际温度轴、Vref、供电电流和上电瞬态。','区分仿真成功和电路达标。任一项超标，定位原因并回到相应模块。',
+ [['温漂示例','按约定的箱形法，用电压极差除以参考电压和 165 °C，再乘以 10⁶。参考电压口径和 1.2 V 的允许偏差需与设计规格一致。'],['检查功耗和启动','核对全温静态电流、上电建立过程和稳态输出。证据不足时补测，不推断已通过。']],[],true)]
+}
+
 function liveChecks(){
  return {...Q('topology','并行查询两类信息',
  B('调度器',true,A('topology','对照队列的实际节点','scontrol · sinfo')),
@@ -2816,20 +2856,21 @@ function spectreTree(){
  Q('count','AI 调用哪个工具？',
  B('一份网表 · 可含扫频',!b,A('request','spectre_run','校验一次运行的参数',jump('sp'))),
  B('多份独立网表',b,A('requestBatch','spectre_batch','读取清单，逐项检查 jobs',jump('batch30')))),
- Q('oneSource','每份网表传了什么？',
- B('只传路径',byFile,A('source','按文件路径准备读取','netlist_path',jump('dc'))),
- B('只传网表内容',!byFile,A('inline',rc?'接收写好的 RC 网表':'接收完整网表文本','netlist_content',jump('sp'))),
- B('两项都传或都没传',false,X('noSource','退回请求，未启动','必须且只能有一种输入'))),
- Q('mode','mode 指定哪种留存方式？',
+ Q('oneSource','仿真网表如何提供？',
+ B('指定网表文件路径',byFile,A('source','读取已有的主网表','netlist_path',jump('dc'))),
+ B('直接提供网表文本',!byFile,A('inline',rc?'接收 RC 网表正文':'接收主网表正文','netlist_content',jump('sp'))),
+ B('两项都传或都没传',false,X('noSource','退回请求，不启动仿真','必须且只能有一种输入'))),
+ Q('mode','仿真文件保存在哪里？',
  B('scratch · 默认草稿',!h,A('scratch','文件集中在个人仿真目录','工程里不写运行单',pick('save',0))),
  B('experiment · 实验',h,A('experiment','工程留运行单，波形单独存','ai_sim/runs/…/run.json',pick('save',1)))),
  Q('execution','本机还是集群执行？',
  B('local · 默认本机',!c,Q('localArgs','带了集群专用参数吗？',
  B('带了',false,X('localError','退回冲突的参数','如 local 同时指定 lab32')),
- B('没有',true,A('local','选本次 EDA 环境','调用参数 → 工程 → 进程默认',['wrong','batch30'].includes(demo.key)?jump('bulk'):pick('remote',0)))),
- Q('profile','命名环境校验通过吗？',
- B('配置无效',false,X('profileError','报告名称或脚本问题','不改用另一套命名环境')),
- B('校验通过或没指定',true,A('launchPlan','记录脚本或直接启动的计划','到求解时才尝试启动 Spectre')))),
+ B('没有',true,A('local','确定本次 Cadence 环境','本次指定 → 工程设置 → 默认值',['wrong','batch30'].includes(demo.key)?jump('bulk'):pick('remote',0)))),
+ Q('profile','指定的环境和脚本有效吗？',
+ B('是',v('env')===1,A('launchPlan','记下选定的初始化脚本','启动 Spectre 前再加载')),
+ B('未指定环境',!v('env'),A('defaultEnv','查找默认初始化脚本','找不到时沿用当前进程环境')),
+ B('否',v('env')===2,X('profileError','停止准备，提示具体原因','环境名不存在或脚本有问题')))),
  B('cluster · 明确指定',c,A('program','核对每份的核数与本人账号','prepareCluster · 每份默认 1 核',pick('remote',1)),
  A('sitePrograms','读站点配置，选定版本','核对 qsub 和 Spectre 程序'),
  A('preflight','提交程序内部发起预检','environment.query · preflight'),
@@ -2856,7 +2897,7 @@ function spectreTree(){
  ...(batch?[Q('refill','这一轮能继续提交吗？',
  B('否',fault===6,X('paused','暂停提交余下的任务','已入队的继续 · 等待重新检查')),
  B('是',fault!==6,A('nextJob','取下一份尚未提交的网表','按清单顺序逐项检查')))]:[]),
- Q('runner','按已选位置启动仿真',
+ Q('runner','在哪里启动 Spectre？',
  B('local · 本机',!c,A('localRun','插件启动本机 Spectre','监测退出码、超时和日志停滞')),
  B('cluster · 调度器',c,Q('submitCheck','这份作业能交给队列吗？',
  B('否',fault===2,X('submitStop','本项报错，尚未提交',b?'error · 其他项仍可继续':'error · 查看 reason')),
@@ -2870,7 +2911,7 @@ function spectreTree(){
  ...(c?[Q('nodeCheck','节点能安全启动仿真吗？',
  B('否',fault===4,X('nodeStop','节点未启动 Spectre','已提交 · 查调度状态与日志')),
  B('是',fault!==4,A('nodeRun','按指定程序路径启动 Spectre','计算节点执行 cluster-run.sh')))]:[]),
- Q('solve','退出正常且日志未报错吗？',
+ Q('solve','正常退出且无求解错误吗？',
  B('否',fault===8,X('solveStop','检查退出原因和日志','区分运行失败、超时与取消')),
  B('是',fault!==8,A('readVersion','查看日志里识别出的版本',c?'下面与提交时指定的版本比较':'本机记录版本，不强制匹配'))),
  ...(c?[Q('versionMatch','日志版本与申请的一致吗？',
@@ -3011,7 +3052,7 @@ function setupTree(){
 // Each fork reserves an independent band. Only non-terminal leaves feed the join.
 function buildGraph(){
  const nodes=[],edges=[],lines=[]
- const tree=[spectreTree,maestroTree,checkTree,setupTree][demo.family]()
+ const tree=[spectreTree,maestroTree,checkTree,setupTree,bandgapTree][demo.family]()
  // Reserve space before drawing wires. A short terminal branch can end beside a longer branch.
  function measure(items){
   let width=324
@@ -3089,6 +3130,7 @@ function buildGraph(){
 
 
 const excerpts={
+ modules:['skills/corporate/ns-spectre-run/SKILL.md',53,'复杂电路可分模块编写，先独立验证，再用 `include` 组装测试网表。多份子电路文件可以共用一份主网表。'],
  pointList:['plugins/novosense-sim/src/spectre.ts',891,'预期扫参点或工艺角列表，启动 Spectre 前写入 run.json。'],
  pointId:['plugins/novosense-sim/src/spectre.ts',896,'本次运行内唯一的仿真点 ID。'],
  extra:['plugins/novosense-sim/src/spectre.ts',869,'仅本机可用。传给 spectre 的额外命令行参数，禁止覆盖输出路径。'],
@@ -3104,7 +3146,7 @@ const excerpts={
  ],
  "batch": [
   "plugins/novosense-sim/src/sim-job-tools.ts",
-  19,
+  20,
   "按清单派发一批独立 Spectre 仿真。每项有独立运行编号。默认本机后台运行，集群须明确指定。回执不明时请查询原批次，禁止直接重投。"
  ],
  "single": [
@@ -3119,19 +3161,11 @@ const excerpts={
  ],
  "submitBatch": [
   "plugins/novosense-sim/src/sim-job-tools.ts",
-  29,
+  30,
   "默认 local，明确使用集群时选 cluster。"
  ],
- "local": [
-  "plugins/novosense-sim/src/spectre.ts",
-  873,
-  "仅本机可用。指定站点 NOVOSENSE_EDA_PROFILES 中已配置的命名 EDA 环境（如 ic618、ic251），优先于项目 .novalab/eda-profile 与默认环境。"
- ],
- "localBatch": [
-  "plugins/novosense-sim/src/sim-job-tools.ts",
-  43,
-  "仅本机支持的环境档位。"
- ],
+ "envHint": ["plugins/novosense-sim/src/eda-profile.ts",398,"用户未指定环境时请省略此参数，程序优先读取工程的 .novalab/eda-profile。指定名称会覆盖工程设置。"],
+ "noEnv": ["plugins/novosense-sim/src/eda-profile.ts",391,"本机未配置可选的 Cadence 环境。请省略此参数，程序会尝试查找默认初始化脚本。"],
  "scratch": [
   "skills/corporate/ns-spectre-run/SKILL.md",
   34,
@@ -3149,7 +3183,7 @@ const excerpts={
  ],
  "modeBatch": [
   "plugins/novosense-sim/src/sim-job-tools.ts",
-  28,
+  29,
   "默认 scratch，正式实验用 experiment。"
  ],
  "deck": [
@@ -3159,13 +3193,13 @@ const excerpts={
  ],
  "manifest": [
   "plugins/novosense-sim/src/sim-job-tools.ts",
-  26,
+  27,
   "工作区或本人热盘内 JSON 清单，jobs 数组每项提供 netlist_path 或 netlist_content。上限 1000 项、4 MiB。"
  ],
  "inline": [
   "skills/corporate/ns-spectre-run/SKILL.md",
   52,
-  "单份传给 `spectre_run`（传 `netlist_path`，或草稿模式直接用 `netlist_content` 内联传入，连临时 `.scs` 文件都不用在工作区建）；本机多版本工艺站点可在 `pdk_netlist_gen`、`spectre_run` 或 `spectre_batch` 中传 `eda_profile` 指定档位。"
+  "单份主网表用 `spectre_run`，已有文件传 `netlist_path`，简单临时电路可直接传 `netlist_content`。"
  ],
  "cluster": [
   "skills/corporate/ns-spectre-run/references/cluster-fsched.md",
@@ -3224,17 +3258,17 @@ const excerpts={
  ],
  "threadsBatch": [
   "plugins/novosense-sim/src/sim-job-tools.ts",
-  32,
+  33,
   "每项核数，默认 1。"
  ],
  "parallel": [
   "plugins/novosense-sim/src/sim-job-tools.ts",
-  30,
+  31,
   "在途作业数上限，默认 8，排队和待核实作业占位。"
  ],
  "dispatch": [
   "plugins/novosense-sim/src/sim-job-tools.ts",
-  31,
+  32,
   "整批使用的核数上限，默认每项线程数乘以并发数。"
  ],
  "instances": [
@@ -3274,20 +3308,20 @@ function explain(n){
  ['sim-jobs.ts:417 · create','本机没有混入集群参数，核数预算够一份吗？','例如每份要 4 核，预算只有 2 核。程序在读取清单前就会拒绝。'],
  ['sim-job-input.ts:117 · readBatch','清单在工作区或个人仿真目录内且不超过 4 MiB 吗？','拒绝读取越界或超大文件。'],
  ['sim-job-input.ts:47 · sources','jobs 里有 1 到 1,000 项，每项只填一种输入吗？','指出清单格式或网表来源错误。']], '继续用同一组资源设置准备所有成员。集群文件路径在暂存时逐项核实。')
- case 'oneSource':case 'noSource':return trace('AI 可以引用已有文件，也可以直接提供完整网表。两者都没传时，程序不会代写缺失的电路。',[
+ case 'oneSource':case 'noSource':return trace('这里检查 AI 提交主网表的方式。简单 RC 可以直接传电路文本。复杂 BG 可以先分模块编写、逐个验证，再提交引用它们的测试网表路径。',[
  ['sim-job-input.ts:27 · deck','netlist_path 是文件名，例如 sim_inverter/inv_char.scs。netlist_content 是网表的全部字符，例如电源、元件、连线和分析语句。'],
- ['sim-job-input.ts:46 · oneSource','恰好有一项吗？','两项同时有值会产生歧义。都没给就没有输入。单次返回 Provide exactly one of netlist_path or netlist_content。'],
+ ['sim-job-input.ts:46 · oneSource','只选了一种提交方式吗？','两项同时有值会产生歧义。都没给就没有输入。单次返回 Provide exactly one of netlist_path or netlist_content。'],
  ['sim-job-input.ts:47 · sources','批次对每个成员分别执行这项检查。不同成员可以使用不同来源。']],
- k==='noSource'?'尚未启动 Spectre。':'本例使用 '+inputKind()+'。输入快照在后面的 stage 中生成。')
+ k==='noSource'?'尚未启动 Spectre。':'本例使用 '+inputKind()+'。两条路径最终都会生成 input.scs，交给 Spectre。')
  case 'inline':return trace(rc?'用户只描述了电路。AI 把它写成下面这样的完整 Spectre 网表，通过 netlist_content 传入。':b?'清单每项可直接包含完整网表字符串，无需额外保存一份 .scs 文件。':'AI 将整份网表传给 netlist_content。不能把“跑一下 RC 低通”这句自然语言直接当网表。',[
  ['sim-job-input.ts:27 · deck','内容非空且长度不超过 8,388,608 个 UTF-16 码元吗？','空字符串或超长内容会被拒绝。此处不分析电路正确性。'],
  ['sim-job-input.ts:46 · oneSource','省略 netlist_path，避免出现两份来源。'],
- ['spectre.ts:553 · stage','到输入准备阶段才把这些字符写为 UTF-8 文件 input.scs。引用文件从快照位置解析。']],
+ ['spectre.ts:553 · stage','到输入准备阶段才把这些字符写为 UTF-8 文件 input.scs。相对 include 从运行目录解析。没有原文件目录时，建议引用已核对的绝对路径。']],
  '传入网表不需要已有文件。若设计条件不足，仍需从工程或用户处补齐。','AI 知道自己传入的文本。实际网表语法和许可问题由后续求解暴露。')
  case 'source':return trace('AI 传的是 .scs 文件路径。相对路径从会话工作区解析，批次成员的路径也按工作区解析。',[
  ['sim-job-input.ts:27 · deck','路径去除两端空白后须非空，不能同时传网表内容。'],
  ['sim-job-input.ts:117 · readBatch','批次中，本机先检查源文件位置。集群把文件检查放到暂存阶段，便于一次列出多项问题。'],
- ['spectre.ts:502 · 后续 stage','打开文件后核对真实路径，再把文件复制成 input.scs，原目录可供解析相对引用。']],
+ ['spectre.ts:502 · 后续 stage','打开文件后核对真实路径，再把文件复制成 input.scs，用 -I 把源目录加入 include 搜索路径。只复制主网表，被引用的模块仍从原位置读取。']],
  '程序还要验证文件是否真实存在、可读，以及是否位于允许的目录。')
  case 'mode':case 'scratch':case 'experiment':{
  const save=k==='mode'?m:k==='experiment'
@@ -3311,25 +3345,30 @@ function explain(n){
  case 'localArgs':case 'localError':return trace('queue 是调度队列，account 是集群账号，spectre 是集群版本标签。三者都只用于集群。',[
  ['sim-job-input.ts:10 · common','即使没写 execution，代码也会先填入 local。'],
  ['sim-jobs.ts:417 · create','三项都省略了吗？','例如只填 queue="lab32"。程序返回“本机运行不接受集群参数 queue、account 或 spectre”，不启动仿真。']],
- k==='localError'?'本次准备终止，没有为这次请求派发任务。':'本机用 eda_profile 选择已配置的环境。threads 是通用参数，本机也能使用。')
- case 'local':return trace('一套 EDA 环境可以有一个名字，例如 ic261。环境脚本用来设置工具搜索路径等运行条件。这里选的是要加载的环境名，实际版本还要看日志。',[
- ['eda-profile.ts:287 · resolveEdaProfile','先解析管理员的 NOVOSENSE_EDA_PROFILES。它是“环境名 → 脚本绝对路径”的对照表，格式错误会报错。'],
- ['eda-profile.ts:295 · ① 本次调用','本次省略了环境名吗？','有 eda_profile 时选它。例如 ic261，跳过工程和进程默认值。'],
- ['eda-profile.ts:300 · ② 工程文件','工程里没有配置文件吗？','读取工作区 .novalab/eda-profile 的唯一名称，如 ic251。空文件或多个名字会报错。'],
- ['eda-profile.ts:304 · ③ 进程默认','进程也没设默认名吗？','取 NOVOSENSE_EDA_PROFILE 的值，例如 ic618。变量末尾没有 s。'],
- ['eda-profile.ts:348 · 默认脚本','三个来源都缺省时才寻找默认脚本。找到的第一个可读脚本将用于启动。']],
- '取第一个给出名字的来源，再查管理员对照表。三处都未指定时，进入默认脚本查找。','名称来源在程序内部解析。出错时返回所请求的名字及原因。成功后可查 run.json 中的 eda_profile 和 eda_env_script。')
- case 'profile':case 'profileError':return trace('这一步校验文件和权限。脚本能否执行成功、许可证能否取得，要到启动求解时才知道。',[
- ['eda-profile.ts:312 · resolveEdaProfile','选中了环境名吗？','没有命名环境时，按下方默认脚本顺序查找。'],
- ['eda-profile.ts:319 · profilesMap.get','对照表里有这个名字吗？','例如本次指定 ic261，但只配置了 ic251，返回 Unknown EDA profile。不会偷偷改用 ic251。'],
- ['eda-profile.ts:74 · validateProfileScriptPath','脚本存在、可读且权限安全吗？','文件缺失、指向目录、所有人都可改写或上级路径不安全时拒绝。'],
- ['eda-profile.ts:325 · 返回环境','保存选中的名称和脚本实际路径。']],
- k==='profileError'?'报错后停止准备。':'未指定名字时，当前插件依次尝试 NOVOSENSE_EDA_ENV_SCRIPT、/opt/virtuoso-bridge-lite/cadence-env.sh、~/.bashrc.d/cadence.sh。一个都不可读就直接尝试启动程序。')
- case 'launchPlan':return trace('本机环境选择完成，接下来才能准备运行目录。',[
- ['spectre.ts:599 · stage','把可用的环境名与脚本写进运行记录。此时还没执行脚本。'],
- ['paths.ts:236 · 后续 buildEdaCommand','有脚本时先加载脚本，再执行 Spectre。没有脚本时直接调用程序。'],
- ['spectre.ts:749 · 后续 executeLocal','求解进程真正启动后，根据退出码和日志区分找不到程序、脚本失败或许可问题。']],
- '下一步写入 input.scs。是否启动成功要到执行阶段核实。')
+ k==='localError'?'本次准备终止，没有为这次请求派发任务。':'本机可用 eda_profile 选择已配置的环境。threads 是通用参数，本机也能使用。')
+ case 'local':return trace('先看本次有没有指定环境。没有指定时，程序读取工程设置，再看当前服务的默认值。只有这三处都没给名字，才查找默认初始化脚本。',[
+ ['eda-profile.ts:379 · describeEdaProfile','插件注册工具时，从管理员配置 NOVOSENSE_EDA_PROFILES 提取名称，写进 eda_profile 的说明。只列名称，不发送脚本路径。'],
+ ['eda-profile.ts:289 · resolveEdaProfile','实际调用时解析“名称 → 脚本路径”对照表。重名、路径格式不对等配置错误会中止准备。'],
+ ['eda-profile.ts:295 · 本次调用','例如用户指定 ic261，AI 传 eda_profile="ic261"。这个值会覆盖工程设置。'],
+ ['eda-profile.ts:300 · 工程设置','如果没有传参，读取当前工作区的 .novalab/eda-profile。文件内只写一个名称，例如 ic251。文件存在但为空或填了多个名称会报错。'],
+ ['eda-profile.ts:304 · 进程默认值','如果工程也没指定，使用启动服务时的 NOVOSENSE_EDA_PROFILE。例如默认 ic261，工程指定 ic251，最终选 ic251。']],
+ '按优先级取第一个设置的名称。指定的环境无效就报错，不跳到下一个名称。','名称列表随工具说明交给 AI，无需额外调用 sim_environment。工程可能因会话而不同，在调用时才读取。')
+ case 'profile':case 'profileError':return trace('管理员给一套 Cadence 设置起一个名字，例如 ic261。程序要确认这个名字对应哪个初始化脚本，以及当前账号能否安全读取它。',[
+ ['eda-profile.ts:312 · resolveEdaProfile','这次有指定环境吗？','三个来源都没有给出名字时，转到“查找默认初始化脚本”。'],
+ ['eda-profile.ts:319 · profilesMap.get','配置表里有这个名字吗？','例如工程指定 ic260，但只配置了 ic251 和 ic261。报错 Unknown EDA profile，附上已配置的名称。'],
+ ['eda-profile.ts:74 · validateProfileScriptPath','脚本存在且能安全读取吗？','文件缺失、无读取权限、所有人都能改写脚本，或目录允许他人任意替换脚本时，拒绝加载。'],
+ ['eda-profile.ts:325 · 返回脚本路径','通过后保留环境名称和脚本的实际路径。此处尚未执行脚本。']],
+ k==='profileError'?'本次准备停止。确认名称或修复配置后才能重新提交。':'已指定且检查通过就记录脚本。没有指定时走默认查找分支。','报错会随工具调用返回给 AI。找不到环境名称时，AI 可以核对用户要求和工程文件。不能擅自切换到另一个版本。')
+ case 'defaultEnv':case 'launchPlan':return trace('初始化脚本用于设置 Cadence 安装路径、PATH 和许可证服务器地址。它由管理员或用户预先配置。仿真网表描述电路，两类文件用途不同。',[
+ ...(k==='defaultEnv'?[
+ ['eda-profile.ts:348 · 默认脚本','依次查 NOVOSENSE_EDA_ENV_SCRIPT 指定的路径、/opt/virtuoso-bridge-lite/cadence-env.sh、~/.bashrc.d/cadence.sh。选第一个可读的普通文件。'],
+ ['eda-profile.ts:371 · 全部找不到','没有指定环境且找不到默认脚本时，后续直接用现有进程环境尝试启动 Spectre。']]:[
+ ['eda-profile.ts:325 · 指定的环境','例如 ic261 对应 /apps/eda/ic261.sh。使用已检查的这一份脚本，不再搜索其他脚本。']]),
+ ['spectre.ts:599 · stage','准备输入时，程序把选中的名称 eda_profile 和脚本路径 eda_env_script 写入运行记录。没有的字段省略。'],
+ ['paths.ts:236 · 后续 buildEdaCommand','真正启动时才加载脚本。例如先 source /apps/eda/ic261.sh，成功后再执行 spectre。脚本返回失败就不启动求解器。'],
+ ['spectre.ts:749 · 后续 executeLocal','启动后才能确认程序能否执行、许可证是否可用。实际 Spectre 版本从 spectre.out 读取，不能根据 ic261 这个名字推断。']],
+ '继续准备输入。当前还没有运行 Spectre。','环境选择没有单独回执。登记后查看 run.json。')
+
  }
 }
 
@@ -3376,18 +3415,21 @@ function clusterExplanation(n){
 function traceFiles(n){
  const k=n.key,r=runKey||'<run_id>',dir=hot+'/',site=sitePath+'/'
  if(['goal','count','oneSource','noSource','localArgs','localError','execution'].includes(k))return ['不写文件','用对话中的工具名和请求参数核对这一步。',[]]
+ if(!v('remote')&&v('env')===2&&['scratch','experiment','mode','profileError'].includes(k))
+  return ['本次未登记','工程指定的 ic260 不在配置表中。准备在分配运行目录前停止，本次没有生成 input.scs、run.json、日志或波形。',[taskFolder+'/.novalab/eda-profile']]
  if(['scratch','experiment','mode'].includes(k)){
  const exp=k==='mode'?v('save'):k==='experiment'
  const root=dir+(exp?'<项目键>':'scratch')+'/'+r+'/'
  return ['本例预期位置',exp?'第一个文件在工程里。其余文件在个人仿真目录，项目键可通过运行记录或只读命令确定。':'下面是本机 wslui 目录示例。求解启动后才可能出现日志和波形。',[(exp?taskFolder+'/ai_sim/runs/'+r+'/':root)+'run.json',root+'input.scs',root+'spectre.out',root+'spectre.raw/']]
  }
- if(['local','profile','profileError','launchPlan'].includes(k))return ['按需读取','工程文件是可选的。脚本只加载实际选中的一份，下面列出本机可能读取的位置。',[taskFolder+'/.novalab/eda-profile',basePath+'/config/site.env',testHome+'/.novalab/user.env',defaultScript,testHome+'/.bashrc.d/cadence.sh']]
+ if(['local','profile','profileError','launchPlan','defaultEnv'].includes(k))return ['按需读取','工程文件是可选的。脚本只加载实际选中的一份，下面列出本机可能读取的位置。',[taskFolder+'/.novalab/eda-profile',basePath+'/config/site.env',testHome+'/.novalab/user.env',defaultScript,testHome+'/.bashrc.d/cadence.sh']]
  if(k==='program')return ['不写文件','当前账号来自运行服务的 Linux 用户，核数来自调用参数。没有生成单独的校验报告。',[]]
  if(k==='sitePrograms')return ['读取已有','以下是本机 WSL 模拟站点的例子。程序版本从 spectre_bins 中选择。',[site+'site-config.json',site+'cluster-topology.json',lab+'/bin/qsub',lab+'/bin/spectre261']]
  if(['preflight','selected','notReady','choose'].includes(k))return ['读取已有','对照队列、程序版本、验证有效期与共享目录。预检不会生成新的求解日志。',[site+'site-config.json',site+'cluster-topology.json',site+'eda-compatibility.json']]
 }
 
 function sourcesFor(n){
+ if(n.bg)return [excerpts.modules,excerpts.single]
  const b=v('batch'),k=n.key
  const ids={
  threadCheck:b?['threadsBatch','parallel','dispatch']:['threads','extra'],pointCheck:['pointList','pointId'],runner:['route',b?'submitBatch':'submit'],
@@ -3395,7 +3437,7 @@ function sourcesFor(n){
  oneSource:['inline',b?'manifest':'deck'],source:['inline'],inline:['inline',b?'manifest':'deck'],noSource:['deck'],
  mode:['scratch','experiment',b?'modeBatch':'mode'],scratch:['scratch',b?'modeBatch':'mode'],experiment:['experiment',b?'modeBatch':'mode'],
  execution:['route',b?'submitBatch':'submit','cluster'],localArgs:['route',b?'submitBatch':'submit'],
- local:[b?'localBatch':'local','inline'],profile:[b?'localBatch':'local'],program:['account',b?'threadsBatch':'threads','limits'],
+ local:[v('env')?'envHint':'noEnv','inline'],profile:[v('env')?'envHint':'noEnv'],defaultEnv:['noEnv'],launchPlan:['envHint'],profileError:['envHint'],program:['account',b?'threadsBatch':'threads','limits'],
  sitePrograms:['account','queue'],preflight:['cluster','env'],choose:['preflight','queue'],query:['cluster','env'],admission:['preflight','env'],
  dispatch:['count','parallel','dispatch'],wait:['wait'],route:['auto','maestro'],auto:['auto','maestro'],current:['current','maestro'],
  instance:['instances'],gui:['instances'],session:['instances'],export:['instances']
@@ -3404,6 +3446,7 @@ function sourcesFor(n){
 }
 // Illustrative tool boundaries. None of these cards observes or executes a live job.
 function aiEvent(n){
+ if(n.bg)return n.bg.note
  const k=n.key,b=v('batch'),asyncJob=b||v('remote'),id=b?'batch_id':'run_id'
  const card=(when,label,input,output)=>({when,label,input,output})
  const ask=(title,out)=>card('收到任务',title,task()[0],out)
@@ -3452,7 +3495,7 @@ function aiEvent(n){
    return ask('写 Spectre 网表',acExample()?'示例正文如下。dec=200 是示例选择，用户只指定了扫频范围。\n'+deck:v('analysis')===1?'写入 0 → 1 V 阶跃源、10 ps 上升沿、RC 元件和 10 ns 瞬态分析，保存输入及电容电压。':'写入 RC 网络、输入接地、27 °C 及 1 Hz 到 1 MHz 的输出噪声分析，指定输出节点。')
   }
   if(k==='pdk'||k==='export')return reply('补入激励和分析',k==='pdk'?'器件实例行、模型名、尺寸回读与警告。':'导出的电路文件、端口和参数。','核对端口、偏置、模型和分析条件，准备可求解的网表。')
-  if(k==='count')return card('发出调用',toolName(),b?'多个独立输入及清单路径。':'一份电路和分析设置。一次扫频仍是一份网表。',toolName()+'('+[b?'manifest_path=…':inputKind()+'=…',v('remote')?'execution="cluster"':'',v('save')?'mode="experiment"':''].filter(Boolean).join(', ')+')\n这里显示关键字段。省略执行位置时用本机，省略留存方式时用草稿。')
+  if(k==='count')return card('发出调用',toolName(),(b?'多个独立输入及清单路径。':'一份电路和分析设置。一次扫频仍是一份网表。')+(v('remote')?'集群不传 eda_profile。':'AI 可直接看到 eda_profile 说明里的已配置名称。本例用户没有指定环境，因此省略这个字段。'),toolName()+'('+[b?'manifest_path=…':inputKind()+'=…',v('remote')?'execution="cluster"':'',v('save')?'mode="experiment"':''].filter(Boolean).join(', ')+')\n这里显示关键字段。省略执行位置时用本机，省略留存方式时用草稿。')
   if(k==='threadCheck'||k==='pointCheck')return card('仅出错时',k==='threadCheck'?'解释线程参数错误':'定位重名的结果组',
    k==='threadCheck'?(b?'例如 core_budget 小于单任务线程数。':v('remote')?'例如集群请求混入 extra_args 或 eda_profile。':'例如 threads conflicts with +mt，调用里写了两次线程数。'):'例如 Duplicate point_id in expected_points: cold。集群批次准备错误会汇总到 issues。',
    k==='threadCheck'?'核对原始参数。'+(b?'确认整批核数预算至少够跑一份网表。':v('remote')?'移除集群不接受的 extra_args 和 eda_profile，用 threads 指定线程数。':'保留 threads，去掉 extra_args 中重复的 +mt。')+'通过时没有单独回执。':'指出重名的组，核对是否应分别登记为 cold 和 hot。通过时这一步不会单独通知 AI。')
@@ -3503,6 +3546,7 @@ function aiEvent(n){
 }
 
 function stageOwner(n){
+ if(n.bg)return 'BG 设计推演 · 未实跑'
  if(siteMode)return demo.part==='install'||demo.part==='topology'?'站点管理':'启动器与插件'
  if(n.key==='goal'||n.key==='intent')return '用户任务'
  if(['count','instance','options'].includes(n.key))return 'AI 选择调用'
@@ -3529,11 +3573,12 @@ function examplesFor(n){
  ['模型越界','WARNING (CMI-2211) · parameter out of range','计入工艺警告。继续检查波形，汇报测量值时说明模型适用范围。'],
  ['普通警告','WARNING · 提示输出文件格式。','不一定进入 PDK 警告列表。若要检查全部警告，仍需读取 spectre.out。']]
  const env=[
- ['本次指定','调用传 eda_profile="ic261"，工程写 ic251，进程默认 ic618','选 ic261。假设站点对照表中有 ic261=/apps/eda/ic261.sh，就去校验这个脚本。'],
- ['工程指定','调用没传，工程写 ic251，进程默认 ic618','取 ic251。其他工程可以有各自的名称。'],
- ['进程默认','调用没传，工程没有该文件，NOVOSENSE_EDA_PROFILE=ic618','取 ic618。这是运行服务进程里的默认值。'],
- ['名字写错','本次指定 ic260，管理员只配置了 ic261 和 ic251','返回 Unknown EDA profile，不继续尝试其他名字。'],
- ['都没指定','三个来源都没有环境名','尝试默认脚本。若仍找不到，就直接尝试运行 Spectre。']]
+ ['本次指定','调用传 eda_profile="ic261"，工程写 ic251，进程默认 ic261','选 ic261。假设站点对照表中有 ic261=/apps/eda/ic261.sh，就去校验这个脚本。'],
+ ['工程指定','调用没传，工程写 ic251，进程默认 ic261','取 ic251。其他工程可以有各自的名称。'],
+ ['进程默认','调用没传，工程没有该文件，NOVOSENSE_EDA_PROFILE=ic261','取 ic261。新工程可以用自己的配置覆盖这个默认值。'],
+ ['名字写错','工程填了 ic260，管理员只配置了 ic251 和 ic261','返回 Unknown EDA profile，不继续尝试其他名字。'],
+ ['都没指定','三个来源都没有环境名','尝试默认脚本。若仍找不到，就直接尝试运行 Spectre。'],
+ ['脚本不可读','ic261 已在列表中，但当前用户无权读取它对应的脚本。','准备失败，不启动 Spectre。名称已配置不代表文件和许可都可用。']]
  const target=[
  ['默认本机','“跑一下这组 RC 仿真。” → '+tool+'(…)','缺省 execution 被解析成 local。没有集群查询。'],
  ['明确集群','“把这组任务提交到 lab32。” → '+tool+'(…, execution="cluster", queue="lab32")','进入 prepareCluster。查不到合格队列时停止，不会回退本机。'],
@@ -3543,7 +3588,7 @@ function examplesFor(n){
  ['符合条件','假设本人上限 8 核，单机可容纳 16 核，本次请求 2 核，其余条件通过。','分区为 ready，可进入候选。还可能排队。'],
  ['超过配额','本人上限 8 核，申请 16 核，单机有 32 核。','blocked · cpu_limit_exceeded。机器装得下，但个人限额不足。'],
  ['缺少依据','lab32 有空闲核，但该版本没在这个分区验证过。','unverified · combination_unverified。需要对应版本和节点的验证记录。']]
- if(['profile','local','profileError','launchPlan'].includes(k))return env
+ if(['profile','local','profileError','launchPlan','defaultEnv'].includes(k))return env
  if(['execution','localArgs','localError'].includes(k))return target
  if(['quota','choose','selected','notReady','admission'].includes(k)&&demo.key!=='preM')return quota
  if(['mode','scratch','experiment','drive'].includes(k))return [
@@ -3562,7 +3607,7 @@ function examplesFor(n){
  submitStop:!v('batch')?[]:[['第 5 份目录权限错误','批次已经登记，提交第 5 份之前发现该目录权限为 775。','只把第 5 份标为 error。前 4 份继续，第 6 份仍可检查。']],
  dispatch:[['预算限制','max_parallel=8，core_budget=8，threads=2','每份要 2 核，预算最多允许 4 份同时在途。还有个人限额和实际容量限制。'],['串行批次','30 份独立网表，max_parallel=1','只允许一份在途。批量提交不等于同时运行。']],
  count:[['单次','1 份网表，100 kHz 到 100 GHz，每十倍频程 200 点，含两端。','1,201 个频点共用一个 run_id。'],['批次','30 份独立输入，每份 2 核，整批预算 8 核，最大并发 8。','登记后有一个 batch_id 和 30 个成员编号。按预算最多同时运行 4 份。']],
- oneSource:[['网表内容','R1 (in out) resistor r=1k 是一行 Spectre 语句。','AI 将它和电源、电容、保存信号、分析语句拼成完整的 netlist_content。'],['文件路径','netlist_path="sim_inverter/inv_char.scs"','工具到工程里读文件，不需要再把内容传一遍。'],['输入不够','只说“跑我的放大器”，未提供网表，也没找到设计。','需要确定设计或取得足够的电路条件。只把自然语言直接传给求解器无法完成任务。']],
+ oneSource:[['网表文本','R1 (in out) resistor r=1k 是一行 Spectre 语句。','AI 将它和电源、电容、保存信号、分析语句拼成完整的 netlist_content。'],['文件路径','netlist_path="sim_inverter/inv_char.scs"','工具到工程里读文件，不需要再把内容传一遍。'],['分模块写 BG','测试网表 tb_bg.scs 引用 bg_core.scs、ota.scs 和 startup.scs。','只提交 tb_bg.scs 的路径。多个模块组成一份电路，仍然是一次 spectre_run。'],['输入不够','只说“跑我的放大器”，未提供网表，也没找到设计。','需要确定设计或取得足够的电路条件。只把自然语言直接传给求解器无法完成任务。']],
  topology:[['成员变化','快照有 A、B 两台节点，实时只查到 A。','队列中的机器变了，原来的验证记录不能直接沿用。仅仅空闲核数改变没有这个影响。']],
  cross:[['本机可读，节点不可读','网表引用 /tmp/model.scs，本机文件存在。','计算节点的 /tmp 独立，不能把本机可读当成集群可读。批次登记前报告受影响项。']],
  route:[['本机调试','auto、workload="interactive"，无明确集群参数。','程序优先选本机，即使有多个设计点。'],['多点仿真','auto，无工作量提示，启用了 TT、SS、FF 三个角。','程序按多个 Corner 选集群。缺站点证明时可能停止。'],['沿用现状','current，两个启用的 Test 分别使用 Local 和 LBS。','策略不一致，不能按原设置确定一个目标，停止提交。']],
@@ -3589,14 +3634,24 @@ function caseBlock(n,index=0){
  const tabs=rows.map(([txt],i)=>'<button data-variant="'+i+'" aria-pressed="'+(i===index)+'" class="'+(i===index?'sel':'')+'">'+esc(txt)+'</button>').join('')
  return '<div class="sampleHead"><b>对照举例</b>'+(rows.length===1?esc(label):tabs)+'</div><div class="sampleBody"><div>'+esc(before)+'</div><strong>→</strong><div>'+esc(after)+'</div></div>'
 }
+const envNodes=['local','profile','profileError','launchPlan','defaultEnv']
+function environmentPanel(n){
+ if(demo.family!==0||v('remote')||(!envNodes.includes(n.key)&&n.key!=='count'))return ''
+ const mode=v('env')
+ const hint=mode?'本机已配置的 Cadence 环境有 ic251、ic261。进程默认环境为 ic261。'+excerpts.envHint[2]:excerpts.noEnv[2]
+ const scenario=['未指定名称，程序查找默认脚本。','工程设置 ic251 优先于进程默认的 ic261。','工程指定了未配置的 ic260。准备中止，AI 收到 Unknown EDA profile 和已配置的名称。'][mode]
+ return '<div class="evidence"><b>调用前 AI 看到的 eda_profile 说明 · 模拟配置</b><div class="extract">仅本机可用，集群请省略。'+esc(hint)+'</div><div class="extraActions">'+['未指定环境','工程指定 ic251','工程名称写错'].map((t,i)=>'<button data-env="'+i+'" aria-pressed="'+(mode===i)+'" class="'+(mode===i?'sel':'')+'">'+t+'</button>').join('')+'</div><p>'+scenario+'</p><small>切换示例会改变高亮路径。此离线图不读取本机配置。</small></div>'
+}
 function contextBlock(n){
  const refs=sourcesFor(n)
  const sources=refs.map(([file,line,body])=>'<div class="extract"><b>'+(file.endsWith('.md')?'技能原文':'工具说明')+'</b> '+esc(body).replace(/\x60([^\x60]+)\x60/g,'<code>$1</code>').replaceAll('**','')+'<code class="origin">'+esc(file)+':'+line+'</code></div>').join('')
- const sample=caseBlock(n,examplesFor(n).length>1&&((n.key==='execution'&&v('remote'))||n.key==='experiment'||(n.key==='mode'&&v('save'))||(n.key==='count'&&v('batch')))?1:0)
- return (sample?'<section id="sample">'+sample+'</section>':'')+(n.key==='execution'?'<div class="extraActions pathChoice"><button data-flip>主图改看'+(v('remote')?'本机':'集群')+'执行 →</button></div>':'')+(sources?'<details class="refs" '+(['execution','count','mode','local','program','route'].includes(n.key)?'open':'')+'><summary>AI 可参考的原文 · '+refs.length+' 处</summary>'+sources+'</details>':'')
+ const envIndex={profileError:3,defaultEnv:4,launchPlan:1}[n.key]??[4,1,3][v('env')]
+ const alternate=n.key==='execution'&&v('remote')||n.key==='experiment'||n.key==='mode'&&v('save')||n.key==='count'&&v('batch')
+ const sample=caseBlock(n,envNodes.includes(n.key)?envIndex:alternate&&examplesFor(n).length>1?1:0)
+ return (sample?'<section id="sample">'+sample+'</section>':'')+(n.key==='execution'?'<div class="extraActions pathChoice"><button data-flip>主图改看'+(v('remote')?'本机':'集群')+'执行 →</button></div>':'')+(sources?'<details class="refs" '+(['execution','count','mode','program','route'].includes(n.key)?'open':'')+'><summary>AI 可参考的原文 · '+refs.length+' 处</summary>'+sources+'</details>':'')
 }
 function alternateInputs(){
- return '<div class="evidence"><span class="caption">换一种电路来源</span>这些是取得电路的不同办法。最终交给独立 Spectre 的仍是文件路径或完整网表。<div class="extraActions"><button data-case="dc">已有 .scs 文件</button><button data-case="device">工艺器件生成</button><button data-export-case>从原理图导出</button><button data-case="autoAC">沿用 ADE Test ↗</button></div></div>'
+ return '<div class="evidence"><span class="caption">换一种电路来源</span><button data-case="bg">BG 分模块设计与迭代 →</button> 这些是取得电路的不同办法。最终交给独立 Spectre 的仍是文件路径或完整网表。<div class="extraActions"><button data-case="dc">已有 .scs 文件</button><button data-case="device">工艺器件生成</button><button data-export-case>从原理图导出</button><button data-case="autoAC">沿用 ADE Test ↗</button></div></div>'
 }
 function historyEvidence(n){
  const source=n.key==='inline'||n.key==='request'||n.key==='freeze'
@@ -3726,6 +3781,7 @@ function finishExplanation(n){
  }
 }
 function detail(n){
+ if(n.bg)return trace('用户要求保留设计供评审。示例中每次 spectre_run 都用 mode="experiment"，每份测试网表分别得到自己的运行编号。',n.bg.steps,n.key==='bgRevise'?'复查受改动影响的模块，再运行整机测试。':n.key==='bgReport'?'核对证据后交付。':'按下方流程继续。',n.bg.runs?'单次本机调用默认等待。AI 从回执获取状态、编号和路径，再读取对应波形。':'这里展示 AI 的判断，程序不会自动决定电路架构或规格是否合格。')
  const k=n.key,rc=acExample(),a=n.analysis??v('analysis'),raw=task()[0]
  if(demo.family===0){const item=jobExplanation(n)||finishExplanation(n)||explain(n)||clusterExplanation(n);if(item)return item}
  if(n.parallel)return trace('程序同时向调度器和配额服务发出查询。两个分支都会执行，图中编号只表示阅读顺序。',[
@@ -3798,6 +3854,7 @@ function detail(n){
  return actions[k]
 }
 function evidence(n){
+ if(n.bg)return ['示例位置 · 非实测',n.bg.paths.length?'相对路径从工程根目录算起。每次仿真独立编号，实际位置以工具回执为准。':'先查工程中的 cds.lib 和模型文件。',n.bg.paths]
  if(demo.family===0){const item=traceFiles(n);if(item)return item}
  const alias={
  skipCheck:'recheck',confirmed:'revalidate',slots:'recheck',hasSlots:'recheck',noSlots:'recheckStop',
@@ -3943,6 +4000,8 @@ function redraw(){
  $('cases').innerHTML=domains.map((d,i)=>'<optgroup label="'+d+'">'+catalog.filter(x=>x.family===i).map(x=>'<option value="'+x.key+'">'+num(catalog.indexOf(x)+1)+'　'+esc(x.title)+'</option>').join('')+'</optgroup>').join('')
  $('cases').value=demo.key
  $('prompt').innerHTML='<b>用户原话</b>'+esc(task()[0])
+ if(demo.family===4)$('prompt').insertAdjacentHTML('afterbegin','<button class="faultNote" data-bg-round="'+(v('revised')?0:1)+'">推演 · '+(v('revised')?'复测通过 → 看首轮':'首次超标 → 看复测')+'</button>')
+ if(demo.family===0&&!v('remote')&&v('env'))$('prompt').insertAdjacentHTML('afterbegin','<button class="faultNote" data-env="0">环境演示 · '+(v('env')===2?'工程名称写错':'工程指定 ic251')+' · 恢复默认</button>')
  if(demo.family===0&&!v('bad')&&(v('fault')===8||v('remote')&&(v('fault')||v('seconds')===19))){
   $('prompt').insertAdjacentHTML('afterbegin','<button class="faultNote" data-route="0">演示中 · '+(v('fault')===8?'日志报错':routesDemo[v('fault')]?.[0]||'重新预检')+' · 恢复默认路径</button>')
  }
@@ -3968,7 +4027,7 @@ function initial(){
  const [key,params]=location.hash.slice(1).split('?')
  const x=catalog.find(t=>t.key===key)||catalog[0],opts={}
  for(const [k,i] of new URLSearchParams(params)){
- if(k==='seconds'&&/^(15|19)$/.test(i)||k==='fault'&&/^[0-68]$/.test(i))opts[k]=Number(i)
+ if(k==='revised'&&/^[01]$/.test(i)||k==='env'&&/^[012]$/.test(i)||k==='seconds'&&/^(15|19)$/.test(i)||k==='fault'&&/^[0-68]$/.test(i))opts[k]=Number(i)
  else if(/^(?:save|batch|remote|source|analysis|bad|ui|where|kind|scale|current|change|control|ok|depth|product|lock|result|admin|fresh|start|running|same|drive|prior)$/.test(k)&&/^[0-3]$/.test(i))opts[k]=Number(i)
  }
  selectCase(x,opts)
@@ -4001,7 +4060,9 @@ function openStep(id,viaAI=false){
  $('next').disabled=!graph.edges.some(e=>e.from===n)
  const parents=graph.edges.filter(e=>e.to===n),from=parents.find(e=>e.from.on)||parents[0]
  const into=from?'<div class="context">'+esc(from.from.title)+(from.label?'　→　'+esc(from.label):'')+'　→　'+esc(n.title)+'</div>':''
- let html=aiPanel(n.ai,viaAI||n.error||n.ai?.when!=='仅出错时')+'<div class="entry">'+into+'<span class="caption">'+stageOwner(n)+'</span>'+esc(d.input)+'</div>'+contextBlock(n)
+ let html=aiPanel(n.ai,viaAI||n.error||n.ai?.when!=='仅出错时')+'<div class="entry">'+into+'<span class="caption">'+stageOwner(n)+'</span>'+esc(d.input)+'</div>'+environmentPanel(n)+contextBlock(n)
+ if(n.key==='bgTemp')html+='<div class="evidence"><b>tb_temp.scs · 仅展示文件引用部分</b><pre>'+esc(['bg_core','ota','startup','bg_top'].map(m=>'include "'+m+'.scs"').join('\n'))+'</pre></div>'
+ if(['bgCheck','bgRevise','bgReport'].includes(n.key))html+='<div class="pathChoice"><button data-bg-round="'+(v('revised')?0:1)+'">'+(v('revised')?'回到首轮温漂超标':'演示修改后复测通过')+'</button></div>'
  html+=timeControl(n)+termsFor(d)
  if(demo.family===0&&v('remote')&&!v('bad')){
   const route=routesDemo.findIndex(row=>row[2]===n.key)
@@ -4061,7 +4122,7 @@ function proof(){
 function verify(){
  const [,setup,focus]=task()
  let body='<b>测试准备</b><p>'+esc(setup)+'</p><b>观察目标</b><p>'+esc(focus)+'</p>'
- if(!siteMode&&!isRejected()&&pathNodes.at(-1)?.key!=='recheckStop'&&!(demo.family===2&&!['job','today','measure','resume','stop'].includes(demo.key))){
+ if(demo.family!==4&&!siteMode&&!isRejected()&&!['recheckStop','profileError'].includes(pathNodes.at(-1)?.key)&&!(demo.family===2&&!['job','today','measure','resume','stop'].includes(demo.key))){
  body+='<h3>按编号定位 · Rocky WSL</h3><div class="row"><input id="rid" placeholder="run_id" aria-label="运行编号" value="'+runKey+'"><input id="bid" placeholder="batch_id" aria-label="批次编号" value="'+batchKey+'"><button data-apply>代入</button><button data-reset>清空</button></div><div id="err" role="alert"></div><p>路径以本机 mortal 与 wslui 为例。尖括号是待核实的位置。页面不读取磁盘，复制命令到 WSL 可从个人索引找实际文件。只填批次时取首个成员。</p>'
  if(runKey||batchKey)body+='<button data-copy="'+(clip.push(locateCommand())-1)+'">复制 WSL 只读核对命令</button><details><summary>查看命令</summary><pre>'+esc(locateCommand())+'</pre></details>'
  }
@@ -4079,6 +4140,10 @@ function find(q=''){
  $('found').innerHTML=graph.nodes.filter(n=>hit(n.title+n.sub+JSON.stringify(detail(n))+JSON.stringify(evidence(n))+JSON.stringify(sourcesFor(n))+JSON.stringify(examplesFor(n))+JSON.stringify(n.ai||''))).map(n=>targetBtn(n,n.on?'示例':'分支')).join('')+'<h3>其他测试任务</h3>'+catalog.filter(x=>x!==demo&&hit(x.title)).map(x=>'<button data-case="'+x.key+'">'+domains[x.family]+'　'+x.title+'</button>').join('')
 }
 function pathMenu(){
+ if(demo.family===4){
+  modal('BG · 选择推演结果','<p>假设求解均已成功，比较两种测量结果。示例不会运行仿真。</p><div class="results"><button data-bg-round="0">首轮温漂超标，修改核心</button><button data-bg-round="1">复测通过，整理评审结果</button></div>')
+  return
+ }
  const current=demo.family===0&&v('remote')&&!v('bad')
  const options=routesDemo.map(([name,desc],id)=>'<button data-route="'+id+'"><b>'+name+'</b><br>'+desc+(id===6&&current&&!v('batch')?' · 切换至 30 份 RC 批次':'')+'</button>').join('')
  const logDemo=demo.family===0&&!v('bad')?'<h3>当前任务 · 求解日志</h3><button data-route="8"><b>日志报错</b><br>即使退出码是 0，日志出现 ERROR 也不能报告成功</button>':''
@@ -4089,7 +4154,7 @@ function showRoute(i){
  const returnToLog=i===0&&v('fault')===8
  const keep=demo.family===0&&!v('bad')&&(v('remote')||i===8||returnToLog)&&(i!==6||v('batch'))
  const active=i===7?'wrong':keep?demo.key:'batch30'
- const opts=i===7?{}:{...(keep?state:{}),fault:i,seconds:i===1?19:15}
+ const opts=i===7?{}:{...(keep?state:{}),fault:i,env:0,seconds:i===1?19:15}
  go(active,opts)
  const node=graph.nodes.find(n=>n.on&&n.key===(i===7?'blocked':i===8?'solveStop':returnToLog?'solve':routesDemo[i][2]))
  if(node)openStep(node.id,true)
@@ -4139,6 +4204,18 @@ function bind(){
  const b=e.target.closest('button')
  if(!b)return
  const d=b.dataset
+ if('bgRound'in d){
+  const revised=Number(d.bgRound)
+  go('bg',{revised})
+  openStep(graph.nodes.find(n=>n.key===(revised?'bgReport':'bgRevise')).id)
+  return
+ }
+ if('env'in d){
+  const env=Number(d.env)
+  go(demo.key,{...state,env,fault:0})
+  openStep(graph.nodes.find(t=>t.on&&t.key===['defaultEnv','launchPlan','profileError'][env]).id)
+  return
+ }
  if('route'in d){showRoute(Number(d.route));return}
  if('sec'in d){
   go(demo.key,{...state,seconds:Number(d.sec),fault:0})

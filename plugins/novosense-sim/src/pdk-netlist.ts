@@ -3,7 +3,7 @@ import { constants } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { OceanPool } from './ocean-pool.ts'
-import { resolveEdaProfile } from './eda-profile.ts'
+import { describeEdaProfile, resolveEdaProfile } from './eda-profile.ts'
 import { buildEdaCommand, buildScrubbedEdaEnv, generateRunId, projectKey, removeScratchDirectory, withRunDirectory } from './paths.ts'
 import { spawnManaged } from './process.ts'
 import { checkedSkill } from './skill-source.ts'
@@ -522,7 +522,7 @@ export function createPdkNetlistTool(
       },
       eda_profile: {
         type: 'string',
-        description: '可选：指定站点 NOVOSENSE_EDA_PROFILES 中已配置的命名 EDA 环境（如 ic618、ic251），优先于项目 .novalab/eda-profile 与默认环境。',
+        description: describeEdaProfile(),
       },
       devices: {
         type: 'array',

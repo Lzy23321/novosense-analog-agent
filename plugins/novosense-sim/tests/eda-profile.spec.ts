@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  describeEdaProfile,
   listConfiguredEdaProfiles,
   parseEdaProfilesMap,
   readProjectEdaProfileName,
@@ -341,5 +342,28 @@ describe('eda-profile parsing and validation', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+
+describe('EDA environment hints at tool registration', () => {
+  it('presents only configured names and leaves the project choice to execution', () => {
+    const hint = describeEdaProfile({ NOVOSENSE_EDA_PROFILES: 'lab-1=/missing/first.sh,lab.2=/missing/second.sh' })
+    expect(hint).toContain('lab-1、lab.2')
+    expect(hint).toContain('未设置进程默认名称')
+    expect(hint).toContain('.novalab/eda-profile')
+    expect(hint).not.toContain('/missing/')
+    expect(describeEdaProfile({})).toMatch(/未配置.*省略.*默认初始化脚本/)
+  })
+
+  it('does not advertise an invalid default or publish unparsed site values', () => {
+    const env = { NOVOSENSE_EDA_PROFILE: 'unknown', NOVOSENSE_EDA_PROFILES: 'lab=/opt/test.sh' }
+    expect(describeEdaProfile(env)).toMatch(/lab.*不在列表/)
+    expect(describeEdaProfile(env)).not.toContain('unknown')
+    expect(describeEdaProfile({ NOVOSENSE_EDA_PROFILE: 'missing' })).toContain('无对应配置')
+    const malformed = { NOVOSENSE_EDA_PROFILES: 'broken=/private/a.sh,broken=/private/b.sh' }
+    expect(describeEdaProfile(malformed)).toContain('格式错误')
+    expect(describeEdaProfile(malformed)).not.toContain('private')
+    expect(() => resolveEdaProfile({ env: malformed })).toThrow(/Duplicate/)
   })
 })

@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { definedFields } from './tool-output.ts'
-import { resolveEdaProfile } from './eda-profile.ts'
+import { describeEdaProfile, resolveEdaProfile } from './eda-profile.ts'
 import { allocateRunDir, buildEdaCommand, buildScrubbedEdaEnv, projectKey, withRunDirectory } from './paths.ts'
 import { scanDependencies, type CheckDependency, type Dependency, type InputScan } from './spectre-inputs.ts'
 import { Semaphore, spawnManaged } from './process.ts'
@@ -870,7 +870,7 @@ export function createSpectreTool(
       },
       eda_profile: {
         type: 'string',
-        description: '仅本机可用。指定站点 NOVOSENSE_EDA_PROFILES 中已配置的命名 EDA 环境（如 ic618、ic251），优先于项目 .novalab/eda-profile 与默认环境。',
+        description: '仅本机可用，集群请省略。' + describeEdaProfile(),
       },
       stall_timeout_sec: {
         type: 'number',

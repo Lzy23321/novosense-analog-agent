@@ -373,3 +373,27 @@ export function resolveEdaProfile(options: ResolveEdaProfileOptions = {}): Resol
     source: 'none',
   }
 }
+
+// Tool definitions are shared by all workspaces. Resolve the project and check the
+// selected script only on invocation, never when building the parameter description.
+export function describeEdaProfile(env: NodeJS.ProcessEnv = process.env): string {
+  let names: string[]
+  try {
+    names = listConfiguredEdaProfiles(env)
+  } catch {
+    // A malformed site map must not disable unrelated tools or expose raw config.
+    return '本机 Cadence 环境配置格式错误，请联系管理员核对配置。不要猜测环境名称。'
+  }
+  const fallback = env.NOVOSENSE_EDA_PROFILE?.trim()
+  if (!names.length) {
+    return fallback
+      ? '本机未配置可选的 Cadence 环境，进程默认名称无对应配置。请联系管理员核对。'
+      : '本机未配置可选的 Cadence 环境。请省略此参数，程序会尝试查找默认初始化脚本。'
+  }
+
+  const hint = !fallback ? '未设置进程默认名称。'
+    : names.includes(fallback) ? `进程默认环境为 ${fallback}。`
+    : '进程默认名称不在列表中，请核对配置。'
+  return `本机已配置的 Cadence 环境有 ${names.join('、')}。${hint}` +
+    '用户未指定环境时请省略此参数，程序优先读取工程的 .novalab/eda-profile。指定名称会覆盖工程设置。'
+}

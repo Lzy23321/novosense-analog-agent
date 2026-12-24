@@ -38,9 +38,9 @@ test('批次、内联网表、Maestro 和历史查询都提供可识别的对象
 })
 
 test('决策树和测试手册提供同一组任务文字，观察点单独展示', () => {
-  const all = [...tasks, ...admin]
+  const all = [...tasks, ...admin, run('bgPrompt[0]')]
   const published = Array.from(read('simulation-test-prompts.md').matchAll(/~~~text\n([\s\S]*?)\n~~~/g), m => m[1])
-  assert.equal(all.length, 38)
+  assert.equal(all.length, 39)
   for (const task of all) {
     assert.ok(task.trim())
     assert.doesNotMatch(task, /\b(?:spectre_run|spectre_batch|sim_environment|maestro_run|sim_job|scratch|experiment|netlist_content|run\.json|undefined)\b|执行回执|零派发|草稿模式|预检拦截/)
@@ -60,7 +60,7 @@ test('示例路径包含真实分叉、按序的内部调用、文件与可见�
     }
     return active.map(n=>n.key)
   })`)
-  assert.equal(paths.length, 38)
+  assert.equal(paths.length, 39)
   const inOrder = (i, keys) => {
     let at = -1
     for (const key of keys) {
@@ -191,4 +191,25 @@ test('线程、点标签、日志失败和异步通知有不同来源及可见�
   assert.ok(!failed.waveform && !failed.deliver)
   assert.equal(lookup('single', 8).solveStop.ai.when, '查询后得知')
   assert.match(lookup('batch30', 4).nodeStop.ai.input, /scheduler_log/)
+})
+
+test('本机按配置选脚本，名称无效时停止，集群不走此分支', () => {
+  const path = opts => run(`selectCase(catalog[0],${JSON.stringify(opts)});buildGraph().nodes.filter(n=>n.on).map(n=>n.key)`)
+  assert.ok(path({}).includes('defaultEnv'))
+  assert.ok(path({env: 1}).includes('launchPlan'))
+  const invalid = path({env: 2})
+  assert.equal(invalid.at(-1), 'profileError')
+  assert.ok(!invalid.includes('freeze'))
+  assert.ok(!path({env: 2, remote: 1}).includes('profile'))
+  assert.match(run("selectCase(catalog[0], {env: 1});environmentPanel({key:'count'})"), /ic251、ic261.*默认环境为 ic261/)
+  assert.match(run("selectCase(catalog[0], {env: 2});evidence({key:'mode'})[1]"), /本次没有生成/)
+})
+
+test('BG 分模块复用测试网表，首轮未达标与复测通过分开', () => {
+  const inspect = revised => run(`selectCase(catalog.find(x=>x.key==='bg'), {revised:${revised}});buildGraph().nodes.filter(n=>n.on).map(n=>[n.key,evidence(n)[2]])`)
+  const first = inspect(0)
+  assert.equal(first.at(-1)[0], 'bgRevise')
+  assert.match(JSON.stringify(first.at(-1)[1]), /复测启动 run_id.*复测温扫 run_id/)
+  assert.match(JSON.stringify(first), /bg_core.scs.*ota.scs.*tb_start.scs.*tb_temp.scs/)
+  assert.equal(inspect(1).at(-1)[0], 'bgReport')
 })

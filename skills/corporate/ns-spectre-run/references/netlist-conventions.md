@@ -67,7 +67,7 @@ run_netlist.parent.mkdir(parents=True, exist_ok=True)
 run_netlist.write_text(rendered, encoding="utf-8")
 ```
 
-**注意事项**：
+**相对引用**：使用相对路径引用子电路或 Verilog-A 时，优先用 `netlist_path` 提交主网表。插件会通过 `-I` 添加主网表的源目录。直接传 `netlist_content` 没有源目录，可用已核实的绝对路径。
 - 若网表中使用了相对路径 `include`（如 `include "dut.scs"`）或 Verilog-A（`.va`），生成到热盘 `input.scs` 时应把 `include` 改为绝对路径，或通过 `params={"include_files": [...]}` 显式传入依赖文件。
 - 含 MOS 晶体管的网表文件开头注明端子顺序注释：`// MOS terminal order: D G S B`。
 

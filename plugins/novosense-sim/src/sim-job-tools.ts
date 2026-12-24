@@ -1,5 +1,6 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
+import { describeEdaProfile } from './eda-profile.ts'
 import { jobCalendar } from './sim-job-list.ts'
 import type { SimulationJobs } from './sim-jobs.ts'
 
@@ -40,7 +41,7 @@ export function createBatchTool(service: SimulationJobs, workspace: (id: string,
       experiment_name: { type: 'string', description: '实验名称。' },
       solver_mode: { type: 'string', enum: ['spectre', 'aps', 'ax', 'cx', 'mx'], description: '求解器模式。' },
       output_format: { type: 'string', description: '波形格式，默认 psfascii。' },
-      eda_profile: { type: 'string', description: '仅本机支持的环境档位。' },
+      eda_profile: { type: 'string', description: '仅本机可用，集群请省略。' + describeEdaProfile() },
     },
     output,
     async execute(args, exec) {
