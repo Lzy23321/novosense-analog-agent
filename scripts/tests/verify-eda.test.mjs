@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import fs, { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
-import { diffDirectorySnapshots, parsePsfAscii, snapshotDirectoryTree, verifyInverterWaveforms, verifyNetlistDevices, verifyOpampAcDc, verifyPvtCorners, verifyRcAcWaveform, verifySpectreRunRecord } from '../lib/eda-verifier.mjs'
+import {
+  diffDirectorySnapshots, parsePsfAscii, PSF_ASCII_LIMITS, readPsfAscii, snapshotDirectoryTree,
+  verifyInverterWaveforms, verifyNetlistDevices, verifyOpampAcDc, verifyPvtCorners, verifyRcAcWaveform, verifySpectreRunRecord,
+} from '../lib/eda-verifier.mjs'
 import { checkSchematic, stageVirtuosoProject } from '../verify-eda.mjs'
 
 const netlist = `MN0 (out in 0 0) n18 w=(2u) l=180n as=960f ad=960f ps=4.96u pd=4.96u \\
@@ -133,6 +137,69 @@ const inputs = [0, 0, 1.8, 1.8, 1.8, 0, 0, 0]
 const outputs = [1.8, 1.8, 1.8, 0, 0, 0, 1.8, 1.8]
 const transient = values => psf('time', inputs.map((input, index) => [index * 1e-10, input, values[index]]))
 const dcText = psf('dc', [[0, 0, 1.8], [0.6, 0.6, 1.5], [1.2, 1.2, 0.3], [1.8, 1.8, 0]])
+
+test('PSF ASCII enforces byte bounds before reading and rejects non-regular files', context => {
+  const dir = temporary(context)
+  const file = join(dir, 'sweep.dc')
+  assert.throws(() => readPsfAscii(dir), /regular file/)
+  writeFileSync(file, dcText.padEnd(PSF_ASCII_LIMITS.bytes))
+  assert.deepEqual(readPsfAscii(file), parsePsfAscii(dcText))
+  fs.truncateSync(file, PSF_ASCII_LIMITS.bytes + 1)
+  const rejectRead = () => assert.fail('Oversized file reached a read call')
+  context.mock.method(fs, 'readSync', rejectRead)
+  context.mock.method(fs, 'readFileSync', rejectRead)
+  syncBuiltinESMExports()
+  try {
+    assert.throws(() => readPsfAscii(file), /sweep\.dc: PSF ASCII bytes limit exceeded/)
+  } finally {
+    context.mock.restoreAll()
+    syncBuiltinESMExports()
+  }
+  assert.throws(() => parsePsfAscii(dcText.padEnd(PSF_ASCII_LIMITS.bytes - 1) + 'Ω'), /bytes limit exceeded/)
+})
+
+test('PSF ASCII reads the checked descriptor, detects size changes and closes it on failure', context => {
+  const file = join(temporary(context), 'sweep.dc')
+  const originalStat = fs.fstatSync
+  let mutate, checked
+  context.mock.method(fs, 'fstatSync', fd => {
+    const stat = originalStat(fd)
+    checked = fd
+    mutate()
+    return stat
+  })
+  syncBuiltinESMExports()
+  try {
+    writeFileSync(file, dcText)
+    mutate = () => {
+      fs.renameSync(file, file + '.old')
+      writeFileSync(file, 'replacement')
+    }
+    assert.deepEqual(readPsfAscii(file), parsePsfAscii(dcText))
+    assert.throws(() => originalStat(checked), { code: 'EBADF' })
+    for (const size of [dcText.length - 1, PSF_ASCII_LIMITS.bytes + 1]) {
+      writeFileSync(file, dcText)
+      mutate = () => fs.truncateSync(file, size)
+      assert.throws(() => readPsfAscii(file), /size changed during read/)
+      assert.throws(() => originalStat(checked), { code: 'EBADF' })
+    }
+  } finally {
+    context.mock.restoreAll()
+    syncBuiltinESMExports()
+  }
+})
+
+test('PSF ASCII bounds sweep points and all VALUE cells independently', () => {
+  const { points, cells } = PSF_ASCII_LIMITS
+  const sweep = (row, count) => 'SWEEP\n"x"\nVALUE\n' + row.repeat(count) + 'END'
+  const axis = '"x" 1\n'
+  assert.equal(parsePsfAscii(sweep(axis, points)).vectors.x.length, points)
+  assert.throws(() => parsePsfAscii(sweep(axis, points + 1)), /points limit exceeded/)
+  const wide = axis + '"a" 1\n"b" 2\n"c" 3\n"d" (4 5)\n'
+  const rows = Math.floor(cells / 5)
+  assert.equal(parsePsfAscii(sweep(wide, rows)).vectors.d.length, rows)
+  assert.throws(() => parsePsfAscii(sweep(wide, rows + 1)), /cells limit exceeded/)
+})
 
 test('L2 parses swept and scalar Spectre PSF ASCII, including quoted voltage names', () => {
   const scalar = parsePsfAscii('HEADER\nTYPE\nVALUE\n"out" "V" 1.8e+00\nEND')

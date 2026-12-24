@@ -123,7 +123,7 @@ site_packages=$("$py_bin" -c 'import sysconfig; print(sysconfig.get_path("pureli
 # Build and install self-contained patched virtuoso_bridge wheel (shared CDF engine, zero runtime /opt dependency).
 vb_wheel_stage=$(mktemp -d /tmp/ns-vb-whl.XXXXXX)
 trap 'rm -rf -- "${vb_wheel_stage:-}"' EXIT
-log "building offline patched virtuoso_bridge wheel (with shared Novosense CDF engine)"
+log "building offline patched virtuoso_bridge wheel (shared CDF engine and bounded PSF reader)"
 "$py_bin" "$repo_root/patches/virtuoso-bridge/build-offline-virtuoso-bridge.py" \
   --cache-src "$cache/virtuoso-bridge-src" \
   --host-src "$bridge_host_src" \
@@ -184,6 +184,7 @@ cat > "$py_dir/bin/ns-cadence-search" <<'SH'
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 exec "$here/python3" -I -B - "$@" <<'PYEOF'
 import argparse, json, os, re, shutil, sqlite3, sys
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 def ic_path_tag(path):
@@ -252,7 +253,7 @@ def safe_regular_db(root_real, db, check_parent=False):
     except OSError:
         return False
 
-def resolve_index_dir(roots, tag):
+def resolve_index_dir(roots, tag, strict=False):
     # Match only discovered regular children inside each root; reject symlinks escaping the root.
     versions = {}
     direct_ok = {}
@@ -268,6 +269,15 @@ def resolve_index_dir(roots, tag):
             direct_ok[root] = False
             versions[root] = []
     available = sorted({name for names in versions.values() for name in names}, key=ic_sort_key)
+    if strict:
+        exact = [root / tag for root in roots if tag in versions[root]]
+        # A directly selected single-file index still needs a matching embedded manifest.
+        choices = exact or [root for root in roots if direct_ok[root]]
+        if len({path.resolve() for path in choices}) > 1:
+            raise ValueError("ambiguous index roots, specify --index-dir")
+        if not choices:
+            raise ValueError(f"no exact index for {tag}")
+        return choices[0], tag, available
     if tag:
         # Pass 1: exact match across all roots in priority order before any prefix match.
         for root in roots:
@@ -308,10 +318,42 @@ def open_ro(db_file):
     uri = db_file.resolve().as_uri() + "?mode=ro&immutable=1"
     return sqlite3.connect(uri, uri=True)
 
-def main():
-    ap = argparse.ArgumentParser(prog="ns-cadence-search", description="Read-only offline search over prebuilt Cadence SKILL/doc index.")
-    ap.add_argument("--index-dir", default=None, help="Only search this index directory or its version subdirectories")
-    ap.add_argument("--ic-version", metavar="TAG", help="Prefer this Cadence version (e.g. IC618, IC231, IC251)")
+def strict_manifest(con, path, args):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("missing or unsafe index manifest")
+    man = json.loads(path.read_text(encoding="utf-8"))
+    row = con.execute("SELECT value FROM index_metadata WHERE key='manifest'").fetchone()
+    if not isinstance(man, dict) or not man.get("generation") or not row or json.loads(row[0]) != man:
+        raise ValueError("unverified or mixed index generation, refresh the index")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(man.get("doc_fingerprint"))):
+        raise ValueError("missing document fingerprint")
+    if man.get("ic_tag") != args.ic_version:
+        raise ValueError("index conflicts with --ic-version")
+    root = man.get("install_root")
+    if not isinstance(root, str) or not Path(root).is_absolute() or root != man.get("cds_dir"):
+        raise ValueError("missing or inconsistent installation root")
+    if re.fullmatch(r"IC[0-9][A-Za-z0-9._-]*", path.parent.name) and path.parent.name != args.ic_version:
+        raise ValueError("index directory conflicts with --ic-version")
+    if args.install_root is not None:
+        requested = Path(args.install_root)
+        if not requested.is_absolute() or str(requested.resolve(strict=True)) != root:
+            raise ValueError("index conflicts with --install-root")
+    if args.isr is not None and (not re.fullmatch(r"ISR[0-9]+", args.isr) or man.get("isr") != args.isr):
+        raise ValueError("unknown or conflicting --isr")
+    return man
+
+def main(stack):
+    ap = argparse.ArgumentParser(
+        prog="ns-cadence-search", description="Read-only offline search over prebuilt Cadence SKILL/doc index.",
+        epilog="For the selected instance, use the exact installation tag and cdsGetInstPath() for --install-root. "
+               "Verify the release against getVersion(t). Use --isr only for an explicit ISR label in that result. "
+               "Example: --strict --ic-version IC231 --install-root /apps/Cadence/IC231 --isr ISR16 status. "
+               "IC26.1-64b.42 is a build ID. Never infer --isr from it, a directory suffix or a package counter.")
+    ap.add_argument("--strict", action="store_true", help="Require an explicit exact IC tag and verified index generation")
+    ap.add_argument("--install-root", action="append", help="In strict mode require this absolute instance installation path")
+    ap.add_argument("--isr", action="append", help="In strict mode require this exact ISR label (e.g. ISR16)")
+    ap.add_argument("--index-dir", action="append", default=None, help="Only search this index directory or its version subdirectories")
+    ap.add_argument("--ic-version", action="append", metavar="TAG", help="Prefer this Cadence version (e.g. IC618, IC231, IC251)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="Show index status and counts")
     sp = sub.add_parser("search", help="Search SKILL APIs and Cadence docs")
@@ -322,12 +364,35 @@ def main():
     sp.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args()
 
-    detected = detect_ic_tag(args.ic_version)
-    idx_dir, version, available = resolve_index_dir(index_roots(args.index_dir), detected)
-    db_file = idx_dir / "search.sqlite"
-    man_file = idx_dir / "manifest.json"
+    for name in ("ic_version", "install_root", "isr", "index_dir"):
+        values = getattr(args, name)
+        if values:
+            if args.strict and len(set(values)) > 1:
+                ap.error(f"conflicting --{name.replace('_', '-')} values")
+            setattr(args, name, values[-1])
+    if not args.strict and (args.install_root is not None or args.isr is not None):
+        ap.error("--install-root and --isr require --strict")
+    detected = args.ic_version if args.strict else detect_ic_tag(args.ic_version)
+    con = None
+    try:
+        if args.strict and not re.fullmatch(r"IC[0-9][A-Za-z0-9._-]*", detected or ""):
+            raise ValueError("--strict requires an exact --ic-version tag")
+        idx_dir, version, available = resolve_index_dir(index_roots(args.index_dir), detected, args.strict)
+        db_file = idx_dir / "search.sqlite"
+        man_file = idx_dir / "manifest.json"
+        if args.strict:
+            # Pin this handle through the search. A concurrent rename cannot
+            # switch the DB between the metadata check and the FTS query.
+            con = stack.enter_context(closing(open_ro(db_file)))
+            man = strict_manifest(con, man_file, args)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        if args.cmd == "status":
+            print(json.dumps(dict(available=False, detected_ic=detected, selected_version=None, error=str(exc))))
+        print(f"Cadence index unavailable: {exc}", file=sys.stderr)
+        return 1
     if args.cmd == "status":
-        man = json.loads(man_file.read_text(encoding="utf-8")) if man_file.is_file() else {}
+        if not args.strict:
+            man = json.loads(man_file.read_text(encoding="utf-8")) if man_file.is_file() else {}
         out = {
             "available": db_file.is_file(),
             "index_dir": str(idx_dir),
@@ -339,6 +404,9 @@ def main():
             "built_at": man.get("built_at"),
             "counts": man.get("kinds", {}),
         }
+        if args.strict:
+            out.update(install_root=man["install_root"], isr=man.get("isr"), generation=man["generation"],
+                       sub_version=man.get("sub_version"), doc_fingerprint=man["doc_fingerprint"])
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if db_file.is_file() else 1
 
@@ -363,11 +431,9 @@ def main():
     )
     params.append(raw_q)
     params.append(max(1, min(args.limit, 100)))
-    con = open_ro(db_file)
-    try:
-        rows = list(con.execute(sql, params))
-    finally:
-        con.close()
+    if con is None:
+        con = stack.enter_context(closing(open_ro(db_file)))
+    rows = list(con.execute(sql, params))
     hits = []
     for k, p, t, b, s, r in rows:
         use_full = args.full or k == "skill"
@@ -385,7 +451,8 @@ def main():
                 print(f"  {h['snippet']}")
     return 0
 
-raise SystemExit(main())
+with ExitStack() as stack:
+    raise SystemExit(main(stack))
 PYEOF
 SH
 chmod 755 -- "$py_dir/bin/ns-cadence-search"
@@ -426,7 +493,11 @@ assert "usage: virtuoso-bridge" in cli_out, f"virtuoso-bridge CLI shim failed: {
 print(f"python smoke ok: {sys.version.split()[0]} at {exe} (bridge={vb_file})")
 PY
 env -i PATH="$py_dir/bin:/usr/bin:/bin" HOME="$smoke_tmp" \
-  "$py_bin" "$repo_root/patches/virtuoso-bridge/verify-offline-virtuoso-bridge.py" "$py_dir" "$repo_root" 
+  "$py_bin" -I -B "$repo_root/patches/virtuoso-bridge/verify-offline-virtuoso-bridge.py" "$py_dir" "$repo_root"
+env -i PATH="$py_dir/bin:/usr/bin:/bin" HOME="$smoke_tmp" \
+  timeout 60 "$py_bin" -I -B "$repo_root/patches/virtuoso-bridge/test_skill_ascii.py"
+env -i PATH="$py_dir/bin:/usr/bin:/bin" HOME="$smoke_tmp" \
+  timeout 60 "$py_bin" -I -B "$repo_root/patches/virtuoso-bridge/test_psf.py"
 rm -rf -- "$smoke_tmp"
 trap - EXIT
 

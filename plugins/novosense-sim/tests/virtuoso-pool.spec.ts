@@ -1,5 +1,5 @@
-import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { ChildProcess, spawn } from 'node:child_process'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -27,7 +27,7 @@ describe('VirtuosoPool managed child ownership', () => {
     registry = join(root, 'virtuoso-instances')
     mkdirSync(registry, { mode: 0o700 })
     symlinkSync('/bin/sleep', join(root, 'Xvfb'))
-    env = { HOME: root, PATH: root, NOVOSENSE_VIRTUOSO_REGISTRY_DIR: registry, DSH_TOKEN: 'private' }
+    env = { HOME: root, PATH: root, TMPDIR: root, NOVOSENSE_VIRTUOSO_REGISTRY_DIR: registry, DSH_TOKEN: 'private' }
   })
 
   afterEach(async () => {
@@ -46,8 +46,13 @@ describe('VirtuosoPool managed child ownership', () => {
     return { workspaceDir }
   }
 
-  function register(cwd: string, pid = process.pid, display = ':0', port = 28000): VirtuosoInstanceRecord {
+  function register(cwd: string, pid = process.pid, display = ':0', port = 28000, log = ''): VirtuosoInstanceRecord {
     const kind = pid === process.pid ? 'gui' : 'managed_xvfb'
+    const identity = kind === 'managed_xvfb' ? join(root, 'bridge', String(pid), 'identity.txt') : ''
+    if (identity) {
+      mkdirSync(dirname(identity), { mode: 0o700, recursive: true })
+      writeFileSync(identity, 'test', { mode: 0o600 })
+    }
     const ticks = readProcStartTicks(pid)!
     const record: VirtuosoInstanceRecord = {
       schema_version: 1,
@@ -61,8 +66,8 @@ describe('VirtuosoPool managed child ownership', () => {
       cwd,
       display,
       cds_lib_path: join(cwd, 'cds.lib'),
-      cds_log_path: '',
-      identity_path: '',
+      cds_log_path: log,
+      identity_path: identity,
       log_path: '',
       started_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
@@ -82,10 +87,10 @@ describe('VirtuosoPool managed child ownership', () => {
       probeActivity: async () => ({ state: 'idle' }),
       spawnProcess(launch) {
         launches.push(launch)
-        const child = spawn('/bin/sleep', ['20'], { detached: true, stdio: 'ignore' })
+        const child = spawn('/bin/sleep', ['20'], { detached: true, stdio: 'ignore', env: launch.env })
         if (!child.pid) throw new Error('sleep failed')
         pids.push(child.pid)
-        if (launch.env.RB_INSTANCE_KIND) register(launch.cwd, child.pid, launch.env.DISPLAY, nextPort++)
+        if (launch.env.RB_INSTANCE_KIND) register(launch.cwd, child.pid, launch.env.DISPLAY, nextPort++, launch.env.CDS_LOG)
         return child
       },
       acquireTimeoutMs: 60,
@@ -138,7 +143,17 @@ describe('VirtuosoPool managed child ownership', () => {
     env.RB_PORT_OVERRIDE = '27777'
     env.NOVOSENSE_BRIDGE_PORT = '27777'
 
-    const pool = create({ maxManaged: 2 })
+    const observed = {
+      version: 'sub-version IC26.1-64b.42', ic: 'IC261', isr: null, installRoot: '/eda/cds', functions: ['maeGetJobPolicy'],
+    }
+    const pool = create({
+      maxManaged: 2,
+      probe: async inst => ({
+        connected: true, status: 'connected', host: inst.host, port: inst.port, virtuoso_pid: inst.pid,
+        elapsed_ms: 2, setup_path: '', setup_exists: false, detail: 'ok', observed,
+      }),
+      probeActivity: async () => ({ state: 'idle', observed: { ...observed, version: 'IC26.1 ISR3', isr: 'ISR3' } }),
+    })
     const tool = createVirtuosoEnsureSessionTool({ pool, getWorkspaceDir: () => first.workspaceDir })
     const runTool = (id: string, eda_profile?: string) => tool.execute(
       eda_profile ? { eda_profile } : {},
@@ -148,6 +163,7 @@ describe('VirtuosoPool managed child ownership', () => {
     const res618 = await runTool('sess-1', 'ic618')
     const res251 = await runTool('sess-1', 'ic251')
     expect(res618.eda_profile).toBe('ic618')
+    expect(res618).toMatchObject(observed)
     expect(res618.eda_profile_source).toBe('explicit_param')
     expect(res251.eda_profile).toBe('ic251')
     expect(res251.eda_profile_source).toBe('explicit_param')
@@ -164,6 +180,8 @@ describe('VirtuosoPool managed child ownership', () => {
     expect(virtuosoLaunches[0].args).toContain(`DISPLAY=${res618.display}`)
     expect(virtuosoLaunches[0].args).toContain('-u')
     expect(virtuosoLaunches[0].args).toContain('RB_PORT_OVERRIDE')
+    expect(virtuosoLaunches[0].args).toContain('TMPDIR')
+    expect(virtuosoLaunches[0].env.TMPDIR).toBeUndefined()
     expect(virtuosoLaunches[0].env.RB_PORT_OVERRIDE).toBeUndefined()
     expect(virtuosoLaunches[0].env.NOVOSENSE_BRIDGE_PORT).toBeUndefined()
 
@@ -178,6 +196,7 @@ describe('VirtuosoPool managed child ownership', () => {
     expect(reused251.source).toBe('managed_reused')
     expect(reused251.instance_id).toBe(res251.instance_id)
     expect(reused251.eda_profile).toBe('ic251')
+    expect(reused251).toMatchObject({ version: 'IC26.1 ISR3', ic: 'IC261', isr: 'ISR3' })
     expect(reused251.eda_profile_source).toBe('project_file')
   })
 
@@ -206,7 +225,8 @@ describe('VirtuosoPool managed child ownership', () => {
     expect(launches[1].env.XAUTHORITY).toBe(auth)
     expect(statSync(auth).mode & 0o777).toBe(0o600)
     expect(readFileSync(auth).includes('MIT-MAGIC-COOKIE-1')).toBe(true)
-    expect(dirname(launches[1].env.TMPDIR ?? '')).toBe(launches[0].cwd)
+    expect(dirname(launches[0].env.TMPDIR ?? '')).toBe(launches[0].cwd)
+    expect(launches[1].env.TMPDIR).toBeUndefined()
     await lease.release()
     const reused = await pool.acquire(first)
     await lease.release()
@@ -239,6 +259,331 @@ describe('VirtuosoPool managed child ownership', () => {
     expect(reused.instance.pid).toBe(pids[1])
     await pool.releaseSession('a')
     await expect(ensure('a')).rejects.toThrow('1/1 忙碌中')
+  })
+
+  it('requires the live managed lease and reserves each Maestro run for one instance', async () => {
+    const first = project('first')
+    const gui = register(first.workspaceDir)
+    const pool = create()
+    const a = await pool.acquire({ ...first, sessionId: 'a' })
+    const b = await pool.acquire({ ...project('other'), sessionId: 'b' })
+    const id = a.instance.instance_id
+    expect(() => pool.pinMaestro('a', gui.instance_id, 'gui')).toThrow(/有效租约/)
+    expect(() => pool.pinMaestro('b', id, 'wrong')).toThrow(/有效租约/)
+    expect(() => pool.pinMaestro('a', id, ' ')).toThrow(/runId/)
+    pool.pinMaestro('a', id, 'run')
+    try {
+      pool.pinMaestro('a', id, 'run')
+      expect(() => pool.pinMaestro('b', b.instance.instance_id, 'run')).toThrow(/已绑定/)
+    } finally {
+      await pool.unpinMaestro('run')
+    }
+    expect(pool.getSessionInstanceIds('a')).toEqual([id])
+    await a.release()
+    expect(() => pool.pinMaestro('a', id, 'late')).toThrow(/有效租约/)
+    expect((await pool.acquire(first)).instance.instance_id).toBe(id)
+  })
+
+  it('protects active and unknown Maestro runs across turn/end, TTL, reuse and eviction until the last unpin', async () => {
+    const probeActivity = vi.fn(async () => ({ state: 'idle' as const }))
+    const pool = create({ maxManaged: 1, idleTtlSec: 1, probeActivity })
+    const first = project('first')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const lease = await pool.acquire({ ...first, sessionId: 'a' })
+    const id = lease.instance.instance_id
+    pool.pinMaestro('a', id, 'active')
+    pool.pinMaestro('a', id, 'unknown')
+    try {
+      await pool.releaseSession('a')
+      expect(pool.getSessionInstanceIds('a')).toEqual([])
+      expect(() => pool.pinMaestro('a', id, 'late')).toThrow(/有效租约/)
+      await pool.unpinMaestro('active')
+      await pool.unpinMaestro('active')
+      await vi.advanceTimersByTimeAsync(6000)
+      await expect(pool.acquire({ ...first, sessionId: 'b' })).rejects.toThrow('1/1 忙碌中')
+      await expect(pool.acquire(project('other'))).rejects.toThrow('1/1 忙碌中')
+      expect(probeActivity).not.toHaveBeenCalled()
+      expect(lease.terminationReason).toBeUndefined()
+    } finally {
+      await pool.unpinMaestro('active')
+      await pool.unpinMaestro('unknown')
+    }
+    await vi.advanceTimersByTimeAsync(999)
+    expect(probeActivity).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(probeActivity).toHaveBeenCalledTimes(1)
+    expect(lease.terminationReason).toBe('idle')
+  })
+
+  it('defers a six-hour Maestro lease timeout and resumes the protected probe on final unpin', async () => {
+    const probeActivity = vi.fn(async () => ({ state: 'idle' as const }))
+    const pool = create({ probeActivity })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const lease = await pool.acquire({ ...project('first'), sessionId: 'a' })
+    pool.pinMaestro('a', lease.instance.instance_id, 'unknown')
+    try {
+      await vi.advanceTimersByTimeAsync(6 * 60 * 60 * 1000)
+      expect(pool.getSessionInstanceIds('a')).toEqual([])
+      await lease.release()
+      expect(probeActivity).not.toHaveBeenCalled()
+      expect(lease.terminationReason).toBeUndefined()
+    } finally {
+      await pool.unpinMaestro('unknown')
+    }
+    expect(lease.terminationReason).toBe('lease_timeout')
+  })
+
+  it('keeps a deferred timeout authoritative while a stale reservation still references the worker', async () => {
+    const pool = create()
+    const lease = await pool.acquire({ ...project('first'), sessionId: 'a' })
+    const id = lease.instance.instance_id
+    pool.pinMaestro('a', id, 'run')
+    try {
+      const [worker] = pool['workers']
+      await pool['releaseWorker'](worker, 'lease_timeout')
+      expect(() => pool.pinMaestro('a', id, 'late')).toThrow(/有效租约/)
+      await lease.release()
+    } finally {
+      await pool.unpinMaestro('run')
+    }
+    expect(lease.terminationReason).toBe('lease_timeout')
+  })
+
+  it('preserves configured memory limits even when a Maestro job is active', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const pool = create({ memMaxMb: 1, rssIntervalMs: 5, readRssMb: () => 2 })
+    const lease = await pool.acquire({ ...project('first'), sessionId: 'a' })
+    pool.pinMaestro('a', lease.instance.instance_id, 'run')
+    await vi.advanceTimersByTimeAsync(20)
+    expect(lease.terminationReason).toBe('memory_limit')
+    await pool.unpinMaestro('run')
+  })
+
+  it('does not relax the managed systemd scope during Maestro runs', async () => {
+    const pool = create({ useSystemd: true, memMaxMb: 512 })
+    const lease = await pool.acquire({ ...project('first'), sessionId: 'a' })
+    expect(launches[1].args).toContain('MemoryMax=512M')
+    pool.pinMaestro('a', lease.instance.instance_id, 'one')
+    await pool.unpinMaestro('one')
+  })
+
+  it('detaches both Maestro processes at disposal without timers and preserves registry admission after restart', async () => {
+    const first = project('first')
+    const pool = create({ maxManaged: 2, idleTtlSec: 0 })
+    const unref = vi.spyOn(ChildProcess.prototype, 'unref')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    const lease = await pool.acquire({ ...first, sessionId: 'a' })
+    const ordinary = await pool.acquire({ ...project('ordinary'), sessionId: 'b' })
+    pool.pinMaestro('a', lease.instance.instance_id, 'run')
+    try {
+      await pool.dispose()
+      expect(ordinary.terminationReason).toBe('disposed')
+      expect(vi.getTimerCount()).toBe(0)
+      expect(unref).toHaveBeenCalledTimes(2)
+      expect(lease.terminationReason).toBeUndefined()
+      expect(pids.slice(0, 2).every(pid => readProcStartTicks(pid) !== null)).toBe(true)
+      expect(existsSync(join(registry, `${lease.instance.pid}.json`))).toBe(true)
+      expect(existsSync(join(launches[0].cwd, 'Xauthority'))).toBe(true)
+      expect(existsSync(join(launches[0].cwd, 'owner'))).toBe(true)
+      expect(() => pool.pinMaestro('a', lease.instance.instance_id, 'late')).toThrow(/已关闭/)
+      await expect(create({ maxManaged: 1 }).acquire(first)).rejects.toThrow('1/1 忙碌中')
+    } finally {
+      vi.useRealTimers()
+      await pool.unpinMaestro('run')
+    }
+    expect(lease.terminationReason).toBe('disposed')
+  })
+
+  it('holds an exclusive Host lock through pin and allows just one restarted pool to reclaim both children', async () => {
+    const probeActivity = vi.fn(async () => ({ state: 'idle' as const }))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const host = create({ probeActivity, useSystemd: true })
+    const first = project('first')
+    const { instance } = await host.acquire({ ...first, sessionId: 'a' })
+    const { instance_id: id, boot_id: boot } = instance
+    const dir = launches[0].cwd
+    const proof = join(dir, 'maestro.json')
+    const restarted = create({ maxManaged: 1, probeActivity })
+    const competing = create({ probeActivity })
+    host.pinMaestro('a', id, 'finished')
+    host.pinMaestro('a', id, 'last')
+    await host.unpinMaestro('finished')
+    await host.releaseSession('a')
+    expect(statSync(proof).mode & 0o777).toBe(0o600)
+    expect(JSON.parse(readFileSync(proof, 'utf8')).runs).toEqual(['last'])
+    await host.reclaimMaestro(id, boot, 'last')
+    await restarted.reclaimMaestro(id, boot, 'last')
+    expect(warn).toHaveBeenCalledWith(expect.any(String), id, expect.stringContaining('其他 Host'))
+    expect(probeActivity).not.toHaveBeenCalled()
+    await host.dispose()
+    await restarted.unpinMaestro('last')
+    await restarted.reclaimMaestro(id, boot, 'finished')
+    await restarted.reclaimMaestro(id, 'wrong-boot', 'last')
+    expect(probeActivity).not.toHaveBeenCalled()
+    expect(pids.every(pid => readProcStartTicks(pid) !== null)).toBe(true)
+    await Promise.all([restarted.reclaimMaestro(id, boot, 'last'), competing.reclaimMaestro(id, boot, 'last')])
+    expect(probeActivity).toHaveBeenCalledTimes(1)
+    expect(pids.map(readProcStartTicks)).toEqual([null, null])
+    expect(existsSync(dir)).toBe(false)
+    expect(existsSync(dirname(instance.identity_path))).toBe(false)
+    expect(readdirSync(registry)).toEqual([])
+    expect((await restarted.acquire(first)).source).toBe('managed_spawned')
+  })
+
+  it('requires private ownership, exact process evidence and a current managed registry before probing', async () => {
+    const host = create()
+    const first = project('first')
+    const gui = register(first.workspaceDir)
+    const { instance } = await host.acquire({ ...first, sessionId: 'a' })
+    const { instance_id: id, boot_id: boot } = instance
+    host.pinMaestro('a', id, 'run')
+    await host.dispose()
+    const probeActivity = vi.fn(async () => ({ state: 'idle' as const }))
+    const restarted = create({ probeActivity })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const dir = launches[0].cwd
+    const path = join(dir, 'maestro.json')
+    const record = join(registry, String(instance.pid) + '.json')
+    const owner = join(dir, 'owner')
+    const stamp = readFileSync(owner)
+    const data = readFileSync(path)
+    const proof = JSON.parse(data.toString())
+    const refuse = async (instanceId = id) => {
+      warn.mockClear()
+      await restarted.reclaimMaestro(instanceId, boot, 'run')
+      expect(warn).toHaveBeenCalledOnce()
+      expect(probeActivity).not.toHaveBeenCalled()
+      expect(pids.every(pid => readProcStartTicks(pid) !== null)).toBe(true)
+    }
+    try {
+      await refuse(gui.instance_id)
+      const moved = join(root, 'moved')
+      renameSync(dir, moved)
+      try {
+        cpSync(moved, dir, { recursive: true })
+        await refuse()
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+        renameSync(moved, dir)
+      }
+      chmodSync(dir, 0o755)
+      await refuse()
+      chmodSync(dir, 0o700)
+      chmodSync(path, 0o644)
+      await refuse()
+      rmSync(path)
+      await refuse()
+      const copy = join(root, 'copy')
+      writeFileSync(copy, data, { mode: 0o600 })
+      symlinkSync(copy, path)
+      await refuse()
+      rmSync(path)
+      for (const changed of [
+        { boot_id: 'another-boot' }, { instance_id: gui.instance_id }, { runs: ['wrong'] },
+        { virtuoso: { ...proof.virtuoso, ticks: instance.start_ticks + 1 } },
+        { server: { ...proof.server, ticks: proof.server.ticks + 1 } },
+        { server: { ...proof.server, pid: process.pid, ticks: readProcStartTicks(process.pid) } },
+        { server: { ...proof.server, executable: 'changed' } },
+      ]) {
+        writeFileSync(path, JSON.stringify({ ...proof, ...changed }), { mode: 0o600 })
+        await refuse()
+      }
+      writeFileSync(path, data)
+      writeFileSync(owner, '0 0 :99')
+      await refuse()
+      writeFileSync(owner, stamp)
+      for (const changed of [{ port: instance.port + 1 }, { cds_log_path: join(root, 'CDS.log') }, { display: ':0' }]) {
+        writeFileSync(record, JSON.stringify({ ...instance, ...changed }))
+        await refuse()
+      }
+    } finally {
+      chmodSync(dir, 0o700)
+      rmSync(path, { force: true })
+      writeFileSync(path, data, { mode: 0o600 })
+      writeFileSync(owner, stamp)
+      writeFileSync(record, JSON.stringify(instance))
+      await restarted.reclaimMaestro(id, boot, 'run')
+    }
+    expect(probeActivity).toHaveBeenCalledOnce()
+    expect(readdirSync(registry)).toEqual([String(gui.pid) + '.json'])
+  })
+
+  it('refuses busy, unknown, hanging or changed detached workers and releases the lock for retry', async () => {
+    const host = create()
+    const { instance } = await host.acquire({ ...project('first'), sessionId: 'a' })
+    const { instance_id: id, boot_id: boot } = instance
+    host.pinMaestro('a', id, 'run1')
+    host.pinMaestro('a', id, 'run2')
+    await host.dispose()
+    const record = join(registry, String(instance.pid) + '.json')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const probeActivity = vi.fn<NonNullable<VirtuosoPoolOptions['probeActivity']>>()
+      .mockResolvedValueOnce({ state: 'busy' })
+      .mockResolvedValueOnce({ state: 'unknown' })
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockImplementationOnce(async () => {
+        writeFileSync(record, JSON.stringify({ ...instance, port: instance.port + 1 }))
+        return { state: 'idle' }
+      })
+      .mockResolvedValue({ state: 'idle' })
+    const restarted = create({ probeActivity, activityProbeTimeoutMs: 50 })
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      await restarted.reclaimMaestro(id, boot, 'run2')
+      expect(warn).toHaveBeenCalledTimes(attempt)
+      expect(probeActivity).toHaveBeenCalledTimes(attempt)
+      expect(pids.every(pid => readProcStartTicks(pid) !== null)).toBe(true)
+    }
+    expect(probeActivity.mock.calls[2][1].aborted).toBe(true)
+    writeFileSync(record, JSON.stringify(instance))
+    const otherDisplay = create({ displayReady: () => false })
+    await otherDisplay.reclaimMaestro(id, boot, 'run2')
+    expect(warn).toHaveBeenCalledTimes(5)
+    const missingHelper = create({ env: { ...env, NOVOSENSE_BASE_DIR: join(root, 'missing') } })
+    const kill = vi.spyOn(process, 'kill')
+    await missingHelper.reclaimMaestro(id, boot, 'run2')
+    expect(warn).toHaveBeenCalledTimes(6)
+    expect(kill).not.toHaveBeenCalled()
+    expect(pids.every(pid => readProcStartTicks(pid) !== null)).toBe(true)
+    await restarted.reclaimMaestro(id, boot, 'run2')
+    expect(pids.map(readProcStartTicks)).toEqual([null, null])
+  })
+
+  it('bounds a refused SIGTERM and leaves the display and ownership intact while Virtuoso is alive', async () => {
+    const children: ChildProcess[] = []
+    const host = create({
+      spawnProcess(launch) {
+        const child = spawn('/bin/bash', ['-c', 'trap "" TERM; exec /bin/sleep 15'], {
+          env: launch.env, detached: true, stdio: 'ignore',
+        })
+        children.push(child)
+        pids.push(child.pid!)
+        if (launch.env.RB_INSTANCE_KIND) register(launch.cwd, child.pid, launch.env.DISPLAY, 29100, launch.env.CDS_LOG)
+        return child
+      },
+    })
+    const { instance } = await host.acquire({ ...project('first'), sessionId: 'a' })
+    const { instance_id: id, boot_id: boot } = instance
+    try {
+      await vi.waitFor(() => expect(pids.every(pid => readFileSync('/proc/' + pid + '/comm', 'utf8').trim() === 'sleep')).toBe(true))
+      host.pinMaestro('a', id, 'run')
+      await host.dispose()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const restarted = create()
+      let elapsed = 0
+      const time = vi.spyOn(performance, 'now').mockImplementation(() => elapsed += 6000)
+      await restarted.reclaimMaestro(id, boot, 'run')
+      time.mockRestore()
+      expect(warn).toHaveBeenCalledWith(expect.any(String), id, expect.stringContaining('退出超时'))
+      expect(pids.every(pid => readProcStartTicks(pid) !== null)).toBe(true)
+      expect(existsSync(join(dirname(instance.cds_log_path), 'maestro.json'))).toBe(true)
+    } finally {
+      await Promise.all(children.map(child => new Promise<void>(resolve => {
+        if (child.exitCode !== null || child.signalCode !== null) return resolve()
+        child.ref()
+        child.once('exit', () => resolve())
+        child.kill('SIGKILL')
+      })))
+    }
   })
 
   it('protects busy or unknown workers on idle TTL expiry with 60s -> 120s -> 240s -> 300s backoff and only retires on confirmed idle', async () => {
@@ -563,8 +908,11 @@ class VirtuosoClient:
     def _ensure_daemon_capabilities(self, deadline):
         return {'virtuoso_pid': ${process.pid}}
     def execute_skill(self, skill, timeout=2.5, retry_connect=False):
-        if skill == '1+1':
-            return SimpleNamespace(status='SUCCESS', ok=True, output='2')
+        if 'getVersion(t)' in skill:
+            return SimpleNamespace(status='SUCCESS', ok=True, output='(stub)')
+        assert '(errset (sevSession win))' in skill and '((null sev) (setq unknown t))' in skill
+        assert skill.index('((null (car sev)) nil)') < skill.index('(asiGetSession win)')
+        assert '(asiIsSimRunning (car asess))' in skill
         assert 'axlGetRunStatus' in skill and 'lessp (caar st) (cadar st)' in skill
         return SimpleNamespace(ok=os.environ.get('TEST_OK', '1') == '1', output=os.environ.get('TEST_OUT', '"IDLE"'), errors=[])
     def handshake_virtuoso_pid(self, timeout=5):
@@ -575,6 +923,13 @@ class VirtuosoClient:
     writeFileSync(join(stubDir, 'virtuoso_bridge', 'models.py'), `
 class ExecutionStatus:
     SUCCESS = 'SUCCESS'
+`)
+    mkdirSync(join(stubDir, 'virtuoso_bridge/virtuoso'))
+    writeFileSync(join(stubDir, 'virtuoso_bridge/virtuoso/skill_output.py'), `
+def is_single_complete_skill_list(raw):
+    return raw == '(stub)'
+def parse_sexpr(raw):
+    return ['${process.pid}', 'IC26.1-64b.42', '/eda/IC261', [], None]
 `)
     const idFile = join(proj.workspaceDir, 'identity.txt')
     writeFileSync(idFile, 'pid=1\n', { mode: 0o600 })
@@ -608,7 +963,7 @@ exec(compile(code, '<probe>', 'exec'), {'__name__': '__main__'})
       TEST_OK: '1',
       TEST_OUT: '"IDLE"',
     }
-    expect((await probeWorkerActivity(liveRec, pyEnv, ac.signal)).state).toBe('idle')
+    expect(await probeWorkerActivity(liveRec, pyEnv, ac.signal)).toMatchObject({ state: 'idle', observed: { ic: 'IC261' } })
     expect((await probeWorkerActivity(liveRec, { ...pyEnv, TEST_HANDSHAKE_PID: String(process.pid + 1) }, ac.signal)).state).toBe('unknown')
     expect((await probeWorkerActivity(liveRec, { ...pyEnv, TEST_OUT: '"BUSY"' }, ac.signal)).state).toBe('busy')
     expect((await probeWorkerActivity(liveRec, { ...pyEnv, TEST_OUT: '"UNKNOWN"' }, ac.signal)).state).toBe('unknown')

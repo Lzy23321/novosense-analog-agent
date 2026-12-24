@@ -113,6 +113,8 @@ export interface ManagedProcessOptions {
   env?: NodeJS.ProcessEnv
   signal?: AbortSignal
   maxWallTimeoutMs?: number
+  /** Optional full stdout limit for structured protocols. Reject truncated records. */
+  stdoutLimit?: number
   stallTimeoutMs?: number
   pollIntervalMs?: number
   graceMs?: number
@@ -147,7 +149,8 @@ export function spawnManaged(
   let checkingActivity = false
   let activityErrorReported = false
 
-  const stdoutTail = new BoundedTail()
+  let stdoutBytes = 0
+  const stdoutTail = new BoundedTail(opts.stdoutLimit)
   const stderrTail = new BoundedTail()
 
   const child: ChildProcessByStdio<Writable, Readable, Readable> = spawn(cmd, args, {
@@ -168,6 +171,10 @@ export function spawnManaged(
 
   child.stdout.on('data', (chunk: Buffer) => {
     lastActivityMs = performance.now()
+    if (opts.stdoutLimit && (stdoutBytes += chunk.length) > opts.stdoutLimit) {
+      stop('cancelled')
+      return
+    }
     stdoutTail.push(chunk)
   })
   child.stderr.on('data', (chunk: Buffer) => {

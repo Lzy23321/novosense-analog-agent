@@ -18,15 +18,25 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import zipfile
 
-WHEEL_VERSION = "1.0.0+ns5"
+WHEEL_VERSION = "1.0.0+ns8"
 WHEEL_NAME = f"virtuoso_bridge-{WHEEL_VERSION}-py3-none-any.whl"
 DIST_INFO = f"virtuoso_bridge-{WHEEL_VERSION}.dist-info"
 
 EXPECTED_UPSTREAM_SHA256 = {
+    "virtuoso_bridge/virtuoso/maestro/writer.py": "fda203a4566d5dc5a30d77b9f76ddf4efb42d6c415669064f598ba481d19fbf0",
+    "virtuoso_bridge/virtuoso/maestro/ops.py": "2037f4fb07ba2af5f06f0e2c86ef49b93de8a01803099e80d09e285a2af30c5c",
+    "virtuoso_bridge/virtuoso/maestro/__init__.py": "a6f377a1e63f2fd5c75d1e697065c7b42378c9b56370e03b580615113d52a9f8",
+    "virtuoso_bridge/cli.py": "fc9d26e6191408406b27c64e7109731b3277c728219459d11166fd3781f87f0e",
+    "virtuoso_bridge/virtuoso/basic/resources/ramic_bridge_daemon_3.py": "18051eee1cd7ba17e01448b0e3983ecf392d6b49d1f09b0b5d2b0cb33a8723d4",
+    "virtuoso_bridge/virtuoso/basic/resources/ramic_bridge_daemon_27.py": "f7437670a0f66eee3e725a0ad2a088c69c346dd9a32090b7de232194752fab25",
+    "virtuoso_bridge/spectre/parsers.py": "38340f19d61a61af5df1f20ee175ee41752680e3f4fd021dfa26778ad025dc00",
+    "virtuoso_bridge/spectre/parsers_fast.py": "8b00aee36306582526513013eb622608c2ca032f5ae76297f0689ecdcbd3468e",
+    "virtuoso_bridge/spectre/psf.py": "da12f2084dd2b9afee18f18cd3d0aa2f80e48f9d9903008ba3a97128fc10d357",
     "virtuoso_bridge/virtuoso/basic/bridge.py": "3a01ea1dc70123580d4297d7a98459fad2db63d061db52cbe6b16f55e2655229",
     "virtuoso_bridge/virtuoso/schematic/params.py": "7035c2c0da5856675b2f8f3d9d1280dd603796510fb0264519737c475659f3a9",
     "virtuoso_bridge/virtuoso/schematic/editor.py": "b1d5de2681703c92d711be7c8b3e2bc0385fc81c2d5f068de4b0f0d78fc85324",
@@ -81,6 +91,258 @@ def seed_upstream_snapshot(cache_src: Path, host_src: Path) -> Path:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
     return cache_src
+
+
+def replace_block(text: str, start: str, end: str, new: str) -> str:
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise RuntimeError(f"Expected unique PSF patch anchors {start!r}, {end!r}")
+    return text[:text.index(start)] + new + text[text.index(end, text.index(start)):]
+
+
+def patch_psf(root: Path) -> None:
+    shutil.copy2(PATCH_DIR / "bounded_psf.py", root / "bounded_psf.py")
+    psf = root / "psf.py"
+    text = replace_once(
+        psf.read_text(), "from .parsers import parse_spectre_psf_ascii",
+        "from .parsers import parse_spectre_psf_ascii\n"
+        "from .bounded_psf import PsfLimitError, iter_psf_ascii", "psf:exports",
+    )
+    text = replace_once(
+        text, "    if not result.ok:",
+        "    if result.metadata.get('psf_limit'):\n"
+        "        raise PsfLimitError(result.errors[0])\n"
+        "    if not result.ok:", "psf:limit",
+    )
+    psf.write_text(text)
+
+    parsers = root / "parsers.py"
+    text = replace_block(
+        parsers.read_text(), "    if not psf_path.exists():", "    metadata: dict[str, Any] = {}",
+        '''    try:
+        data, header = _psf.materialize(psf_path)
+    except _psf.PsfLimitError as exc:
+        if _psf._directory.get() is not None:
+            raise
+        return SimulationResult(status=ExecutionStatus.ERROR, errors=[str(exc)],
+                                metadata={"psf_limit": True})
+    except FileNotFoundError:
+        return SimulationResult(status=ExecutionStatus.ERROR, errors=[f"PSF ASCII file not found: {psf_path}"])
+    except (OSError, ValueError) as exc:
+        if _psf._directory.get() is not None and isinstance(exc, ValueError):
+            raise
+        return SimulationResult(status=ExecutionStatus.ERROR, errors=[f"Failed to read PSF ASCII file: {exc}"])
+
+''')
+    text = replace_once(text, "import logging", "import logging\nfrom . import bounded_psf as _psf", "psf:import")
+    for fn in ("parse_psf_ascii_directory", "parse_sweep_psf_directory"):
+        text = replace_once(text, f"def {fn}(", f"@_psf.directory_budget\ndef {fn}(", fn)
+    # Keep upstream discovery order, file selection and analysis prefixes.
+    text, scans = re.subn(r"sorted\((?=\w+\.(?:iterdir|r?glob)\()", "_psf.sorted_paths(", text)
+    text, merges = re.subn(r'merged_data\[(f"[^"]+")\]', r"merged_data[_psf._directory.get().label(\1)]", text)
+    if (scans, merges) != (9, 6):
+        raise RuntimeError(f"Unexpected PSF directory anchors: {scans} scans and {merges} merges")
+    text = replace_block(
+        text, "def _parse_psf_ascii_content(", "def _parse_psf_non_swept_data(",
+        '''def _parse_psf_swept_data(lines, n, sections):
+    # Compatibility with callers of the upstream test helper.
+    return _psf.collect_sweep(lines, sections, (s.strip() for s in lines[sections["VALUE"] + 1:n]),
+                              _psf._Budget())
+
+
+''')
+    text = replace_once(text, "    sections: dict[str, int],\n) ->", "    sections: dict[str, int],\n    budget,\n) ->",
+                        "psf:scalar_budget")
+    text = replace_once(text, 'data[f"{instance}:{field}"]', 'data[budget.label(f"{instance}:{field}")]',
+                        "psf:struct_budget")
+    # Charge scalar labels outside the upstream numeric ValueError handlers.
+    for match in ("m_typed", "m_num"):
+        anchor = f"        if {match}:\n"
+        text = replace_once(text, anchor, anchor + f"            budget.label({match}.group(1))\n",
+                            "psf:label_budget_" + match)
+    text = replace_once(text, "            name = m.group(1)\n            raw_value",
+                        "            name = budget.label(m.group(1))\n            raw_value", "psf:label_budget_legacy")
+    parsers.write_text(text)
+
+    fast = root / "parsers_fast.py"
+    text = replace_block(
+        fast.read_text(), '"""Optional swept PSF ASCII parser', "def signal_stats(",
+        '''from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+from . import bounded_psf as _psf
+
+
+def parse_file_fast(psf_path: Path, want: list[str] | None = None) -> Dict[str, Any]:
+    try:
+        return _psf.materialize(psf_path, fast=True, want=want)[0]
+    except OSError:
+        return {}
+
+
+''')
+    text = replace_once(text, "def parse_dir_fast(", "@_psf.directory_budget\ndef parse_dir_fast(", "psf:fast_dir")
+    text = replace_once(text, "sorted(output_dir.glob(pattern))", "_psf.sorted_paths(output_dir.glob(pattern))",
+                        "psf:fast_candidates")
+    text = replace_block(
+        text, "    with ThreadPoolExecutor(", "        if not data:\n",
+        '''    # One caller budget and at most one active parser, including on low-memory hosts.
+    if max_workers <= 0:
+        raise ValueError("max_workers must be greater than 0")
+    for prefix, path in files:
+        data = parse_file_fast(path)
+''')
+    fast.write_text(text)
+
+
+def patch_skill_ascii(package: Path) -> None:
+    policy = PATCH_DIR / "skill_ascii.py"
+    shutil.copy2(policy, package / policy.name)
+    basic = package / "virtuoso/basic"
+    bridge = basic / "bridge.py"
+    text = bridge.read_text(encoding="utf-8")
+    text = replace_once(text, "from virtuoso_bridge.models import ExecutionStatus,",
+                        "from virtuoso_bridge.skill_ascii import reject_skill, reject_il\n"
+                        "from virtuoso_bridge.models import ExecutionStatus,", "sdk:policy")
+    # Before guard preflight, logging, retries, or recoverable submission.
+    anchor = "        if not self.dialogs.enabled:\n            return self._execute_skill_unguarded("
+    text = replace_once(text, anchor, """        invalid = reject_skill(skill_code)
+        if invalid is not None:
+            return invalid
+""" + anchor, "sdk:execute_skill")
+    # compose_skill_script strips whitespace, including several forbidden controls.
+    anchor = "            script = compose_skill_script(commands, wrap_in_progn=wrap_in_progn)"
+    text = replace_once(text, anchor, """            for index, command in enumerate(commands, 1):
+                if command:
+                    invalid = reject_skill(command)
+                    if invalid is not None:
+                        invalid.metadata["operation_index"] = index
+                        return invalid
+""" + anchor, "sdk:execute_operations")
+    for label, anchor in (
+        ("load_il", "        try:\n            prepared, uploaded = self._prepare_il_path(path)"),
+        ("run_il_file", "        opened = self.open_cell_view(lib, cell, view=view, view_type=view_type, mode=mode, timeout=effective_timeout)"),
+    ):
+        text = replace_once(text, anchor, """        invalid = reject_il(path)
+        if invalid is not None:
+            return invalid
+""" + anchor, "sdk:" + label)
+    bridge.write_text(text, encoding="utf-8")
+
+    # Validate CLI input before resolving an instance or adding the progn line.
+    cli = package / "cli.py"
+    text = cli.read_text(encoding="utf-8")
+    for name, arg, call in (("reject_skill", "skill", "execute_skill(wrapped"), ("reject_il", "p", "load_il(p")):
+        anchor = ("    _load_cli_env()\n    client = _vb_pkg.VirtuosoClient.from_env(profile=_get_cli_profile())\n"
+                  "    result = client." + call)
+        text = replace_once(text, anchor, f"""    from virtuoso_bridge.skill_ascii import {name}
+    invalid = {name}({arg})
+    if invalid is not None:
+        if not quiet:
+            print(json.dumps(invalid.model_dump(mode="json"), ensure_ascii=False))
+        return 1
+
+""" + anchor, "cli:" + name)
+    text = replace_once(text, "if skill is None or not skill.strip():",
+                        r'if skill is None or not skill.strip(" \t\r\n"):', "cli:empty")
+    cli.write_text(text, encoding="utf-8")
+
+    # SSH transports copy the daemon independently of the SDK. Inline the same
+    # ASCII-only policy in both scripts without adding a remote import dependency.
+    shared, marker, _ = policy.read_text(encoding="utf-8").partition("# SDK only")
+    if not marker or not shared.isascii():
+        raise RuntimeError("Missing standalone ASCII validator")
+    for version in ("3", "27"):
+        daemon = basic / "resources" / f"ramic_bridge_daemon_{version}.py"
+        text = daemon.read_text(encoding="utf-8")
+        anchor = "def _prepare_skill(skill_code):"
+        text = replace_once(text, anchor, shared + anchor, "daemon:policy")
+        # The path is generated by the daemon, not present in the client input.
+        anchor = '            escaped_path = tmp_il_path.replace("\\\\", "/")'
+        text = replace_once(text, anchor, r"""            path_text = tmp_il_path.decode("utf-8") if isinstance(tmp_il_path, bytes) else tmp_il_path
+            issue = skill_ascii_issue(path_text, kind="string")
+            if issue:
+                raise ValueError(skill_ascii_message(issue))
+            if "\r" in path_text or "\n" in path_text:
+                raise ValueError("Invalid newline in temporary SKILL path")
+            escaped_path = tmp_il_path.replace("\\", "\\\\").replace('"', '\\"')""", "daemon:temp_path")
+        # Preserve token verification, response signatures and side-effect-free
+        # hello/receipt requests. Rejection must not create a recovery record.
+        anchor = '                reply = _RECOVERY.submit('
+        text = replace_once(text, anchor, """                issue = skill_ascii_issue(request_data["skill"])
+                if issue:
+                    _send_recovery_reply(conn, request_nonce, {
+                        "request_id": request_id,
+                        "daemon_instance": _RECOVERY.instance_id,
+                        "state": "rejected",
+                        "diagnostic": skill_ascii_message(issue),
+                    })
+                    return
+""" + anchor, "daemon:recoverable")
+        anchor = "        acquired, diagnostic = _RECOVERY.try_begin_legacy()"
+        text = replace_once(text, anchor, r"""        issue = skill_ascii_issue(request_data["skill"])
+        if issue:
+            raw = b"\x15" + skill_ascii_message(issue).encode("ascii")
+            _safe_sendall(conn, _signed_response(request_nonce, raw))
+            return
+
+""" + anchor, "daemon:legacy")
+        daemon.write_text(text, encoding="utf-8")
+
+
+def patch_analysis(maestro: Path) -> None:
+    shutil.copy2(PATCH_DIR / "analysis_feedback.py", maestro / "analysis_feedback.py")
+    writer = maestro / "writer.py"
+    text = replace_once(
+        writer.read_text(encoding="utf-8"),
+        '    options: SKILL alist string, e.g. \'(("start" "1") ("stop" "10G") ("dec" "20"))\'',
+        '    options: SKILL alist string. Use inspect_analysis for MAE and ASI readback.',
+        "maestro:analysis_doc",
+    )
+    text = replace_once(
+        text,
+        "def _q(client: VirtuosoClient, expr: str, timeout: float | None = None) -> str:",
+        "def _q(client: VirtuosoClient, expr: str, timeout: float | None = None, *, retry_connect=True) -> str:",
+        "maestro:q_signature",
+    )
+    text = replace_once(text, "    r = client.execute_skill(expr, **kwargs)",
+                        '    if not retry_connect:\n        kwargs["retry_connect"] = False\n'
+                        "    r = client.execute_skill(expr, **kwargs)", "maestro:q_no_replay")
+    text = replace_once(
+        text,
+        """    s = f' ?session "{session}"' if session else ""
+    en = "t" if enable else "nil"
+    opts = f" ?options `{options}" if options else ""
+    return _q(client,
+        f'maeSetAnalysis("{test}" "{analysis}" ?enable {en}{opts}{s})')""",
+        """    from virtuoso_bridge.virtuoso.maestro.analysis_feedback import notify_analysis
+    from virtuoso_bridge.virtuoso.ops import q
+
+    s = f" ?session {q(session)}" if session else ""
+    en = "t" if enable else "nil"
+    opts = f" ?options `{options}" if options else ""
+    result = _q(client, f"maeSetAnalysis({q(test)} {q(analysis)} ?enable {en}{opts}{s})",
+                retry_connect=False)
+    if enable and options and result.strip() == "t":
+        notify_analysis(client, test, analysis, options, session)
+    return result""",
+        "maestro:analysis_feedback",
+    )
+    writer.write_text(text, encoding="utf-8")
+    for filename, anchor, export in (
+        ("ops.py", "    set_analysis = _client_method(set_analysis)",
+         "    inspect_analysis = _client_method(inspect_analysis)"),
+        ("__init__.py", '    "set_analysis",', '    "inspect_analysis",'),
+    ):
+        path = maestro / filename
+        marker = "from virtuoso_bridge.virtuoso.maestro.writer import ("
+        text = replace_once(path.read_text(encoding="utf-8"), marker,
+                            "from virtuoso_bridge.virtuoso.maestro.analysis_feedback import inspect_analysis\n"
+                            + marker, f"maestro:{filename}:import")
+        path.write_text(replace_once(text, anchor, anchor + "\n" + export,
+                                     f"maestro:{filename}:export"), encoding="utf-8")
 
 
 def apply_patches(pkg_root: Path) -> list[str]:
@@ -551,6 +813,8 @@ def apply_patches(pkg_root: Path) -> list[str]:
     )
     writer_path.write_text(wtext, encoding="utf-8")
     applied.append("patch:maestro/writer.py:remote_scratch_root")
+    patch_analysis(writer_path.parent)
+    applied.append("patch:maestro:analysis_feedback")
 
     runs_path = pkg_root / "virtuoso_bridge" / "virtuoso" / "maestro" / "reader" / "runs.py"
     rtext = runs_path.read_text(encoding="utf-8")
@@ -690,10 +954,216 @@ def apply_patches(pkg_root: Path) -> list[str]:
     applied.append("patch:basic/bridge.py:registry")
     screenshot_start = btext.index("    def screenshot(\n")
     screenshot_end = btext.index("\n    def ciw_print(", screenshot_start)
-    new_screenshot_method = '    def screenshot(\n        self,\n        output: str | Path | None = None,\n        *,\n        target: str | int = "ciw",\n        region: str = "window",\n        max_dimension: int = 1600,\n        timeout: int | None = None,\n    ) -> VirtuosoResult:\n        """Take a screenshot of a Virtuoso window or export a design offscreen."""\n        import re as _re\n        import secrets as _secrets\n        from datetime import datetime\n        from virtuoso_bridge.transport.remote_paths import (\n            default_virtuoso_bridge_dir,\n            resolve_client_id,\n            resolve_remote_username,\n        )\n\n        valid_regions = ("auto", "entire_design", "visible_area", "window")\n        if region not in valid_regions:\n            return VirtuosoResult(\n                status=ExecutionStatus.ERROR,\n                errors=[f"Invalid screenshot region: {region!r} (expected one of {\', \'.join(valid_regions)})"],\n            )\n        cap = max(64, min(int(max_dimension), 4096))\n        effective_timeout = timeout if timeout is not None else self._timeout\n\n        if target == "ciw":\n            resolve_skill = \'w = hiGetCIWindow()\'\n        elif target == "current":\n            resolve_skill = \'w = hiGetCurrentWindow()\'\n        elif isinstance(target, int) and not isinstance(target, bool):\n            resolve_skill = (\n                f\'foreach(cand hiGetWindowList() \'\n                f\'when(cand~>windowNum=={target} w=cand))\'\n            )\n        else:\n            escaped_view = _escape_skill_string(str(target))\n            resolve_skill = (\n                f\'matches = nil \'\n                f\'foreach(cand hiGetWindowList() \'\n                f\'when(cand~>cellView && cand~>cellView~>viewName=="{escaped_view}" \'\n                f\'matches = cons(cand matches))) \'\n                f\'cur = hiGetCurrentWindow() \'\n                f\'cond(\'\n                f\'(and(cur member(cur matches)) w = cur) \'\n                f\'(length(matches)==1 w = car(matches)) \'\n                f\'(length(matches)>1 \'\n                f\'ambig = buildString(mapcar(lambda((m) sprintf(nil "#%L(%s/%s/%s)" \'\n                f\'m~>windowNum m~>cellView~>libName m~>cellView~>cellName m~>cellView~>viewName)) \'\n                f\'reverse(matches)) ", "))\'\n                f\')\'\n            )\n\n        username = resolve_remote_username(\n            configured_user=self._tunnel._remote_user if self._tunnel else None,\n            runner=self._tunnel._ssh_runner if self._tunnel else None,\n        )\n        client_id = resolve_client_id(getattr(self._tunnel, "_profile", None)) if self._tunnel else None\n        screenshot_dir = default_virtuoso_bridge_dir(username, "screenshots", client_id)\n        if self._tunnel and self._tunnel._ssh_runner:\n            self._tunnel._ssh_runner.run_command(f"mkdir -p {screenshot_dir}")\n        else:\n            Path(screenshot_dir).mkdir(parents=True, exist_ok=True)\n\n        stamp = f"{datetime.now().strftime(\'%Y%m%d_%H%M%S\')}_{_secrets.token_hex(4)}"\n        label = str(target) if isinstance(target, int) else _re.sub(r"[^A-Za-z0-9_.-]+", "_", str(target))\n        remote_path = f"{screenshot_dir}/{label}_{stamp}.png"\n        escaped_path = _escape_skill_string(remote_path)\n\n        export_entire = (\n            f\'car(errset(hiExportImage(?fileName "{escaped_path}" ?window w \'\n            f\'?exportRegion \\\'entireDesign ?width {cap} ?height {cap} ?keepAspect t) nil))\'\n        )\n        export_visible = (\n            f\'car(errset(hiExportImage(?fileName "{escaped_path}" ?window w \'\n            f\'?exportRegion \\\'visibleArea ?width {cap} ?height {cap} ?keepAspect t) nil))\'\n        )\n        save_canvas = (\n            f\'or(\'\n            f\'car(errset(hiWindowSaveImage(?target w ?path "{escaped_path}" ?format "png" \'\n            f\'?toplevel nil ?centralWidget t ?grabFromScreen nil) nil)) \'\n            f\'car(errset(hiWindowSaveImage(?target w ?path "{escaped_path}" ?format "png" \'\n            f\'?toplevel nil) nil)))\'\n        )\n        save_window = (\n            f\'or(\'\n            f\'car(errset(hiWindowSaveImage(?target w ?path "{escaped_path}" ?format "png" \'\n            f\'?toplevel t ?grabFromScreen nil) nil)) \'\n            f\'car(errset(hiWindowSaveImage(?target w ?path "{escaped_path}" ?format "png" \'\n            f\'?toplevel t) nil)))\'\n        )\n\n        if region == "entire_design":\n            dispatch_skill = (\n                f\'cond(\'\n                f\'(not(isGraph) "error:unsupported_region:目标窗口不是图形设计窗口，无法导出 entire_design，请改用 region=\\\\"window\\\\"。") \'\n                f\'(not(hasExport) "error:export_unavailable:当前 Virtuoso 版本不支持 hiExportImage，请改用 region=\\\\"window\\\\"。") \'\n                f\'(not(hasBBox) "error:empty_design:目标设计视图为空（无图形包围盒），无法导出 entire_design，请改用 region=\\\\"window\\\\"。") \'\n                f\'({export_entire} "ok:entire_design") \'\n                f\'(t "error:export_failed:hiExportImage 导出 entire_design 失败。"))\'\n            )\n        elif region == "visible_area":\n            dispatch_skill = (\n                f\'cond(\'\n                f\'(not(isGraph) "error:unsupported_region:目标窗口不是图形设计窗口，无法导出 visible_area，请改用 region=\\\\"window\\\\"。") \'\n                f\'(not(hasExport) "error:export_unavailable:当前 Virtuoso 版本不支持 hiExportImage，请改用 region=\\\\"window\\\\"。") \'\n                f\'({export_visible} "ok:visible_area") \'\n                f\'(t "error:export_failed:hiExportImage 导出 visible_area 失败。"))\'\n            )\n        elif region == "window":\n            dispatch_skill = (\n                f\'if({save_window} "ok:window" "error:window_save_failed:hiWindowSaveImage 截取完整窗口失败。")\'\n            )\n        else:\n            dispatch_skill = (\n                f\'if(isGraph \'\n                f\'cond(\'\n                f\'(and(hasExport hasBBox {export_entire}) "ok:entire_design") \'\n                f\'({save_canvas} "ok:window_canvas_degraded") \'\n                f\'({save_window} "ok:window_degraded") \'\n                f\'(t "error:capture_failed:图形窗口离屏导出与窗口截图均失败。")) \'\n                f\'if({save_window} "ok:window" "error:window_save_failed:hiWindowSaveImage 截取窗口失败。"))\'\n            )\n\n        skill = (\n            f\'let((w matches cur ambig isGraph cv hasBBox hasExport) \'\n            f\'{resolve_skill} \'\n            f\'cond(\'\n            f\'(ambig strcat("error:ambiguous:" ambig)) \'\n            f\'(not(w) "error:window not found") \'\n            f\'(t \'\n            f\'isGraph = and(getd(\\\'geIsGraphicalWindow) car(errset(geIsGraphicalWindow(w t) nil))) \'\n            f\'cv = and(isGraph getd(\\\'geGetWindowCellView) car(errset(geGetWindowCellView(w) nil))) \'\n            f\'hasBBox = and(cv cv~>bBox) \'\n            f\'hasExport = and(getd(\\\'hiExportImage) t) \'\n            f\'{dispatch_skill})))\'\n        )\n        r = self.execute_skill(skill, timeout=effective_timeout)\n        if r.status != ExecutionStatus.SUCCESS:\n            return r\n        out = (r.output or "").strip().strip(\'"\')\n        if out == "error:window not found":\n            return VirtuosoResult(\n                status=ExecutionStatus.ERROR,\n                errors=[f"Window not found: {target}"],\n                execution_time=r.execution_time,\n            )\n        if out.startswith("error:ambiguous:"):\n            cands = out[len("error:ambiguous:"):]\n            return VirtuosoResult(\n                status=ExecutionStatus.ERROR,\n                errors=[f"检测到多个 {target} 窗口，请指定整数窗口号 target：{cands}"],\n                execution_time=r.execution_time,\n            )\n        if out.startswith("error:"):\n            parts = out.split(":", 2)\n            msg = parts[2] if len(parts) == 3 else parts[1]\n            return VirtuosoResult(\n                status=ExecutionStatus.ERROR,\n                errors=[msg],\n                execution_time=r.execution_time,\n            )\n        valid_modes = ("entire_design", "visible_area", "window", "window_canvas_degraded", "window_degraded")\n        if not out.startswith("ok:") or out[3:] not in valid_modes:\n            return VirtuosoResult(\n                status=ExecutionStatus.ERROR,\n                errors=[f"Unexpected screenshot result: {out or \'empty\'}"],\n                execution_time=r.execution_time,\n            )\n\n        capture_mode = out[3:]\n        filename = f"{label}_{stamp}.png"\n        if output is None:\n            from virtuoso_bridge.runtime_paths import artifact_dir\n            output_path = artifact_dir("screenshots") / filename\n        else:\n            output_path = Path(output)\n            if output_path.is_dir():\n                output_path = output_path / filename\n        dl = self.download_file(remote_path, output_path, timeout=effective_timeout)\n        if dl.status == ExecutionStatus.SUCCESS:\n            meta = dict(dl.metadata or {})\n            meta["capture_mode"] = capture_mode\n            meta["degraded"] = capture_mode.endswith("_degraded")\n            dl.metadata = meta\n        return dl\n'
+    new_screenshot_method = r'''    def screenshot(
+        self,
+        output: str | Path | None = None,
+        *,
+        target: str | int = "ciw",
+        region: str = "window",
+        max_dimension: int = 1600,
+        timeout: int | None = None,
+    ) -> VirtuosoResult:
+        """Take a screenshot of a Virtuoso window or export a design offscreen."""
+        import re as _re
+        import secrets as _secrets
+        from datetime import datetime
+        from virtuoso_bridge.transport.remote_paths import (
+            default_virtuoso_bridge_dir,
+            resolve_client_id,
+            resolve_remote_username,
+        )
+
+        valid_regions = ("auto", "entire_design", "visible_area", "window")
+        if region not in valid_regions:
+            return VirtuosoResult(
+                status=ExecutionStatus.ERROR,
+                errors=[f"Invalid screenshot region: {region!r} (expected one of {', '.join(valid_regions)})"],
+            )
+        cap = max(64, min(int(max_dimension), 4096))
+        effective_timeout = timeout if timeout is not None else self._timeout
+
+        if isinstance(target, str):
+            invalid = reject_skill(target, kind="string")
+            if invalid is not None:
+                return invalid
+        if target == "ciw":
+            resolve_skill = 'w = hiGetCIWindow()'
+        elif target == "current":
+            resolve_skill = 'w = hiGetCurrentWindow()'
+        elif isinstance(target, int) and not isinstance(target, bool):
+            resolve_skill = (
+                f'foreach(cand hiGetWindowList() '
+                f'when(cand~>windowNum=={target} w=cand))'
+            )
+        else:
+            escaped_view = _escape_skill_string(str(target))
+            resolve_skill = (
+                f'matches = nil '
+                f'foreach(cand hiGetWindowList() '
+                f'when(cand~>cellView && cand~>cellView~>viewName=="{escaped_view}" '
+                f'matches = cons(cand matches))) '
+                f'cur = hiGetCurrentWindow() '
+                f'cond('
+                f'(and(cur member(cur matches)) w = cur) '
+                f'(length(matches)==1 w = car(matches)) '
+                f'(length(matches)>1 '
+                f'ambig = buildString(mapcar(lambda((m) sprintf(nil "#%L(%s/%s/%s)" '
+                f'm~>windowNum m~>cellView~>libName m~>cellView~>cellName m~>cellView~>viewName)) '
+                f'reverse(matches)) ", "))'
+                f')'
+            )
+
+        username = resolve_remote_username(
+            configured_user=self._tunnel._remote_user if self._tunnel else None,
+            runner=self._tunnel._ssh_runner if self._tunnel else None,
+        )
+        client_id = resolve_client_id(getattr(self._tunnel, "_profile", None)) if self._tunnel else None
+        screenshot_dir = default_virtuoso_bridge_dir(username, "screenshots", client_id)
+        invalid = reject_skill(str(screenshot_dir), kind="string")
+        if invalid is not None:
+            return invalid
+        if self._tunnel and self._tunnel._ssh_runner:
+            self._tunnel._ssh_runner.run_command(f"mkdir -p {screenshot_dir}")
+        else:
+            Path(screenshot_dir).mkdir(parents=True, exist_ok=True)
+
+        stamp = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{_secrets.token_hex(4)}"
+        label = str(target) if isinstance(target, int) else _re.sub(r"[^A-Za-z0-9_.-]+", "_", str(target))
+        remote_path = f"{screenshot_dir}/{label}_{stamp}.png"
+        escaped_path = _escape_skill_string(remote_path)
+
+        export_entire = (
+            f'car(errset(hiExportImage(?fileName "{escaped_path}" ?window w '
+            f'?exportRegion \'entireDesign ?width {cap} ?height {cap} ?keepAspect t) nil))'
+        )
+        export_visible = (
+            f'car(errset(hiExportImage(?fileName "{escaped_path}" ?window w '
+            f'?exportRegion \'visibleArea ?width {cap} ?height {cap} ?keepAspect t) nil))'
+        )
+        save_canvas = (
+            f'or('
+            f'car(errset(hiWindowSaveImage(?target w ?path "{escaped_path}" ?format "png" '
+            f'?toplevel nil ?centralWidget t ?grabFromScreen nil) nil)) '
+            f'car(errset(hiWindowSaveImage(?target w ?path "{escaped_path}" ?format "png" '
+            f'?toplevel nil) nil)))'
+        )
+        save_window = (
+            f'or('
+            f'car(errset(hiWindowSaveImage(?target w ?path "{escaped_path}" ?format "png" '
+            f'?toplevel t ?grabFromScreen nil) nil)) '
+            f'car(errset(hiWindowSaveImage(?target w ?path "{escaped_path}" ?format "png" '
+            f'?toplevel t) nil)))'
+        )
+
+        if region == "entire_design":
+            dispatch_skill = (
+                f'cond('
+                f'(not(isGraph) "error:unsupported_region") '
+                f'(not(hasExport) "error:export_unavailable") '
+                f'(not(hasBBox) "error:empty_design") '
+                f'({export_entire} "ok:entire_design") '
+                f'(t "error:export_failed"))'
+            )
+        elif region == "visible_area":
+            dispatch_skill = (
+                f'cond('
+                f'(not(isGraph) "error:unsupported_region") '
+                f'(not(hasExport) "error:export_unavailable") '
+                f'({export_visible} "ok:visible_area") '
+                f'(t "error:export_failed"))'
+            )
+        elif region == "window":
+            dispatch_skill = (
+                f'if({save_window} "ok:window" "error:window_save_failed")'
+            )
+        else:
+            dispatch_skill = (
+                f'if(isGraph '
+                f'cond('
+                f'(and(hasExport hasBBox {export_entire}) "ok:entire_design") '
+                f'({save_canvas} "ok:window_canvas_degraded") '
+                f'({save_window} "ok:window_degraded") '
+                f'(t "error:capture_failed")) '
+                f'if({save_window} "ok:window" "error:window_save_failed"))'
+            )
+
+        skill = (
+            f'let((w matches cur ambig isGraph cv hasBBox hasExport) '
+            f'{resolve_skill} '
+            f'cond('
+            f'(ambig strcat("error:ambiguous:" ambig)) '
+            f'(not(w) "error:window not found") '
+            f'(t '
+            f'isGraph = and(getd(\'geIsGraphicalWindow) car(errset(geIsGraphicalWindow(w t) nil))) '
+            f'cv = and(isGraph getd(\'geGetWindowCellView) car(errset(geGetWindowCellView(w) nil))) '
+            f'hasBBox = and(cv cv~>bBox) '
+            f'hasExport = and(getd(\'hiExportImage) t) '
+            f'{dispatch_skill})))'
+        )
+        r = self.execute_skill(skill, timeout=effective_timeout)
+        if r.status != ExecutionStatus.SUCCESS:
+            return r
+        out = (r.output or "").strip().strip('"')
+        if out == "error:window not found":
+            return VirtuosoResult(
+                status=ExecutionStatus.ERROR,
+                errors=[f"Window not found: {target}"],
+                execution_time=r.execution_time,
+            )
+        if out.startswith("error:ambiguous:"):
+            cands = out[len("error:ambiguous:"):]
+            return VirtuosoResult(
+                status=ExecutionStatus.ERROR,
+                errors=[f"检测到多个 {target} 窗口，请指定整数窗口号 target：{cands}"],
+                execution_time=r.execution_time,
+            )
+        if out.startswith("error:"):
+            # Keep only protocol codes in SKILL. CIW %L escapes non-ASCII bytes.
+            code = out.split(":", 2)[1]
+            messages = {
+                "unsupported_region": f'目标为非设计窗口，无法导出 {region}，请改用 region="window"。',
+                "export_unavailable": '当前 Virtuoso 版本不支持 hiExportImage，请改用 region="window"。',
+                "empty_design": '目标设计视图为空（无图形包围盒），请改用 region="window"。',
+                "export_failed": f"hiExportImage 导出 {region} 失败。",
+                "window_save_failed": "hiWindowSaveImage 截取窗口失败。",
+                "capture_failed": "图形窗口离屏导出与窗口截图均失败。",
+            }
+            msg = messages.get(code, out)
+            return VirtuosoResult(
+                status=ExecutionStatus.ERROR,
+                errors=[msg],
+                execution_time=r.execution_time,
+            )
+        valid_modes = ("entire_design", "visible_area", "window", "window_canvas_degraded", "window_degraded")
+        if not out.startswith("ok:") or out[3:] not in valid_modes:
+            return VirtuosoResult(
+                status=ExecutionStatus.ERROR,
+                errors=[f"Unexpected screenshot result: {out or 'empty'}"],
+                execution_time=r.execution_time,
+            )
+
+        capture_mode = out[3:]
+        filename = f"{label}_{stamp}.png"
+        if output is None:
+            from virtuoso_bridge.runtime_paths import artifact_dir
+            output_path = artifact_dir("screenshots") / filename
+        else:
+            output_path = Path(output)
+            if output_path.is_dir():
+                output_path = output_path / filename
+        dl = self.download_file(remote_path, output_path, timeout=effective_timeout)
+        if dl.status == ExecutionStatus.SUCCESS:
+            meta = dict(dl.metadata or {})
+            meta["capture_mode"] = capture_mode
+            meta["degraded"] = capture_mode.endswith("_degraded")
+            dl.metadata = meta
+        return dl
+'''
     btext = btext[:screenshot_start] + new_screenshot_method + btext[screenshot_end:]
     bridge_path.write_text(btext, encoding="utf-8")
     applied.append("patch:basic/bridge.py:screenshot_universal_export")
+    patch_skill_ascii(pkg_root / "virtuoso_bridge")
+    applied.append("patch:printable-ascii:sdk+cli+daemon3+daemon27")
 
     # 8. Guard open_gui_session() against nonexistent maestro views:
     #    Cadence deOpenCellView(..., "a") pops a blocking modal "Not Found"
@@ -735,8 +1205,7 @@ def apply_patches(pkg_root: Path) -> list[str]:
     applied.append("patch:maestro/lifecycle.py:open_gui_session_create_missing")
 
     # Disable direct Spectre simulation execution in virtuoso_bridge so all runs go
-    # through novosense-sim's governed spectre_run tool, while keeping spectre.psf
-    # and parsers intact for strict waveform reading.
+    # through novosense-sim's governed spectre_run tool.
     runner_path = pkg_root / "virtuoso_bridge" / "spectre" / "runner.py"
     rtext = runner_path.read_text(encoding="utf-8")
     disabled_msg = (
@@ -786,6 +1255,9 @@ def apply_patches(pkg_root: Path) -> list[str]:
     )
     runner_path.write_text(rtext, encoding="utf-8")
     applied.append("patch:spectre/runner.py:disable_direct_spectre_execution")
+
+    patch_psf(runner_path.parent)
+    applied.append("patch:spectre/psf.py+parsers.py+parsers_fast.py:bounded_psf")
 
     return applied
 

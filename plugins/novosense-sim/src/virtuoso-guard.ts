@@ -48,7 +48,75 @@ export interface VirtuosoDialogInfo {
   readonly suggested_action?: string | null
 }
 
+export interface VirtuosoVersion {
+  version: string
+  ic: string | null
+  isr: string | null
+  installRoot: string
+  functions: string[]
+}
+
+const nullableString = { oneOf: [{ type: 'string' }, { type: 'null' }] } as const
+export const virtuosoVersionSchema = {
+  version: { type: 'string' }, ic: nullableString, isr: nullableString,
+  installRoot: { type: 'string' }, functions: { type: 'array', items: { type: 'string' } },
+} as const
+
+const capabilities = [
+  'maeGetSessions', 'maeGetSetup', 'axlIsSessionReadOnly', 'maeGetJobControlMode',
+  'maeGetJobPolicy', 'maeGetJobPolicyByName', 'maeHasTestJobPolicy', 'maeGetAllJobPolicies',
+  'axlGetSessionLibName', 'axlGetSessionCellName', 'axlGetSessionViewName', 'axlGetMainSetupDB',
+  'axlGetResultsLocation', 'maeGetTestSession', 'asiGetHighPerformanceOptionVal', 'asiSetHighPerformanceOptionVal',
+  'maeExportOutputView', 'axlGetRunStatus', 'maeSetJobPolicy', 'maeRunSimulation', 'maeStopSimulation', 'maeGetMappingForJobAndPoint',
+]
+
+export function parseVirtuosoVersion(version: string) {
+  // IC6.1.8-64b.500.32 and IC26.1-64b.42 are builds. Neither suffix identifies an ISR.
+  const tags = new Set(Array.from(version.matchAll(/\bIC(6\.\d\.\d|\d{2}\.\d|\d{3})\b/gi), m => 'IC' + m[1].replaceAll('.', '')))
+  const patches = new Set(Array.from(version.matchAll(/\bISR[ ._-]?(\d+)\b/gi), m => 'ISR' + m[1]))
+  return { ic: tags.size === 1 ? [...tags][0] : null, isr: patches.size === 1 ? [...patches][0] : null }
+}
+
+// Match the run snapshot. Inheritance requires an explicit negative maeHasTestJobPolicy result.
+function policyQuery(session?: string) {
+  if (session !== undefined && (typeof session !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(session))) {
+    throw new Error('无效的 Maestro 会话名')
+  }
+  const selected = session === undefined ? 'when(length(nsSessions)==1 car(nsSessions))' : JSON.stringify(session)
+  return `let((nsSessions nsSession nsMode nsEditing nsTests nsRows nsPolicy)
+    nsSessions=when(isCallable('maeGetSessions) maeGetSessions())
+    nsSession=${selected}
+    when(nsSession && member(nsSession nsSessions)
+      nsEditing=when(isCallable('axlIsSessionReadOnly) errset(axlIsSessionReadOnly(nsSession) nil))
+      nsMode=when(isCallable('maeGetJobControlMode) car(errset(maeGetJobControlMode(?session nsSession) nil)))
+      nsTests=when(isCallable('maeGetSetup)
+        car(errset(maeGetSetup(?session nsSession ?typeName "tests" ?enabled t) nil)))
+      when(length(nsTests)>128 nsTests=nil)
+      foreach(nsTest when(isCallable('maeGetJobPolicy) cons(nil nsTests))
+        foreach(nsType list("simulation" "netlisting")
+          nsPolicy=car(errset(if(nsTest && maeHasTestJobPolicy(nsTest ?session nsSession) then
+            maeGetJobPolicy(?session nsSession ?testName nsTest ?jobType nsType)
+          else
+            maeGetJobPolicy(?session nsSession ?jobType nsType)) nil))
+          when(nsPolicy
+            nsRows=cons(list(nsTest nsType nsPolicy->name nsPolicy->jobqueue nsPolicy->distributionmethod
+              nsPolicy->maxjobs nsPolicy->defaultcpuvalue) nsRows))))
+      list(nsSession nsEditing nsMode nsTests reverse(nsRows))))`
+}
+
+function probeSkill(pid: number | undefined, maestro?: { session?: string }) {
+  const query = maestro ? `car(errset(${policyQuery(maestro.session)} nil))` : 'nil'
+  return `let((nsPid nsFunctions)
+    nsPid=ipcGetPid()
+    when(${pid ? `nsPid==${pid}` : 't'}
+      foreach(nsFn '(${capabilities.join(' ')})
+        when(isCallable(nsFn) nsFunctions=cons(symbolToString(nsFn) nsFunctions)))
+      list(nsPid getVersion(t) cdsGetInstPath() reverse(nsFunctions) ${query})))`
+}
+
 export interface VirtuosoProbeResult {
+  readonly observed?: VirtuosoVersion
+  readonly maestro?: unknown
   readonly connected: boolean
   readonly instance_id?: string
   readonly candidates?: readonly VirtuosoInstanceSummary[]
@@ -95,6 +163,7 @@ export interface VirtuosoDismissResult {
 }
 
 export interface VirtuosoProbeOptions extends VirtuosoSelectionCriteria {
+  readonly maestro?: { session?: string }
   readonly allowedManagedIds?: ReadonlySet<string>
   readonly targetPort?: number
   readonly targetDisplay?: string
@@ -159,7 +228,7 @@ function resolveBridgeTarget(options: VirtuosoProbeOptions) {
     if (!local) {
       error = '当前远程主机已固定，无法按 instance_id 选择本机实例。'
     } else {
-      const instances = listRegisteredVirtuosoInstances({ env })
+      const instances = listRegisteredVirtuosoInstances({ env, pruneStale: false })
       const selection = selectVirtuosoInstance(instances, { instanceId: options.instanceId })
       instance = selection.instance
       if (!instance) {
@@ -173,7 +242,7 @@ function resolveBridgeTarget(options: VirtuosoProbeOptions) {
       }
     }
   } else if (explicitTargetPort === undefined && !forcedEnvOverride && local) {
-    const instances = listRegisteredVirtuosoInstances({ env })
+    const instances = listRegisteredVirtuosoInstances({ env, pruneStale: false })
     const selection = selectVirtuosoInstance(instances, options)
     instance = selection.instance
     if (selection.status === 'ambiguous') {
@@ -190,7 +259,7 @@ function resolveBridgeTarget(options: VirtuosoProbeOptions) {
   if (!error && options.allowedManagedIds !== undefined && local) {
     let managedTarget = instance?.kind === 'managed_xvfb' ? instance : undefined
     if (!managedTarget) {
-      const registeredAll = listRegisteredVirtuosoInstances({ env })
+      const registeredAll = listRegisteredVirtuosoInstances({ env, pruneStale: false })
       managedTarget = registeredAll.find(record => record.kind === 'managed_xvfb' && record.port === port)
     }
     if (managedTarget && !options.allowedManagedIds.has(managedTarget.instance_id)) {
@@ -392,15 +461,30 @@ const PY_PROBE_SCRIPT = [
   '            out["status"] = "not_running"',
   '            out["detail"] = str(exc)',
   '        else:',
-  '            res = client.execute_skill("1+1", timeout=timeout, retry_connect=False)',
+  '            res = client.execute_skill(sys.argv[5], timeout=timeout, retry_connect=False)',
   '            if res.status == ExecutionStatus.SUCCESS:',
+  '                from virtuoso_bridge.virtuoso.skill_output import is_single_complete_skill_list, parse_sexpr',
+  '                raw = (res.output or "").strip()',
+  '                if not is_single_complete_skill_list(raw) or getattr(res, "errors", None):',
+  '                    raise RuntimeError("Invalid CIW instance response")',
+  '                actual, version, root, functions, policy = parse_sexpr(raw)',
+  '                if valid_pid and actual != str(pid):',
+  '                    raise RuntimeError("CIW PID does not match the Bridge handshake")',
+  '                if not isinstance(version, str) or not version.strip() or len(version) > 512:',
+  '                    raise RuntimeError("Invalid CIW version")',
+  '                if not isinstance(root, str) or not os.path.isabs(root) or len(root) > 4096:',
+  '                    raise RuntimeError("Invalid CIW install root")',
+  '                if functions is not None and not isinstance(functions, list):',
+  '                    raise RuntimeError("Invalid CIW capabilities")',
+  '                out.update(version=version, installRoot=root, functions=functions or [])',
+  '                if len(json.dumps(policy).encode()) < 24000: out["maestro"] = policy',
   '                out["connected"] = True',
   '                out["status"] = "connected"',
   '                out["detail"] = "ok"',
   '            else:',
   '                out["status"] = "ciw_busy"',
   '                errs = "; ".join(res.errors) if res.errors else str(res.status)',
-  '                out["detail"] = f"Bridge reachable, but CIW did not answer 1+1 within {timeout:.1f}s: {errs}"',
+  '                out["detail"] = f"Bridge reachable, but CIW did not answer the instance query within {timeout:.1f}s: {errs}"',
   'except Exception as exc:',
   '    out["status"] = "runtime_error"',
   '    out["detail"] = f"{type(exc).__name__}: {exc}"',
@@ -413,6 +497,10 @@ const PY_PROBE_SCRIPT = [
 export async function probeVirtuosoConnection(
   options: VirtuosoProbeOptions = {},
 ): Promise<VirtuosoProbeResult> {
+  options.signal?.throwIfAborted()
+  if (options.maestro && (!options.instanceId || !options.allowedManagedIds)) {
+    throw new Error('检查 Maestro 必须指定实例和当前会话租约范围')
+  }
   const env = options.env ?? process.env
   const timeoutSec = Math.min(Math.max(options.timeoutSec ?? 2, 0.5), 10)
   const { host: fallbackHost, port: fallbackPort, child, instance, candidates, error } = resolveBridgeTarget(options)
@@ -428,7 +516,8 @@ export async function probeVirtuosoConnection(
 
   const started = Date.now()
   const args = ['-c', PY_PROBE_SCRIPT, String(timeoutSec), String(instance?.pid ?? 0),
-    instance || options.targetCdsLogPath ? '1' : '0', String(instance?.port ?? options.targetPort ?? 0)]
+    instance || options.targetCdsLogPath ? '1' : '0', String(instance?.port ?? options.targetPort ?? 0),
+    probeSkill(instance?.pid, options.maestro)]
   const handle = spawnManaged(pythonBin, args, {
     cwd: process.cwd(),
     env: child,
@@ -438,6 +527,7 @@ export async function probeVirtuosoConnection(
     graceMs: 500,
   })
   const res = await handle.promise
+  options.signal?.throwIfAborted()
   const elapsedMs = Date.now() - started
 
   if (res.stopReason === 'timed_out') {
@@ -459,7 +549,29 @@ export async function probeVirtuosoConnection(
   const lastLine = lines.at(-1)
   if (lastLine) {
     try {
-      const parsed = JSON.parse(lastLine) as Partial<VirtuosoProbeResult>
+      const parsed = JSON.parse(lastLine) as Partial<VirtuosoProbeResult & VirtuosoVersion>
+      if (instance && parsed.connected) {
+        const current = listRegisteredVirtuosoInstances({ env, pruneStale: false })
+          .find(item => item.instance_id === instance.instance_id)
+        if (parsed.virtuoso_pid !== instance.pid || parsed.port !== instance.port || parsed.host !== instance.host
+          || current?.boot_id !== instance.boot_id || current.port !== instance.port
+          || (instance.kind === 'managed_xvfb' && options.allowedManagedIds && !options.allowedManagedIds.has(instance.instance_id))) {
+          return {
+            connected: false, status: 'runtime_error', host: instance.host, port: instance.port,
+            virtuoso_pid: null, elapsed_ms: elapsedMs, setup_path: setupPath, setup_exists: setupExists,
+            detail: '检查期间 Virtuoso 实例身份、端口或租约发生变化。',
+          }
+        }
+      }
+      const functions = parsed.functions
+      const observed = parsed.connected && typeof parsed.version === 'string' && parsed.version.trim()
+        && typeof parsed.installRoot === 'string' && parsed.installRoot.startsWith('/')
+        && Array.isArray(functions)
+        ? {
+            version: parsed.version, ...parseVirtuosoVersion(parsed.version), installRoot: parsed.installRoot,
+            functions: capabilities.filter(name => functions.includes(name)),
+          }
+        : undefined
       const port = typeof parsed.port === 'number' && parsed.port > 0 ? parsed.port : fallbackPort
       const dialogs = Array.isArray(parsed.dialogs)
         ? parsed.dialogs
@@ -478,6 +590,8 @@ export async function probeVirtuosoConnection(
         : undefined
       return {
         connected: parsed.connected === true,
+        observed,
+        ...(options.maestro ? { maestro: parsed.maestro } : {}),
         status: parsed.status ?? 'runtime_error',
         instance_id: instance?.instance_id,
         host: instance?.host ?? (typeof parsed.host === 'string' && parsed.host ? parsed.host : fallbackHost),
@@ -528,7 +642,9 @@ export function formatVirtuosoProbeMessage(result: VirtuosoProbeResult, actionSu
   const instanceNote = result.instance_id ? `（instance_id=${result.instance_id}）` : ''
   if (result.connected) {
     const pidPart = result.virtuoso_pid !== null ? `，Virtuoso PID=${result.virtuoso_pid}` : ''
-    return `Virtuoso Bridge 已连通（${result.host}:${result.port}${pidPart}，耗时 ${result.elapsed_ms} ms）${instanceNote}，可以继续通过 virtuoso_bridge 操作。`
+    const actual = result.observed
+    const version = actual ? ` 实测版本 ${actual.version}（${actual.ic ?? 'IC 未知'}，${actual.isr ?? 'ISR 未知'}），安装目录 ${actual.installRoot}。` : ''
+    return `Virtuoso Bridge 已连通（${result.host}:${result.port}${pidPart}，耗时 ${result.elapsed_ms} ms）${instanceNote}，可以继续通过 virtuoso_bridge 操作。${version}`
   }
 
   const loadCmd = `load("${result.setup_path}")`
@@ -719,6 +835,7 @@ export function createVirtuosoCheckTool(
           host: { type: 'string', required: true },
           port: { type: 'integer', required: true },
           virtuoso_pid: { type: 'integer' },
+          ...virtuosoVersionSchema,
           elapsed_ms: { type: 'integer', required: true },
           setup_path: { type: 'string', required: true },
           setup_exists: { type: 'boolean', required: true },
@@ -787,6 +904,7 @@ export function createVirtuosoCheckTool(
       }
       return {
         connected: probe.connected,
+        ...probe.observed,
         status: probe.status,
         ...(probe.instance_id ? { instance_id: probe.instance_id } : {}),
         ...(probe.candidates ? { candidates: [...probe.candidates] } : {}),

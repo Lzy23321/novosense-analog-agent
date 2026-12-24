@@ -11,10 +11,11 @@ usage() {
 用法：novalab [--base DIR] <命令> [选项]
   open [--port PORT] [--workspace DIR]     一键启动 DSH 并用内置绿色中文 Firefox 打开（推荐）
   init [--reinit-plugins]                 初始化个人配置和离线插件
-  sync-plugins                           同步十二个标配离线插件
+  sync-plugins                           同步十一个标配离线插件
   start|restart [--foreground] [--port PORT] [--workspace DIR]
   stop                                   停止个人服务
   status [--json]                         查看 DSH 和存活的 Virtuoso 实例（不输出登录令牌）
+  cluster discover|refresh|status         发现、刷新或查看站点集群配置
   virtuoso-hook install                   在 ~/.cdsinit 安装自动连接钩子，首次修改前备份原文件
   virtuoso-hook status [--json]           查看钩子、目标文件与自动加载脚本状态
   virtuoso-hook uninstall                 仅移除 ~/.cdsinit 中的托管块
@@ -26,7 +27,7 @@ HELP
 }
 SELF=$(readlink -f -- "${BASH_SOURCE[0]}") || die 3 '无法解析入口路径'
 SELF_DIR=${SELF%/*}
-BASE_ARG= COMMAND= PORT_ARG= WORKSPACE_ARG= HOOK_ACTION=
+BASE_ARG= COMMAND= PORT_ARG= WORKSPACE_ARG= HOOK_ACTION= CLUSTER_ACTION=
 FOREGROUND=0 REINIT=0 JSON=0 FOLLOW=0 LINES=
 while (($#)); do
   case $1 in
@@ -42,6 +43,12 @@ while (($#)); do
     --json) JSON=1; shift ;;
     -f|--follow) FOLLOW=1; shift ;;
     -h|--help|help) usage; exit 0 ;;
+    cluster)
+      [[ -z $COMMAND ]] || die 2 '只能指定一个子命令'
+      case ${2:-} in
+        discover|refresh|status) COMMAND=$1; CLUSTER_ACTION=$2; shift 2 ;;
+        *) die 2 '用法：novalab cluster <discover|refresh|status>' ;;
+      esac ;;
     virtuoso-hook)
       [[ -z $COMMAND ]] || die 2 '只能指定一个子命令'
       case ${2:-} in
@@ -243,6 +250,13 @@ read_env() {
       NOVOSENSE_ADMIN_USERS|NOVOSENSE_ADMIN_GROUP|NOVOSENSE_EDA_PROFILES)
         if [[ $prefix == SITE ]]; then file_env[$key]=$value; fi
         continue ;;
+      NOVOSENSE_SHARED_DIR|NOVOSENSE_SHARED_SKILLS_DIR)
+        # Keep literal site values separate from personal index/skill overrides.
+        if [[ $prefix == SITE ]]; then
+          if [[ $key == NOVOSENSE_SHARED_DIR ]]; then site_shared=$value
+          else site_skills=$value
+          fi
+        fi ;;
     esac
     value=$(expand_value "$value")
     case $key in
@@ -263,8 +277,8 @@ read_env() {
   done < "$file"
 }
 load_config() {
-  unset NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP NOVOSENSE_EDA_PROFILES
-  local site="$BASE_DIR/config/site.env" mode
+  unset NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP NOVOSENSE_EDA_PROFILES NOVOSENSE_SIMULATION_DIR
+  local site="$BASE_DIR/config/site.env" mode site_shared site_skills=
   if [[ -e $site || -L $site ]]; then
     [[ -f $site && ! -L $site && ! -L $BASE_DIR/config && $(stat -c %h -- "$site") == 1 ]] ||
       die 2 '站点配置必须是普通单链接文件'
@@ -272,12 +286,22 @@ load_config() {
     (( (8#$mode & 002) == 0 )) || die 2 '站点配置不能允许其他用户写入'
   fi
   read_env "$BASE_DIR/config/site.env" SITE
-  read_env "$PERSONAL_DIR/user.env" USER
+  # Legacy deployments had only .../shared-skills. Never fall back from an
+  # explicitly invalid site root, nor expand HOME from the invoking account.
+  if [[ ! -v site_shared && $site_skills == /*/shared-skills ]]; then
+    site_shared=${site_skills%/shared-skills}
+  fi
+  if [[ ${site_shared:-} == /* && $site_shared != / && $site_shared != *//* &&
+        $site_shared != *[\$\~\`]* && "/$site_shared/" != */../* && "/$site_shared/" != */./* ]]; then
+    export NOVOSENSE_SIMULATION_DIR="${site_shared%/}/simulation"
+  fi
+  if [[ $COMMAND != cluster ]]; then read_env "$PERSONAL_DIR/user.env" USER; fi
   local key
   for key in "${!file_env[@]}"; do
     [[ $key != NOVOSENSE_SHARED_SKILLS_DIR ]] || continue
     if [[ ! -v $key ]]; then export "$key=${file_env[$key]}"; fi
   done
+  [[ $COMMAND != cluster ]] || return 0
   export NOVOSENSE_MANAGED_VIRTUOSO_MAX="${NOVOSENSE_MANAGED_VIRTUOSO_MAX:-2}"
   export NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC="${NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC:-1800}"
   export NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB="${NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB:-8192}"
@@ -350,7 +374,7 @@ const items = plugins.map(({ name, version, tarball }) => {
   if (!version || !/^\.\/tarballs\/[\w.+-]+\.tgz$/.test(tarball)) throw new Error('Invalid offline tarball');
   return { name, version, tarball: path.join(dir, tarball) };
 });
-const required = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context', '@changfenhuang/dsh-genui', 'novosense-svg-preview', 'novosense-prompt-polish'];
+const required = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context', '@changfenhuang/dsh-genui', 'novosense-svg-preview'];
 if (items.length !== required.length || !required.every(name => items.some(item => item.name === name))) process.exit(1);
 process.stdout.write(JSON.stringify(items));
 JS
@@ -360,13 +384,60 @@ plugins_installed() {
   fingerprint=$(sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS") || return 1
   [[ -f $DSH_HOME/profiles/web/.novosense-plugins && $(<"$DSH_HOME/profiles/web/.novosense-plugins") == "$fingerprint" ]] || return 1
   spec=$(base_plugins_json 2>/dev/null) || return 1
-  "$NODE" - "$DSH_HOME/profiles/web" "$spec" <<'JS'
-const fs = require('node:fs');
-const path = require('node:path');
-const [profileDir, raw] = process.argv.slice(2);
+  profile_plugins check "$spec"
+}
+profile_plugins() {
+  local profile="$DSH_HOME/profiles/web"
+  [[ ! -L $DSH_HOME/profiles && ! -L $profile && ! -L $profile/package.json ]] || return 1
+  if [[ ! -e $profile/package.json ]]; then
+    [[ $1 == migrate ]]
+    return
+  fi
+  "$NODE" --input-type=module - "$profile" "$1" "${2:-}" <<'JS'
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+const [profileDir, action, raw] = process.argv.slice(2);
+const manifest = path.join(profileDir, 'package.json');
+const retired = 'novosense-prompt-polish';
+function readProfile() {
+  const stat = fs.lstatSync(manifest);
+  if (!stat.isFile() || stat.uid !== process.getuid()) throw new Error('Invalid profile manifest');
+  return JSON.parse(fs.readFileSync(manifest, 'utf8'));
+}
+function removeRetired(pkg) {
+  let changed = false;
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+    if (Object.hasOwn(pkg[field] ?? {}, retired)) {
+      delete pkg[field][retired];
+      changed = true;
+    }
+  }
+  const bundles = pkg.dsh?.profile?.bundles;
+  if (Array.isArray(bundles) && bundles.includes(retired)) {
+    pkg.dsh.profile.bundles = bundles.filter(name => name !== retired);
+    changed = true;
+  }
+  return changed;
+}
 try {
+  if (action === 'migrate') {
+    // pnpm must not try to resolve the retired archive during the offline add.
+    // Share the DSH plugin manager's lock and atomic replacement protocol.
+    const require = createRequire(path.join(process.env.NOVOSENSE_BASE_DIR, 'dsh/package.json'));
+    const { withFileLock, writeFileAtomic } = require('@deepseek-ai/dsh-atomic-write');
+    await withFileLock(manifest, async () => {
+      const pkg = readProfile();
+      if (!removeRetired(pkg)) return;
+      // A failed add after this edit must be retried even on a matching base.
+      fs.rmSync(path.join(profileDir, '.novosense-plugins'), { force: true });
+      await writeFileAtomic(manifest, JSON.stringify(pkg, null, 2) + '\n', { mode: 0o600 });
+    });
+    process.exit(0);
+  }
   const expected = JSON.parse(raw);
-  const pkg = JSON.parse(fs.readFileSync(path.join(profileDir, 'package.json'), 'utf8'));
+  const pkg = readProfile();
+  if (removeRetired(pkg)) process.exit(1);
   const deps = { ...pkg.dependencies, ...pkg.devDependencies };
   const ok = expected.every(({ name, version, tarball }) => {
     if (!deps[name] || !pkg.dsh?.profile?.bundles?.includes(name)) return false;
@@ -390,7 +461,7 @@ check_plugins() {
     rm -f -- "$dump"; die 5 'DSH 最终配置校验失败，请检查个人配置和插件'
   fi
   local plugin
-  for plugin in better-sidebar dsh-market novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context @changfenhuang/dsh-genui novosense-svg-preview novosense-prompt-polish; do
+  for plugin in better-sidebar dsh-market novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context @changfenhuang/dsh-genui novosense-svg-preview; do
     grep -Fq -- "$plugin" "$dump" || { rm -f -- "$dump"; die 5 "最终配置缺少 $plugin"; }
   done
   rm -f -- "$dump"
@@ -462,14 +533,15 @@ JS
     for tb in "${tarballs[@]}"; do
       [[ -r ${tb#*@file:} ]] || die 3 "缺少离线插件包：${tb#*@file:}"
     done
-    printf '正在从本地离线包同步十二个标配插件……\n'
+    profile_plugins migrate || die 5 '无法更新 web 插件清单，请检查个人配置、文件权限或正在进行的插件操作'
+    printf '正在从本地离线包同步十一个标配插件……\n'
     (cd -- "$DSH_HOME" && timeout 180s "$DSH_BIN" plugin --profile web add --offline --ignore-scripts "${tarballs[@]}") ||
       die 5 '离线插件安装失败'
   fi
   ensure_default_locale
   check_plugins
   sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS" > "$DSH_HOME/profiles/web/.novosense-plugins"
-  printf '个人初始化完成：%s（十二个标配插件已校验）\n' "$DSH_HOME"
+  printf '个人初始化完成：%s（十一个标配插件已校验）\n' "$DSH_HOME"
 }
 valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1024 && 10#$1 < 32768)); }
 check_range() {
@@ -975,6 +1047,13 @@ case $COMMAND in
   stop) lock_acquire; stop_user ;;
   restart) lock_acquire; stop_user; start_user ;;
   status) status_user ;;
+  cluster)
+    load_config
+    python="$BASE_DIR/runtime/python/bin/python3.11"
+    admin="$BASE_DIR/bin/cluster-admin.py"
+    [[ -x $python && -f $admin && ! -L $admin && -r $admin ]] ||
+      die 3 '缺少集群管理脚本或内置 Python 3.11，请安装完整底座'
+    exec "$python" -I "$admin" "$CLUSTER_ACTION" ;;
   virtuoso-hook) virtuoso_hook ;;
   url)
     [[ ! -L $LOG_FILE && -r $LOG_FILE ]] || die 5 '还没有可读取的个人日志'

@@ -1,10 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { constants, createReadStream, type Stats } from 'node:fs'
-import { copyFile, lstat, mkdir, open, readdir, realpath, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, open, readdir, realpath, rename, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { definedFields } from './tool-output.ts'
 import { resolveEdaProfile } from './eda-profile.ts'
 import { allocateRunDir, buildEdaCommand, buildScrubbedEdaEnv, projectKey, withRunDirectory } from './paths.ts'
 import { Semaphore, spawnManaged } from './process.ts'
@@ -33,6 +35,18 @@ export interface RunRecord {
   run_id: string
   mode: SimMode
   status: RunStatus
+  execution?: 'local' | 'cluster'
+  threads?: number
+  spectre?: string
+  timeout_sec?: number
+  stall_timeout_sec?: number
+  batch_id?: string
+  job_id?: string
+  queue?: string
+  scheduler_state?: string
+  verification_state?: 'unverified'
+  queue_ms?: number
+  solve_ms?: number
   termination_reason?: string
   host: string
   workspace: string
@@ -72,6 +86,13 @@ export interface RunRecord {
 }
 
 export interface SpectreRunInput {
+  execution?: 'local' | 'cluster'
+  threads?: number
+  spectre?: string
+  queue?: string
+  account?: string
+  wait?: boolean
+  wait_timeout_sec?: number
   mode?: SimMode
   netlist_path?: string
   netlist_content?: string
@@ -182,7 +203,10 @@ export async function scanSpectreLog(logPath: string, maxItems = 20): Promise<Lo
   let totalPdkWarningCount = 0
 
   try {
-    await stat(logPath)
+    const info = await lstat(logPath)
+    if (!info.isFile() || info.size === 0) {
+      return { simulatorVersion, errors, pdkWarnings, nonConverged, totalErrorCount, totalPdkWarningCount }
+    }
   } catch {
     return { simulatorVersion, errors, pdkWarnings, nonConverged, totalErrorCount, totalPdkWarningCount }
   }
@@ -396,7 +420,8 @@ export interface SpectreServiceOptions {
   graceMs?: number
 }
 
-interface RunContext {
+export interface RunContext {
+  batchRoots?: readonly string[]
   sessionId: string
   workspaceDir: string
   signal?: AbortSignal
@@ -406,6 +431,71 @@ interface ActiveRun {
   sessionId: string
   controller: AbortController
   done: Promise<SpectreRunResult>
+}
+
+async function writeRecord(record: RunRecord): Promise<void> {
+  if (record.mode === 'scratch') return writeJsonAtomic(record.paths.run_json, record)
+  await withRunDirectory(record.workspace, ['ai_sim', 'runs'], record.run_id, record.status === 'running',
+    dir => writeJsonAtomic(join(dir, 'run.json'), record))
+}
+
+// Unpublished input.scs is the only file owned by staging. Keep any unexpected contents.
+export async function discardSnapshot(heavyDir: string) {
+  try {
+    const dir = await open(heavyDir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    try {
+      const pinned = '/proc/self/fd/' + dir.fd
+      if (await realpath(pinned) !== heavyDir) throw Error('临时网表目录已移动')
+      await unlink(join(pinned, 'input.scs')).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error
+      })
+      await rmdir(heavyDir)
+    } finally {
+      await dir.close()
+    }
+  } catch (error) {
+    console.warn('[novosense-sim] 无法清理未登记网表', heavyDir, error)
+  }
+}
+
+export async function publishPrepared(record: RunRecord) {
+  const marker = join(record.paths.heavy_dir, '.active')
+  const file = await open(marker, 'wx', 0o600)
+  try {
+    try {
+      await file.writeFile(`${record.run_id}\n${record.started_at}\n`)
+    } finally {
+      await file.close()
+    }
+    // The run record is the last publication step. Do not leave a running
+    // record if the activity marker could not be created.
+    await writeRecord(record)
+  } catch (error) {
+    await unlink(marker).catch((cause: NodeJS.ErrnoException) => {
+      if (cause.code !== 'ENOENT') console.warn('[novosense-sim] 无法清理未登记作业标记', marker, cause)
+    })
+    throw error
+  }
+}
+
+// The scheduler can report completion before the login node sees the NFS writes.
+async function waitForClusterOutput({ log_path, raw_dir }: RunRecord['paths']) {
+  for (const waitMs of [0, 100, 250, 500, 1000]) {
+    if (waitMs) await delay(waitMs)
+    try {
+      const log = await lstat(log_path)
+      if (log.isFile() && log.size > 0 && await hasNonEmptyRawOutput(raw_dir)) return true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ESTALE') throw error
+    }
+  }
+  return false
+}
+
+function matchesSpectreVersion(requested: string | undefined, actual: string): boolean {
+  const version = /^(\d{2})\.(\d)(?:[.-]|$)/.exec(actual)
+  return !!version && requested === 'SPECTRE' + version[1] + version[2]
 }
 
 export class SpectreService {
@@ -427,14 +517,22 @@ export class SpectreService {
     this.graceMs = opts.graceMs ?? 2000
   }
 
-  async run(
-    input: SpectreRunInput,
-    ctx: RunContext,
-  ): Promise<SpectreRunResult> {
-    if (this.disposed) throw new Error('novosense-sim plugin is shutting down')
+  async run(input: SpectreRunInput, ctx: RunContext): Promise<SpectreRunResult> {
+    if (input.execution === 'cluster') throw new Error('Cluster execution requires the simulation job manager')
+    // Track preparation too so cancelling a session during disk I/O prevents spawning.
+    return this.trackLocal(this.prepare(input, ctx), ctx)
+  }
+
+  async runPrepared(record: RunRecord, ctx: RunContext): Promise<SpectreRunResult> {
+    if (record.execution === 'cluster') throw new Error('Cannot run a cluster job locally')
+    if (record.status !== 'running') throw new Error('Cannot restart a finished Spectre run')
+    return this.trackLocal(Promise.resolve(record), ctx)
+  }
+
+  private async trackLocal(prepared: Promise<RunRecord>, ctx: RunContext): Promise<SpectreRunResult> {
     const controller = new AbortController()
     const signal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal
-    const done = Promise.resolve().then(() => this.executeRun(input, { ...ctx, signal }))
+    const done = prepared.then(record => this.executeLocal(record, signal))
     const entry = { sessionId: ctx.sessionId, controller, done }
     this.activeRuns.add(entry)
     try {
@@ -444,7 +542,26 @@ export class SpectreService {
     }
   }
 
-  private async executeRun(input: SpectreRunInput, ctx: RunContext & { signal: AbortSignal }): Promise<SpectreRunResult> {
+  async prepare(input: SpectreRunInput, ctx: RunContext): Promise<RunRecord> {
+    const record = await this.stage(input, ctx)
+    await publishPrepared(record)
+    return record
+  }
+
+  // Cluster batches validate all frozen decks before publishing any run.json or activity marker.
+  async stage(input: SpectreRunInput, ctx: RunContext): Promise<RunRecord> {
+    if (this.disposed) throw new Error('novosense-sim plugin is shutting down')
+    const execution = input.execution ?? 'local'
+    if (execution !== 'local' && execution !== 'cluster') throw new Error('Invalid Spectre execution mode')
+    if (execution === 'cluster' && (input.extra_args !== undefined || input.eda_profile !== undefined)) {
+      throw new Error('Cluster execution does not support extra_args or eda_profile')
+    }
+    if (input.threads !== undefined) {
+      if (!Number.isSafeInteger(input.threads) || input.threads < 1) throw new Error('threads must be a positive integer')
+      if (input.extra_args?.some(arg => /^[+-]+(?:mt|multithread|threads|numthreads)(?:[=:\s]|$)/i.test(arg.trim()))) {
+        throw new Error('threads conflicts with +mt or other thread flags in extra_args')
+      }
+    }
     const hasPath = Boolean(input.netlist_path?.trim())
     const hasContent = typeof input.netlist_content === 'string' && input.netlist_content.length > 0
     if (hasPath === hasContent) {
@@ -471,69 +588,91 @@ export class SpectreService {
       }
     }
     const srcPath = hasPath ? resolve(ctx.workspaceDir, input.netlist_path!) : undefined
-    if (srcPath) checkNetlistFile(await stat(srcPath), srcPath)
-    const edaProfile = resolveEdaProfile({
+    const sourceDir = srcPath && dirname(srcPath)
+    // Spectre 26.1 requires -Idir as one argument and splits whitespace in the search path internally.
+    const sourceLink = sourceDir && /[^A-Za-z0-9_./-]/.test(sourceDir) ? '.source-dir' : undefined
+    if (execution === 'cluster' && sourceLink) throw new Error('Cluster netlist_path cannot require a .source-dir link')
+    const checkSource = (info: Stats) => {
+      checkNetlistFile(info, srcPath!)
+      if (execution === 'cluster' && ctx.batchRoots && info.size > MAX_SCAN_BYTES)
+        throw Error('集群网表超出完整扫描范围（1 MiB）')
+    }
+    if (srcPath) checkSource(await stat(srcPath))
+    const edaProfile = execution === 'cluster' ? undefined : resolveEdaProfile({
       profileName: input.eda_profile ?? this.opts.edaProfile,
       explicitScript: this.opts.edaEnvScript,
       workspaceDir: ctx.workspaceDir,
     })
-    const edaEnvScript = edaProfile.scriptPath
     const heavyParent = mode === 'scratch'
       ? join(this.opts.userSimDir, 'scratch')
       : join(this.opts.userSimDir, projectKey(ctx.workspaceDir))
+    if (mode === 'experiment') await mkdir(ctx.workspaceDir, { recursive: true, mode: 0o700 })
+    const recordRoot = mode === 'experiment' ? await realpath(ctx.workspaceDir) : undefined
     const { runId, dir: heavyDir } = await allocateRunDir(heavyParent)
 
     const recordDir = mode === 'scratch'
       ? heavyDir
       : join(ctx.workspaceDir, 'ai_sim', 'runs', runId)
-    if (mode === 'experiment') await mkdir(ctx.workspaceDir, { recursive: true, mode: 0o700 })
-
-    const recordRoot = mode === 'experiment' ? await realpath(ctx.workspaceDir) : undefined
     const inputScs = join(heavyDir, 'input.scs')
     const rawDir = join(heavyDir, 'spectre.raw')
     const logPath = join(heavyDir, 'spectre.out')
-    const activeMarker = join(heavyDir, '.active')
     const runJsonPath = join(recordDir, 'run.json')
 
-    if (srcPath) {
-      const file = await open(srcPath, constants.O_RDONLY | constants.O_NONBLOCK)
-      try {
-        checkNetlistFile(await file.stat(), srcPath)
-        // Copy the validated inode even if the source path is replaced during setup.
-        await copyFile('/proc/self/fd/' + file.fd, inputScs)
-      } finally {
-        await file.close()
+    let provenance, inputSha
+    try {
+      if (srcPath) {
+        const file = await open(srcPath, constants.O_RDONLY | constants.O_NONBLOCK)
+        try {
+          checkSource(await file.stat())
+          const actual = await realpath('/proc/self/fd/' + file.fd)
+          const roots = ctx.batchRoots ?? await Promise.all([realpath(ctx.workspaceDir), realpath(this.opts.userSimDir)])
+          if (!roots.some(root => actual.startsWith(root + '/')))
+            throw Error('源网表必须位于当前工作区或个人仿真热盘')
+          if (ctx.batchRoots && actual !== srcPath)
+            throw Error('批次网表路径在准备期间发生变化')
+          // Copy the validated inode even if the source path is replaced during setup.
+          await copyFile('/proc/self/fd/' + file.fd, inputScs)
+        } finally {
+          await file.close()
+        }
+      } else {
+        await writeFile(inputScs, input.netlist_content!, 'utf8')
       }
-    } else {
-      await writeFile(inputScs, input.netlist_content!, 'utf8')
+      provenance = await scanDependencies(inputScs, sourceDir || heavyDir)
+      inputSha = await sha256File(inputScs)
+    } catch (error) {
+      await discardSnapshot(heavyDir)
+      throw error
     }
 
-    const sourceDir = srcPath && dirname(srcPath)
-    // Spectre 26.1 requires -Idir as one argument and splits whitespace in the search path internally.
-    const sourceLink = sourceDir && /[^A-Za-z0-9_./-]/.test(sourceDir) ? '.source-dir' : undefined
     const spectreArgs = [
       ...SOLVER_FLAGS[solverMode],
       ...(input.extra_args ?? []),
+      ...(input.threads !== undefined ? ['+mt=' + input.threads] : []),
       ...(sourceDir ? ['-I' + (sourceLink ?? sourceDir)] : []),
       '-format', outputFormat,
       '-raw', rawDir,
       '=log', logPath,
       inputScs,
     ]
-    const provenance = await scanDependencies(inputScs, sourceDir || heavyDir)
-    const inputSha = await sha256File(inputScs)
     const initialPointStates: Record<string, PointState> = Object.fromEntries(
       expectedPoints.map(pt => [pt.point_id, 'not_run' as const]),
     )
 
     const startedAt = new Date().toISOString()
-    const baseRecord: RunRecord = {
+    return {
       schema_version: 1,
       run_id: runId,
       mode,
       status: 'running',
       host: hostname(),
-      workspace: ctx.workspaceDir,
+      workspace: recordRoot ?? ctx.workspaceDir,
+      execution,
+      threads: input.threads,
+      spectre: input.spectre,
+      queue: input.queue,
+      timeout_sec: maxWallSec,
+      stall_timeout_sec: stallSec,
       ...(input.experiment_name ? { experiment_name: input.experiment_name } : {}),
       ...(input.retry_of ? { retry_of: input.retry_of } : {}),
       started_at: startedAt,
@@ -543,8 +682,8 @@ export class SpectreService {
       source_netlist: srcPath,
       input_sha256: inputSha,
       extra_args: [...(input.extra_args ?? [])],
-      ...(edaProfile.name ? { eda_profile: edaProfile.name } : {}),
-      eda_env_script: edaEnvScript,
+      eda_profile: edaProfile?.name,
+      eda_env_script: edaProfile?.scriptPath,
       spectre_args: spectreArgs,
       dependencies: provenance.dependencies,
       dependencies_truncated: provenance.truncated,
@@ -565,115 +704,132 @@ export class SpectreService {
       errors: [],
       pdk_warnings: [],
     }
+  }
 
-    const writeRecord = (record: RunRecord) => recordRoot
-      ? withRunDirectory(recordRoot, ['ai_sim', 'runs'], runId, record.status === 'running', dir => writeJsonAtomic(join(dir, 'run.json'), record))
-      : writeJsonAtomic(runJsonPath, record)
-    await writeRecord(baseRecord)
-    await writeFile(activeMarker, `${runId}\n${startedAt}\n`, { encoding: 'utf8', mode: 0o600 })
+  async finish(
+    record: RunRecord,
+    status: Exclude<RunStatus, 'running'>,
+    exitCode: number | null,
+    elapsedMs: number,
+    terminationReason?: string,
+    stderrTail?: string,
+    beforeCommit?: (final: RunRecord) => Promise<void>,
+  ): Promise<SpectreRunResult> {
+    const { run_id: runId, mode, expected_points: expectedPoints } = record
+    const { heavy_dir: heavyDir, record_dir: recordDir, raw_dir: rawDir, log_path: logPath, run_json: runJsonPath } = record.paths
+    const activeMarker = join(heavyDir, '.active')
+    const clusterSuccess = record.execution === 'cluster' && status === 'ok'
+    const clusterOutput = clusterSuccess && exitCode === 0 ? await waitForClusterOutput(record.paths) : undefined
+    const scan = await scanSpectreLog(logPath)
+    const errors = [...scan.errors]
+    if (status !== 'ok' && errors.length === 0 && stderrTail?.trim()) {
+      errors.push(stderrTail.trim().split('\n').slice(-3).join(' | ').slice(0, 320))
+    }
 
-    let release: (() => void) | undefined
-    const finalize = async (
-      status: Exclude<RunStatus, 'running'>,
-      exitCode: number | null,
-      elapsedMs: number,
-      terminationReason?: string,
-      stderrTail?: string,
-    ): Promise<SpectreRunResult> => {
-      const scan = await scanSpectreLog(logPath)
-      const errors = [...scan.errors]
-      if (status !== 'ok' && errors.length === 0 && stderrTail?.trim()) {
-        errors.push(stderrTail.trim().split('\n').slice(-3).join(' | ').slice(0, 320))
+    let finalStatus: Exclude<RunStatus, 'running'> =
+      status === 'ok' && (errors.length > 0 || scan.nonConverged) ? 'failed' : status
+    let finalPointState: PointState = scan.nonConverged ? 'non_converged' : 'not_run'
+    let verificationNote: string | undefined
+    if (finalStatus === 'ok') {
+      if (clusterSuccess && exitCode !== 0) {
+        finalStatus = 'failed'
+        errors.push('Cluster completion requires a confirmed zero Spectre exit code')
+      } else if (clusterSuccess && !matchesSpectreVersion(record.spectre, scan.simulatorVersion)) {
+        finalStatus = 'error'
+        errors.push(scan.simulatorVersion === 'unknown'
+          ? `Missing, empty or unrecognized spectre.out log for ${record.spectre ?? 'cluster run'}`
+          : `Spectre version mismatch: expected ${record.spectre ?? 'a configured version'}, found ${scan.simulatorVersion} in spectre.out`)
+      } else if (!(clusterOutput ?? await hasNonEmptyRawOutput(rawDir))) {
+        finalStatus = 'error'
+        errors.push('Spectre exited 0 but produced no non-empty waveform files in spectre.raw')
+      } else if (expectedPoints.length > 1) {
+        finalPointState = 'unverified'
+        verificationNote = 'Spectre exited 0 with non-empty spectre.raw. Confirm each point from its PSF waveforms and measurement results.'
+      } else {
+        finalPointState = 'ok'
       }
+    }
+    const pointStates: Record<string, PointState> = Object.fromEntries(
+      expectedPoints.map(pt => [pt.point_id, finalPointState]),
+    )
 
-      let finalStatus: Exclude<RunStatus, 'running'> =
-        status === 'ok' && (errors.length > 0 || scan.nonConverged) ? 'failed' : status
-      let finalPointState: PointState = scan.nonConverged ? 'non_converged' : 'not_run'
-      let verificationNote: string | undefined
-      if (finalStatus === 'ok') {
-        if (!await hasNonEmptyRawOutput(rawDir)) {
-          finalStatus = 'error'
-          errors.push('Spectre exited 0 but produced no non-empty waveform files in spectre.raw')
-        } else if (expectedPoints.length > 1) {
-          finalPointState = 'unverified'
-          verificationNote = 'Spectre exited 0 with non-empty spectre.raw. Confirm each point from its PSF waveforms and measurement results.'
-        } else {
-          finalPointState = 'ok'
-        }
-      }
-      const pointStates: Record<string, PointState> = Object.fromEntries(
-        expectedPoints.map(pt => [pt.point_id, finalPointState]),
-      )
-
-      const counts = {
-        error_count: scan.totalErrorCount + (errors.length - scan.errors.length),
-        pdk_warning_count: scan.totalPdkWarningCount,
-        truncated: scan.totalErrorCount > scan.errors.length || scan.totalPdkWarningCount > scan.pdkWarnings.length,
-      }
-      const finalRecord: RunRecord = {
-        ...baseRecord,
-        ...counts,
-        status: finalStatus,
-        ...(terminationReason ? { termination_reason: terminationReason } : {}),
-        ended_at: new Date().toISOString(),
-        elapsed_ms: elapsedMs,
-        simulator_version: scan.simulatorVersion,
-        exit_code: exitCode,
-        point_states: pointStates,
-        verification_note: verificationNote,
-        errors,
-        pdk_warnings: scan.pdkWarnings,
-      }
-      await writeRecord(finalRecord)
-      try {
-        await unlink(activeMarker)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-          console.warn(`[novosense-sim] Could not remove activity marker ${activeMarker}:`, error)
-        }
-      }
-
-      return {
-        ok: finalStatus === 'ok',
-        run_id: runId,
-        mode,
-        status: finalStatus,
-        ...(terminationReason ? { termination_reason: terminationReason } : {}),
-        ...(exitCode === null ? {} : { exit_code: exitCode }),
-        elapsed_ms: elapsedMs,
-        simulator_version: scan.simulatorVersion,
-        ...(edaProfile.name ? { eda_profile: edaProfile.name } : {}),
-        heavy_dir: heavyDir,
-        record_dir: recordDir,
-        raw_dir: rawDir,
-        log_path: logPath,
-        run_json_path: runJsonPath,
-        point_states: pointStates,
-        ...(verificationNote ? { verification_note: verificationNote } : {}),
-        ...counts,
-        errors,
-        pdk_warnings: scan.pdkWarnings,
+    const counts = {
+      error_count: scan.totalErrorCount + (errors.length - scan.errors.length),
+      pdk_warning_count: scan.totalPdkWarningCount,
+      truncated: scan.totalErrorCount > scan.errors.length || scan.totalPdkWarningCount > scan.pdkWarnings.length,
+    }
+    const finalRecord: RunRecord = {
+      ...record,
+      ...counts,
+      status: finalStatus,
+      ...(terminationReason ? { termination_reason: terminationReason } : {}),
+      ended_at: new Date().toISOString(),
+      elapsed_ms: elapsedMs,
+      simulator_version: scan.simulatorVersion,
+      exit_code: exitCode,
+      point_states: pointStates,
+      verification_note: verificationNote,
+      verification_state: finalPointState === 'unverified' ? 'unverified' : record.verification_state,
+      errors,
+      pdk_warnings: scan.pdkWarnings,
+    }
+    await beforeCommit?.(finalRecord)
+    await writeRecord(finalRecord)
+    try {
+      await unlink(activeMarker)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.warn(`[novosense-sim] Could not remove activity marker ${activeMarker}:`, error)
       }
     }
 
+    return {
+      ok: finalStatus === 'ok',
+      run_id: runId,
+      mode,
+      status: finalStatus,
+      ...(terminationReason ? { termination_reason: terminationReason } : {}),
+      ...(exitCode === null ? {} : { exit_code: exitCode }),
+      elapsed_ms: elapsedMs,
+      simulator_version: scan.simulatorVersion,
+      ...(record.eda_profile ? { eda_profile: record.eda_profile } : {}),
+      heavy_dir: heavyDir,
+      record_dir: recordDir,
+      raw_dir: rawDir,
+      log_path: logPath,
+      run_json_path: runJsonPath,
+      point_states: pointStates,
+      ...(verificationNote ? { verification_note: verificationNote } : {}),
+      ...counts,
+      errors,
+      pdk_warnings: scan.pdkWarnings,
+    }
+  }
+
+  private async executeLocal(record: RunRecord, signal: AbortSignal): Promise<SpectreRunResult> {
+    const { heavy_dir: heavyDir, raw_dir: rawDir, log_path: logPath } = record.paths
+    const stallSec = record.stall_timeout_sec ?? this.defaultStallTimeoutSec
+    const maxWallSec = record.timeout_sec ?? this.maxTimeoutSec
+    const finalize = this.finish.bind(this, record)
+    let release: (() => void) | undefined
     let linkedSource: string | undefined
     try {
-      release = await this.semaphore.acquire(ctx.signal)
-      const { cmd, args } = buildEdaCommand(this.spectreBin, spectreArgs, edaEnvScript)
+      release = await this.semaphore.acquire(signal)
+      const { cmd, args } = buildEdaCommand(this.spectreBin, record.spectre_args, record.eda_env_script)
 
-      if (sourceLink && sourceDir) {
-        const path = join(heavyDir, sourceLink)
-        await symlink(sourceDir, path, 'dir')
+      if (record.source_netlist && record.spectre_args.includes('-I.source-dir')) {
+        const path = join(heavyDir, '.source-dir')
+        await symlink(dirname(record.source_netlist), path, 'dir')
         linkedSource = path
       }
       let prevActivity = await scanTreeActivity(logPath, rawDir)
-      if (this.disposed || ctx.signal.aborted) {
+      if (this.disposed || signal.aborted) {
         return await finalize('cancelled', null, 0, 'Cancelled before Spectre started')
       }
       const handle = spawnManaged(cmd, args, {
         cwd: heavyDir,
         env: buildScrubbedEdaEnv(),
-        signal: ctx.signal,
+        signal,
         maxWallTimeoutMs: maxWallSec * 1000,
         stallTimeoutMs: stallSec * 1000,
         pollIntervalMs: this.pollIntervalMs,
@@ -706,7 +862,7 @@ export class SpectreService {
       const reason = res.exitCode === 0 ? undefined : `Spectre exited with code ${res.exitCode ?? 'null'}`
       return await finalize(status, res.exitCode, res.elapsedMs, reason, res.stderrTail)
     } catch (err) {
-      if (ctx.signal.aborted) {
+      if (signal.aborted) {
         return await finalize('cancelled', null, 0, 'Cancelled')
       }
       return await finalize('failed', null, 0, String(err))
@@ -743,13 +899,21 @@ export class SpectreService {
 export function createSpectreTool(
   service: SpectreService,
   getWorkspaceDir: (sessionId: string, session?: { id: string }) => string,
+  manager?: { run(input: SpectreRunInput, ctx: RunContext): Promise<any> },
 ): ToolDefinition {
   return defineTool({
     name: 'spectre_run',
     description:
-      '在宿主机运行独立 Spectre 网表，监测停滞并扫描日志错误和 PDK 越界警告。结果按次隔离在热盘，原子写入 run.json，返回状态、波形和日志路径。优先于直接用 bash 调用 spectre。',
+      '在本机或集群运行独立 Spectre 网表。异步提交返回 run_id 和任务状态，完成后返回波形、日志路径、仿真错误和 PDK 越界警告。优先于直接用 bash 调用 spectre。',
     isConcurrencySafe: () => true,
     parameters: {
+      execution: { type: 'string', enum: ['local', 'cluster'], default: 'local', description: '执行位置，默认本机，集群任务不会回退到本机。' },
+      threads: { type: 'integer', description: '单作业线程数，正整数。设置后由工具传入 +mt=N，不能再通过 extra_args 指定线程数。' },
+      spectre: { type: 'string', description: '集群目标 Spectre 版本标签，例如 SPECTRE261。' },
+      queue: { type: 'string', description: '集群分区原名，auto 表示自动选择。' },
+      account: { type: 'string', description: '本人的集群调度账号。' },
+      wait: { type: 'boolean', description: '是否等待任务完成，false 表示提交后返回 run_id。' },
+      wait_timeout_sec: { type: 'number', description: '等待结果的秒数上限，等待超时不会取消任务。' },
       mode: {
         type: 'string',
         enum: ['scratch', 'experiment'] as const,
@@ -758,7 +922,7 @@ export function createSpectreTool(
       },
       netlist_path: {
         type: 'string',
-        description: '已有 .scs 网表的绝对路径或相对工作区的路径，与 netlist_content 二选一。',
+        description: '工作区或个人仿真热盘内 .scs 网表的绝对路径或相对工作区的路径，与 netlist_content 二选一。',
       },
       netlist_content: {
         type: 'string',
@@ -782,11 +946,11 @@ export function createSpectreTool(
       extra_args: {
         type: 'array',
         items: { type: 'string' },
-        description: '传给 spectre 的额外命令行参数，禁止覆盖输出路径。',
+        description: '仅本机可用。传给 spectre 的额外命令行参数，禁止覆盖输出路径。',
       },
       eda_profile: {
         type: 'string',
-        description: '可选：指定站点 NOVOSENSE_EDA_PROFILES 中已配置的命名 EDA 环境（如 ic618、ic251），优先于项目 .novalab/eda-profile 与默认环境。',
+        description: '仅本机可用。指定站点 NOVOSENSE_EDA_PROFILES 中已配置的命名 EDA 环境（如 ic618、ic251），优先于项目 .novalab/eda-profile 与默认环境。',
       },
       stall_timeout_sec: {
         type: 'number',
@@ -820,32 +984,45 @@ export function createSpectreTool(
     output: {
       schema: {
         type: 'object',
-        additionalProperties: false,
+        additionalProperties: true,
         properties: {
           ok: { type: 'boolean', required: true },
           run_id: { type: 'string', required: true },
           mode: { type: 'string', enum: ['scratch', 'experiment'], required: true },
-          status: { type: 'string', enum: ['ok', 'error', 'failed', 'stalled', 'cancelled', 'timed_out'], required: true },
+          status: { type: 'string', required: true },
+          execution: { type: 'string', enum: ['local', 'cluster'] },
+          job_id: { type: 'string' },
+          batch_id: { type: 'string' },
+          queue: { type: 'string' },
+          scheduler_state: { type: 'string' },
+          verification_state: { type: 'string' },
+          threads: { type: 'integer' },
+          spectre: { type: 'string' },
+          queue_ms: { type: 'number' },
+          solve_ms: { type: 'number' },
           termination_reason: { type: 'string' },
           exit_code: { type: 'integer' },
-          elapsed_ms: { type: 'integer', required: true },
-          simulator_version: { type: 'string', required: true },
+          elapsed_ms: { type: 'integer' },
+          simulator_version: { type: 'string' },
           eda_profile: { type: 'string' },
-          heavy_dir: { type: 'string', required: true },
-          record_dir: { type: 'string', required: true },
-          raw_dir: { type: 'string', required: true },
-          log_path: { type: 'string', required: true },
-          run_json_path: { type: 'string', required: true },
-          point_states: { type: 'object', additionalProperties: true, required: true },
+          heavy_dir: { type: 'string' },
+          record_dir: { type: 'string' },
+          raw_dir: { type: 'string' },
+          log_path: { type: 'string' },
+          run_json_path: { type: 'string' },
+          point_states: { type: 'object', additionalProperties: true },
           verification_note: { type: 'string' },
           truncated: { type: 'boolean' },
-          error_count: { type: 'integer', required: true },
-          errors: { type: 'array', items: { type: 'string' }, required: true },
-          pdk_warning_count: { type: 'integer', required: true },
-          pdk_warnings: { type: 'array', items: { type: 'string' }, required: true },
+          error_count: { type: 'integer' },
+          errors: { type: 'array', items: { type: 'string' } },
+          pdk_warning_count: { type: 'integer' },
+          pdk_warnings: { type: 'array', items: { type: 'string' } },
         },
       },
       render(_args, value) {
+        if (!Array.isArray(value.errors) || !Array.isArray(value.pdk_warnings) || !value.point_states) {
+          return [{ type: 'text', text: JSON.stringify(value) }]
+        }
         const lines = [
           `run_id: ${value.run_id}  mode: ${value.mode}  status: ${value.status}  exit: ${value.exit_code ?? 'null'}  elapsed: ${value.elapsed_ms}ms`,
           `simulator: ${value.simulator_version}${value.eda_profile ? `  eda_profile: ${value.eda_profile}` : ''}`,
@@ -879,7 +1056,8 @@ export function createSpectreTool(
       if (Object.hasOwn(args, 'eda_env_script')) throw new Error('EDA environment scripts are configured by the host')
       const sessionId = exec.agent?.session.id ?? 'default'
       const workspaceDir = getWorkspaceDir(sessionId, exec.agent?.session)
-      return await service.run(args as SpectreRunInput, { sessionId, workspaceDir, signal: exec.signal })
+      const result = await (manager ?? service).run(args as SpectreRunInput, { sessionId, workspaceDir, signal: exec.signal })
+      return definedFields(result)
     },
   })
 }

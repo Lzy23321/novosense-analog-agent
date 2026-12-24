@@ -1,4 +1,12 @@
-import { lstatSync, mkdirSync } from 'node:fs'
+import { userInfo } from 'node:os'
+import { MaestroJobs } from './maestro-jobs.ts'
+import { createMaestroTool } from './maestro-tool.ts'
+import { SimulationJobs } from './sim-jobs.ts'
+import { createEdaApiTool } from './eda-api.ts'
+import { createBatchTool, createJobTool, jobTimeZoneProjection, type JobTimeZoneHandle } from './sim-job-tools.ts'
+import { SimulationEnvironment } from './sim-environment.ts'
+import { createEnvironmentTool } from './sim-environment-tool.ts'
+import { existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -27,7 +35,7 @@ import {
 
 export const name = 'novosense-sim'
 export const provide = ['novosenseSim']
-export const inject = ['tools', 'systemPrompt', 'sandboxPolicy', 'workingDirectory']
+export const inject = ['tools', 'systemPrompt', 'sandboxPolicy', 'workingDirectory', 'sessionProjections']
 
 interface SessionLike {
   readonly id: string
@@ -39,6 +47,7 @@ interface AgentLike {
 }
 
 type HostContext = Context & BashApprovalHookContext & {
+  sessionProjections: { register(projection: typeof jobTimeZoneProjection): Promise<JobTimeZoneHandle> }
   tools: { register(tool: ToolDefinition): () => void }
   systemPrompt: {
     section(section: {
@@ -64,9 +73,11 @@ export interface NovosenseSimService {
   readonly userSimDir: string
   readonly vbCacheDir: string
   readonly spectre: SpectreService
+  readonly jobs: SimulationJobs
   readonly oceanPool: OceanPool
   readonly pdkNetlist: PdkNetlistService
   readonly virtuosoPool: VirtuosoPool
+  readonly environment: SimulationEnvironment
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -75,8 +86,9 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-export function apply(context: Context): void {
+export async function apply(context: Context): Promise<void> {
   const ctx = context as HostContext
+  const timeZones = await ctx.sessionProjections.register(jobTimeZoneProjection)
   const userSimDir = resolveUserSimDir()
   const vbCacheDir = process.env.VB_CACHE_DIR?.trim() || join(userSimDir, 'vb-cache')
   mkdirSync(vbCacheDir, { recursive: true, mode: 0o700 })
@@ -93,8 +105,12 @@ export function apply(context: Context): void {
   const oceanPool = new OceanPool({ userSimDir })
   const pdkNetlist = new PdkNetlistService({ userSimDir, oceanPool })
   const virtuosoPool = new VirtuosoPool()
+  const environment = new SimulationEnvironment(userSimDir)
 
-  const service: NovosenseSimService = { userSimDir, vbCacheDir, spectre, oceanPool, pdkNetlist, virtuosoPool }
+  const jobs = new SimulationJobs(userSimDir, spectre, environment)
+  const maestro = new MaestroJobs(userSimDir, virtuosoPool, environment, () => jobs.start())
+  jobs.maestro = maestro
+  const service: NovosenseSimService = { jobs, userSimDir, vbCacheDir, spectre, oceanPool, pdkNetlist, virtuosoPool, environment }
   ctx.provide('novosenseSim', service)
 
   const grants = new WeakMap<SessionLike, () => void>()
@@ -175,7 +191,7 @@ export function apply(context: Context): void {
   const liveSessions = sessions?.list?.() ?? sessions?.values?.() ?? []
   for (const session of liveSessions) grantSession(session)
 
-  ctx.effect(() => ctx.tools.register(createSpectreTool(spectre, getWorkspaceDir)))
+  ctx.effect(() => ctx.tools.register(createSpectreTool(spectre, getWorkspaceDir, jobs)))
   ctx.effect(() => ctx.tools.register(createPdkNetlistTool(pdkNetlist, (sessionId, session) => ({
     workspaceDir: getWorkspaceDir(sessionId, session),
     clvCatalog: ctx.get('clvCatalog') as ClvCatalogLike | undefined,
@@ -216,6 +232,12 @@ export function apply(context: Context): void {
     getSessionInstanceIds: sessionId => virtuosoPool.getSessionInstanceIds(sessionId),
   })))
 
+  ctx.effect(() => ctx.tools.register(createEnvironmentTool(environment, getSessionInstanceIds)))
+
+  ctx.effect(() => ctx.tools.register(createBatchTool(jobs, getWorkspaceDir)))
+  ctx.effect(() => ctx.tools.register(createJobTool(jobs, timeZones)))
+  ctx.effect(() => ctx.tools.register(createMaestroTool(maestro, getWorkspaceDir)))
+  ctx.effect(() => ctx.tools.register(createEdaApiTool(getSessionInstanceIds)))
   ctx.effect(() => ctx.systemPrompt.section({
     name,
     order: 126,
@@ -225,7 +247,9 @@ export function apply(context: Context): void {
       const hideSpectreSkillHint = process.env.NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS === '1' || disabledSkills.has('ns-spectre-run')
       return [
         `## 仿真运行环境（novosense-sim）`,
-        ...(hideSpectreSkillHint ? [] : [`- 编写独立 Spectre 网表或调用 \`spectre_run\` 前先加载 \`ns-spectre-run\` 技能。探索性仿真用单点 \`scratch\` 模式，不往工作区写入临时文件。`]),
+        `- 仅查集群、个人配额或评估仿真可行性时使用 sim_environment，不启动 Virtuoso 或投递作业。预检通过仅代表当前证据满足条件。`,
+        ...(hideSpectreSkillHint ? [] : [`- 编写独立 Spectre 网表或调用 \`spectre_run\` 前先加载 \`ns-spectre-run\` 技能。独立批量仿真使用 spectre_batch，进度和取消使用 sim_job。探索性仿真用单点 \`scratch\` 模式，不往工作区写入临时文件。`]),
+        `- 已打开的 Maestro 编辑会话使用 maestro_run，未指定执行位置时按仿真规模自行选择，本机调试或集群分发均用 sim_job 跟踪。不得对同一批点再调用 qsub，回执待核实只查原 run_id。`,
         `- 需要实例化工艺 PDK 器件（MOS、BJT、电阻、电容、二极管、电感等）时，先调用 \`pdk_netlist_gen\` 触发完整 CDF 回调、检查参数钳位并导出真实 Spectre 网表行。凭记忆手写简化实例行容易漏掉 \`as/ad/ps/pd\`、分段、寄生参数或工艺最小尺寸钳位。`,
         `- 在 \`workspace-write\`、\`read-only\` 等受限沙盒模式下，启用 \`bwrap\` 后端时 \`bash\` 运行在独立 PID 命名空间内（\`workspace-write\` 为 \`--unshare-pid\` + 独立 \`--tmpfs /tmp\`，\`read-only\` 为 \`--unshare-pid\` + 只读根 \`/tmp\`；若回退为 Landlock 后端则不隔离 PID），此时 \`ps\`/\`pgrep\` 看不到宿主机 Virtuoso 进程，严禁用 \`ps\` 判断宿主机 Virtuoso 存活或 \`.cdslck\` 是否陈旧。「自动审查」（\`auto-review\`）和「完全权限」（\`full-access\`）模式不经过 \`bwrap\`。`,
         `- 所有权限模式下，跨命令传递或与宿主机 Virtuoso 共享的文件一律放在当前工作区或 \`$VB_REMOTE_SCRATCH_ROOT\`（\`${vbIpcTmpDir}\`），切勿依赖 \`/tmp\`。查 Bridge 实例一律用 \`virtuoso_list_instances\` / \`virtuoso_check_connection\`，查 \`.cdslck\` 归属一律用 \`virtuoso_check_locks\`，排查宿主机弹窗一律使用 \`virtuoso_check_connection\`。`,
@@ -240,16 +264,23 @@ export function apply(context: Context): void {
     },
   }))
 
-  ctx.effect(() => async () => {
-    bashApprovalHook.dispose()
-    for (const session of sessionsById.values()) grants.get(session)?.()
-    sessionsById.clear()
-    await Promise.allSettled([
-      spectre.dispose(),
-      oceanPool.dispose(),
-      virtuosoPool.dispose(),
-      ...pendingCleanups,
-    ])
+  ctx.effect(() => {
+    if (existsSync(join(process.env.DSH_HOME || join(userInfo().homedir, '.novalab/dsh'), 'simulation/jobs')))
+      void maestro.start().catch(error => console.warn('[novosense-sim] 无法恢复任务', error))
+    return async () => {
+      bashApprovalHook.dispose()
+      await maestro.dispose()
+      await jobs.dispose()
+      environment.dispose()
+      for (const session of sessionsById.values()) grants.get(session)?.()
+      sessionsById.clear()
+      await Promise.allSettled([
+        spectre.dispose(),
+        oceanPool.dispose(),
+        virtuosoPool.dispose(),
+        ...pendingCleanups,
+      ])
+    }
   })
 }
 

@@ -1,13 +1,14 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { isAbsolute, join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import type { ResolvedEdaProfile } from './eda-profile.ts'
 import { buildEdaCommand, buildScrubbedEdaEnv, removeScratchDirectory, resolvePdkHostDir } from './paths.ts'
 import { BoundedTail, killProcessGroup, Semaphore } from './process.ts'
+import { checkedSkill } from './skill-source.ts'
 
 const DEFAULT_CDF_ENGINE_IL = fileURLToPath(new URL('../templates/novosense_cdf_engine.il', import.meta.url))
 const DEFAULT_HELPER_IL = fileURLToPath(new URL('../templates/pdk-netlist.il', import.meta.url))
@@ -50,8 +51,22 @@ export interface OceanJobContext {
   readonly scratchLibPath: string
 }
 
-function escapeSkillString(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, ' ')
+async function checkedLoad(path: string, workerDir: string, origin: string, signal: AbortSignal): Promise<string> {
+  // Read exactly the file passed to load(), including a possible UTF-8 BOM.
+  const file = isAbsolute(path) ? path : join(workerDir, path)
+  checkedSkill(file, `${origin} load`, 'string')
+  const bytes = await readFile(file, { signal })
+  let source: string
+  try {
+    // Preserve a UTF-8 BOM so checkedSkill can reject it at line 1, column 1.
+    source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+  } catch {
+    const code = 'SKILL_SOURCE_UNREADABLE'
+    throw Object.assign(new Error(`${code}: 无法按 UTF-8 读取 SKILL 文件，请检查编码。 [${origin}]`), { code })
+  }
+  checkedSkill(source, origin)
+  const escaped = file.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\r').replace(/\n/g, '\\n')
+  return `load("${escaped}")\n`
 }
 
 export function resolveIdleTtlSec(env: NodeJS.ProcessEnv = process.env): number {
@@ -183,7 +198,7 @@ export class OceanPool {
 
       await this.sendAndAwaitSentinel(
         worker,
-        `load("${escapeSkillString(jobIlPath)}")\n`,
+        await checkedLoad(jobIlPath, worker.workerDir, 'job.il', jobSignal),
         token,
         deadlineMs,
         jobSignal,
@@ -283,6 +298,14 @@ export class OceanPool {
     const workerDir = join(this.pdkHostDir, 'workers', id)
     const scratchLibPath = join(workerDir, 'AI_SCRATCH_LIB')
     const cdsLibPath = join(workerDir, 'cds.lib')
+    checkedSkill(workerDir, 'OCEAN workerDir', 'string')
+    const readyToken = randomBytes(6).toString('hex')
+    const bootSkill =
+      await checkedLoad(this.cdfEngineIlPath, workerDir, 'novosense_cdf_engine.il', signal) +
+      await checkedLoad(this.helperIlPath, workerDir, 'pdk-netlist.il', signal) +
+      `printf("__NS_OK__ ${readyToken}\\n")\n` +
+      `drain(poport)\n`
+    signal.throwIfAborted()
     await mkdir(scratchLibPath, { recursive: true, mode: 0o700 })
 
     const overlayContent = [
@@ -347,12 +370,6 @@ export class OceanPool {
     })
 
     try {
-      const readyToken = randomBytes(6).toString('hex')
-      const bootSkill =
-        `load("${escapeSkillString(this.cdfEngineIlPath)}")\n` +
-        `load("${escapeSkillString(this.helperIlPath)}")\n` +
-        `printf("__NS_OK__ ${readyToken}\\n")\n` +
-        `drain(poport)\n`
       await this.sendAndAwaitSentinel(worker, bootSkill, readyToken, deadlineMs, signal)
       return worker
     } catch (err) {
@@ -369,6 +386,7 @@ export class OceanPool {
     signal: AbortSignal,
   ): Promise<void> {
     if (worker.destroyed) return Promise.reject(new Error('OCEAN worker already exited'))
+    checkedSkill(command, 'OCEAN stdin')
     const okPrefix = `__NS_OK__ ${token}`
     const errPrefix = `__NS_ERR__ ${token}`
 
@@ -445,8 +463,9 @@ export class OceanPool {
       worker.idleTimer = undefined
     }
     if (!worker.destroyed) {
+      const exit = checkedSkill('exit()\n', 'OCEAN stdin')
       try {
-        worker.child.stdin.write('exit()\n')
+        worker.child.stdin.write(exit)
         worker.child.stdin.end()
       } catch {
         // allow-silent-catch: OCEAN may have already closed its input. The exit wait and process-group timeout still run.

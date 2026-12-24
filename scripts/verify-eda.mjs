@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { homedir, userInfo } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
-import { parsePsfAscii, verifyInverterWaveforms, verifyNetlistDevices, verifySpectreRunRecord } from './lib/eda-verifier.mjs'
+import { readPsfAscii, verifyInverterWaveforms, verifyNetlistDevices, verifySpectreRunRecord } from './lib/eda-verifier.mjs'
 
 const started = performance.now()
 const read = path => readFileSync(path, 'utf8')
@@ -49,7 +49,7 @@ tran tran stop=5n maxstep=10p
 function waveform(rawDir, extension) {
   const files = readdirSync(rawDir).filter(file => file.endsWith(extension))
   if (files.length !== 1) throw new Error(`Expected one ${extension} waveform, found ${files.length}`)
-  return parsePsfAscii(read(join(rawDir, files[0])))
+  return readPsfAscii(join(rawDir, files[0]))
 }
 
 async function smoke(sim, { lib, cdsLib, model }, workspaceDir, signal) {
@@ -92,7 +92,7 @@ async function bridgeBase(workspace, signal) {
   const base = resolve(process.env.NOVOSENSE_BASE_DIR || join(repo, '.runtime/base-dist'))
   const python = pythonPath(base)
   if (!isFile(python)) throw new Unavailable(`Missing bundled Python: ${python}`)
-  const check = ['-I', '-B', '-m', 'virtuoso_bridge.novosense_registry', '--help']
+  const check = ['-I', '-B', '-c', 'from virtuoso_bridge import novosense_registry, skill_ascii']
   if (spawnSync(python, check, { timeout: 5000, stdio: 'ignore' }).status === 0) return base
   const opts = { cwd: workspace, signal, timeout: 30000 }
   const builder = join(repo, 'patches/virtuoso-bridge/build-offline-virtuoso-bridge.py')
@@ -132,6 +132,26 @@ try:
     caps = client._ensure_daemon_capabilities(time.monotonic() + 5)
     if caps.get('virtuoso_pid') != int(pid):
         raise RuntimeError('Wrong daemon PID')
+    # Verify both sides of the boundary in this isolated, managed CIW only.
+    probe = '1+2 ; ' + chr(0x4e2d)
+    invalid = client.execute_skill(probe)
+    if invalid.metadata.get('code') != 'SKILL_INVALID_CHAR' or invalid.metadata.get('request_sent') is not False:
+        raise RuntimeError('Non-ASCII SKILL was not rejected locally')
+    # Exercise the authenticated server check independently of SDK preflight.
+    reply = client._execute_skill_once(probe, 5, time.monotonic() + 5)
+    if not reply.startswith(chr(21) + 'SKILL_INVALID_CHAR: U+4E2D'):
+        raise RuntimeError('Managed daemon did not reject non-ASCII SKILL')
+    unsupported = client.screenshot(target='ciw', region='entire_design')
+    if unsupported.ok or not unsupported.errors or '非设计窗口' not in unsupported.errors[0]:
+        raise RuntimeError('Missing translated screenshot error: ' + str(unsupported.errors)[:300])
+    from pathlib import Path
+    image = Path('ciw.png')
+    shot = client.screenshot(image, target='ciw', region='window')
+    if not shot.ok:
+        raise RuntimeError('CIW PNG capture failed: ' + str(shot.errors)[:300])
+    with image.open('rb') as png:
+        if png.read(8) != bytes.fromhex('89504e470d0a1a0a'):
+            raise RuntimeError('Invalid CIW PNG header')
     with client.schematic.create(lib, cell) as sch:
         for name, model, width, height, supply in [('MN0','n18','2u',0,'VSS'), ('MP0','p18','4u',3,'VDD')]:
             sch.add(device(pdk, model, 'symbol', name, 0, height, 'R0'))
@@ -153,7 +173,8 @@ try:
             devices[inst['name']] = dict(model=inst['cell'], terms=inst['terms'],
                                          **{key: cdf[key] for key in ['w','fw','l','as','ad','ps','pd']})
     print(json.dumps(dict(errors=result.check_error_count, warnings=result.check_warning_count,
-                          saved=result.saved, devices=devices)))
+                          saved=result.saved, devices=devices, skillRejectedBeforeSend=True, daemonRejected=True,
+                          screenshotErrorTranslated=True, screenshotBytes=image.stat().st_size)))
 finally:
     client.close()
 `
@@ -207,6 +228,9 @@ async function verifyVirtuoso(sim, pdk, workspace, signal) {
   try {
     const lease = await pool.acquire({ cdsLibPath, workspaceDir: workspace, signal })
     instance = lease.instance
+    if (!lease.observed?.ic || !lease.observed.version || !lease.observed.installRoot?.startsWith('/')) {
+      throw new Error('Missing Virtuoso instance version or installation root')
+    }
     if (lease.source !== 'managed_spawned' || instance.kind !== 'managed_xvfb' || instance.cds_lib_path !== cdsLibPath) {
       throw new Error('Expected a new managed worker in the isolated scratch project')
     }
@@ -216,6 +240,16 @@ async function verifyVirtuoso(sim, pdk, workspace, signal) {
       cwd: workspace, signal, timeout: 90000, env: { ...env, RB_IDENTITY_PATH: instance.identity_path, RB_VIRTUOSO_PID: String(instance.pid) },
     })
     result = checkSchematic(JSON.parse(stdout.trim().split('\n').at(-1)))
+    result.observed = lease.observed
+    const check = await sim.probeVirtuosoConnection({
+      env, instanceId: instance.instance_id, allowedManagedIds: new Set([instance.instance_id]),
+      signal, maestro: { session: 'novalab_verify_missing' }, timeoutSec: 8,
+    })
+    if (!check.connected || check.virtuoso_pid !== instance.pid || check.observed?.version !== lease.observed.version ||
+        check.observed.installRoot !== lease.observed.installRoot || check.maestro != null) {
+      throw new Error('Read-only Maestro probe failed to verify the same instance with a missing session: ' + check.detail)
+    }
+    result.maestroMissingSession = true
   } finally {
     await pool.dispose()
     const leaked = [instance?.pid, displayPid].filter(pid => pid && existsSync(`/proc/${pid}`))

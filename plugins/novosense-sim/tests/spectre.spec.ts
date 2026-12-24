@@ -445,3 +445,151 @@ echo data > spectre.raw/dc
     expect(recParam.eda_env_script).toBe(ic251)
   })
 })
+
+describe('prepared Spectre jobs', () => {
+  it('persists the snapshot and effective limits before spawning and uses the prepared local arguments', async () => {
+    const dir = makeTemp()
+    const bin = makeFakeSpectre(dir, `
+test "$1" = "+aps" && test "$2" = "+mt=3" || exit 2
+test "$(cat input.scs)" = "original" || exit 3
+mkdir spectre.raw && echo data > spectre.raw/dc
+`)
+    const svc = new SpectreService({ userSimDir: dir, spectreBin: bin, maxTimeoutSec: 30 })
+    const ctx = { sessionId: 's', workspaceDir: dir }
+    const spawn = vi.spyOn(managed, 'spawnManaged')
+    writeFileSync(join(dir, 'deck.scs'), 'original')
+    const record = await svc.prepare({
+      netlist_path: 'deck.scs', solver_mode: 'aps', threads: 3, timeout_sec: 60, stall_timeout_sec: 0,
+    }, ctx)
+    expect(spawn).not.toHaveBeenCalled()
+    expect(existsSync(join(record.paths.heavy_dir, '.active'))).toBe(true)
+    const saved = JSON.parse(readFileSync(record.paths.run_json, 'utf8'))
+    expect(saved).toMatchObject({
+      status: 'running', execution: 'local', threads: 3, timeout_sec: 30, stall_timeout_sec: 0,
+      point_states: { default: 'not_run' },
+    })
+    writeFileSync(join(dir, 'deck.scs'), 'changed')
+    const result = await svc.runPrepared(saved, ctx)
+    expect(result).toMatchObject({ ok: true, run_id: record.run_id })
+    expect(spawn.mock.lastCall?.[2]).toMatchObject({ maxWallTimeoutMs: 30000, stallTimeoutMs: 0 })
+    expect(existsSync(join(record.paths.heavy_dir, '.active'))).toBe(false)
+  })
+
+  it('cancels a prepared job while queued and cleans its marker', async () => {
+    const dir = makeTemp()
+    const svc = new SpectreService({ userSimDir: dir, maxConcurrent: 1, spectreBin: makeFakeSpectre(dir, 'exec sleep 5') })
+    const ctx = { sessionId: 's', workspaceDir: dir }
+    const first = await svc.prepare({ netlist_content: 'a' }, ctx)
+    const queued = await svc.prepare({ netlist_content: 'b' }, ctx)
+    const spawn = vi.spyOn(managed, 'spawnManaged')
+    const running = svc.runPrepared(first, ctx)
+    const waiting = svc.runPrepared(queued, { ...ctx, sessionId: 'queued' })
+    try {
+      await svc.cancelSession('queued')
+      expect((await waiting).status).toBe('cancelled')
+      expect(existsSync(join(queued.paths.heavy_dir, '.active'))).toBe(false)
+      expect(spawn.mock.calls.length).toBeLessThanOrEqual(1)
+    } finally {
+      await svc.dispose()
+      await running
+    }
+  })
+
+  it('rejects invalid or conflicting threads and unsupported cluster inputs before allocation', async () => {
+    const dir = makeTemp()
+    const svc = new SpectreService({ userSimDir: dir })
+    const ctx = { sessionId: 's', workspaceDir: dir }
+    for (const threads of [0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(svc.prepare({ netlist_content: 'test', threads }, ctx)).rejects.toThrow(/threads/)
+    }
+    for (const arg of ['+mt', '+MT=3', '-mt', '+mt:8', '--threads=5']) {
+      await expect(svc.prepare({ netlist_content: 'test', threads: 2, extra_args: [arg] }, ctx)).rejects.toThrow(/threads/)
+    }
+    for (const args of [{ extra_args: ['+aps'] }, { extra_args: [] }, { eda_profile: 'site' }]) {
+      await expect(svc.prepare({ execution: 'cluster', netlist_content: 'test', ...args }, ctx)).rejects.toThrow(/extra_args|eda_profile/)
+    }
+    await expect(svc.prepare({ execution: 'cluster', netlist_path: 'with spaces/input.scs' }, ctx)).rejects.toThrow(/source-dir/)
+    await expect(svc.run({ execution: 'cluster', netlist_content: 'test' }, ctx)).rejects.toThrow(/manager/)
+    expect(readdirSync(dir)).toEqual([])
+  })
+
+  it('recovers a cluster experiment without the login EDA environment and waits for delayed output', async () => {
+    const dir = makeTemp()
+    const svc = new SpectreService({ userSimDir: dir, edaEnvScript: join(dir, 'missing.sh') })
+    const ctx = { sessionId: 's', workspaceDir: dir }
+    const record = await svc.prepare({
+      execution: 'cluster', threads: 4, queue: 'rocky8', spectre: 'SPECTRE261', mode: 'experiment',
+      netlist_content: 'test', expected_points: [{ point_id: 'tt' }, { point_id: 'ss' }],
+    }, ctx)
+    await expect(svc.runPrepared(record, ctx)).rejects.toThrow(/cluster/)
+    await svc.dispose()
+    const { log_path, raw_dir, run_json, heavy_dir } = record.paths
+    const saved = JSON.parse(readFileSync(run_json, 'utf8'))
+    expect(saved).toMatchObject({ execution: 'cluster', queue: 'rocky8', spectre: 'SPECTRE261', threads: 4 })
+    expect(saved.spectre_args[0]).toBe('+mt=4')
+    expect(saved.eda_env_script).toBeUndefined()
+    expect(saved.eda_profile).toBeUndefined()
+    const restarted = new SpectreService({ userSimDir: dir })
+    const accounting = { job_id: '123', scheduler_state: 'COMPLETED', queue_ms: 75, solve_ms: 100 }
+    writeFileSync(log_path, '')
+    mkdirSync(raw_dir)
+    writeFileSync(join(raw_dir, 'dc'), '')
+    const done = restarted.finish({ ...saved, ...accounting }, 'ok', 0, 100)
+    await new Promise(resolve => setTimeout(resolve, 25))
+    writeFileSync(log_path, 'Version 26.1.0.100.isr1 64bit\n')
+    await new Promise(resolve => setTimeout(resolve, 120))
+    writeFileSync(join(raw_dir, 'dc'), 'data')
+    expect(await done).toMatchObject({ ok: true, point_states: { tt: 'unverified', ss: 'unverified' } })
+    expect(JSON.parse(readFileSync(run_json, 'utf8'))).toMatchObject({
+      ...accounting, status: 'ok', simulator_version: '26.1.0.100.isr1', verification_state: 'unverified',
+    })
+    expect(existsSync(join(heavy_dir, '.active'))).toBe(false)
+  })
+
+  it.each(['Version 25.1.0', 'Version 26.10.0', 'unrecognized log', ''])('fails closed on cluster log %j', async log => {
+    const dir = makeTemp()
+    const svc = new SpectreService({ userSimDir: dir })
+    const record = await svc.prepare({ execution: 'cluster', spectre: 'SPECTRE261', netlist_content: 'test' },
+      { sessionId: 's', workspaceDir: dir })
+    writeFileSync(record.paths.log_path, log)
+    mkdirSync(record.paths.raw_dir)
+    writeFileSync(join(record.paths.raw_dir, 'dc'), 'data')
+    const result = await svc.finish(record, 'ok', 0, 50)
+    expect(result).toMatchObject({ ok: false, status: 'error', point_states: { default: 'not_run' } })
+    expect(result.errors[0]).toContain('SPECTRE261')
+    expect(JSON.parse(readFileSync(record.paths.run_json, 'utf8')).status).toBe('error')
+  })
+
+  it('requires both a confirmed exit code and non-empty waveforms for cluster success', async () => {
+    const dir = makeTemp()
+    const svc = new SpectreService({ userSimDir: dir })
+    const ctx = { sessionId: 's', workspaceDir: dir }
+    const input = { execution: 'cluster', spectre: 'SPECTRE261', netlist_content: 'test' } as const
+    const missingExit = await svc.prepare(input, ctx)
+    expect(await svc.finish(missingExit, 'ok', null, 50)).toMatchObject({ ok: false, status: 'failed' })
+    const emptyWave = await svc.prepare(input, ctx)
+    writeFileSync(emptyWave.paths.log_path, 'Version 26.1.0.100')
+    mkdirSync(emptyWave.paths.raw_dir)
+    writeFileSync(join(emptyWave.paths.raw_dir, 'dc'), '')
+    const result = await svc.finish(emptyWave, 'ok', 0, 50)
+    expect(result.status).toBe('error')
+    expect(result.errors[0]).toContain('non-empty waveform')
+  })
+
+  it('passes async inputs to the manager and renders a minimal receipt as JSON', async () => {
+    const dir = makeTemp()
+    const receipt = { ok: true, run_id: 'id', mode: 'scratch', status: 'queued', job_id: '42' }
+    const manager = { run: vi.fn(async () => receipt) }
+    const tool = createSpectreTool(new SpectreService({ userSimDir: dir }), () => dir, manager)
+    const args = {
+      execution: 'cluster', queue: 'rocky8', spectre: 'SPECTRE261', threads: 2, account: 'user',
+      wait: false, wait_timeout_sec: 5, netlist_content: 'test',
+    }
+    const signal = new AbortController().signal
+    expect(await tool.execute(args, { signal } as ToolRunContext)).toEqual(receipt)
+    expect(manager.run).toHaveBeenCalledWith(args, { sessionId: 'default', workspaceDir: dir, signal })
+    expect(tool.output.schema).toMatchObject({ additionalProperties: true, required: ['ok', 'run_id', 'mode', 'status'] })
+    expect(tool.output.render(args, receipt)).toEqual([{ type: 'text', text: JSON.stringify(receipt) }])
+    expect(readdirSync(dir)).toEqual([])
+  })
+})

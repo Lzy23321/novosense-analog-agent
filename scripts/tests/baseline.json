@@ -96,33 +96,81 @@
       "tests": 18,
       "assertions": 64
     },
+    "plugins/novosense-sim/tests/cluster-accounting.spec.ts": {
+      "tests": 8,
+      "assertions": 32
+    },
+    "plugins/novosense-sim/tests/cluster-batch.spec.ts": {
+      "tests": 7,
+      "assertions": 19
+    },
+    "plugins/novosense-sim/tests/cluster-submit.spec.ts": {
+      "tests": 11,
+      "assertions": 47
+    },
+    "plugins/novosense-sim/tests/eda-api.spec.ts": {
+      "tests": 6,
+      "assertions": 23
+    },
     "plugins/novosense-sim/tests/eda-profile.spec.ts": {
       "tests": 9,
       "assertions": 37
+    },
+    "plugins/novosense-sim/tests/maestro-bridge.spec.ts": {
+      "tests": 8,
+      "assertions": 34
+    },
+    "plugins/novosense-sim/tests/maestro-jobs.spec.ts": {
+      "tests": 15,
+      "assertions": 94
+    },
+    "plugins/novosense-sim/tests/maestro-policy.spec.ts": {
+      "tests": 12,
+      "assertions": 0
+    },
+    "plugins/novosense-sim/tests/maestro-results.spec.ts": {
+      "tests": 10,
+      "assertions": 0
     },
     "plugins/novosense-sim/tests/paths-and-plugin.spec.ts": {
       "tests": 6,
       "assertions": 65
     },
     "plugins/novosense-sim/tests/pdk-netlist.spec.ts": {
-      "tests": 12,
-      "assertions": 59
+      "tests": 16,
+      "assertions": 71
     },
     "plugins/novosense-sim/tests/screenshot.spec.ts": {
       "tests": 12,
       "assertions": 74
     },
-    "plugins/novosense-sim/tests/spectre.spec.ts": {
+    "plugins/novosense-sim/tests/sim-environment.spec.ts": {
       "tests": 17,
-      "assertions": 87
+      "assertions": 99
+    },
+    "plugins/novosense-sim/tests/sim-job-list.spec.ts": {
+      "tests": 8,
+      "assertions": 38
+    },
+    "plugins/novosense-sim/tests/sim-jobs.spec.ts": {
+      "tests": 26,
+      "assertions": 142
+    },
+    "plugins/novosense-sim/tests/skill-source.spec.ts": {
+      "tests": 4,
+      "assertions": 7
+    },
+    "plugins/novosense-sim/tests/spectre.spec.ts": {
+      "tests": 24,
+      "assertions": 121
     },
     "plugins/novosense-sim/tests/virtuoso-guard.spec.ts": {
-      "tests": 29,
-      "assertions": 158
+      "tests": 31,
+      "assertions": 182
     },
     "plugins/novosense-sim/tests/virtuoso-pool.spec.ts": {
-      "tests": 17,
-      "assertions": 126
+      "tests": 28,
+      "assertions": 196
     },
     "plugins/novosense-sim/tests/virtuoso-registry.spec.ts": {
       "tests": 5,
@@ -181,8 +229,8 @@
       "assertions": 27
     },
     "scripts/tests/cadence-index.test.mjs": {
-      "tests": 8,
-      "assertions": 49
+      "tests": 14,
+      "assertions": 111
     },
     "scripts/tests/check-architecture.test.mjs": {
       "tests": 12,
@@ -191,6 +239,10 @@
     "scripts/tests/check-test-integrity.test.mjs": {
       "tests": 8,
       "assertions": 44
+    },
+    "scripts/tests/cluster-admin.test.mjs": {
+      "tests": 7,
+      "assertions": 39
     },
     "scripts/tests/deploy-shared.test.mjs": {
       "tests": 19,
@@ -228,9 +280,13 @@
       "tests": 7,
       "assertions": 42
     },
+    "scripts/tests/fsched-lab.test.mjs": {
+      "tests": 6,
+      "assertions": 45
+    },
     "scripts/tests/launcher-and-skills.test.mjs": {
-      "tests": 26,
-      "assertions": 199
+      "tests": 30,
+      "assertions": 226
     },
     "scripts/tests/mock-fasthub.test.mjs": {
       "tests": 9,
@@ -263,6 +319,7 @@
   },
   "allowedSkips": {
     "plugins/novosense-design-library/tests/real-virtuoso-workspace.spec.ts": 1,
+    "plugins/novosense-sim/tests/maestro-bridge.spec.ts": 1,
     "plugins/novosense-sim/tests/virtuoso-guard.spec.ts": 1,
     "plugins/novosense-skill-hub/tests/skill-packaging.spec.ts": 1,
     "scripts/tests/test-environment.mjs": 1

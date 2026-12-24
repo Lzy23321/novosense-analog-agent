@@ -6,6 +6,7 @@ import type { OceanPool } from './ocean-pool.ts'
 import { resolveEdaProfile } from './eda-profile.ts'
 import { buildEdaCommand, buildScrubbedEdaEnv, generateRunId, projectKey, removeScratchDirectory, withRunDirectory } from './paths.ts'
 import { spawnManaged } from './process.ts'
+import { checkedSkill } from './skill-source.ts'
 
 export interface PdkDeviceInput {
   instance_name: string
@@ -187,34 +188,40 @@ export function extractInstanceLines(netlistText: string, instanceNames: readonl
 }
 
 function escapeSkill(s: string): string {
-  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, ' ')
+  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r\n|[\r\n]/g, ' ')
+}
+
+function renderDevice(dev: PdkDeviceInput, index: number): string {
+  const field = (name: string, value: string) =>
+    escapeSkill(checkedSkill(value, `devices[${index}].${name}`, 'string'))
+  const instance = field('instance_name', dev.instance_name)
+  const lib = field('lib', dev.lib)
+  const cell = field('cell', dev.cell)
+  const view = field('view', dev.view ?? '').trim() || 'symbol'
+  const pairs = (name: 'params' | 'pin_nets') => Object.entries(dev[name] ?? {})
+    .map(([k, v], i) => {
+      const key = field(`${name}[${i}].key`, k)
+      const value = field(`${name}[${i}].value`, String(v))
+      return `("${key}" "${value}")`
+    })
+    .join(' ')
+  return `("${instance}" "${lib}" "${cell}" "${view}" (${pairs('params')}) (${pairs('pin_nets')}))`
 }
 
 function renderSkillJobFile(opts: {
   libName: string
   libPath: string
   cellName: string
-  devices: PdkDeviceInput[]
+  devForms: string[]
   reportFile: string
   token: string
 }): string {
-  const devForms = opts.devices.map(dev => {
-    const view = dev.view?.trim() || 'symbol'
-    const paramForms = Object.entries(dev.params ?? {})
-      .map(([k, v]) => `("${escapeSkill(k)}" "${escapeSkill(String(v))}")`)
-      .join(' ')
-    const pinForms = Object.entries(dev.pin_nets ?? {})
-      .map(([k, v]) => `("${escapeSkill(k)}" "${escapeSkill(v)}")`)
-      .join(' ')
-    return `("${escapeSkill(dev.instance_name)}" "${escapeSkill(dev.lib)}" "${escapeSkill(dev.cell)}" "${escapeSkill(view)}" (${paramForms}) (${pinForms}))`
-  })
-
   return [
     `nsPdkRunJob(`,
     `  "${escapeSkill(opts.libName)}"`,
     `  "${escapeSkill(opts.libPath)}"`,
     `  "${escapeSkill(opts.cellName)}"`,
-    `  '(${devForms.join('\n    ')})`,
+    `  '(${opts.devForms.join('\n    ')})`,
     `  "${escapeSkill(opts.reportFile)}"`,
     `  "${escapeSkill(opts.token)}"`,
     `)`,
@@ -326,6 +333,8 @@ export class PdkNetlistService {
     if (input.devices.length > MAX_DEVICES_PER_CALL) {
       throw new Error('pdk_netlist_gen accepts at most ' + MAX_DEVICES_PER_CALL + ' devices per call. Split this request into smaller batches.')
     }
+    // Freeze the checked SKILL fragments before requesting a worker or a license.
+    const devForms = input.devices.map(renderDevice)
     const seenInst = new Set<string>()
     for (const dev of input.devices) {
       if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(dev.instance_name)) {
@@ -372,11 +381,11 @@ export class PdkNetlistService {
           libName: 'AI_SCRATCH_LIB',
           libPath: workerCtx.scratchLibPath,
           cellName,
-          devices: input.devices,
+          devForms,
           reportFile: join(jobDir, 'cdf_report.tsv'),
           token,
         })
-        await writeFile(jobIlPath, skill, { encoding: 'utf8', mode: 0o600 })
+        await writeFile(jobIlPath, checkedSkill(skill, 'job.il'), { encoding: 'utf8', mode: 0o600 })
         return { jobIlPath }
       },
       afterOcean: async (workerCtx, remainingMs, signal) => {
@@ -518,7 +527,7 @@ export function createPdkNetlistTool(
       devices: {
         type: 'array',
         required: true,
-        description: `一次无界面 OCEAN 调用处理的 PDK 器件列表，每批 1 至 ${MAX_DEVICES_PER_CALL} 个。`,
+        description: `一次无界面 OCEAN 调用处理的 PDK 器件列表，每批 1 至 ${MAX_DEVICES_PER_CALL} 个。器件字段、参数和引脚映射会写入 SKILL，只允许可打印 ASCII 字符及 TAB、CR、LF。`,
         items: {
           type: 'object',
           additionalProperties: false,

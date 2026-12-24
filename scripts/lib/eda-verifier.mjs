@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 
 function requireValid(condition, message) {
@@ -91,10 +91,44 @@ export function verifySpectreRunRecord(path) {
   return record
 }
 
+// Full reads are for small verification fixtures. Each VALUE entry, including the sweep
+// axis or a complex tuple, occupies one vector cell.
+export const PSF_ASCII_LIMITS = Object.freeze({ bytes: 8 * 1024 * 1024, points: 100_000, cells: 300_000 })
+
+function checkPsfBudget(kind, count) {
+  const limit = PSF_ASCII_LIMITS[kind]
+  if (count > limit) throw new Error(`PSF ASCII ${kind} limit exceeded: ${count} > ${limit}`)
+}
+
+export function readPsfAscii(path) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
+  try {
+    const stat = fstatSync(fd)
+    requireValid(stat.isFile(), 'PSF ASCII requires a regular file')
+    checkPsfBudget('bytes', stat.size)
+    // Probe one extra byte on this descriptor so growth never turns into an unbounded read.
+    const buffer = Buffer.allocUnsafe(stat.size + 1)
+    let length = 0
+    while (length < buffer.length) {
+      const bytes = readSync(fd, buffer, length, buffer.length - length)
+      if (!bytes) break
+      length += bytes
+    }
+    checkPsfBudget('bytes', length)
+    requireValid(length === stat.size, 'PSF ASCII size changed during read')
+    return parsePsfAscii(buffer.toString('utf8', 0, length))
+  } catch (error) {
+    throw new Error(`${path}: ${error.message}`, { cause: error })
+  } finally {
+    closeSync(fd)
+  }
+}
+
 export function parsePsfAscii(text) {
+  checkPsfBudget('bytes', Buffer.byteLength(text))
   const vectors = Object.create(null)
-  let section, sweep, samples = 0
-  for (const raw of text.split('\n')) {
+  let section, sweep, samples = 0, cells = 0
+  for (const [raw] of text.matchAll(/[^\n]+/g)) {
     const line = raw.trim()
     if (!line) continue
     if (/^(HEADER|TYPE|SWEEP|TRACE|VALUE|END)$/.test(line)) {
@@ -104,9 +138,14 @@ export function parsePsfAscii(text) {
     }
     if (section === 'SWEEP' && !sweep) sweep = /^"([^"]+)"/.exec(line)?.[1]
     if (section !== 'VALUE') continue
+    checkPsfBudget('cells', ++cells)
     const match = /^"((?:[^"\\]|\\.)+)"\s+(?:"[^"]+"\s+)?(?:\(\s*([^\s()]+)\s+([^\s()]+)\s*\)|(\S+))$/.exec(line)
     requireValid(match, `Invalid PSF sample: ${line}`)
     const name = match[1].replaceAll('\\"', '"')
+    if (!sweep || name === sweep) {
+      samples = sweep ? samples + 1 : 1
+      checkPsfBudget('points', samples)
+    }
     let value
     if (match[2] !== undefined && match[3] !== undefined) {
       const re = Number(match[2])
@@ -117,7 +156,6 @@ export function parsePsfAscii(text) {
       value = Number(match[4])
       requireValid(Number.isFinite(value), `Invalid PSF number: ${line}`)
     }
-    if (!sweep || name === sweep) samples = sweep ? samples + 1 : 1
     const vector = vectors[name] ??= []
     requireValid(vector.length === samples - 1, `Misaligned PSF vector: ${name}`)
     vector.push(value)

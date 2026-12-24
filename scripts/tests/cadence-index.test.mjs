@@ -37,7 +37,7 @@ with sqlite3.connect(sys.argv[1]) as con:
   };
   const status = (args = [], code = 0) => JSON.parse(run(cli, [...args, 'status'], env, code).stdout);
   const search = (...args) => JSON.parse(run(cli, [...args, 'search', 'example', '--json'], env).stdout);
-  return { dir, env, index, status, search };
+  return { dir, env, index, status, search, cli };
 }
 
 test('single-file indexes retain read-only search and status metadata even when the active IC differs', t => {
@@ -136,7 +136,7 @@ test('resolved virtuoso path and unambiguous IC release prefixes work in both di
 test('Cadence index builder validates syntax, help, required options and conflicting inputs', () => {
   run('bash', ['-n', builder]);
   const help = run(builder, ['--help']).stdout;
-  for (const option of ['--by-version', '--all-installed', '--cds-dirs']) assert.ok(help.includes(option));
+  for (const option of ['--by-version', '--all-installed', '--cds-dirs', '--spectre', '--spectre-dir', '--spectre-dirs']) assert.ok(help.includes(option));
   const reject = (...args) => run(builder, args, undefined, 1).stderr;
   assert.match(reject(), /--output, --cache, and --python/);
   assert.match(reject('--unknown'), /unknown option/);
@@ -144,6 +144,9 @@ test('Cadence index builder validates syntax, help, required options and conflic
   assert.match(reject('--cds-dirs', '/one,/two'), /requires --all-installed/);
   assert.match(reject('--all-installed', '--cds-dir', '/one'), /conflicts/);
   assert.match(reject('--all-installed', '--cds-dirs', '/one,,/two'), /empty entry/);
+  assert.match(reject('--spectre', '--cds-dir', '/one'), /conflict/);
+  assert.match(reject('--spectre-dir', '/one', '--spectre-dirs', '/two'), /conflict/);
+  assert.match(reject('--spectre-dirs', '/one,'), /empty entry/);
 });
 
 test('fallback IC version ordering treats IC51 < IC618 < IC231 < IC251 and respects root precedence & exact matches', t => {
@@ -178,8 +181,9 @@ test('fallback IC version ordering treats IC51 < IC618 < IC231 < IC251 and respe
   assert.equal(stSym.available_versions.includes('IC299'), false, 'symlinked version directory must be ignored');
 });
 
-test('Cadence index builder publishes multi-version indexes, reuses cache, and rejects symlinked targets', t => {
-  const { dir } = fixture(t);
+function buildFixture(t) {
+  const context = fixture(t);
+  const { dir, env } = context;
   const cdsA = join(dir, 'cadence/IC618');
   const cdsB = join(dir, 'cadence/IC251');
   fs.mkdirSync(join(cdsA, 'doc/finder/SKILL'), { recursive: true });
@@ -200,18 +204,56 @@ elif args[:2] == ["-m", "virtuoso_bridge.unified_search"]:
     idx = Path(os.environ["VB_INDEX_DIR"])
     with open(${JSON.stringify(buildLog)}, "a", encoding="utf-8") as fh:
         fh.write(os.environ["CDS_INST_DIR"] + "\\n")
+    assert "VB_DOC_ROOTS" not in os.environ and "VB_SKILL_ROOTS" not in os.environ
+    root = Path(os.environ["CDS_INST_DIR"])
+    if (root / "FAIL").exists():
+        sys.exit(9)
     con = sqlite3.connect(idx / "search.sqlite")
-    con.execute("CREATE TABLE items(id INTEGER PRIMARY KEY)")
+    con.execute("CREATE VIRTUAL TABLE entries USING fts5(kind, path, lib, cell, view, title, body)")
+    con.execute("INSERT INTO entries(kind, title, body) VALUES ('skill', ?, 'example')", (root.name,))
     con.commit()
     con.close()
-    (idx / "manifest.json").write_text(json.dumps({"counts": {"skill": 1, "topic": 1}}), encoding="utf-8")
+    docs = [root / "doc", *sorted(root.glob("*/doc"))]
+    roots = {"doc": list(map(str, docs)), "skill": [str(root / "doc/finder/SKILL")]}
+    (idx / "manifest.json").write_text(json.dumps({"kinds": {"skill": 1}, "roots": roots}), encoding="utf-8")
 elif args and args[0] == "-":
+    # Simulate the Bridge doc collector on hosts without an EDA installation.
+    def build(*, kinds, roots, body_limit):
+        assert kinds == ["doc", "topic"] and set(roots) == {"doc"}
+        assert "VB_DOC_ROOTS" not in os.environ and "VB_SKILL_ROOTS" not in os.environ
+        idx = Path(os.environ["VB_INDEX_DIR"])
+        rows = [(str(p), p.stem, p.read_text()[:body_limit]) for doc in roots["doc"] for p in doc.rglob("*.txt")]
+        con = sqlite3.connect(idx / "search.sqlite")
+        con.execute("CREATE VIRTUAL TABLE entries USING fts5(kind, path, lib, cell, view, title, body)")
+        con.executemany("INSERT INTO entries(kind,path,title,body) VALUES ('doc',?,?,?)", rows)
+        con.commit()
+        con.close()
+        man = {"kinds": {"doc": len(rows)}, "roots": {"doc": list(map(str, roots["doc"]))}}
+        (idx / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+    sys.modules["virtuoso_bridge.unified_search"] = sys.modules[__name__]
+    replace = os.replace
+    def check_replace(source, dest):
+        if str(dest) == os.environ.get("FAIL_RENAME"):
+            raise OSError("simulated publication failure")
+        return replace(source, dest)
+    os.replace = check_replace
     code = sys.stdin.read()
     sys.argv = args
     exec(compile(code, "<stdin>", "exec"), {"__name__": "__main__"})
 `, { mode: 0o755 });
 
-  run(builder, ['--all-installed', '--by-version', '--cds-dirs', `${cdsA},${cdsB}`, '--output', out, '--cache', cache, '--python', fakePy]);
+  const indexes = env.NOVOSENSE_CADENCE_INDEX_DIR = join(out, 'cadence-index');
+  env.VB_DOC_ROOTS = env.VB_SKILL_ROOTS = join(dir, 'foreign');
+  const build = (paths = [cdsA, cdsB], code = 0, extra = []) =>
+    run(builder, ['--all-installed', '--cds-dirs', paths.join(','), '--output', out, '--cache', cache, '--python', fakePy, ...extra], env, code);
+  const manifest = tag => JSON.parse(fs.readFileSync(join(indexes, tag, 'manifest.json')));
+  const builds = () => fs.readFileSync(buildLog, 'utf8').trim().split('\n');
+  return { ...context, indexes, cdsA, cdsB, cache, out, fakePy, buildLog, build, builds, manifest };
+}
+
+test('Cadence index builder publishes multi-version indexes, reuses cache, and rejects symlinked targets', t => {
+  const { dir, cdsA, cdsB, cache, out, fakePy, buildLog, build } = buildFixture(t);
+  build();
   assert.equal(fs.existsSync(join(out, 'cadence-index/IC618/search.sqlite')), true);
   assert.equal(fs.existsSync(join(out, 'cadence-index/IC251/search.sqlite')), true);
   const man = JSON.parse(fs.readFileSync(join(out, 'cadence-index/IC251/manifest.json'), 'utf8'));
@@ -236,4 +278,199 @@ elif args and args[0] == "-":
   fs.symlinkSync(join(out, 'cadence-index/IC618/search.sqlite'), join(symCache, 'cadence-index-IC618/search.sqlite'));
   const badCache = run(builder, ['--all-installed', '--by-version', '--cds-dirs', cdsA, '--output', out, '--cache', symCache, '--python', fakePy], undefined, 1);
   assert.match(badCache.stderr, /refusing symlinked cache file/);
+});
+
+test('incremental refresh only replaces changed versions and preserves the prior generation on failure', t => {
+  const { dir, indexes, cdsA, cdsB, cache, build, builds, manifest, search } = buildFixture(t);
+  const fnd = join(cdsA, 'doc/finder/SKILL/a.fnd');
+  fs.writeFileSync(fnd, 'first');
+  build();
+  const original = manifest('IC618');
+  const untouched = fs.statSync(join(indexes, 'IC251/search.sqlite')).ino;
+  fs.rmSync(cache, { recursive: true });
+  build();
+  assert.deepEqual(builds(), [cdsA, cdsB]);
+  fs.writeFileSync(fnd, 'other');
+  build();
+  assert.notEqual(manifest('IC618').doc_fingerprint, original.doc_fingerprint);
+  fs.mkdirSync(join(cdsA, 'share/doc'), { recursive: true });
+  fs.writeFileSync(join(cdsA, 'share/doc/example.tgf'), 'topic');
+  build();
+  fs.writeFileSync(join(cdsA, 'ic_index.sdx'), '<info ReleaseID="IC618"/>');
+  build();
+  assert.deepEqual(builds(), [cdsA, cdsB, cdsA, cdsA, cdsA]);
+  assert.equal(fs.statSync(join(indexes, 'IC251/search.sqlite')).ino, untouched);
+  const current = manifest('IC618');
+  fs.writeFileSync(join(cdsA, 'FAIL'), '');
+  fs.writeFileSync(fnd, 'third');
+  build(undefined, 1);
+  assert.deepEqual(manifest('IC618'), current);
+  assert.equal(search('--strict', '--ic-version', 'IC618')[0].title, 'IC618');
+  const alternate = join(dir, 'alternate/IC618');
+  fs.mkdirSync(join(alternate, 'doc/finder/SKILL'), { recursive: true });
+  assert.match(build([alternate, cdsA], 1).stderr, /conflicting installations/);
+  build([alternate]);
+  assert.equal(manifest('IC618').install_root, alternate);
+  fs.rmSync(indexes, { recursive: true });
+  const count = builds().length;
+  build([alternate]);
+  assert.equal(builds().length, count);
+  build([alternate], 0, ['--rebuild']);
+  assert.equal(builds().length, count + 1);
+});
+
+test('failed database rename restores the old mirror and other IC versions still refresh', t => {
+  const { cdsA, cdsB, indexes, env, build, manifest, status } = buildFixture(t);
+  build();
+  const before = manifest('IC618');
+  const second = manifest('IC251');
+  env.FAIL_RENAME = join(indexes, 'IC618/search.sqlite');
+  const result = build([cdsA, cdsB], 1, ['--rebuild']);
+  assert.match(result.stderr, /simulated publication failure/);
+  assert.deepEqual(manifest('IC618'), before);
+  assert.equal(status(['--strict', '--ic-version', 'IC618']).generation, before.generation);
+  assert.notEqual(manifest('IC251').generation, second.generation);
+  assert.deepEqual(fs.readdirSync(join(indexes, 'IC618')).sort(), ['manifest.json', 'search.sqlite']);
+});
+
+test('strict search uses instance evidence, rejects fallback and never treats directory suffixes as patches', t => {
+  const { dir, env, cdsA, build, cli, search, status } = buildFixture(t);
+  const alias = join(dir, 'IC618.320');
+  fs.symlinkSync(cdsA, alias);
+  build([alias]);
+  const exact = ['--strict', '--ic-version', 'IC618.320', '--install-root', cdsA];
+  assert.equal(status(exact).isr, null);
+  env.CDS_INST_DIR = alias;
+  for (const args of [['--strict'], ['--strict', '--ic-version', 'IC618'], ['--strict', '--ic-version', 'IC251'],
+    [...exact, '--isr', '320'], ['--strict', '--ic-version', 'IC618.320', '--install-root', dir]]) {
+    assert.equal(status(args, 1).available, false);
+    assert.equal(run(cli, [...args, 'search', 'example', '--json'], env, 1).stdout, '');
+  }
+  assert.equal(search('--ic-version', 'IC618')[0].title, 'IC618');
+  const exe = join(cdsA, 'tools/dfII/bin/64bit');
+  fs.mkdirSync(exe, { recursive: true });
+  fs.writeFileSync(join(exe, 'virtuoso'), 'sub-version  IC6.1.8-64b.500.32 \0');
+  build([alias]);
+  assert.equal(status(exact).sub_version, 'IC6.1.8-64b.500.32');
+  assert.equal(status([...exact, '--isr', 'ISR32'], 1).available, false);
+  fs.writeFileSync(join(cdsA, 'IC_README'), 'Release IC6.1.8 ISR16\nEarlier ISR15 notes');
+  build([alias]);
+  assert.equal(search(...exact, '--isr', 'ISR16')[0].title, 'IC618');
+  assert.equal(status([...exact, '--isr', 'ISR1'], 1).available, false);
+  assert.equal(status(['--strict', '--ic-version', 'IC618.320', '--install-root', alias]).install_root, cdsA);
+  assert.match(run(cli, [...exact, '--ic-version', 'IC618', 'status'], env, 2).stderr, /conflicting/);
+  fs.writeFileSync(join(cdsA, 'ic_index.sdx'), '<info ReleaseID="IC251"/>');
+  assert.match(build([alias], 1).stderr, /conflicts/);
+  assert.match(run(cli, ['--help'], env).stdout, /getVersion\(t\)/);
+});
+
+test('strict status and search reject mixed generations, stale metadata, legacy data and symlinked mirrors', t => {
+  const { indexes, cdsA, build, cli, env, status, manifest, index, search } = buildFixture(t);
+  build([cdsA]);
+  const args = ['--strict', '--ic-version', 'IC618'];
+  const mirror = join(indexes, 'IC618/manifest.json');
+  const old = manifest('IC618');
+  build([cdsA], 0, ['--rebuild']);
+  const fresh = manifest('IC618');
+  assert.notEqual(fresh.generation, old.generation);
+  for (const man of [old, { ...fresh, ic_tag: 'IC251' }, { ...fresh, isr: 'invented' }]) {
+    fs.writeFileSync(mirror, JSON.stringify(man));
+    assert.equal(status(args, 1).available, false);
+    assert.match(run(cli, [...args, 'search', 'example'], env, 1).stderr, /mixed index generation/);
+  }
+  fs.unlinkSync(mirror);
+  assert.equal(status(args, 1).available, false);
+  fs.writeFileSync(mirror + '.other', JSON.stringify(fresh));
+  fs.symlinkSync(mirror + '.other', mirror);
+  assert.equal(status(args, 1).available, false);
+  index(indexes, 'legacy', { ic_tag: 'IC251' });
+  assert.equal(status(['--strict', '--ic-version', 'IC251'], 1).available, false);
+  assert.equal(search('--ic-version', 'IC251')[0].title, 'legacy');
+});
+
+test('Spectre indexes isolate versions and products, skip Finder, and refresh changed documents only', t => {
+  const { dir, out, cache, env, fakePy, build, cdsA, manifest } = buildFixture(t);
+  build([cdsA]);
+  const ic = manifest('IC618');
+  env.CDS_INST_DIR = cdsA;
+  const first = join(dir, 'SPECTRE251');
+  const second = join(dir, 'SPECTRE261');
+  const indexes = join(out, 'spectre-index');
+  const catalog = tag => JSON.parse(fs.readFileSync(join(indexes, tag, 'manifest.json')));
+  const args = ['--output', out, '--cache', cache, '--python', fakePy];
+  const refresh = () => run(builder, [...args, '--spectre-dirs', [first, second].join(',')], env);
+  const single = [...args, '--spectre-dir', first];
+  assert.match(run(builder, single, env).stdout, /skipping prebuilt index/);
+  assert.equal(fs.existsSync(indexes), false);
+  for (const install of [first, second]) fs.mkdirSync(join(install, 'doc'), { recursive: true });
+  fs.writeFileSync(join(first, 'doc/ac.txt'), 'decade');
+  fs.mkdirSync(join(second, 'share/doc'), { recursive: true });
+  fs.mkdirSync(join(second, 'doc/finder/SKILL'), { recursive: true });
+  const finder = join(second, 'doc/finder/SKILL/test.fnd');
+  const chapter = join(second, 'share/doc/transient.txt');
+  fs.writeFileSync(finder, 'finder');
+  fs.writeFileSync(chapter, 'pulse '.repeat(4000) + 'maxstep');
+  refresh();
+  assert.deepEqual(fs.readdirSync(indexes).sort(), ['SPECTRE251', 'SPECTRE261']);
+  const a = catalog('SPECTRE251');
+  const b = catalog('SPECTRE261');
+  assert.equal(b.spectre_tag, 'SPECTRE261');
+  assert.equal(b.install_root, second);
+  assert.equal(b.ic_tag, undefined);
+  assert.match(b.doc_fingerprint, /^[a-f0-9]{64}$/);
+  assert.ok(b.generation && b.generation !== a.generation);
+  assert.deepEqual(b.source_roots, { doc: [join(second, 'doc'), join(second, 'share/doc')] });
+  const db = join(indexes, 'SPECTRE261/search.sqlite');
+  const snapshot = JSON.parse(run('python3.11', ['-c', `
+import json, sqlite3, sys
+from pathlib import Path
+con = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro&immutable=1", uri=True)
+man = json.loads(con.execute("SELECT value FROM index_metadata WHERE key='manifest'").fetchone()[0])
+rows = con.execute("SELECT kind,path,title FROM entries WHERE entries MATCH 'maxstep OR decade OR finder'").fetchall()
+print(json.dumps([man, rows]))
+`, db], env).stdout);
+  assert.deepEqual(snapshot, [b, [['doc', chapter, 'transient']]]);
+  fs.writeFileSync(finder, 'changed finder');
+  refresh();
+  assert.deepEqual(catalog('SPECTRE261'), b);
+  fs.writeFileSync(chapter, 'strobeperiod');
+  refresh();
+  assert.notEqual(catalog('SPECTRE261').doc_fingerprint, b.doc_fingerprint);
+  assert.deepEqual(catalog('SPECTRE251'), a);
+  fs.rmSync(join(indexes, 'SPECTRE251'), { recursive: true });
+  assert.match(run(builder, single, env).stdout, /reusing cached/);
+  assert.deepEqual(catalog('SPECTRE251'), a);
+  assert.deepEqual(manifest('IC618'), ic);
+});
+
+test('Spectre publication rejects conflicting installations and keeps the last valid snapshot on failure', t => {
+  const { dir, out, cache, env, fakePy, cdsA } = buildFixture(t);
+  const root = join(dir, 'SPECTRE261');
+  const alternate = join(dir, 'alternate/SPECTRE261');
+  for (const path of [root, alternate]) fs.mkdirSync(join(path, 'doc'), { recursive: true });
+  const args = ['--output', out, '--cache', cache, '--python', fakePy];
+  const single = [...args, '--spectre-dir', root];
+  assert.match(run(builder, [...args, '--spectre-dir', cdsA], env, 1).stderr, /invalid SPECTRE tag/);
+  fs.mkdirSync(join(root, 'doc/finder/SKILL'), { recursive: true });
+  const alias = join(dir, 'IC261');
+  fs.symlinkSync(root, alias);
+  assert.match(run(builder, [...args, '--cds-dir', alias], env, 1).stderr, /conflicts with installation root/);
+  assert.match(run(builder, [...args, '--spectre-dirs', [root, alternate].join(',')], env, 1).stderr, /conflicting installations/);
+  const doc = join(root, 'doc/reference.txt');
+  fs.writeFileSync(doc, 'transient analysis');
+  run(builder, single, env);
+  const index = join(out, 'spectre-index/SPECTRE261');
+  const before = fs.readFileSync(join(index, 'manifest.json'), 'utf8');
+  const db = join(index, 'search.sqlite');
+  const inode = fs.statSync(db).ino;
+  env.FAIL_RENAME = db;
+  assert.match(run(builder, [...single, '--rebuild'], env, 1).stderr, /simulated publication failure/);
+  delete env.FAIL_RENAME;
+  fs.unlinkSync(doc);
+  assert.match(run(builder, single, env, 1).stderr, /no DOC entries/);
+  fs.writeFileSync(join(root, 'ic_index.sdx'), '<info ReleaseID="SPECTRE251"/>');
+  assert.match(run(builder, single, env, 1).stderr, /conflicts with ic_index/);
+  assert.equal(fs.readFileSync(join(index, 'manifest.json'), 'utf8'), before);
+  assert.equal(fs.statSync(db).ino, inode);
+  assert.deepEqual(fs.readdirSync(index).sort(), ['manifest.json', 'search.sqlite']);
 });

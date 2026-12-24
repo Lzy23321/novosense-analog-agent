@@ -120,6 +120,7 @@ describe('paths and plugin lifecycle', () => {
 
   it('registers the tools and Chinese prompt and scopes writable roots to each session', async () => {
     const base = makeTemp()
+    vi.stubEnv('DSH_HOME', base)
     vi.stubEnv('NOVOSENSE_SIM_SCRATCH', join(base, 'sim'))
     vi.stubEnv('VB_CACHE_DIR', undefined)
     vi.stubEnv('VB_REMOTE_SCRATCH_ROOT', undefined)
@@ -138,6 +139,7 @@ describe('paths and plugin lifecycle', () => {
 
       const restored = { id: 'restored', workingDirectory: { get: () => join(base, 'restored') } }
       const fakeCtx = {
+        sessionProjections: { register: async () => ({ stateOf: () => null }) },
         logger: { warn: vi.fn(), debug: vi.fn() },
         provide: vi.fn(),
         get: vi.fn((key: string) => key === 'sessions' ? { list: () => [restored] } : undefined),
@@ -168,8 +170,8 @@ describe('paths and plugin lifecycle', () => {
         }),
       }
 
-      apply(fakeCtx as never)
-      expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances', 'virtuoso_check_locks', 'virtuoso_ensure_session', 'virtuoso_preflight_cellview', 'capture_screenshot'])
+      await apply(fakeCtx as never)
+      expect(registeredTools.map(t => t.name)).toEqual(['spectre_run', 'pdk_netlist_gen', 'virtuoso_check_connection', 'virtuoso_dismiss_dialog', 'virtuoso_list_instances', 'virtuoso_check_locks', 'virtuoso_ensure_session', 'virtuoso_preflight_cellview', 'capture_screenshot', 'sim_environment', 'spectre_batch', 'sim_job', 'maestro_run', 'eda_api'])
       for (const tool of registeredTools) {
         expect(tool.description, tool.name).toMatch(/\p{Script=Han}/u)
         checkParameterDescriptions(tool.name, tool.parameters)
@@ -228,7 +230,7 @@ describe('paths and plugin lifecycle', () => {
       expect(releaseSession).toHaveBeenCalledWith(session.id)
       for (const fn of listeners.get('session/disposed') ?? []) fn(session)
       expect(releaseSession).toHaveBeenCalledTimes(2)
-      const run = vi.spyOn(service.spectre, 'run').mockResolvedValue({} as never)
+      const run = vi.spyOn(service.jobs, 'run').mockResolvedValue({} as never)
       const generate = vi.spyOn(service.pdkNetlist, 'generate').mockResolvedValue({} as never)
       const live = { id: session.id, workingDirectory: { get: () => join(base, 'live') } }
       const exec = { agent: { session: live }, signal: new AbortController().signal } as unknown as ToolRunContext

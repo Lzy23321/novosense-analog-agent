@@ -1,4 +1,5 @@
 import { createServer } from 'node:net'
+import { inspectMaestro } from '../src/maestro-inspect.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { readCurrentBootId, readProcStartTicks, type VirtuosoInstanceRecord } from '../src/virtuoso-registry.ts'
@@ -26,6 +27,7 @@ import {
   detectDirectVirtuosoCommand,
   installVirtuosoBashApprovalHook,
   probeVirtuosoConnection,
+  parseVirtuosoVersion,
   formatVirtuosoProbeMessage,
   resolveBridgePortFromEnv,
   VIRTUOSO_CHECK_META_KIND,
@@ -449,6 +451,7 @@ def dismiss_window(*args, pid, display, **kwargs):
         host: '127.0.0.1',
         port: 27000,
         virtuoso_pid: 43210,
+        observed: { version: 'IC25.1-64b.500', ic: 'IC251', isr: null, installRoot: '/apps/cds', functions: [] },
         elapsed_ms: 45,
         setup_path: SETUP_PATH,
         setup_exists: true,
@@ -460,6 +463,8 @@ def dismiss_window(*args, pid, display, **kwargs):
     expect(concludeTurn).not.toHaveBeenCalled()
     expect(res.connected).toBe(true)
     expect(String(res.message)).toContain('PID=43210')
+    expect(res).toMatchObject({ version: 'IC25.1-64b.500', ic: 'IC251', isr: null, installRoot: '/apps/cds' })
+    expect(String(res.message)).toContain('IC25.1-64b.500')
   })
 })
 
@@ -902,6 +907,8 @@ describe('virtuoso_check_connection port 65003 discovery, conflict rejection and
     if (root) rmSync(root, { recursive: true, force: true })
   })
 
+  afterEach(() => vi.unstubAllEnvs())
+
   function setupStub(pidToReturn: string) {
     root = mkdtempSync('/tmp/novosense-guard-strict-')
     const cwd = resolve(root, 'proj')
@@ -961,7 +968,32 @@ class VirtuosoClient:
             return {}
         return {'virtuoso_pid': int(raw)}
     def execute_skill(self, skill, timeout=2.0, retry_connect=False):
-        return SimpleNamespace(status='SUCCESS', output='2', errors=[])
+        assert not retry_connect
+        if os.environ.get('STUB_UNREGISTER'):
+            os.unlink(os.path.join(os.environ['NOVOSENSE_VIRTUOSO_REGISTRY_DIR'], os.environ['STUB_VPID'] + '.json'))
+        assert 'ipcGetPid()' in skill and 'getVersion(t)' in skill and 'cdsGetInstPath()' in skill
+        assert 'isCallable(' in skill
+        if 'STUB_MAESTRO' in os.environ:
+            assert 'nsPid==' + os.environ['STUB_VPID'] in skill
+            assert 'maeGetSessions()' in skill and 'nsSession="session0"' in skill
+            assert 'maeGetSetup(?session nsSession ?typeName "tests"' in skill
+            assert 'maeGetJobPolicy(?session nsSession ?testName nsTest ?jobType nsType)' in skill
+            assert 'maeGetJobPolicy(?session nsSession ?jobType nsType)' in skill
+            assert 'list("simulation" "netlisting")' in skill
+            assert 'nsPolicy->maxjobs' in skill and 'nsPolicy->defaultcpuvalue' in skill
+            assert not any(fn+'(' in skill for fn in ('maeSetJobPolicy','maeOpenSetup','maeRunSimulation','maeStopSimulation'))
+        else:
+            assert 'maeGetSessions()' not in skill
+        return SimpleNamespace(status='SUCCESS', output='(stub)', errors=[])
+`)
+    mkdirSync(resolve(bridge, 'virtuoso'))
+    writeFileSync(resolve(bridge, 'virtuoso/skill_output.py'), `
+import json, os
+def is_single_complete_skill_list(raw):
+    return raw == '(stub)'
+def parse_sexpr(raw):
+    pid = os.environ.get('STUB_CIW_PID') or os.environ['STUB_VPID']
+    return [pid, 'sub-version  IC26.1-64b.42 ', '/eda/cds', ['maeGetJobPolicy','maeGetSetup'], json.loads(os.environ.get('STUB_MAESTRO','null'))]
 `)
     writeFileSync(resolve(bridge, 'models.py'), `
 class ExecutionStatus:
@@ -975,12 +1007,70 @@ class ExecutionStatus:
     return { gui, managed, env, pythonBin: 'python3.11' }
   }
 
+  it('normalizes only explicit IC and ISR labels and never guesses from build suffixes', () => {
+    expect(parseVirtuosoVersion('sub-version  IC6.1.8-64b.500.32 ')).toEqual({ ic: 'IC618', isr: null })
+    expect(parseVirtuosoVersion('IC23.1-64b.100 ISR 12')).toEqual({ ic: 'IC231', isr: 'ISR12' })
+    expect(parseVirtuosoVersion('IC251 ISR4')).toEqual({ ic: 'IC251', isr: 'ISR4' })
+    expect(parseVirtuosoVersion('unknown build 26.1.42')).toEqual({ ic: null, isr: null })
+    expect(parseVirtuosoVersion('IC261 ISR3 / ISR4')).toEqual({ ic: 'IC261', isr: null })
+  })
+
+  it('inspects only an existing authorized instance and requires every global and Test policy per job type', async () => {
+    const { managed, env } = setupStub(String(process.ppid))
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value)
+    const bin = resolve(root, 'runtime/python/bin')
+    mkdirSync(bin, { recursive: true })
+    writeFileSync(resolve(bin, 'python3'), '#!/bin/sh\nexec python3.11 "$@"\n', { mode: 0o700 })
+    vi.stubEnv('NOVOSENSE_BASE_DIR', root)
+    vi.stubEnv('VB_DAEMON_HOST', '127.0.0.1')
+    const options = { instanceId: managed.instance_id, session: 'session0', allowedManagedIds: new Set<string>() }
+    await expect(inspectMaestro(options)).rejects.toThrow('未由当前会话租用')
+    await expect(inspectMaestro({ ...options, instanceId: 'stale' })).rejects.toThrow('未找到')
+    await expect(inspectMaestro({ ...options, signal: AbortSignal.abort() })).rejects.toThrow()
+    options.allowedManagedIds.add(managed.instance_id)
+    await expect(inspectMaestro({ ...options, session: 'x") exit()' })).rejects.toThrow('无效')
+    const tests = ['AC', 'Transient']
+    const rows = [null, ...tests].flatMap(test => ['simulation','netlisting'].map(kind =>
+      [test, kind, 'Policy 1', test === 'Transient' ? 'queue_b' : 'queue_a', 'LBS', '2', 4]))
+    const query = (policies: unknown, access: unknown = [null], mode = 'LSCS', names: unknown = tests) => {
+      vi.stubEnv('STUB_MAESTRO', JSON.stringify(['session0', access, mode, names, policies]))
+      return inspectMaestro(options)
+    }
+    const full = await query(rows)
+    expect(full).toMatchObject({ ic: 'IC261', isr: null, mode: 'LSCS', complete: true, editing: true })
+    expect(full.policies).toHaveLength(6)
+    expect(full.policies.at(-1)).toEqual({
+      test: 'Transient', jobType: 'netlisting', name: 'Policy 1', queue: 'queue_b', method: 'LBS', maxJobs: 2, cpuPerJob: 4,
+    })
+    for (const incomplete of [rows.slice(1), rows.slice(0,-1), [...rows, rows[1]], [rows[0], ...rows.slice(2), rows[0]],
+      [...rows.slice(1), [null, 'simulation', 'Policy 1', null, 'LBS']]]) {
+      expect((await query(incomplete)).complete).toBe(false)
+    }
+    expect((await query(rows, [true])).complete).toBe(false)
+    expect((await query(rows, null)).complete).toBe(false)
+    expect((await query(rows, [null], 'Local')).complete).toBe(false)
+    expect((await query(rows.slice(0,2), [null], 'LSCS', null)).complete).toBe(false)
+    vi.stubEnv('STUB_MAESTRO', 'null')
+    expect(await inspectMaestro(options)).toMatchObject({ mode: null, complete: false, policies: [] })
+    vi.stubEnv('STUB_MAESTRO', JSON.stringify(['other', [null], 'LSCS', tests, rows]))
+    await expect(inspectMaestro(options)).rejects.toThrow('指定会话不符')
+    vi.stubEnv('STUB_UNREGISTER', '1')
+    await expect(query(rows)).rejects.toThrow('实例身份、端口或租约发生变化')
+  })
+
   it('discovers and connects to local GUI on port 65003, rejects conflicting port vs instance_id, and enforces verified handshake PID', async () => {
     const { gui, managed, env, pythonBin } = setupStub(String(process.pid))
 
     // 1. Discovered GUI on port 65003 connects cleanly with verified PID.
     const ok = await probeVirtuosoConnection({ env, pythonBin, instanceId: gui.instance_id })
     expect(ok).toMatchObject({ connected: true, status: 'connected', port: 65003, virtuoso_pid: process.pid })
+
+    expect(ok.observed).toEqual({
+      version: 'sub-version  IC26.1-64b.42 ', ic: 'IC261', isr: null, installRoot: '/eda/cds',
+      functions: ['maeGetSetup', 'maeGetJobPolicy'],
+    })
+    const drifted = await probeVirtuosoConnection({ env: { ...env, STUB_CIW_PID: '1' }, pythonBin, instanceId: gui.instance_id })
+    expect(drifted).toMatchObject({ connected: false, detail: expect.stringContaining('CIW PID') })
 
     // 2. Explicit matching port 65003 + instanceId succeeds; explicit port 65003 alone succeeds.
     const matching = await probeVirtuosoConnection({ env, pythonBin, instanceId: gui.instance_id, targetPort: 65003 })

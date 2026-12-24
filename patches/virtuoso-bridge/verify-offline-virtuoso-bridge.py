@@ -9,8 +9,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import sys
 import tempfile
+import unittest
 from unittest.mock import patch
 
 
@@ -74,11 +76,12 @@ def verify_screenshot_export() -> None:
     captured_skills: list[str] = []
 
     def fake_exec(skill: str, timeout: int | None = None) -> VirtuosoResult:
+        assert skill.isascii(), "screenshot must emit ASCII SKILL"
         captured_skills.append(skill)
         if "ambig" in skill and "fake_ambig" in skill:
             return VirtuosoResult(status=ExecutionStatus.SUCCESS, output='"error:ambiguous:#2(lib/a/layout), #3(lib/b/layout)"')
         if "unsupported_case" in skill:
-            return VirtuosoResult(status=ExecutionStatus.SUCCESS, output='"error:unsupported_region:非设计窗口"')
+            return VirtuosoResult(status=ExecutionStatus.SUCCESS, output='"error:unsupported_region"')
         if "malformed_ok" in skill:
             return VirtuosoResult(status=ExecutionStatus.SUCCESS, output='"ok:"')
         if "entireDesign" in skill:
@@ -122,6 +125,19 @@ def verify_screenshot_export() -> None:
             r_uns = client.screenshot(out, target="unsupported_case", region="entire_design")
             assert r_uns.status == ExecutionStatus.ERROR and "非设计窗口" in r_uns.errors[0]
             dl_mock.assert_not_called()
+
+            for code, hint in (
+                ("export_unavailable", "不支持 hiExportImage"),
+                ("empty_design", "视图为空"),
+                ("export_failed", "导出 visible_area 失败"),
+                ("window_save_failed", "截取窗口失败"),
+                ("capture_failed", "图形窗口离屏导出"),
+            ):
+                failure = VirtuosoResult(status=ExecutionStatus.SUCCESS, output=f'"error:{code}"')
+                with patch.object(client, "execute_skill", return_value=failure):
+                    result = client.screenshot(out, target="layout", region="visible_area")
+                    assert not result.ok and hint in result.errors[0]
+                dl_mock.assert_not_called()
 
             r_bad = client.screenshot(out, target="layout", region="bogus")
             assert r_bad.status == ExecutionStatus.ERROR
@@ -221,6 +237,30 @@ def main() -> int:
                 os.environ.pop("VB_REMOTE_SCRATCH_ROOT", None)
             else:
                 os.environ["VB_REMOTE_SCRATCH_ROOT"] = prev
+
+    from virtuoso_bridge import skill_ascii
+    from virtuoso_bridge.spectre import bounded_psf
+    patch_dir = repo_root / "patches/virtuoso-bridge"
+    expected = runpy.run_path(str(patch_dir / "build-offline-virtuoso-bridge.py"))["WHEEL_VERSION"]
+    assert virtuoso_bridge.__version__ == expected, f"Expected patched bridge {expected}"
+    policy = Path(skill_ascii.__file__).resolve()
+    assert policy.is_relative_to(py_dir)
+    assert sha256_file(policy) == sha256_file(patch_dir / "skill_ascii.py"), "SKILL policy mismatch"
+    for source in (packaged_il, policy.parent / "virtuoso/basic/resources/ramic_bridge.il"):
+        issue = skill_ascii.skill_ascii_issue(source.read_text(encoding="utf-8"))
+        assert issue is None, (source.name, issue)
+    reader = Path(bounded_psf.__file__).resolve()
+    assert reader.is_relative_to(py_dir)
+    assert sha256_file(reader) == sha256_file(patch_dir / "bounded_psf.py"), "PSF reader mismatch"
+
+    from virtuoso_bridge.virtuoso.maestro import analysis_feedback
+    feedback = Path(analysis_feedback.__file__).resolve()
+    assert feedback.is_relative_to(py_dir)
+    assert sha256_file(feedback) == sha256_file(patch_dir / "analysis_feedback.py"), "Maestro reader mismatch"
+    tests = runpy.run_path(str(patch_dir / "test_analysis.py"))["AnalysisFeedback"]
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(tests)
+    if not unittest.TextTestRunner().run(suite).wasSuccessful():
+        raise AssertionError("Maestro analysis feedback tests failed")
 
     # Verify direct Spectre execution is disabled while PSF waveform parsing stays intact
     from virtuoso_bridge.spectre.psf import frequency_hz, read_psf_ascii, result_file, scalar, vector
