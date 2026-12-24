@@ -19,7 +19,7 @@ metadata:
 禁止在 `bash` 中直接启动 Virtuoso（含 `virtuoso -nograph`/`icfb`/`layoutPlus`）。命中时直接拒绝、不弹审批框；勿重试或借其他 Shell/Python 绕过。
 
 - **默认静默 Xvfb**：未明确要求操作桌面 GUI 时直接调 `virtuoso_ensure_session`（按需传 `cds_lib_path`、`eda_profile`），在后台隔离 Xvfb 启动/复用本会话独占实例；沿用返回 `instance_id` 和端口，轮次结束后空闲 1800 秒回收（活动仿真期不回收）；用户 GUI 永不由池回收。
-- **明确要求操作桌面 GUI 时**：先调 `virtuoso_check_connection`（可传 `port`/`cds_lib_path`/`instance_id`）查 Bridge 与 CIW；断开按提示恢复，或 `novalab virtuoso-hook install` 开启自动连接。
+- **明确要求操作桌面 GUI 时**：先调 `virtuoso_check_connection`（可传 `port`/`cds_lib_path`/`instance_id`）查 Bridge 与 CIW；`novalab` 默认已自动配置 `~/.cdsinit` 钩子，断开按卡片提示启动 Virtuoso 或在已开 CIW 执行 `load(...)` 立即连接（老配置/曾卸载用 `novalab virtuoso-hook install` 补装或恢复）。
 - **池禁用/启动失败**：说明原因并停止重试；遇 `MANAGED_DISABLED` 请用户在工程目录启动 GUI 并连 Bridge，勿改站点配置。
 - **多实例无法判断选哪一个**：调 `virtuoso_list_instances` 列出候选项请用户指定 `instance_id`，勿猜端口。
 

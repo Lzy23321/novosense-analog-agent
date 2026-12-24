@@ -10,15 +10,15 @@ usage() {
   cat <<'HELP'
 用法：novalab [--base DIR] <命令> [选项]
   open [--port PORT] [--workspace DIR]     一键启动 DSH 并用内置绿色中文 Firefox 打开（推荐）
-  init [--reinit-plugins]                 初始化个人配置和离线插件
+  init [--reinit-plugins]                 初始化个人配置、离线插件并自动配置 Virtuoso 钩子
   sync-plugins                           同步十一个标配离线插件
   start|restart [--foreground] [--port PORT] [--workspace DIR]
   stop                                   停止个人服务
   status [--json]                         查看 DSH 和存活的 Virtuoso 实例（不输出登录令牌）
   cluster discover|refresh|status         发现、刷新或查看站点集群配置
-  virtuoso-hook install                   在 ~/.cdsinit 安装自动连接钩子，首次修改前备份原文件
+  virtuoso-hook install                   安装或恢复 ~/.cdsinit 自动连接钩子（init/start/open 默认自动配置，首次备份原文件）
   virtuoso-hook status [--json]           查看钩子、目标文件与自动加载脚本状态
-  virtuoso-hook uninstall                 仅移除 ~/.cdsinit 中的托管块
+  virtuoso-hook uninstall                 移除 ~/.cdsinit 中的托管块，并关闭后续自动配置
   url                                    查看最新登录地址（含令牌，请勿分享）
   logs [-f|--follow] [-n LINES]            查看私密日志
 底座：--base > NOVOSENSE_BASE_DIR > bin 所在安装目录 > 默认路径。
@@ -89,6 +89,7 @@ USER_KEY=$(id -un) || die 3 '无法识别当前用户'
 [[ $USER_KEY =~ ^[a-zA-Z0-9_.-]+$ ]] || die 3 '用户名无法安全用于临时目录'
 USER_UID=$(id -u)
 PERSONAL_DIR="$HOME/.novalab"
+HOOK_OPTOUT_FILE="$PERSONAL_DIR/virtuoso-hook.disabled"
 export DSH_HOME="${DSH_HOME:-$PERSONAL_DIR/dsh}"
 [[ $DSH_HOME == /* ]] || die 2 'DSH_HOME 必须是绝对路径'
 RUNTIME_DIR="/tmp/novalab-$USER_KEY"
@@ -541,6 +542,7 @@ JS
   ensure_default_locale
   check_plugins
   sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS" > "$DSH_HOME/profiles/web/.novosense-plugins"
+  ensure_virtuoso_hook_auto
   printf '个人初始化完成：%s（十一个标配插件已校验）\n' "$DSH_HOME"
 }
 valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1024 && 10#$1 < 32768)); }
@@ -768,6 +770,7 @@ start_user() {
       stop_user
     else
       read_port || die 5 '服务在运行，但端口记录无效'
+      ensure_virtuoso_hook_auto
       printf '本用户 DSH 已在运行（PID %s）：http://127.0.0.1:%s/\n' "$PID" "$PORT"
       return 0
     fi
@@ -778,6 +781,7 @@ start_user() {
   else
     load_config
     generate_policy
+    ensure_virtuoso_hook_auto
   fi
   WORKSPACE=${WORKSPACE_ARG:-${NOVOSENSE_DEFAULT_WORKSPACE:-${USER_WORKSPACE:-${SITE_WORKSPACE:-$PWD}}}}
   [[ -d $WORKSPACE && -r $WORKSPACE && -x $WORKSPACE ]] || die 2 "工作区不存在或不可进入：$WORKSPACE"
@@ -864,24 +868,42 @@ json_string() {
   value=${value//$'\n'/\\n}; value=${value//$'\r'/\\r}; value=${value//$'\t'/\\t}
   printf '"%s"' "$value"
 }
-virtuoso_hook() (
-  local target="$HOME/.cdsinit" backup="$HOME/.cdsinit.novosense.bak" temporary= node=$NODE
+virtuoso_hook_run() (
+  local action=$1 auto_mode=${2:-0}
+  local target="$HOME/.cdsinit" backup="$HOME/.cdsinit.novosense.bak" temporary= opttmp= node=$NODE optout=0 node_rc=0
   local relative=runtime/virtuoso/novosense_bridge_autoload.il
   local autoload="$BASE_DIR/$relative"
-  if [[ ! -f $autoload && ${SELF_DIR##*/} == scripts && -f $SELF_DIR/../$relative ]]; then
+  if ((!auto_mode)) && [[ ! -e $autoload && ! -L $autoload && ${SELF_DIR##*/} == scripts && -f $SELF_DIR/../$relative && ! -L $SELF_DIR/../$relative ]]; then
     autoload="${SELF_DIR%/*}/$relative"
   fi
   [[ -x $node ]] || node=$(command -v node) || die 3 '管理 Virtuoso 钩子需要 Node 运行时'
-  [[ $HOOK_ACTION == status ]] || lock_acquire
   [[ ! -L $target && ( ! -e $target || ( -f $target && -O $target ) ) ]] || die 3 "拒绝符号链接或非本人普通文件：$target"
-  if [[ $HOOK_ACTION != status ]]; then
+  check_optout_target() {
+    if [[ -e $PERSONAL_DIR || -L $PERSONAL_DIR ]]; then
+      [[ ! -L $PERSONAL_DIR && -d $PERSONAL_DIR && $(stat -c %u -- "$PERSONAL_DIR") == "$USER_UID" ]] ||
+        die 3 "个人配置目录不安全：$PERSONAL_DIR"
+    fi
+    if [[ -e $HOOK_OPTOUT_FILE || -L $HOOK_OPTOUT_FILE ]]; then
+      [[ ! -L $HOOK_OPTOUT_FILE && -f $HOOK_OPTOUT_FILE && $(stat -c %u -- "$HOOK_OPTOUT_FILE") == "$USER_UID" && $(stat -c %h -- "$HOOK_OPTOUT_FILE") == 1 ]] ||
+        die 3 "拒绝不安全的钩子关闭标记：$HOOK_OPTOUT_FILE"
+    fi
+  }
+  if [[ ! -L $PERSONAL_DIR && -d $PERSONAL_DIR && $(stat -c %u -- "$PERSONAL_DIR") == "$USER_UID" && ! -L $HOOK_OPTOUT_FILE && -f $HOOK_OPTOUT_FILE && $(stat -c %u -- "$HOOK_OPTOUT_FILE") == "$USER_UID" && $(stat -c %h -- "$HOOK_OPTOUT_FILE") == 1 ]]; then
+    optout=1
+  fi
+  if [[ $action == install ]]; then
+    [[ ! -L $autoload && -f $autoload && -r $autoload ]] || die 3 "自动加载脚本不存在、不可读或为符号链接：$autoload"
+  fi
+  if [[ $action != status ]]; then
+    check_optout_target
     [[ ! -L $backup && ( ! -e $backup || ( -f $backup && -O $backup ) ) ]] || die 3 "备份路径不安全：$backup"
     temporary=$(mktemp "$HOME/.cdsinit.XXXXXX") || die 3 '无法创建 .cdsinit 临时文件'
-    trap 'rm -f -- "$temporary"' EXIT
+    trap 'rm -f -- "$temporary" "$opttmp"' EXIT
   fi
-  "$node" - "$HOOK_ACTION" "$JSON" "$target" "$autoload" "$temporary" "$backup" <<'JS'
+  "$node" - "$action" "$JSON" "$target" "$autoload" "$temporary" "$backup" "$optout" <<'JS' || node_rc=$?
 const fs = require('node:fs');
-const [action, json, target, autoload, temporary, backup] = process.argv.slice(2);
+const path = require('node:path');
+const [action, json, target, autoload, temporary, backup, optout] = process.argv.slice(2);
 const read = file => fs.readFileSync(file, { encoding: 'latin1', flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW });
 const source = fs.existsSync(target) ? read(target) : '';
 const markers = [...source.matchAll(/^; (BEGIN|END) NOVOSENSE VIRTUOSO BRIDGE\r?(?:\n|$)/gm)];
@@ -893,15 +915,39 @@ const installed = markers.length === 2;
 const start = installed ? markers[0].index : source.length;
 const end = installed ? markers[1].index + markers[1][0].length : source.length;
 if (action === 'status') {
+  const suffix = '/runtime/virtuoso/novosense_bridge_autoload.il';
   const current = Buffer.from(source.slice(start, end), 'latin1').toString('utf8');
-  const match = current.match(/^when\(isFile\(("(?:\\.|[^"\\])*")\) errset\(load\(\1\)\)\)$/m);
+  const match = current.match(/^; BEGIN NOVOSENSE VIRTUOSO BRIDGE\r?\n; Managed by novosense-dsh virtuoso-hook — do not edit inside this block\.\r?\nwhen\(isFile\(("(?:\\.|[^"\\])*")\) errset\(load\(\1\)\)\)\r?\n; END NOVOSENSE VIRTUOSO BRIDGE\r?(?:\n|$)$/);
   const configured = match ? JSON.parse(match[1]) : autoload;
-  const exists = fs.statSync(configured, { throwIfNoEntry: false })?.isFile() ?? false;
+  const safePath = typeof configured === 'string' && path.isAbsolute(configured) && !/[\r\n\0]/.test(configured) && configured.endsWith(suffix);
+  let exists = false;
+  let matchesExpected = false;
+  if (safePath) {
+    try {
+      const info = fs.lstatSync(configured, { throwIfNoEntry: false });
+      if (info && info.isFile() && !info.isSymbolicLink()) {
+        fs.accessSync(configured, fs.constants.R_OK);
+        exists = true;
+        const expInfo = fs.lstatSync(autoload, { throwIfNoEntry: false });
+        if (expInfo && expInfo.isFile() && !expInfo.isSymbolicLink()) {
+          fs.accessSync(autoload, fs.constants.R_OK);
+          matchesExpected = fs.realpathSync(configured) === fs.realpathSync(autoload);
+        }
+      }
+    } catch {
+      exists = false;
+      matchesExpected = false;
+    }
+  }
+  const valid = !!match && exists && matchesExpected;
   if (json === '1') {
-    console.log(JSON.stringify({ installed, cdsinit: target, autoload: configured, autoload_exists: exists, valid: !!match && exists }));
+    console.log(JSON.stringify({ installed, cdsinit: target, autoload: configured, autoload_exists: exists, valid }));
   } else {
-    console.log(`Virtuoso 钩子：${installed ? '已安装' : '未安装'}${installed && !match ? '（加载语句异常，请重新安装）' : ''}`);
+    console.log(`Virtuoso 钩子：${installed ? '已安装' : '未安装'}${installed && !valid ? '（加载语句异常或未指向当前底座，请重新安装）' : ''}`);
     console.log(`目标文件：${target}\n自动加载脚本：${configured}（${exists ? '存在' : '不存在'}）`);
+    if (!installed && optout === '1') {
+      console.log('自动配置：已关闭（曾执行 uninstall；运行 novalab virtuoso-hook install 可重新开启）');
+    }
   }
 } else {
   let prefix = source.slice(0, start);
@@ -920,21 +966,102 @@ when(isFile(${literal}) errset(load(${literal})))
   fs.writeFileSync(temporary, prefix + block + source.slice(end), 'latin1');
 }
 JS
-  [[ $HOOK_ACTION != status ]] || return 0
-  if [[ -f $target ]]; then
+  ((node_rc == 0)) || return "$node_rc"
+  [[ $action != status ]] || return 0
+  clear_hook_optout() {
+    check_optout_target
+    if ((!auto_mode)) && [[ -e $HOOK_OPTOUT_FILE ]]; then
+      rm -f -- "$HOOK_OPTOUT_FILE" || die 3 "无法移除自动配置关闭标记：$HOOK_OPTOUT_FILE"
+    fi
+  }
+  write_hook_optout() {
+    secure_dir "$PERSONAL_DIR"
+    check_optout_target
+    opttmp=$(mktemp "$PERSONAL_DIR/.virtuoso-hook-disabled.XXXXXX") || die 3 '无法写入自动配置关闭标记'
+    printf '# Disabled by novalab virtuoso-hook uninstall\n' > "$opttmp" || die 3 '无法写入自动配置关闭标记'
+    chmod 0600 -- "$opttmp" || die 3 '无法设置自动配置关闭标记权限'
+    mv -fT -- "$opttmp" "$HOOK_OPTOUT_FILE" || die 3 '无法落盘自动配置关闭标记'
+    opttmp=
+  }
+  if [[ $action == install ]]; then
+    [[ -s $temporary ]] || die 3 '生成的 .cdsinit 内容为空，拒绝覆盖'
+    if [[ -f $target ]]; then
+      if cmp -s -- "$target" "$temporary"; then
+        if ((!auto_mode)); then clear_hook_optout; printf 'Virtuoso 钩子已安装。\n'; fi
+        return 0
+      fi
+      [[ -e $backup ]] || cp -nT -- "$target" "$backup" || die 3 '无法备份 .cdsinit'
+      chmod --reference="$target" -- "$temporary" || die 3 '无法保留 .cdsinit 权限'
+    fi
+    mv -fT -- "$temporary" "$target" || die 3 '无法更新 .cdsinit'
+    if ((auto_mode)); then
+      printf 'Virtuoso 自动连接钩子已配置：%s\n' "$autoload"
+    else
+      clear_hook_optout
+      printf 'Virtuoso 钩子已安装：%s\n' "$autoload"
+    fi
+  else
+    # Persist opt-out atomically before mutating .cdsinit so failed opt-out never leaves a partial uninstall.
+    write_hook_optout
+    if [[ ! -f $target ]]; then
+      printf 'Virtuoso 钩子未安装。\n'
+      return 0
+    fi
     if cmp -s -- "$target" "$temporary"; then
-      if [[ $HOOK_ACTION == install ]]; then printf 'Virtuoso 钩子已安装。\n'; else printf 'Virtuoso 钩子未安装。\n'; fi
+      printf 'Virtuoso 钩子未安装。\n'
       return 0
     fi
     [[ -e $backup ]] || cp -nT -- "$target" "$backup" || die 3 '无法备份 .cdsinit'
-    chmod --reference="$target" -- "$temporary"
-  elif [[ $HOOK_ACTION == uninstall ]]; then
-    printf 'Virtuoso 钩子未安装。\n'
+    chmod --reference="$target" -- "$temporary" || die 3 '无法保留 .cdsinit 权限'
+    mv -fT -- "$temporary" "$target" || die 3 '无法更新 .cdsinit'
+    printf 'Virtuoso 钩子已卸载（已关闭后续自动配置；如需恢复请运行 novalab virtuoso-hook install）。\n'
+  fi
+)
+virtuoso_hook() {
+  [[ $HOOK_ACTION == status ]] || lock_acquire
+  virtuoso_hook_run "$HOOK_ACTION" 0
+}
+ensure_virtuoso_hook_auto() {
+  if [[ -e $PERSONAL_DIR || -L $PERSONAL_DIR ]]; then
+    if [[ -L $PERSONAL_DIR || ! -d $PERSONAL_DIR || $(stat -c %u -- "$PERSONAL_DIR") != "$USER_UID" ]]; then
+      printf '提示：个人配置目录不安全，已跳过自动配置 ~/.cdsinit Virtuoso 钩子。\n' >&2
+      return 0
+    fi
+  fi
+  if [[ -L $HOOK_OPTOUT_FILE ]]; then
+    printf '提示：钩子关闭标记为符号链接，已跳过自动配置 ~/.cdsinit Virtuoso 钩子。\n' >&2
     return 0
   fi
-  mv -fT -- "$temporary" "$target"
-  if [[ $HOOK_ACTION == install ]]; then printf 'Virtuoso 钩子已安装：%s\n' "$autoload"; else printf 'Virtuoso 钩子已卸载。\n'; fi
-)
+  if [[ -e $HOOK_OPTOUT_FILE ]]; then
+    if [[ ! -f $HOOK_OPTOUT_FILE || $(stat -c %u -- "$HOOK_OPTOUT_FILE") != "$USER_UID" || $(stat -c %h -- "$HOOK_OPTOUT_FILE") != 1 ]]; then
+      printf '提示：钩子关闭标记状态异常，已跳过自动配置 ~/.cdsinit Virtuoso 钩子。\n' >&2
+    fi
+    return 0
+  fi
+  local autoload="$BASE_DIR/runtime/virtuoso/novosense_bridge_autoload.il"
+  if [[ -L $autoload ]]; then
+    printf '提示：自动加载脚本为符号链接，已跳过自动配置 ~/.cdsinit Virtuoso 钩子。\n' >&2
+    return 0
+  fi
+  if [[ ! -e $autoload ]]; then
+    if [[ -d $BASE_DIR/runtime/virtuoso ]]; then
+      printf '提示：底座缺少自动加载脚本 %s，已跳过自动配置 ~/.cdsinit Virtuoso 钩子。\n' "$autoload" >&2
+    fi
+    return 0
+  fi
+  if [[ ! -f $autoload || ! -r $autoload ]]; then
+    printf '提示：自动加载脚本不可读，已跳过自动配置 ~/.cdsinit Virtuoso 钩子。\n' >&2
+    return 0
+  fi
+  local out rc=0
+  out=$(virtuoso_hook_run install 1 2>&1) || rc=$?
+  if ((rc != 0)); then
+    out=${out#错误：}
+    printf '提示：未能自动配置 ~/.cdsinit Virtuoso 钩子（%s）；可稍后运行 novalab virtuoso-hook install 排查。\n' "$out" >&2
+    return 0
+  fi
+  [[ -z $out ]] || printf '%s\n' "$out"
+}
 virtuoso_instances() {
   local registry=${NOVOSENSE_VIRTUOSO_REGISTRY_DIR:-$RUNTIME_DIR/virtuoso-instances} node=$NODE
   [[ -d $registry && ! -L $registry && -O $registry ]] || return 1
@@ -1024,7 +1151,7 @@ status_user() {
     fi
     printf 'Canvas 隔离端口（候选）：%s（来源 %s）\n' "$CANVAS_PORT" "$CANVAS_PORT_SOURCE"
     printf 'Bridge 隔离端口（候选）：%s（来源 %s，零预启）\n' "$BRIDGE_PORT" "$BRIDGE_PORT_SOURCE"
-    virtuoso_instances || printf '已发现 Virtuoso 实例：0 个（可运行 novalab virtuoso-hook install 开启自动连接）\n'
+    virtuoso_instances || printf '已发现 Virtuoso 实例：0 个（启动 Virtuoso 后自动连接；若曾卸载或未生效可运行 novalab virtuoso-hook install）\n'
     printf '个人目录：%s\n临时目录：%s\n日志：%s\n' "$DSH_HOME" "$RUNTIME_DIR" "$LOG_FILE"
   fi
   return "$rc"

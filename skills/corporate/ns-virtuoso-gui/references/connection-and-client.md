@@ -16,7 +16,7 @@
 
 **默认走后台静默托管 Xvfb**：只要用户未明确要求操作已打开的桌面 Virtuoso GUI，直接调一次 `virtuoso_ensure_session`（按需传 `cds_lib_path`、`eda_profile`）启动或复用本会话独占实例，沿用返回的 `instance_id` 和端口，**不要主动探测或打扰桌面 GUI**。
 
-**仅用户明确要求操作已打开的桌面 GUI 时**：首次操作前调用一次 `virtuoso_check_connection`（约 2 秒内完成带认证握手与 CIW `1+1` 探活；后续同实例持续正常时无需重查；未连通时按工具卡片指引在 CIW 执行 `load(...)`，严禁用 `virtuoso -nograph` 绕路）。以下 CLI 命令仅在宿主机非沙盒终端手工排查时使用：
+**仅用户明确要求操作已打开的桌面 GUI 时**：`novalab init/start/open` 默认自动在 `~/.cdsinit` 配置桥接钩子（若用户显式执行过 `novalab virtuoso-hook uninstall` 则保持关闭，可用 `novalab virtuoso-hook install` 恢复），后续正常启动桌面 Virtuoso 会自动连接并注册实例。首次操作前调用一次 `virtuoso_check_connection`（约 2 秒内完成带认证握手与 CIW `1+1` 探活；后续同实例持续正常时无需重查）；若返回未连接，按工具卡片二选一指引让用户启动 Virtuoso 或在已打开的 CIW 中执行一行 `load("...novosense_bridge_autoload.il")`（老环境或未装钩子时按卡片提示补装或手动连接），严禁用 `virtuoso -nograph` 绕路。以下 CLI 命令仅在宿主机非沙盒终端手工排查时使用：
 
 执行 SKILL 前，先确认目标 Virtuoso 进程正在运行，再检查本机 Bridge 状态：
 
@@ -25,7 +25,7 @@ virtuoso-bridge status
 virtuoso-bridge eval '1+2'
 ```
 
-- 如果目标 Virtuoso 尚未加载 daemon，请在对应 CIW 中执行 `virtuoso-bridge status` 提示的精确 `load("...virtuoso_setup.il")` 语句。
+- 如果目标 Virtuoso 此前已打开且尚未加载 daemon，优先在对应 CIW 中执行 `virtuoso_check_connection` 卡片给出的 `load("...novosense_bridge_autoload.il")` 语句立即连接（无须重启）；未安装自动钩子时再按 `virtuoso-bridge status` 提示执行 `load("...virtuoso_setup.il")` 或运行 `novalab virtuoso-hook install`。
 - 切勿为了切换配置而强行重载或停止正在忙碌的共享 daemon；如遇到窗口卡顿，先排查弹窗再决定是否干预。
 - 客户端使用本机令牌向 daemon 鉴权（缓存于属主可读写目录 `~/.virtuoso-bridge/`）。如果 daemon 重启过，客户端会自动重新校验身份。
 - 排查底层连接细节时，可给 CLI 加上 `--verbose`（或设置 `VB_VERBOSE=1`）。

@@ -482,6 +482,137 @@ test('virtuoso-hook preserves non-UTF8 bytes and a missing final newline, reject
   }
 });
 
+test('init and start auto-install virtuoso-hook, update on base change, respect uninstall opt-out, and warn non-fatally on unsafe .cdsinit', t => {
+  const { home, base, env } = launcherFixture(t);
+  prepareDsh(base);
+  const cli = script('novalab');
+  const relative = 'runtime/virtuoso/novosense_bridge_autoload.il';
+  const autoload = path.join(base, relative);
+  write(autoload, '; mock autoload\n');
+  const target = path.join(home, '.cdsinit');
+  const backup = target + '.novosense.bak';
+  const optout = path.join(home, '.novalab/virtuoso-hook.disabled');
+  const original = '; personal init\nload("custom.il")\n';
+  write(target, original, 0o644);
+
+  // 1. novalab init automatically installs the hook and backs up original .cdsinit
+  const firstInit = run(cli, ['--base', base, 'init'], env);
+  assert.match(firstInit.stdout, /Virtuoso 自动连接钩子已配置/);
+  assert.equal(fs.readFileSync(backup, 'utf8'), original);
+  assert.ok(fs.readFileSync(target, 'utf8').includes(`when(isFile("${autoload}") errset(load("${autoload}")))`));
+  assert.equal(fs.existsSync(optout), false);
+
+  // 2. Subsequent start is silent and idempotent (inode preserved)
+  const inode = fs.statSync(target).ino;
+  const startEnv = { ...env, NOVOSENSE_SIM_SCRATCH: path.join(home, 'scratch') };
+  const secondStart = run(cli, ['--base', base, 'start', '--foreground', '--workspace', home], startEnv);
+  assert.doesNotMatch(secondStart.stdout, /Virtuoso 自动连接钩子已配置/);
+  assert.equal(fs.statSync(target).ino, inode);
+
+  // 3. Base upgrade automatically updates autoload path while keeping original backup intact
+  const base2 = path.join(home, 'base-v2');
+  prepareDsh(base2);
+  const autoload2 = path.join(base2, relative);
+  write(autoload2, '; mock autoload v2\n');
+  const upgradeStart = run(cli, ['--base', base2, 'start', '--foreground', '--workspace', home], startEnv);
+  assert.match(upgradeStart.stdout, /Virtuoso 自动连接钩子已配置/);
+  assert.ok(fs.readFileSync(target, 'utf8').includes(`when(isFile("${autoload2}") errset(load("${autoload2}")))`));
+  assert.equal(fs.readFileSync(backup, 'utf8'), original);
+
+  // 4. Explicit uninstall removes managed block and writes opt-out marker so init/start do not re-inject
+  const uninstalled = run(cli, ['--base', base2, 'virtuoso-hook', 'uninstall'], env);
+  assert.match(uninstalled.stdout, /已卸载/);
+  assert.equal(fs.readFileSync(target, 'utf8'), original);
+  assert.equal(fs.existsSync(optout), true);
+  assert.equal(fs.statSync(optout).mode & 0o777, 0o600);
+  assert.match(run(cli, ['--base', base2, 'virtuoso-hook', 'status'], env).stdout, /自动配置：已关闭/);
+  run(cli, ['--base', base2, 'init'], env);
+  run(cli, ['--base', base2, 'start', '--foreground', '--workspace', home], startEnv);
+  assert.equal(fs.readFileSync(target, 'utf8'), original);
+
+  // 5. Explicit install clears opt-out marker and restores managed block
+  run(cli, ['--base', base2, 'virtuoso-hook', 'install'], env);
+  assert.equal(fs.existsSync(optout), false);
+  assert.ok(fs.readFileSync(target, 'utf8').includes(`when(isFile("${autoload2}") errset(load("${autoload2}")))`));
+
+  // 6. Malformed BEGIN/END markers during auto-install MUST NOT overwrite or truncate .cdsinit (bytes & inode preserved)
+  const broken = '; BEGIN NOVOSENSE VIRTUOSO BRIDGE\nload("keep.il")\n';
+  write(target, broken, 0o644);
+  const brokenInode = fs.statSync(target).ino;
+  const brokenInit = run(cli, ['--base', base2, 'init'], env);
+  assert.match(brokenInit.stderr, /未能自动配置 ~\/\.cdsinit Virtuoso 钩子/);
+  assert.equal(fs.readFileSync(target, 'utf8'), broken);
+  assert.equal(fs.statSync(target).ino, brokenInode);
+  const brokenStart = run(cli, ['--base', base2, 'start', '--foreground', '--workspace', home], startEnv);
+  assert.match(brokenStart.stderr, /未能自动配置 ~\/\.cdsinit Virtuoso 钩子/);
+  assert.equal(fs.readFileSync(target, 'utf8'), broken);
+  assert.equal(fs.statSync(target).ino, brokenInode);
+
+  // 7. Hardlinked opt-out marker is rejected without chmodding its linked target or modifying .cdsinit
+  write(target, original, 0o644);
+  run(cli, ['--base', base2, 'virtuoso-hook', 'install'], env);
+  const installedText = fs.readFileSync(target, 'utf8');
+  const victim = path.join(home, 'victim.txt');
+  write(victim, 'untouched', 0o644);
+  fs.linkSync(victim, optout);
+  assert.match(run(cli, ['--base', base2, 'virtuoso-hook', 'uninstall'], env, 3).stderr, /不安全的钩子关闭标记/);
+  assert.equal(fs.statSync(victim).mode & 0o777, 0o644);
+  assert.equal(fs.readFileSync(target, 'utf8'), installedText);
+  assert.match(run(cli, ['--base', base2, 'virtuoso-hook', 'install'], env, 3).stderr, /不安全的钩子关闭标记/);
+  assert.equal(fs.existsSync(optout), true);
+  fs.unlinkSync(optout);
+
+  // 8. Symlinked autoload script is rejected on manual install (preserving opt-out) and warned on auto-install
+  run(cli, ['--base', base2, 'virtuoso-hook', 'uninstall'], env);
+  assert.equal(fs.existsSync(optout), true);
+  const baseBad = path.join(home, 'base-bad');
+  prepareDsh(baseBad);
+  const badAutoload = path.join(baseBad, relative);
+  fs.mkdirSync(path.dirname(badAutoload), { recursive: true });
+  fs.symlinkSync(autoload2, badAutoload);
+  assert.match(run(cli, ['--base', baseBad, 'virtuoso-hook', 'install'], env, 3).stderr, /自动加载脚本/);
+  assert.equal(fs.existsSync(optout), true);
+  assert.equal(fs.readFileSync(target, 'utf8'), original);
+  fs.unlinkSync(optout);
+  const badAuto = run(cli, ['--base', baseBad, 'start', '--foreground', '--workspace', home], startEnv);
+  assert.match(badAuto.stderr, /自动加载脚本为符号链接/);
+  assert.equal(fs.readFileSync(target, 'utf8'), original);
+
+  // 8b. status rejects canonical block pointing to arbitrary non-autoload file or stale base
+  const arbitrary = path.join(home, 'AGENTS.md');
+  write(arbitrary, '# not an autoload script\n');
+  write(target, [
+    '; BEGIN NOVOSENSE VIRTUOSO BRIDGE',
+    '; Managed by novosense-dsh virtuoso-hook — do not edit inside this block.',
+    `when(isFile(${JSON.stringify(arbitrary)}) errset(load(${JSON.stringify(arbitrary)})))`,
+    '; END NOVOSENSE VIRTUOSO BRIDGE', '',
+  ].join('\n'), 0o644);
+  const badTargetStatus = JSON.parse(run(cli, ['--base', base2, 'virtuoso-hook', 'status', '--json'], env).stdout);
+  assert.equal(badTargetStatus.installed, true);
+  assert.equal(badTargetStatus.autoload_exists, false);
+  assert.equal(badTargetStatus.valid, false);
+  // Pointing to old base autoload while checking status against base2 also reports valid: false
+  write(target, [
+    '; BEGIN NOVOSENSE VIRTUOSO BRIDGE',
+    '; Managed by novosense-dsh virtuoso-hook — do not edit inside this block.',
+    `when(isFile(${JSON.stringify(autoload)}) errset(load(${JSON.stringify(autoload)})))`,
+    '; END NOVOSENSE VIRTUOSO BRIDGE', '',
+  ].join('\n'), 0o644);
+  const staleBaseStatus = JSON.parse(run(cli, ['--base', base2, 'virtuoso-hook', 'status', '--json'], env).stdout);
+  assert.equal(staleBaseStatus.installed, true);
+  assert.equal(staleBaseStatus.autoload_exists, true);
+  assert.equal(staleBaseStatus.valid, false);
+
+  // 9. Unsafe symlinked .cdsinit warns non-fatally during init/start without failing launcher
+  const engineer = path.join(home, 'engineer.il');
+  write(engineer, '; symlink target\n');
+  fs.unlinkSync(target);
+  fs.symlinkSync(engineer, target);
+  const warnStart = run(cli, ['--base', base2, 'start', '--foreground', '--workspace', home], startEnv);
+  assert.match(warnStart.stderr, /未能自动配置 ~\/\.cdsinit Virtuoso 钩子/);
+  assert.equal(fs.readFileSync(engineer, 'utf8'), '; symlink target\n');
+});
+
 test('status lists only owned live Virtuoso identities without changing DSH state or exposing tokens', t => {
   const { home, base, env, runtime } = launcherFixture(t, true);
   const flags = ['--base', base, 'status'];

@@ -1,7 +1,7 @@
-import { accessSync, constants } from 'node:fs'
+import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import {
   defineTool,
   type PreToolDecision,
@@ -127,6 +127,8 @@ export interface VirtuosoProbeResult {
   readonly elapsed_ms: number
   readonly setup_path: string
   readonly setup_exists: boolean
+  readonly hook_installed?: boolean
+  readonly hook_autoload_path?: string
   readonly launch_dir?: string
   readonly dialog_status?: 'clear' | 'blocked' | 'indeterminate'
   readonly dialogs?: readonly VirtuosoDialogInfo[]
@@ -199,6 +201,68 @@ function bridgeChildEnv(env: NodeJS.ProcessEnv, port: number): NodeJS.ProcessEnv
 }
 
 const HOOK_COMMAND = 'novalab virtuoso-hook install'
+
+export interface VirtuosoHookInspection {
+  readonly installed: boolean
+  readonly autoloadPath?: string
+}
+
+const AUTOLOAD_RELATIVE_SUFFIX = '/runtime/virtuoso/novosense_bridge_autoload.il'
+const MANAGED_HOOK_BLOCK_RE = /^; BEGIN NOVOSENSE VIRTUOSO BRIDGE\r?\n; Managed by novosense-dsh virtuoso-hook — do not edit inside this block\.\r?\nwhen\(isFile\(("(?:\\.|[^"\\])*")\) errset\(load\(\1\)\)\)\r?\n; END NOVOSENSE VIRTUOSO BRIDGE\r?(?:\n|$)$/
+
+export function inspectVirtuosoHook(env: NodeJS.ProcessEnv = process.env): VirtuosoHookInspection {
+  const home = env.HOME?.trim() || homedir()
+  if (!home) return { installed: false }
+  const cdsinitPath = join(home, '.cdsinit')
+  let fd: number | undefined
+  try {
+    fd = openSync(cdsinitPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const st = fstatSync(fd)
+    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+    if (!st.isFile() || (uid !== undefined && st.uid !== uid) || st.size > 262_144) {
+      return { installed: false }
+    }
+    const source = readFileSync(fd, 'latin1')
+    const markers = [...source.matchAll(/^; (BEGIN|END) NOVOSENSE VIRTUOSO BRIDGE\r?(?:\n|$)/gm)]
+    if (markers.length !== 2 || markers[0]?.[1] !== 'BEGIN' || markers[1]?.[1] !== 'END') {
+      return { installed: false }
+    }
+    const start = markers[0].index ?? 0
+    const end = (markers[1].index ?? 0) + markers[1][0].length
+    const block = Buffer.from(source.slice(start, end), 'latin1').toString('utf8')
+    const match = block.match(MANAGED_HOOK_BLOCK_RE)
+    if (!match?.[1]) return { installed: false }
+    const configured = JSON.parse(match[1]) as unknown
+    if (typeof configured !== 'string' || !isAbsolute(configured) || /[\r\n\0]/.test(configured)) {
+      return { installed: false }
+    }
+    if (!configured.endsWith(AUTOLOAD_RELATIVE_SUFFIX)) {
+      return { installed: false }
+    }
+    const autoloadStat = lstatSync(configured)
+    if (autoloadStat.isSymbolicLink() || !autoloadStat.isFile()) {
+      return { installed: false }
+    }
+    accessSync(configured, constants.R_OK)
+    const baseDir = env.NOVOSENSE_BASE_DIR?.trim()
+    if (baseDir) {
+      const expected = resolve(baseDir, 'runtime/virtuoso/novosense_bridge_autoload.il')
+      const expectedStat = lstatSync(expected)
+      if (expectedStat.isSymbolicLink() || !expectedStat.isFile() || realpathSync(configured) !== realpathSync(expected)) {
+        return { installed: false }
+      }
+    }
+    return { installed: true, autoloadPath: configured }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    if (code && !['ENOENT', 'ELOOP', 'EACCES', 'ENOTDIR'].includes(code)) {
+      console.warn(`[novosense-sim] inspectVirtuosoHook skipped (${code})`)
+    }
+    return { installed: false }
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
 
 function instanceSummary({ instance_id, kind, pid, port, cds_lib_path, cwd, display }: VirtuosoInstanceRecord) {
   return { instance_id, kind, pid, port, cds_lib_path, cwd, display }
@@ -277,7 +341,11 @@ function resolveBridgeTarget(options: VirtuosoProbeOptions) {
   const log = instance?.cds_log_path ?? options.targetCdsLogPath
   if (display !== undefined) child.DISPLAY = display
   if (log !== undefined) child.CDS_LOG = log
-  return { host, port, child, instance, candidates, error }
+  const explicitEnvPin = source !== 'derived' && Boolean(
+    env.RB_PORT_OVERRIDE || env.RB_PORT || env.NOVOSENSE_BRIDGE_PORT || env.VB_LOCAL_PORT || env.VB_REMOTE_PORT,
+  )
+  const portPinned = explicitTargetPort !== undefined || forcedEnvOverride || explicitEnvPin || (Boolean(source) && source !== 'derived')
+  return { host, port, child, instance, candidates, error, portPinned }
 }
 
 function safeUsername(): string {
@@ -503,7 +571,7 @@ export async function probeVirtuosoConnection(
   }
   const env = options.env ?? process.env
   const timeoutSec = Math.min(Math.max(options.timeoutSec ?? 2, 0.5), 10)
-  const { host: fallbackHost, port: fallbackPort, child, instance, candidates, error } = resolveBridgeTarget(options)
+  const { host: fallbackHost, port: fallbackPort, child, instance, candidates, error, portPinned } = resolveBridgeTarget(options)
   const { setupPath, setupExists } = resolveLocalSetupIlPath(env)
   if (error) {
     return {
@@ -588,11 +656,13 @@ export async function probeVirtuosoConnection(
       const cdsLogTail = typeof parsed.cds_log_tail === 'string' && parsed.cds_log_tail.trim()
         ? parsed.cds_log_tail
         : undefined
+      const status = parsed.status ?? 'runtime_error'
+      const hook = status === 'not_running' && isLocalBridge(env) && !portPinned ? inspectVirtuosoHook(env) : undefined
       return {
         connected: parsed.connected === true,
         observed,
         ...(options.maestro ? { maestro: parsed.maestro } : {}),
-        status: parsed.status ?? 'runtime_error',
+        status,
         instance_id: instance?.instance_id,
         host: instance?.host ?? (typeof parsed.host === 'string' && parsed.host ? parsed.host : fallbackHost),
         port: instance?.port ?? port,
@@ -600,6 +670,7 @@ export async function probeVirtuosoConnection(
         elapsed_ms: typeof parsed.elapsed_ms === 'number' ? parsed.elapsed_ms : elapsedMs,
         setup_path: setupPath,
         setup_exists: setupExists,
+        ...(hook ? { hook_installed: hook.installed, ...(hook.autoloadPath ? { hook_autoload_path: hook.autoloadPath } : {}) } : {}),
         ...(dialogStatus ? { dialog_status: dialogStatus } : {}),
         ...(dialogs ? { dialogs } : {}),
         ...(cdsLogTail ? { cds_log_tail: cdsLogTail } : {}),
@@ -630,8 +701,11 @@ function shellQuoteIfNeeded(dirPath: string): string {
 
 export function formatLaunchVirtuosoCommand(port: number, launchDir?: string): string {
   const base = `RB_PORT=${port} virtuoso &`
-  const trimmed = launchDir?.trim()
-  return trimmed ? `cd ${shellQuoteIfNeeded(trimmed)} && ${base}` : base
+  return launchDir && launchDir.trim() ? `cd ${shellQuoteIfNeeded(launchDir)} && ${base}` : base
+}
+
+export function formatPlainLaunchVirtuosoCommand(launchDir?: string): string {
+  return launchDir && launchDir.trim() ? `cd ${shellQuoteIfNeeded(launchDir)} && virtuoso &` : 'virtuoso &'
 }
 
 export function formatVirtuosoProbeMessage(result: VirtuosoProbeResult, actionSummary?: string): string {
@@ -647,11 +721,31 @@ export function formatVirtuosoProbeMessage(result: VirtuosoProbeResult, actionSu
     return `Virtuoso Bridge 已连通（${result.host}:${result.port}${pidPart}，耗时 ${result.elapsed_ms} ms）${instanceNote}，可以继续通过 virtuoso_bridge 操作。${version}`
   }
 
-  const loadCmd = `load("${result.setup_path}")`
+  const loadCmd = `load(${JSON.stringify(result.setup_path)})`
   const startBridgeCmd = `VB_REMOTE_HOST=localhost VB_REMOTE_PORT=${result.port} virtuoso-bridge start`
   const launchVirtuosoCmd = formatLaunchVirtuosoCommand(result.port, result.launch_dir)
 
   if (result.status === 'not_running') {
+    if (result.hook_installed && result.hook_autoload_path) {
+      const plainLaunchCmd = formatPlainLaunchVirtuosoCommand(result.launch_dir)
+      const autoloadCmd = `load(${JSON.stringify(result.hook_autoload_path)})`
+      return [
+        `当前未检测到运行中的 Virtuoso Bridge（端口 ${result.host}:${result.port} 未监听）${actionNote}，已结束本轮，不会私自启动无头 Virtuoso。`,
+        '你的 `~/.cdsinit` 已配置 NovaLab 自动连接钩子，无需再手动配置端口或安装钩子，按当前情况二选一即可：',
+        '',
+        '方式一（尚未打开 Virtuoso）：进入 cds.lib 所在目录正常启动 Virtuoso，启动后将自动连接并注册实例：',
+        '```bash',
+        plainLaunchCmd,
+        '```',
+        '',
+        '方式二（Virtuoso 窗口此前已打开，未自动连接）：无需重启，直接在当前 Virtuoso CIW 命令行执行一行立即连接：',
+        '```scheme',
+        autoloadCmd,
+        '```',
+        '',
+        '启动或加载完成后，直接在本对话回复“好了”或“继续”。',
+      ].join('\n')
+    }
     const lines = [
       `当前未检测到运行中的 Virtuoso Bridge（端口 ${result.host}:${result.port} 未监听）${actionNote}，已结束本轮，不会私自启动无头 Virtuoso。`,
       '',
@@ -685,7 +779,7 @@ export function formatVirtuosoProbeMessage(result: VirtuosoProbeResult, actionSu
         '```',
       )
     }
-    lines.push('', `如需以后启动时自动连接，只需在终端执行一次 \`${HOOK_COMMAND}\`。完成后直接在本对话回复“好了”或“继续”。`)
+    lines.push('', `新版 novalab 初始化与启动默认自动配置 ~/.cdsinit 钩子；如未生效或曾卸载，可在终端执行一次 \`${HOOK_COMMAND}\` 开启后续自动连接。完成后直接在本对话回复“好了”或“继续”。`)
     return lines.join('\n')
   }
 
@@ -811,7 +905,7 @@ export function createVirtuosoCheckTool(
       '首次操作用户已打开的 Virtuoso GUI 前，在宿主机检查 Bridge 连接和 CIW 响应。CIW 超时或报 IPC lane is busy 时重查，读取阻塞的 X11 弹窗和对应的 CDS.log 尾部。ciw_busy 时可继续排障，其他连接失败会结束当前轮次。',
     isConcurrencySafe: () => true,
     parameters: {
-      instance_id: { type: 'string', description: '已选定的 instance_id。多实例无法区分时先用 virtuoso_list_instances 请用户选择。' },
+      instance_id: { type: 'string', description: '已选定的 instance_id。存在多个实例且无法判断应连接哪一个时，先用 virtuoso_list_instances 请用户选择。' },
       port: { type: 'integer', description: '可选：显式指定本机 Virtuoso GUI Bridge 端口（1024 至 65535，例如 65003），不得与 instance_id 冲突。' },
       cds_lib_path: { type: 'string', description: '用于匹配实例的 cds.lib 绝对路径。' },
       timeout_sec: {
@@ -839,6 +933,8 @@ export function createVirtuosoCheckTool(
           elapsed_ms: { type: 'integer', required: true },
           setup_path: { type: 'string', required: true },
           setup_exists: { type: 'boolean', required: true },
+          hook_installed: { type: 'boolean' },
+          hook_autoload_path: { type: 'string' },
           launch_dir: { type: 'string' },
           dialog_status: { type: 'string' },
           dialogs: {
@@ -862,6 +958,12 @@ export function createVirtuosoCheckTool(
         return [{ type: 'text', text: value.message }]
       },
       presentationMeta(args, value) {
+        const autoloadPath = value.status === 'not_running'
+          && value.hook_installed === true
+          && typeof value.hook_autoload_path === 'string'
+          && value.hook_autoload_path.length > 0
+          ? value.hook_autoload_path
+          : undefined
         return {
           kind: VIRTUOSO_CHECK_META_KIND,
           connected: value.connected,
@@ -872,7 +974,11 @@ export function createVirtuosoCheckTool(
           setupExists: value.setup_exists,
           launchDir: value.launch_dir ?? '',
           actionSummary: args.action_summary ?? '',
-          ...(value.status === 'not_running' ? { hookCommand: HOOK_COMMAND } : {}),
+          ...(autoloadPath
+            ? { hookInstalled: true, autoloadPath }
+            : value.status === 'not_running'
+              ? { hookCommand: HOOK_COMMAND }
+              : {}),
           ...(value.candidates ? { instances: value.candidates } : {}),
           detail: value.detail,
         }
@@ -897,7 +1003,10 @@ export function createVirtuosoCheckTool(
           // allow-silent-catch: Without a cds.lib directory, the probe still reports connection status and offers the launch command without cd.
         }
       }
-      const probe: VirtuosoProbeResult = launchDir ? { ...rawProbe, launch_dir: launchDir } : rawProbe
+      const scopedProbe: VirtuosoProbeResult = args.port !== undefined
+        ? { ...rawProbe, hook_installed: undefined, hook_autoload_path: undefined }
+        : rawProbe
+      const probe: VirtuosoProbeResult = launchDir ? { ...scopedProbe, launch_dir: launchDir } : scopedProbe
       const message = formatVirtuosoProbeMessage(probe, args.action_summary)
       if (!probe.connected && probe.status !== 'ciw_busy') {
         exec.concludeTurn()
@@ -914,6 +1023,8 @@ export function createVirtuosoCheckTool(
         elapsed_ms: probe.elapsed_ms,
         setup_path: probe.setup_path,
         setup_exists: probe.setup_exists,
+        ...(probe.hook_installed !== undefined ? { hook_installed: probe.hook_installed } : {}),
+        ...(probe.hook_autoload_path ? { hook_autoload_path: probe.hook_autoload_path } : {}),
         ...(probe.launch_dir ? { launch_dir: probe.launch_dir } : {}),
         ...(probe.dialog_status ? { dialog_status: probe.dialog_status } : {}),
         ...(probe.dialogs ? {

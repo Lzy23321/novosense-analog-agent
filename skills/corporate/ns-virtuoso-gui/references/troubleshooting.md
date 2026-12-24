@@ -7,11 +7,11 @@
 ## 1. 本机连接、多用户端口与环境隔离
 
 ### `Connection refused to 127.0.0.1:<port>`
-- **常见根因**：目标 Virtuoso 尚未启动；新开的 Virtuoso 还没加载 `virtuoso_setup.il`；或当前终端的端口环境变量与 Virtuoso daemon 实际监听端口不一致。
+- **常见根因**：目标 Virtuoso 尚未启动；Virtuoso 是在配置 `novalab` 之前打开的（或本地 `.cdsinit` 跳过了 `~/.cdsinit` 自动钩子，尚未加载桥接脚本）；或当前终端的端口环境变量与 Virtuoso daemon 实际监听端口不一致。
 - **排查与处理**：
   1. AI 会话内优先调宿主机工具 `virtuoso_list_instances` / `virtuoso_check_connection` 核对实例与端口（受限沙盒下 `bash` 里的 CLI 看不到宿主机进程）。
   2. 宿主机终端人工排查时，核对隔离端口变量 `NOVOSENSE_BRIDGE_PORT`/`RB_PORT`（严禁写死 `65476`），再运行 `virtuoso-bridge status` 与 `virtuoso-bridge doctor`。
-  3. 若 daemon 未加载，请工程师在目标 CIW 中粘贴执行工具给出的精确 `load("...virtuoso_setup.il")` 语句。
+  3. 若 daemon 未加载，请工程师按 `virtuoso_check_connection` 卡片提示在目标 CIW 中粘贴执行精确的 `load("...")` 语句（已装自动钩子时直接加载 `novosense_bridge_autoload.il`，未装时可运行 `novalab virtuoso-hook install` 或加载 `virtuoso_setup.il`）。
 
 ### 30 秒 Socket 超时或 `eval` 长期无响应
 - **常见根因**：CIW 正在执行另一条长耗时 SKILL（底层单线程串行排队），或被模态弹窗（如 "Next License"、PDK 首次初始化窗、Maestro 报错框）阻塞。

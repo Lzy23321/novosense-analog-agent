@@ -500,18 +500,29 @@ novalab cluster refresh
 novalab open
 ```
 
-**作用**：这一条命令会按顺序自动完成 3 件事：① 首次运行时自动初始化 `~/.novalab/` 并安装 11 个离线插件；② 在后台启动当前账号专属端口的 NovaLab 服务；③ 弹出自带绿色 Firefox + 便携中文输入法（Rime），并自动登录你的工作台。
+**作用**：这一条命令会按顺序自动完成 4 件事：① 首次运行时自动初始化 `~/.novalab/` 并安装 11 个离线插件；② 自动备份原 `~/.cdsinit` 并配置 Virtuoso 自动连接钩子（如用户曾手动 `uninstall` 则尊重关闭状态）；③ 在后台启动当前账号专属端口的 NovaLab 服务；④ 弹出自带绿色 Firefox + 便携中文输入法（Rime），并自动登录你的工作台。
 
 > **如果你是在纯 SSH 终端里操作（没有图形桌面 `DISPLAY`）**：  
 > 改用 `novalab start` 启动服务，然后敲 `novalab url` 拿到登录地址，直接贴到你本机 Windows 浏览器（需通端口或 SSH 端口转发）或远程桌面里打开即可。
 
-### 7.3 挂载 Virtuoso 自动连接钩子（要用 AI 操作 Virtuoso 时做一次）
+### 7.3 Virtuoso 自动连接钩子（已默认自动配置，按需查状态/补装/卸载）
+
+从当前版本起，运行 `novalab init`、`novalab sync-plugins`、`novalab start`、`novalab restart` 或 `novalab open` 时会**默认自动**备份原 `~/.cdsinit` 并在末尾追加安全托管块，新开 Virtuoso 即自动连接并注册实例（老版本升级后的同事重新运行上述任一命令也会自动补齐并更新底座路径）。
+
+仅在以下情况需要手动执行命令：
 
 ```bash
+# 查看当前 ~/.cdsinit 钩子是否已生效
+novalab virtuoso-hook status
+
+# 已在旧版底座配置过、未重启 novalab，或曾卸载后想重新开启自动连接
 novalab virtuoso-hook install
+
+# 不希望自动注入 ~/.cdsinit 时干净移除（后续 init/start/open 也会保持关闭，不再自动写回）
+novalab virtuoso-hook uninstall
 ```
 
-**作用**：自动备份你原来的 `~/.cdsinit`，并在末尾追加一段安全托管块。以后你只要正常打开 Virtuoso，它就会自动在你的专属端口启动桥接并注册实例，AI 可以直接读写你当前打开的原理图、版图和 Maestro（随时可用 `novalab virtuoso-hook uninstall` 干净卸载）。
+> 若你在执行 `novalab open` 之前就已经打开了 Virtuoso 窗口，无需重启，让 AI 检查桌面连接后直接按提示卡片在 CIW 执行一行 `load("...novosense_bridge_autoload.il")` 即可立即接入。
 
 ---
 
@@ -716,9 +727,9 @@ novalab start
 
 | 命令 | 作用 |
 |---|---|
-| `novalab virtuoso-hook install` | 在 `~/.cdsinit` 安装 Virtuoso 自动桥接钩子（首次自动备份原文件） |
-| `novalab virtuoso-hook status` | 查看 `~/.cdsinit` 钩子安装状态和自动加载脚本路径 |
-| `novalab virtuoso-hook uninstall` | 干净移除 `~/.cdsinit` 里的托管块（不影响你原有配置） |
+| `novalab virtuoso-hook install` | 安装或恢复 `~/.cdsinit` 自动桥接钩子（`init/sync-plugins/start/restart/open` 默认自动配置；老环境补装或卸载后恢复时执行） |
+| `novalab virtuoso-hook status` | 查看 `~/.cdsinit` 钩子安装状态、自动加载脚本路径及是否关闭自动配置 |
+| `novalab virtuoso-hook uninstall` | 干净移除 `~/.cdsinit` 里的托管块，并关闭后续 `init/sync-plugins/start/restart/open` 自动写入 |
 | `<BASE>/runtime/python/bin/ns-cadence-search status` | 查看当前生效的 Cadence 离线文档索引版本与可用版本列表（`novalab` 进程内已在 `PATH` 中，普通终端需用完整路径） |
 | `<BASE>/runtime/python/bin/ns-cadence-search search "<关键词>" --kinds skill` | 离线毫秒级检索 Cadence SKILL 函数签名与手册（零 License） |
 

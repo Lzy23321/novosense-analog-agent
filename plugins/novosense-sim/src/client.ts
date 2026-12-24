@@ -34,6 +34,8 @@ export interface VirtuosoCheckMeta {
   readonly setupPath: string
   readonly setupExists: boolean
   readonly launchDir?: string
+  readonly hookInstalled?: boolean
+  readonly autoloadPath?: string
   readonly hookCommand?: string
   readonly instances?: readonly {
     instance_id: string
@@ -247,6 +249,8 @@ export function isVirtuosoCheckMeta(raw: unknown): raw is VirtuosoCheckMeta {
     && typeof obj.port === 'number'
     && typeof obj.setupPath === 'string'
     && typeof obj.setupExists === 'boolean'
+    && (obj.hookInstalled === undefined || typeof obj.hookInstalled === 'boolean')
+    && (obj.autoloadPath === undefined || typeof obj.autoloadPath === 'string')
     && (obj.hookCommand === undefined || typeof obj.hookCommand === 'string')
     && (obj.instances === undefined || (Array.isArray(obj.instances) && obj.instances.every(item =>
       item && typeof item.instance_id === 'string' && typeof item.kind === 'string'
@@ -354,17 +358,30 @@ export function buildCardModel(meta: VirtuosoCheckMeta, t: Translate = fallbackT
       footer: t('ambiguousFooter'),
     }
   }
-  const loadCmd = `load("${meta.setupPath}")`
+  const loadCmd = `load(${JSON.stringify(meta.setupPath)})`
   const startBridgeCmd = `VB_REMOTE_HOST=localhost VB_REMOTE_PORT=${meta.port} virtuoso-bridge start`
-  const trimmedDir = typeof meta.launchDir === 'string' ? meta.launchDir.trim() : ''
-  const quotedDir = trimmedDir
-    ? (/^[A-Za-z0-9_./-]+$/.test(trimmedDir) ? trimmedDir : `'${trimmedDir.replace(/'/g, `'\\''`)}'`)
+  const rawDir = typeof meta.launchDir === 'string' && meta.launchDir.trim() ? meta.launchDir : ''
+  const quotedDir = rawDir
+    ? (/^[A-Za-z0-9_./-]+$/.test(rawDir) ? rawDir : `'${rawDir.replace(/'/g, `'\\''`)}'`)
     : ''
   const launchVirtuosoCmd = quotedDir
     ? `cd ${quotedDir} && RB_PORT=${meta.port} virtuoso &`
     : `RB_PORT=${meta.port} virtuoso &`
 
   if (meta.status === 'not_running') {
+    if (meta.hookInstalled === true && meta.autoloadPath) {
+      const plainLaunchCmd = quotedDir ? `cd ${quotedDir} && virtuoso &` : 'virtuoso &'
+      const autoloadCmd = `load(${JSON.stringify(meta.autoloadPath)})`
+      return {
+        title: t('offlineTitle', { port: meta.port }),
+        description: t('offlineAutoHookDescription', { actionNote }),
+        steps: [
+          { label: t('launchAutoHook'), command: plainLaunchCmd },
+          { label: t('loadAutoloadInCiw'), command: autoloadCmd },
+        ],
+        footer: t('setupFooter'),
+      }
+    }
     const steps: CommandStep[] = meta.setupExists
       ? [
         { label: t('launchFirst'), command: launchVirtuosoCmd },

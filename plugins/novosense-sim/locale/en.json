@@ -10,7 +10,7 @@
     "copied": "Copied ✓",
     "copyFailed": "Copy failed",
     "manualCopy": "Copy this command manually",
-    "installHook": "Run once in a terminal to connect automatically on the next Virtuoso launch, or follow the manual steps below",
+    "installHook": "Auto-connect is configured automatically by novalab; if disabled or missing, run once in a terminal to restore auto-connect on future Virtuoso launches, or follow the manual steps below",
     "ambiguousTitle": "Choose a Virtuoso instance",
     "ambiguousDescription": "The workspace does not identify a unique instance{actionNote}. Check the cds.lib path and port before connecting.",
     "instanceLabel": "{kind} · Port {port} · {path}",
@@ -32,6 +32,9 @@
     "resumeFooter": "Once the issue is resolved, reply “continue” in this conversation.",
     "errorTitle": "Virtuoso connection check failed (port {port})",
     "errorDescription": "The local Virtuoso Bridge check failed{actionNote}. This turn has stopped.",
-    "errorFooter": "After checking the error, reply “continue” in this conversation."
+    "errorFooter": "After checking the error, reply “continue” in this conversation.",
+    "offlineAutoHookDescription": "No local Virtuoso Bridge was detected{actionNote} (your ~/.cdsinit auto-connect hook is already configured). This turn has stopped.",
+    "launchAutoHook": "Option 1 (Virtuoso not open yet): start Virtuoso normally from the cds.lib directory to connect automatically",
+    "loadAutoloadInCiw": "Option 2 (Virtuoso already open): run this single line in the Virtuoso CIW to connect immediately without restarting"
   }
 }

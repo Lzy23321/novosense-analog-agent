@@ -1,7 +1,7 @@
 import { createServer } from 'node:net'
 import { inspectMaestro } from '../src/maestro-inspect.ts'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { readCurrentBootId, readProcStartTicks, type VirtuosoInstanceRecord } from '../src/virtuoso-registry.ts'
 import { randomInt } from 'node:crypto'
 import { once } from 'node:events'
@@ -16,7 +16,7 @@ vi.mock('react', () => ({
   }),
   useState: <T,>(initial: T | (() => T)) => [typeof initial === 'function' ? (initial as () => T)() : initial, vi.fn()],
 }))
-import { hostname } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   createVirtuosoCheckLocksTool,
@@ -29,6 +29,7 @@ import {
   probeVirtuosoConnection,
   parseVirtuosoVersion,
   formatVirtuosoProbeMessage,
+  inspectVirtuosoHook,
   resolveBridgePortFromEnv,
   VIRTUOSO_CHECK_META_KIND,
   type BashApprovalHookContext,
@@ -367,6 +368,150 @@ def dismiss_window(*args, pid, display, **kwargs):
       if (!isVirtuosoCheckMeta(meta)) throw new Error('Missing status card')
       expect(meta.hookCommand).toBe(command)
       expect(buildCardModel(meta).steps.map(step => step.command)).toEqual([command, 'RB_PORT=27000 virtuoso &', `load("${SETUP_PATH}")`])
+    })
+
+    it('omits hookCommand and renders two direct auto-hook options when ~/.cdsinit hook is already installed', async () => {
+      const autoload = '/opt/novalab/runtime/virtuoso/novosense_bridge_autoload.il'
+      const tool = createVirtuosoCheckTool({
+        resolveLaunchDir: async () => '/home/mortal/proj/cds',
+        probeFn: async () => ({
+          connected: false, status: 'not_running', host: '127.0.0.1', port: 27000, virtuoso_pid: null,
+          elapsed_ms: 1, setup_path: SETUP_PATH, setup_exists: false,
+          hook_installed: true, hook_autoload_path: autoload, detail: 'refused',
+        }),
+      })
+      const value = await tool.execute({ action_summary: '查看顶层原理图' }, makeExec().exec)
+      expect(value).toMatchObject({
+        hook_installed: true,
+        hook_autoload_path: autoload,
+        message: expect.stringContaining(`load("${autoload}")`),
+      })
+      expect(String((value as { message: string }).message)).not.toContain('novalab virtuoso-hook install')
+      expect(String((value as { message: string }).message)).toContain('cd /home/mortal/proj/cds && virtuoso &')
+      const meta = tool.output.presentationMeta?.({ action_summary: '查看顶层原理图' }, JSON.parse(JSON.stringify(value)))
+      if (!isVirtuosoCheckMeta(meta)) throw new Error('Missing status card')
+      expect(meta.hookInstalled).toBe(true)
+      expect(meta.autoloadPath).toBe(autoload)
+      expect(meta.hookCommand).toBeUndefined()
+      const card = buildCardModel(meta)
+      expect(card.description).toContain('~/.cdsinit')
+      expect(card.steps.map(step => step.command)).toEqual([
+        'cd /home/mortal/proj/cds && virtuoso &',
+        `load("${autoload}")`,
+      ])
+    })
+
+    it('preserves port-specific recovery commands when caller explicitly pins a port even if hook is installed', async () => {
+      const autoload = '/opt/novalab/runtime/virtuoso/novosense_bridge_autoload.il'
+      const tool = createVirtuosoCheckTool({
+        resolveLaunchDir: async () => '/home/mortal/proj/cds',
+        probeFn: async () => ({
+          connected: false, status: 'not_running', host: '127.0.0.1', port: 65003, virtuoso_pid: null,
+          elapsed_ms: 1, setup_path: SETUP_PATH, setup_exists: true,
+          hook_installed: true, hook_autoload_path: autoload, detail: 'refused',
+        }),
+      })
+      const value = await tool.execute({ port: 65003 }, makeExec().exec) as Record<string, unknown>
+      expect(value.hook_installed).toBeUndefined()
+      expect(String(value.message)).toContain('cd /home/mortal/proj/cds && RB_PORT=65003 virtuoso &')
+      const meta = tool.output.presentationMeta?.({ port: 65003 }, JSON.parse(JSON.stringify(value)))
+      if (!isVirtuosoCheckMeta(meta)) throw new Error('Missing status card')
+      expect(meta.hookInstalled).toBeUndefined()
+      expect(buildCardModel(meta).steps.map(step => step.command)).toContain('cd /home/mortal/proj/cds && RB_PORT=65003 virtuoso &')
+    })
+
+    it('inspectVirtuosoHook validates managed ~/.cdsinit block, autoload existence, and rejects symlinks or stale paths', () => {
+      const tmpHome = mkdtempSync(join(tmpdir(), 'ns-hook-inspect-'))
+      try {
+        expect(inspectVirtuosoHook({ HOME: tmpHome })).toEqual({ installed: false })
+        const autoload = join(tmpHome, 'runtime/virtuoso/novosense_bridge_autoload.il')
+        mkdirSync(join(tmpHome, 'runtime/virtuoso'), { recursive: true })
+        writeFileSync(autoload, '; ok\n')
+        const cdsinit = join(tmpHome, '.cdsinit')
+        writeFileSync(cdsinit, [
+          '; user line',
+          '; BEGIN NOVOSENSE VIRTUOSO BRIDGE',
+          '; Managed by novosense-dsh virtuoso-hook — do not edit inside this block.',
+          `when(isFile(${JSON.stringify(autoload)}) errset(load(${JSON.stringify(autoload)})))`,
+          '; END NOVOSENSE VIRTUOSO BRIDGE',
+          '',
+        ].join('\n'))
+        expect(inspectVirtuosoHook({ HOME: tmpHome, NOVOSENSE_BASE_DIR: tmpHome })).toEqual({ installed: true, autoloadPath: autoload })
+
+        // Different NOVOSENSE_BASE_DIR invalidates stale base hook
+        const otherBase = join(tmpHome, 'other-base')
+        mkdirSync(join(otherBase, 'runtime/virtuoso'), { recursive: true })
+        writeFileSync(join(otherBase, 'runtime/virtuoso/novosense_bridge_autoload.il'), '; v2\n')
+        expect(inspectVirtuosoHook({ HOME: tmpHome, NOVOSENSE_BASE_DIR: otherBase })).toEqual({ installed: false })
+
+        // Symlinked autoload target is rejected
+        const realAutoload = join(tmpHome, 'real-autoload.il')
+        writeFileSync(realAutoload, '; real\n')
+        rmSync(autoload)
+        symlinkSync(realAutoload, autoload)
+        expect(inspectVirtuosoHook({ HOME: tmpHome, NOVOSENSE_BASE_DIR: tmpHome })).toEqual({ installed: false })
+        rmSync(autoload)
+
+        // Missing autoload target invalidates hook so UI prompts repair
+        expect(inspectVirtuosoHook({ HOME: tmpHome })).toEqual({ installed: false })
+
+        // Tampered block or arbitrary non-autoload file is rejected
+        writeFileSync(autoload, '; ok\n')
+        const arbitrary = join(tmpHome, 'arbitrary.il')
+        writeFileSync(arbitrary, '; arbitrary\n')
+        writeFileSync(cdsinit, [
+          '; BEGIN NOVOSENSE VIRTUOSO BRIDGE',
+          '; Managed by novosense-dsh virtuoso-hook — do not edit inside this block.',
+          `when(isFile(${JSON.stringify(arbitrary)}) errset(load(${JSON.stringify(arbitrary)})))`,
+          '; END NOVOSENSE VIRTUOSO BRIDGE',
+          '',
+        ].join('\n'))
+        expect(inspectVirtuosoHook({ HOME: tmpHome })).toEqual({ installed: false })
+
+        writeFileSync(cdsinit, [
+          '; BEGIN NOVOSENSE VIRTUOSO BRIDGE',
+          '; Managed by novosense-dsh virtuoso-hook — do not edit inside this block.',
+          'evilExtra()',
+          `when(isFile(${JSON.stringify(autoload)}) errset(load(${JSON.stringify(autoload)})))`,
+          '; END NOVOSENSE VIRTUOSO BRIDGE',
+          '',
+        ].join('\n'))
+        expect(inspectVirtuosoHook({ HOME: tmpHome })).toEqual({ installed: false })
+
+        // Symlinked .cdsinit is rejected
+        const real = join(tmpHome, 'real.cdsinit')
+        writeFileSync(real, [
+          '; BEGIN NOVOSENSE VIRTUOSO BRIDGE',
+          '; Managed by novosense-dsh virtuoso-hook — do not edit inside this block.',
+          `when(isFile(${JSON.stringify(autoload)}) errset(load(${JSON.stringify(autoload)})))`,
+          '; END NOVOSENSE VIRTUOSO BRIDGE',
+          '',
+        ].join('\n'))
+        rmSync(cdsinit)
+        symlinkSync(real, cdsinit)
+        expect(inspectVirtuosoHook({ HOME: tmpHome })).toEqual({ installed: false })
+      } finally {
+        rmSync(tmpHome, { recursive: true, force: true })
+      }
+    })
+
+    it('preserves trailing spaces in launchDir and safely JSON-encodes setupPath with quotes in fallback cards', () => {
+      const trickyDir = '/tmp/cds dir '
+      const trickySetup = '/tmp/a"b\\setup.il'
+      const msg = formatVirtuosoProbeMessage({
+        connected: false, status: 'not_running', host: '127.0.0.1', port: 27000, virtuoso_pid: null,
+        elapsed_ms: 1, setup_path: trickySetup, setup_exists: true, launch_dir: trickyDir, detail: 'refused',
+      })
+      expect(msg).toContain(`cd '${trickyDir}' && RB_PORT=27000 virtuoso &`)
+      expect(msg).toContain(`load(${JSON.stringify(trickySetup)})`)
+      const card = buildCardModel({
+        kind: VIRTUOSO_CHECK_META_KIND, connected: false, status: 'not_running', host: '127.0.0.1', port: 27000,
+        setupPath: trickySetup, setupExists: true, launchDir: trickyDir, actionSummary: '', detail: 'refused',
+      })
+      expect(card.steps.map(s => s.command)).toEqual([
+        `cd '${trickyDir}' && RB_PORT=27000 virtuoso &`,
+        `load(${JSON.stringify(trickySetup)})`,
+      ])
     })
   })
 
