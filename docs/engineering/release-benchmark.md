@@ -1,7 +1,7 @@
 # 发版前人工验收清单与 Token 效率基准（Release UAT & Benchmark）
 
 > 本文档把模拟 IC 工程师在 Web 界面里的**真实人工操作测试**沉淀为标准发版 Check List 与跨版本 Token 效率基准表。自动化单测验证代码逻辑，本清单验证真实大模型 + 真实 EDA 环境下的端到端体验、速度、Token 成本与防误伤底线。
-> **版本增量人工交互测试手册**：`v0.3.1` 新增功能（灰度预发布、VNC 流畅度、多标签 WebSocket、提问润色、离线 GenUI/3D、SVG 预览、`virtuoso -nograph` 硬拦截与 NFSv3 提报）的逐题 Prompt 与人工打卡步骤见 [docs/ops/manual-uat.md](../ops/manual-uat.md)（已合并 `B1–B6` + `v0.3.1` + `v0.3.2` 全量逐题 Prompt）。
+> [统一人工验收手册](../ops/manual-uat.md) 覆盖 B1–B6、灰度升级、输入栏与 Skill 创建、离线图表与表单、SVG 预览、EDA 和 NFS 回归。
 
 
 ---
@@ -26,7 +26,7 @@
 - **步数 / 工具数**：模型推理步数 / 实际工具调用次数。
 - **总 Token**：`新输入（inputTokens）+ 缓存命中（cacheReadTokens）+ 缓存写入（cacheWriteTokens）+ 输出（outputTokens）`，括号内拆分展示各项，便于区分“单步上下文膨胀”还是“步数过多导致重复读缓存”。
 - **峰值上下文**：单步请求最大输入上下文长度（衡量 Skill / 分册 / 工具返回是否臃肿）。
-- **报错数**：工具返回 `isError` 或含 `Traceback`/`ERROR:`/`Read-only file system` 的次数。
+- **报错数**保留旧账本入口，另列工具错误、业务拒绝、脚本错误、求解失败、规格未达标与取消。按会话内运行编号或批次累计值去重，成功读到历史失败记录不计工具错误。工具等待取同轮调用时间区间的并集。
 
 ---
 

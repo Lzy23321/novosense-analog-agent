@@ -116,45 +116,17 @@ maeSetEnvOption("TRAN" ?options
 
 ### 保存设置
 
+仅在用户另行要求持久化修改时使用，运行前无需自动保存。
+
 ```scheme
 maeSaveSetup(?lib "myLib" ?cell "myCell" ?view "maestro" ?session "fnxSession4")
 ```
 
-### 运行仿真
+### 运行与回调诊断
 
-```scheme
-; Async — returns immediately with "Interactive.N"
-; GUI stays responsive, results appear automatically in Maestro window
-maeRunSimulation()
-maeRunSimulation(?session "fnxSession4")
-```
+按[运行规则](maestro-run-and-export.md)调用 `maestro_run`。Bridge 在指定 Editing 会话上注册完成回调并发起一次 `maeRunSimulation`。回调提供会话与运行历史名，例如 `Interactive.3`，只能用来定位对应结果。不能据此宣布指标通过。
 
-#### 仿真完成回调（推荐）
-
-使用 `?callback` 注册一个过程，仿真结束后自动调用。该方式不阻塞，SKILL 通道和 GUI 都能继续响应：
-
-```scheme
-; Define callback — receives session handle and run ID
-procedure(RunFinishedCallback(session runID)
-  printf("Run ID %L has finished\n" runID)
-)
-
-; Run with callback — returns immediately, callback fires on completion
-maeRunSimulation(?callback "RunFinishedCallback")
-```
-
-回调接收两个参数：`session`（maestro 会话）和 `runID`（例如 `"Interactive.3"`）。要在仿真结束后依次读取结果、导出数据或进入下一轮优化，使用回调最直接，也不会阻塞。
-
-#### 阻塞等待（慎用）
-
-```scheme
-; Blocks the SKILL channel until all simulations finish
-maeWaitUntilDone('All)
-```
-
-**重要：** `maeRunSimulation(?waitUntilDone t)` 会阻塞 Virtuoso 的整个事件循环，导致 GUI 无法刷新，还可能中断桥接连接。若必须同步等待，请改用 `maeRunSimulation()` + `maeWaitUntilDone('All)`。这仍会阻塞 SKILL 通道，但不会冻结 GUI。要实现完全非阻塞的流程，优先使用 `?callback`。
-
-**重要：** 只有在运行仿真**之前**通过 `deOpenCellView` 打开 maestro 窗口，结果才会自动出现在 Maestro GUI 中。如果仅通过 `maeOpenSetup` 打开后台会话，GUI 不会显示结果。
+`maeRunSimulation(?waitUntilDone t)` 会阻塞事件循环，`maeWaitUntilDone('All)` 会占用 SKILL 通道。需要等待时对原 `run_id` 用 `sim_job` 的 `wait`。不要手动启动第二次。仅 `maeOpenSetup` 打开的无窗口会话不能保证回调与 GUI 结果展示。
 
 ### 通过程序读取结果
 

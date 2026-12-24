@@ -25,7 +25,7 @@ d = client.maestro.snapshot()
 
 ``raw_sections`` 中的每个元组都是**（实际执行的 SKILL 字符串，原始输出）**。标签就是 SKILL 语句本身，没有另外的“函数名”或“说明”。
 
-`client.maestro.snapshot()` 始终读取**当前获得焦点**的 GUI maestro 窗口（``hiGetCurrentWindow()``，不接收 `session` 参数）。请先调用 `client.maestro.open_gui_session(lib, cell)` 在桌面上打开并聚焦目标窗口（注意：后台无窗口的 `open_session()` 不会产生焦点窗口，无法直接用 `snapshot()` 读取）。
+`client.maestro.snapshot()` 始终读取**当前获得焦点**的 GUI maestro 窗口（``hiGetCurrentWindow()``，不接收 `session` 参数）。先按[会话流程](simulation-flow.md)核实目标窗口和焦点，校对返回的库、单元与视图（注意：后台无窗口的 `open_session()` 不会产生焦点窗口，无法直接用 `snapshot()` 读取）。
 
 ### 将快照写入磁盘：`client.maestro.snapshot(output_root="...")`
 
@@ -70,7 +70,7 @@ XML 过滤器按 ``src/virtuoso_bridge/virtuoso/maestro/snapshot_filter.yaml`` �
 内部调用 `maeExportOutputView ?view "Detail"` 将完整的 Cadence 结果表导出为 CSV，在本机按仿真点解析。由此得到的是*所有仿真点 × 所有输出项*的结果。相比之下，`maeGetOutputValue` 只读取当前选中的点，`.log` 摘要也只给出“最佳”点。
 
 ```python
-results = client.maestro.read_results(session, lib="myLib", cell="myTB")
+results = client.maestro.read_results(session, lib="myLib", cell="myTB", history=history)
 # {
 #   "history": "Interactive.7",
 #   "tests":   ["TB_OTA"],
@@ -89,7 +89,7 @@ results = client.maestro.read_results(session, lib="myLib", cell="myTB")
 # }
 ```
 
-此操作要求 GUI 模式（`maeOpenResults`）。未指定 `history=` 时，会自动查找最新的有效历史记录。传入 `include_raw=True` 可将导出的原始 CSV 附在 `"raw_csv"` 字段中。
+此操作要求 GUI 模式（`maeOpenResults`）。`history` 取本次 `sim_job` 核实的确切 History。省略时 SDK 会自动查找最新有效记录，可能读到另一轮，不能据此验收。传入 `include_raw=True` 可将导出的原始 CSV 附在 `"raw_csv"` 字段中。
 
 ### export_waveform：通过 OCEAN 导出波形
 
@@ -106,10 +106,10 @@ client.maestro.export_waveform(session,
 
 client.maestro.export_waveform(session,
     'getData("out" ?result "noise")',
-    "output/noise.txt", analysis="noise")
+    "output/noise.txt", analysis="noise", history=history)
 ```
 
-依次调用 `maeOpenResults` → `selectResults` → `ocnPrint`，读取本次生成的本地文本文件，并清理此次操作的唯一临时文件。若已取得 `run_and_wait()` 返回的历史记录名，请用 `history=` 显式传入，以免导出时误用更新一轮的结果。
+依次调用 `maeOpenResults` → `selectResults` → `ocnPrint`，读取本次生成的本地文本文件，并清理此次操作的唯一临时文件。使用本次已确认的历史记录名，通过 `history=` 显式传入，以免导出时误用更新一轮的结果。
 
 发送任何 SKILL 语句之前，接口都会校验以下格式参数：
 

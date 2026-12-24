@@ -11,7 +11,7 @@
    - 至少提供 `locale/en.json` 与 `locale/zh.json`，包含准确的 `meta.title`、`meta.description`（以及可选的 `meta.detail`，例如 `docs/DETAIL.md`，大小 ≤1 MiB 且不得用原始 HTML）。
    - 图标支持 SVG/PNG/JPEG/WebP，大小 ≤256 KiB，必须位于包内（禁止绝对路径、外链 URL 或越界软链接）。
 3. **版本约束（`engines.dsh`）**
-   - 必须以目标运行态 DSH 版本为下限并**保留预发布后缀**：例如面向 `0.2.3-alpha.3` 时写 `"engines": { "dsh": "^0.2.3-alpha.3" }`（写 `^0.2.3` 会直接被预发布版拒绝加载）。
+   - 必须以目标运行态 DSH 版本为下限并**保留预发布后缀**：例如面向 `0.2.3-alpha.4` 时写 `"engines": { "dsh": "^0.2.3-alpha.4" }`（写 `^0.2.3` 会直接被预发布版拒绝加载）。
    - 禁止在 `engines.dsh` 写空值、非法表达式或 `workspace:`。
 4. **`dshmarket` 插件市场硬约束**
    - `dependencies` / `peerDependencies` / `optionalDependencies` 中**严禁声明 `cordis`**。

@@ -17,7 +17,7 @@
 | 运行时 | 系统 Python 3 | **3.6.8**（系统自带，版本很老） | Python 3.11.13 / npm 11.17.0 | 严禁依赖系统 Python 3.6；Python 工具须自带独立运行环境与离线 wheel |
 | 权限与网络 | 外网 / npm 源 / Git / `sudo` | **全部无** | 有外网、有 Git | 交付物必须自包含离线包，普通用户可装可用 |
 | 客户端 | 浏览器 | 底座内置绿色中文版 **Firefox 153.8.0esr** + 便携雾凇拼音（锁定值见 `config/versions.lock.yaml`） | — | 默认以底座内置 Firefox `153.8.0esr` 为统一目标浏览器，无需依赖系统旧版浏览器 |
-| DSH 生态 | DSH / Cordis / Schemastery | **0.2.3-alpha.3** / 4.2.0-alpha.2 / 3.20.0-alpha.2 | `upstream/` 0.2.3-alpha.3 | `engines.dsh` 写 `^0.2.3-alpha.3` |
+| DSH 生态 | DSH / Cordis / Schemastery | **0.2.3-alpha.3** / 4.2.0-alpha.2 / 3.20.0-alpha.2 | `upstream/` 0.2.3-alpha.3 | 本次交付 DSH `0.2.3-alpha.4`，自研包 `engines.dsh` 写 `^0.2.3-alpha.4` |
 | 插件 | `dshmarket` / `DSH-better-sidebar` | `dshmarket 1.85.2` / `DSH-better-sidebar 0.34.0-alpha.2` | `upstream/` `1.86.0` / `0.34.0-alpha.3` | 遵循离线打包与 `dshmarket` 规范，侧栏作为统一扩展载体 |
 | 画布 | `analog-canvas` | M5 锁定 **0.9.2**（提交 `660e36cb`） | `upstream/analog-canvas` 只作源快照，补丁在 `patches/analog-canvas/` | 每用户独立鉴权，助手按会话与编辑器实例配对 |
 | 文件系统 | 家目录 / `/apps` / 临时目录 | `/home`（`/nashome/<user>` 指向 `/home/<user>`）为 **NFS v3**（`192.168.5.241:/nfs01/home`，130 TB）；`/apps` 为 **NFS v3**（`192.168.5.241:/nfs03/apps`）；`/tmp`、`/var/tmp` 为**本地 xfs**（86 GB，`1777`） | ext4 本地盘 | NFS 上 `inotify` 不可靠须轮询兜底；锁、PID、Socket 与高频缓存必须放本地 `/tmp/novalab-$USER/` |
@@ -25,7 +25,7 @@
 | 团队只读底座 | 公共只读目录候选 | `/apps/ai_studio/`（属主 `root`，全员只读，已有 `agents/skills/mcp/tools/knowledgeBase/memory`）；现行临时做法放 `/nashome/ns503/novalab/current` 设全员可读 | `/var/tmp/novosense-analog-agent-base` | 建议向管理员申请组可写目录 `/apps/ai_studio/dsh/`（组使用独立的 `novalab-admin`，权限 `2775`） |
 | 账号命名 | Linux 用户名格式 | **`ns` + 数字**（如 `ns503`、`ns502`、`ns342`），账号描述字段为姓名拼音 | `mortal` / `colleague1` / `colleague2` | 严禁读取或公开 `/home/.cshrc/nsname.list` 等含员工个人信息的文件 |
 | 模型接入 | 内网中转网关与额度平台 | **速石 fastHub**：`http://192.168.6.44:8080`（纯 HTTP，无 HTTPS） | — | 见第 2 节详表；地址与密钥一律外置配置，零硬编码 |
-| EDA | Virtuoso / Spectre / PDK | `/apps/Cadence/`（Virtuoso `ic51..ic261`，Spectre `191..261` 默认 `201`）；PDK 根 `/home/libman/pdk/` | IC261 / Spectre 26.1 / `virtuoso-bridge-lite` v1.0.0+ | 见第 3 节详表；环境由 Environment Modules + `madd` 管理 |
+| EDA | Virtuoso / Spectre / PDK | `/apps/Cadence/`（Virtuoso `ic51..ic261`，Spectre `191..261`，默认值依环境而定）；PDK 根 `/home/libman/pdk/` | IC261 / Spectre 26.1 / `virtuoso-bridge-lite` v1.0.0+ | 见第 3 节详表；环境由 Environment Modules + `madd` 管理 |
 
 ---
 
@@ -108,7 +108,9 @@
   - 由 **Environment Modules** 管理（模块路径 `/home/.modules/cadence_modules`），通过 `madd` 别名加载（定义于 `/home/project/cad_data/utility/shell/madd.csh`）；
   - 模拟环境初始化脚本：`/home/.cshrc/analog.cshrc`（加载 `sge spectre xcelium virtuoso qrc aether alpsae iwave calibre matlab sos`）；公共别名在 `/home/.cshrc.alias`；
   - 安装目录 `/apps/Cadence/`（如 `IC251`、`IC618.320`、`SPECTRE231`、`SPECTRE251`、`QUANTUS*`、`XCELIUM*`），License 目录 `/apps/license/`；
-  - 可选版本：Virtuoso `ic51 / ic614 / ic615 / ic617 / ic618 / ic618.320 / ic231 / ic251 / ic261`；Spectre `191 / 201 / 211 / 231 / 251 / 261 / mmsim131 / mmsim151`（默认 `201`）。
+  - 可选版本：Virtuoso `ic51 / ic614 / ic615 / ic617 / ic618 / ic618.320 / ic231 / ic251 / ic261`；Spectre `191 / 201 / 211 / 231 / 251 / 261 / mmsim131 / mmsim151`。不同节点环境的默认版本可能不同。
+
+集群的实际版本组合、共享目录、fsched 参数和 Maestro 策略见[集群仿真环境与接入设计](cluster-simulation.md)。登录机可启动的版本仍需核对计算节点兼容性。
 
 ---
 
@@ -122,7 +124,8 @@
    - **站点管理员**。启动器只取只读底座 `config/site.env` 的 `NOVOSENSE_ADMIN_USERS` 和 `NOVOSENSE_ADMIN_GROUP`，清除调用者同名环境变量并忽略 `user.env` 对这两项的设置。组名留空时沿用单发布者模式。启用专用组前须确认 NSS 支持完整枚举，使用 `getent group <组名>` 和 `getent passwd` 检查所有附加成员和主 GID 成员都在名单内。拒绝 GID 0、普通员工公共组、账号映射异常和 NSS 失败。发布者和管理员必须同时在名单、NSS 成员及真实进程组中。原属主首次迁移和复核命令见[部署指南第 3.1 节](../ops/server-deploy-guide.md#31-多管理员共管和存量站点迁移)。
    - **共管权限**。发布根、`releases/`、共享根、`shared-skills/`、其下的 `current/`、`backup/` 及技能目录使用专用组和 `2775`。共享站点配置、索引、普通文件用 `0664`，可执行脚本用 `0775`。`.reviews/` 使用 `2731`，`0664` 回执可由提交人按完整提报编号的哈希读取。跨管理员操作只认可名单 UID、匹配 GID 且无其他人写权限的对象，拒绝软链及多链接普通文件。单个 `releases/<id>` 保持目录及可执行文件 `0555`、普通文件 `0444`。`--keep` 只清理本人版本并列出保留、清理和跳过的版本。
    - **NFS v3 无 POSIX ACL 回退**。共管站点的 `skills-submissions/` 和 `telemetry/` 是仅有的全员写入口，必须为专用组 `3777`（SGID 加粘滞位）。单发布者默认用 `1777` 和管理员读取 ACL。缺少 `setfacl` 或明确返回 ENOTSUP 时，仅对核验后的私有组或管理员组启用 `3777`。用量文件核验继承的 GID，无默认 ACL、缺少 `getfacl` 或 ENOTSUP 时补齐 `g+r`。拒绝权限错误、超时及其他异常。
-   - **在线提报**。SGID 公司队列使用 `flat-v2`，随机文件名不含账号、项目或技能名。元数据与受限 ustar/gzip 包封装为单文件，直接在队列中排他创建临时文件、核验 UID 和继承 GID、设置 `0640` 后同目录原子改名。管理员以不跟随链接的文件描述符检查类型、单链接、大小和真实提交 UID，重新解包、计算摘要和运行 lint，决定只信共享审核回执。项目及传统队列继续兼容 `nested-v1`，无需迁移同事的存量提报树。
+   - **在线提报**。SGID 公司队列和新初始化的项目队列使用 `flat-v2`，随机文件名不含账号、项目或技能名。元数据与受限 ustar/gzip 包封装为单文件，直接在队列中排他创建临时文件、核验 UID 和继承 GID、设置 `0640` 后同目录原子改名。管理员以不跟随链接的文件描述符检查类型、单链接、大小和真实提交 UID，重新解包、计算摘要和运行 lint，决定只信共享审核回执。传统队列继续兼容读取 `nested-v1`，不自动改权或迁移。项目提报箱 `skills-submissions/` 与技能目录同级，设置为 `03777`（SGID 和 sticky），以属主控制的 `.novalab-skills-dir` 和快照摘要核对实际项目路径。提报箱允许有父目录穿越权限的用户投递，项目成员范围由上级目录访问权限控制。
+   - **项目负责人**。需同时满足 Linux 写入和穿越权限以及属主或专用管理组身份。禁止全员可写的技能目录授予管理权。项目在线提报须能通过 NSS 核实同名个人主组（仅属主一人），或由 CAD 配置带 SGID 的 `novalab-<项目标识>-admins` 专用组，目录属主须在组内。核对主组及附加成员、进程组和实际文件 GID 继承。上线前确认 NSS 支持完整枚举，且无额外 ACL 向无关账号授权。
    - **部署互斥**。同机按规范化目标路径的 SHA-256 绑定 Linux 抽象套接字，跨 UID 覆盖发布、回滚、历史清理及共用同一共享根的部署。不同 NFS 客户端之间需另行错开发布时间。
 4. **鉴权边界清晰**：本机服务默认仅监听 `127.0.0.1`；个人模型密钥统一存各自 `$DSH_HOME/.credentials.yaml`（`0600`），零明文进命令行参数、日志或 Git；Canvas 本地工程接口校验每用户独立令牌。
 5. **离线自包含**：插件以含运行依赖的 `.tgz` 交付并支持 `--offline --ignore-scripts` 验证；绝不依赖外网 CDN、在线图标、外网价格表或系统自带的旧版 Python 3.6。
@@ -175,7 +178,7 @@
 
 站点配置可设置 `NOVOSENSE_FASTHUB_URL`、`NOVOSENSE_ADMIN_USERS`、`NOVOSENSE_ADMIN_GROUP`、`NOVOSENSE_TELEMETRY_DIR`、`NOVOSENSE_SHARED_SKILLS_DIR`、`NOVOSENSE_SKILL_SUBMISSIONS_DIR`、`NOVOSENSE_PROJECT_SKILLS_DIR`、`NOVOSENSE_NFS_POLLING` 与 `NOVOSENSE_CHOKIDAR_INTERVAL`。生产站点应按管理员身份配置共享目录的操作系统读取权限，普通员工仅需向目录发布自己的快照。修改 `NOVOSENSE_FASTHUB_URL` 后启动器将默认模型模板渲染为本用户运行目录中的 `site-models.patch.yml`（`0600`），使绑定、余额与三类模型使用同一地址。`NOVOSENSE_SITE_MODELS_PATCH` 可指向自定义补丁，启动器直接传入该文件。`NOVOSENSE_DEFAULT_LOCALE` 控制新配置的默认语言，`NOVOSENSE_ALLOW_NATIVE_PICKER=true` 允许 DSH 使用图形环境中的原生选择器。新会话默认走 fastHub Chat 的 `deepseek/deepseek-v4-pro`。模板关闭 DeepSeek 官方 API Key 和账号两个公网入口。
 
-离线包按 `plugins-offline/installed-manifest.json` 预装 12 个插件；市场「发现」展示 `plugins-offline/plugins.json` 中的 9 个工程工具（增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎、Analog Canvas、上下文洞察、动态图表与 3D 视图（`dsh-genui`）、SVG 预览、提问润色）。启动器将 `NOVOSENSE_ANALOG_CANVAS_DIST` 默认指向底座 `runtime/analog-canvas`，显式覆盖只应指向可信产物，Host 会在进程内加载其中的代码。底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–31999` 段 Virtuoso Bridge 隔离端口。
+离线包按 `plugins-offline/installed-manifest.json` 预装 11 个插件；市场「发现」展示 `plugins-offline/plugins.json` 中的 8 个工程工具（增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎、Analog Canvas、上下文洞察、动态图表与表单（`dsh-genui`）、SVG 预览）。启动器将 `NOVOSENSE_ANALOG_CANVAS_DIST` 默认指向底座 `runtime/analog-canvas`，显式覆盖只应指向可信产物，Host 会在进程内加载其中的代码。底座内置独立可重定位 Python 3.11 运行时（`runtime/python`），启动器自动前置入 DSH 进程 `PATH` 并按用户派生 `26000–31999` 段 Virtuoso Bridge 隔离端口。
 ---
 
 ## 7. NovaLab 对外命令与目录命名规范
@@ -204,3 +207,11 @@
 
 1. 任何新引入的用户可见命令须以 `novalab` 命名（或按上表在底座 `bin/` 暴露 `novalab-*` 入口），并在构建/发布断言中核验可执行权限与相对软链目标。
 2. 任何需要写入长期运行态目录的 Shell、Node/TypeScript 或 Python 模块，必须统一落到 `/tmp/novalab-<真实系统用户名>/` 下的独立子目录并执行属主、非软链与 `0700` 校验，且须补齐无环境变量覆盖时的跨语言默认路径回归测试（单次瞬时操作目录如 `/tmp/novosense-capture-*` 除外，须独立做好 `0700`/`0600` 属主与反软链防护）。
+
+### 插件与波形的现场排查
+
+上表记录调研时的服务器版本。新底座按 `config/versions.lock.yaml` 构建，交付 DSH `0.2.3-alpha.4`、dshmarket `1.86.0`、Better Sidebar `0.34.0-alpha.3`。同版本离线包可更新，应比对安装路径中的内容摘要和底座校验清单。
+
+市场从本地归档获取兼容性信息。原生插件管理器使用官方版本的包元数据缓存，关闭注册表探测。首次读取、配置锁与热重载仍有文件系统开销。按人工验收手册分开记录首屏、开关和模型审查耗时，避免用 WSL 本地盘结果推算 NFSv3 延迟。若 NFS 元数据延迟显著，评估本机只读底座副本，保留个人目录和权限隔离。
+
+底座 Python 的普通 PSF 读取一次最多 32 MiB、200 万展开单元。大瞬态用 `iter_psf_ascii` 指定信号并逐点消费，勿把迭代器转成列表。独立 JS 验收与评分只处理小波形，每文件最多 8 MiB、10 万点、30 万数据单元。外部解释器、自写整读脚本不受这些库限制。共享服务器的用户级硬限额仍由运维配置。

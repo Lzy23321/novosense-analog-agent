@@ -39,6 +39,8 @@
 
 ## 支持的 ADE 类型
 
+下表用于识别旧脚本。NovaLab 的 Maestro 提交只走 [`maestro_run`](maestro-run-and-export.md)，不以 `asi*`、`sevRun` 或裸 SKILL 绕过版本、会话或策略检查。
+
 | 类型 | 运行函数 | 会话访问方式 |
 |------|-------------|----------------|
 | **ADE Assembler (Maestro)** | `maeRunSimulation()` | `maeOpenSetup(lib cell "maestro")` |
@@ -61,13 +63,7 @@
 | `maeGetOutputValue(...)` | 使用 OCEAN（`openResults` / `evalOutput`） | 参见下文 OCEAN 小节 |
 | `maeCloseSession(session)` | `asiCloseSession(asiGetCurrentSession())` | |
 
-**接口探测：** 在运行时先检查可用接口，再选择调用方式：
-```scheme
-if(fboundp('maeRunSimulation)
-  then /* mae* flow */
-  else /* asi* fallback */
-)
-```
+`fboundp` 只证明函数存在，不能证明参数兼容。若实际 IC 或控制模式缺乏能力证据，停止提交。上表中的旧脚本对应关系只用于诊断。
 
 使用 `asi*` 时，通过 OCEAN（`openResults` / `selectResult` / `getData`）读取仿真结果，参见 [OCEAN 速查表](#ocean-quick-reference)。
 

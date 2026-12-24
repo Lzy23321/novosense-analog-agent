@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { PSF_ASCII_LIMITS } from '../lib/eda-verifier.mjs'
 import { buildAuditDigest, DEFAULT_AUDIT_PROMPT_PATH, listSessionAudits, renderAuditPrompt, runSessionAudit } from '../lib/eval-audit.mjs'
 import { collectArtifacts, prepareFixture, resolvePdkProfile } from '../lib/eval-fixtures.mjs'
 import { GRADER_VERSION, gradeTrial } from '../lib/eval-grader.mjs'
@@ -161,6 +162,48 @@ test('prepareFixture creates real BindingStore entry for S5 and isolates unrelat
     }
   } finally {
     fs.rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('waveform graders preserve PSF size errors even when Spectre succeeded and other traces are valid', context => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-grade-psf-'))
+  context.after(() => fs.rmSync(temp, { recursive: true, force: true }))
+  const cwd = path.join(temp, 'workspace')
+  const simDir = path.join(temp, 'sim')
+  const raw = path.join(simDir, 'spectre.raw')
+  fs.mkdirSync(cwd)
+  fs.mkdirSync(raw, { recursive: true })
+  fs.writeFileSync(path.join(simDir, 'run.json'), JSON.stringify({
+    status: 'ok', error_count: 0, exit_code: 0, paths: { raw_dir: raw },
+  }))
+  fs.writeFileSync(path.join(simDir, 'spectre.out'), 'spectre completes with 0 errors')
+  const dc = path.join(raw, 'inv.dc')
+  const ac = path.join(raw, 'rc.ac')
+  const tran = path.join(raw, 'inv.tran')
+  fs.writeFileSync(dc, 'SWEEP\n"dc"\nVALUE\n"dc" 0\n"out" 1.8\n"dc" 1.8\n"out" 0\nEND')
+  fs.writeFileSync(ac, 'SWEEP\n"freq"\nVALUE\n"freq" 1\n"out" (2 0)\n"freq" 10\n"out" (1 0)\n"freq" 100\n"out" (0.1 0)\nEND')
+  const grade = (...types) => {
+    const evalCase = { expectations: {}, graders: { outcome: types.map(type => ({ type })) } }
+    const artifacts = collectArtifacts(evalCase, { meta: { beforeSnapshot: {} } }, {}, { cwd, simDir })
+    assert.equal(artifacts.spectre.runOk, true)
+    return gradeTrial(evalCase, { artifacts })
+  }
+  assert.equal(grade('inverter_waveform', 'rc_ac_cutoff', 'opamp_specs').passed, true)
+  for (const [file, types] of [
+    [tran, ['inverter_waveform']],
+    [dc, ['inverter_waveform', 'opamp_specs']],
+    [ac, ['rc_ac_cutoff', 'opamp_specs']],
+  ]) {
+    fs.writeFileSync(file, '')
+    fs.truncateSync(file, PSF_ASCII_LIMITS.bytes + 1)
+    const result = grade(...types)
+    assert.equal(result.outcomePassed, false)
+    for (const assertion of result.tracks.outcome.assertions) {
+      assert.equal(assertion.passed, false)
+      assert.ok(assertion.evidence.error.includes(path.basename(file)))
+      assert.match(assertion.evidence.error, /PSF ASCII bytes limit exceeded/)
+    }
+    fs.unlinkSync(file)
   }
 })
 

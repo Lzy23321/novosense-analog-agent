@@ -57,6 +57,13 @@ result = client.execute_skill("1+2")
 print(result.status, result.output)
 ```
 
+### SKILL 源码的字符限制
+
+- 发送到 Bridge 的 SKILL 只允许可打印 ASCII（U+0020–U+007E）和 TAB、CR、LF。注释、字符串、嵌入源码的路径也适用。中文说明放在 Python 或会话中。截图消息在 Python 端翻译，不需要把中文传给 CIW。
+- `SKILL_INVALID_CHAR: U+FF0C at line 2, column 5 (code)` 表示第 2 行第 5 列有全角逗号。行列从 1 开始，CRLF 算一次换行。检查英文半角标点、BOM、零宽字符和其他控制符。系统只报首处错误，不自动替换或重试。
+- SDK 本地拒绝时，`result.metadata` 包含 `request_sent=False`、`outcome="not_started"` 和定位信息。批量命令另有 `operation_index`。只有原始请求未发出时才按未执行处理。
+- `client.load_il()` 和 `run_il_file()` 会检查本地文件。手写 `load(...)`、远端已有文件及 PDK 动态回调只检查实际经过 Bridge 的源码文本，不递归读取引用内容。更新离线包后，已启动的 Daemon 须重启才会加载新检查。
+
 ### 返回值与 CIW 输出的区别
 
 - `execute_skill()` 返回的是 SKILL 表达式的**求值结果**，**不是** `printf` 打印到 CIW 里的文本。

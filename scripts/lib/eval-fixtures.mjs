@@ -6,7 +6,7 @@ import path from 'node:path'
 import { randomInt } from 'node:crypto'
 import {
   diffDirectorySnapshots,
-  parsePsfAscii,
+  readPsfAscii,
   snapshotDirectoryTree,
   verifyInverterWaveforms,
   verifyNetlistDevices,
@@ -489,8 +489,8 @@ export function collectArtifacts(evalCase, fixtureCtx, trace, { cwd, simDir }) {
       if (invSpec && (tranFile || dcFile)) {
         try {
           const metrics = verifyInverterWaveforms({
-            tran: tranFile ? parsePsfAscii(fs.readFileSync(path.join(rawDir, tranFile), 'utf8')) : undefined,
-            dc: dcFile ? parsePsfAscii(fs.readFileSync(path.join(rawDir, dcFile), 'utf8')) : undefined,
+            tran: tranFile ? readPsfAscii(path.join(rawDir, tranFile)) : undefined,
+            dc: dcFile ? readPsfAscii(path.join(rawDir, dcFile)) : undefined,
           }, { vdd: meta.pdk?.vdd ?? 1.8 })
           artifacts.inverterWaveform = { passed: true, metrics }
         } catch (error) {
@@ -501,7 +501,7 @@ export function collectArtifacts(evalCase, fixtureCtx, trace, { cwd, simDir }) {
       const acSpec = (evalCase.graders?.outcome ?? []).find(g => g.type === 'rc_ac_cutoff')
       if (acSpec && acFile) {
         try {
-          const metrics = verifyRcAcWaveform(parsePsfAscii(fs.readFileSync(path.join(rawDir, acFile), 'utf8')), {
+          const metrics = verifyRcAcWaveform(readPsfAscii(path.join(rawDir, acFile)), {
             expectedFcHz: acSpec.expectedFcHz,
             tolerance: acSpec.tolerance ?? 0.08,
           })
@@ -515,8 +515,8 @@ export function collectArtifacts(evalCase, fixtureCtx, trace, { cwd, simDir }) {
       if (opSpec && acFile) {
         try {
           const res = verifyOpampAcDc({
-            ac: parsePsfAscii(fs.readFileSync(path.join(rawDir, acFile), 'utf8')),
-            dcOp: dcFile ? parsePsfAscii(fs.readFileSync(path.join(rawDir, dcFile), 'utf8')) : undefined,
+            ac: readPsfAscii(path.join(rawDir, acFile)),
+            dcOp: dcFile ? readPsfAscii(path.join(rawDir, dcFile)) : undefined,
           }, opSpec.specs ?? {})
           artifacts.opampSpecs = res
         } catch (error) {

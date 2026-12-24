@@ -132,7 +132,7 @@ OCEAN 的 `simulator()` → `design()` → `createNetlist()` 默认写入 `asime
 
 ## 6. Maestro 与设计变量
 
-- **`mae*` 未定义（`*Error* undefined function`）**：较老 Virtuoso 版本可能缺少部分 `mae*` 接口，先用 `fboundp('maeRunSimulation)` 探测，缺失时按 [maestro-skill-api.md](maestro-skill-setup.md) 回退到 `asi*`。
+- **`mae*` 未定义（`*Error* undefined function`）**：较老 Virtuoso 版本可能缺少部分 `mae*` 接口，核对实际 IC、ISR 和[对应接口](maestro-skill-setup.md)。缺少运行能力时停止，不回退到 `asi*` 投递。
 - **`maeGetSetup(?typeName "globalVar")` 报错**：IC23.1 中 `"globalVar"` 非法，发现设计变量请用 `asiGetDesignVarList(asiGetCurrentSession())`，读写单变量用 `maeGetVar` / `maeSetVar`；`maeGetSetup` 合法类型包括 `"tests"`、`"corners"`、`"variables"`、`"parameters"`。
 - **全局变量 vs Test 级变量**：`maeSetVar("f" "1G")` 改的是全局变量；改 test 级变量需加 `?typeName "test" ?typeValue '("TEST_NAME")`，同名局部变量会覆盖全局变量。
-- **仿真前务必先保存**：调用 `maeRunSimulation` 之前必须先执行 `maeSaveSetup`，否则仿真会沿用旧参数。
+- **仿真参数不符** 时核实具体 Editing 会话与 Test 覆盖。用 [`maestro_run`](maestro-run-and-export.md) 运行，不自动保存。回执不明只查原 `run_id`，禁止重投或取消。

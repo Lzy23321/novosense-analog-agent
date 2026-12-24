@@ -1,0 +1,3870 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NovaLab · 仿真决策图</title>
+<style>
+:root{color-scheme:light dark;--paper:light-dark(#f8fafb,#151a21);--panel:light-dark(#fff,#1d242e);--fg:light-dark(#17283c,#e3ebf2);--soft:light-dark(#516379,#b3c1d3);--line:light-dark(#ccd6dd,#435163);--wire:light-dark(#97a7b6,#7d8ea2);--main:light-dark(#007768,#58d4bc);--wash:light-dark(#e9f7f3,#153934);--warn:light-dark(#aa4531,#f99c7a);--faint:light-dark(#fff6f1,#361f1c);--blue:light-dark(#2f548e,#9bbffa);--shade:0 3px 18px #1723380b}
+*{box-sizing:border-box}body{margin:0;color:var(--fg);font:14px/1.55 "Segoe UI","Microsoft YaHei UI","Noto Sans CJK SC",sans-serif}button,select,input,textarea{font:inherit;color:inherit}button,select,input{border:1px solid var(--line);background:var(--panel);border-radius:7px;padding:6px 11px;cursor:pointer}button{white-space:nowrap}button:disabled{opacity:.45;cursor:default}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--blue);outline-offset:1px}button.strong{background:var(--main);color:var(--panel);border-color:var(--main)}button.flat{border-color:transparent;background:none}
+[hidden]{display:none!important}#app{position:fixed;inset:0;display:flex;flex-direction:column;background:var(--paper)}header,.bar,.dockTop,.row,nav,.tools,.titlebar{display:flex;align-items:center;gap:10px}header,.bar,.dockTop,.titlebar{padding:10px 22px;background:var(--panel);border-bottom:1px solid var(--line)}header{gap:28px;padding-block:12px}.brand{font-weight:700;font-size:17px;display:flex;align-items:center;gap:10px;white-space:nowrap}.brand svg{color:var(--main);width:30px;height:30px}nav{gap:2px}nav button{border:0;padding:7px 15px;color:var(--soft)}nav button.sel,.sel{background:var(--wash);color:var(--main);font-weight:600}.push{margin-left:auto}.bar{flex-wrap:wrap;gap:9px}#cases{max-width:360px;font-weight:600}#legend{display:flex;gap:18px;margin-left:auto;align-items:center;font-size:13px;color:var(--soft)}#legend i{display:inline-block;width:18px;border-top:2px solid var(--wire);vertical-align:middle;margin-right:6px}.tools{gap:2px}.tools button{padding:5px 9px;border:0}.tools .sep{height:18px;border-left:1px solid var(--line);margin:0 4px}
+#prompt{background:var(--panel);padding:0 24px 12px;color:var(--soft);max-height:112px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}#prompt b{color:var(--main);margin-right:14px}
+#view{position:relative;flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable;cursor:grab;border-top:1px solid var(--line);overscroll-behavior:contain}
+#sizer{position:relative;margin:auto;overflow:hidden}#board{position:absolute;transform-origin:0 0;inset:0 auto auto 0}.wires{position:absolute;inset:0;pointer-events:none;overflow:visible}
+.node{position:absolute;white-space:normal;display:flex;flex-direction:column;justify-content:center;align-items:center;background:var(--panel);border-radius:9px;line-height:1.45;padding:6px 10px;gap:4px;font-size:15px;font-weight:600;box-shadow:var(--shade);border:1.3px solid var(--wire);overflow-wrap:anywhere}
+.node small{font-weight:400;color:var(--soft);font-size:13px;line-height:1.35}.node.on{color:var(--main);border:1.8px solid var(--main);background:var(--wash)}.node.end{border-radius:30px}.node.err{color:var(--warn);background:var(--faint);border-color:var(--warn)}.node.q,.diamond{border:0;background:none;box-shadow:none;padding:0 62px}.node.q svg,.diamond svg{position:absolute;inset:0;width:100%;height:100%;z-index:-1}.node.q,.diamond{isolation:isolate}.shape{stroke:var(--wire);stroke-width:1.25;fill:var(--panel)}.on .shape,.diamond .shape{stroke:var(--main);stroke-width:1.8;fill:var(--wash)}
+.badge{position:absolute;left:-12px;top:-9px;border-radius:16px;color:var(--panel);background:var(--main);font:600 12px/24px ui-monospace,monospace;width:25px}.q .badge{left:27px;top:10px}.node.q{padding:0 57px;text-wrap:balance}.condition{font:14px/1.5 'Segoe UI',sans-serif;color:var(--fg);margin-top:5px}.diamond span{text-wrap:balance;max-width:94%}.node.focus{filter:drop-shadow(0 1px 6px var(--wire))}.node.focus:not(.q){outline:3px solid var(--blue);outline-offset:3px}.node.focus .shape{stroke:var(--blue);stroke-width:3}.edge{position:absolute;transform:translate(-50%,-50%);background:var(--paper);font-size:13px;line-height:18px;padding:1px 7px;color:var(--soft);white-space:nowrap}.edge.on{color:var(--main);font-weight:600}
+#dock{height:60%;min-height:0;border-top:2px solid var(--main);display:flex;flex-direction:column;box-shadow:0 -8px 28px #092f3a12;z-index:3;position:relative;background:var(--panel)}#dock.max{position:fixed;inset:0;height:auto}.dockTop{gap:8px;flex-wrap:wrap}.dockTop strong{font-size:16px}.context{font-size:13px;color:var(--main);font-weight:600}.dockTop button{padding:5px 10px}#jumpFiles{color:var(--main)}#inside{min-height:0;overflow:auto;overscroll-behavior:contain}#logic{width:min(1180px,96%);margin:16px auto 40px}.entry,.ret,.evidence,.outs{width:min(950px,100%);margin:auto;padding:12px 16px;background:var(--paper);border:1px solid var(--line);border-radius:9px;overflow-wrap:anywhere}.entry{white-space:pre-line}.caption{color:var(--main);font-weight:650;margin-right:13px}.flowline{display:grid;grid-template-columns:1fr 1.35fr 1fr;align-items:center;gap:0;position:relative}.flowline .anchor{justify-self:end;width:95%;padding:0 24px 0 0;color:var(--soft);text-align:right;font:13px/1.6 ui-monospace,monospace;overflow-wrap:anywhere}.anchor b{display:block;color:var(--blue);font:600 14px/1.7 "Segoe UI",sans-serif}
+.unit,.diamond{position:relative;padding:12px 18px;text-align:center;border:1.5px solid var(--main);background:var(--wash);border-radius:8px;overflow-wrap:anywhere;line-height:1.55}.diamond{display:flex;justify-content:center;align-items:center;border:none;background:none;padding:25px 19%;min-height:126px}.diamond span{padding:1px 4px}
+.no{display:flex;align-items:center}.no i{position:relative;width:52px;color:var(--soft);font-size:12px;font-style:normal;text-align:center;flex:none;line-height:20px;transform:translateY(-10px);border-bottom:1px solid var(--wire)}.no i:after{content:'';position:absolute;right:0;bottom:-4px;border-left:6px solid var(--wire);border-block:4px solid transparent}.no div{border:1px solid var(--line);padding:10px 12px;color:var(--soft);background:var(--paper);border-radius:8px;overflow-wrap:anywhere}.no div.fail{color:var(--warn);background:var(--faint)}
+.down{height:34px;display:flex;justify-content:center;align-items:center;position:relative;color:var(--main)}.down:before{content:'';height:100%;border-left:1.5px solid}.down:after{content:'';position:absolute;bottom:0;border-top:6px solid;border-inline:4px solid transparent}.down b{position:absolute;font-size:12px;background:var(--panel);padding-inline:4px}
+.ret{border:1px dashed var(--blue);color:var(--fg);background:var(--panel)}.ret .caption{color:var(--blue)}.evidence{margin-top:14px}.outs{background:var(--panel);border-color:var(--main)}.outs button{margin:8px 6px 0 0;white-space:normal;text-align:left}.path{display:flex;gap:12px;align-items:center;justify-content:space-between;margin-top:9px}code,pre{font:13px/1.6 Consolas,monospace;color:var(--blue);overflow-wrap:anywhere}pre{overflow:auto;background:var(--paper);padding:12px;border-radius:7px}.path button{padding:4px 9px}
+dialog{width:min(820px,96%);max-height:90%;border:1px solid var(--line);padding:0;background:var(--panel);color:var(--fg);border-radius:14px}dialog::backdrop{background:#101b3090}.titlebar{position:sticky;top:0;z-index:1;font-size:16px}.contents{padding:20px}.contents h3{font-size:15px;margin:22px 0 6px}.contents p{white-space:pre-line;overflow-wrap:anywhere}.contents .row{flex-wrap:wrap}input{min-width:0;flex:1;width:100%;cursor:text}summary{cursor:pointer;padding:9px 0}textarea{width:100%;height:160px}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px 4px;border-bottom:1px solid var(--line)}.results button{display:block;width:100%;white-space:normal;text-align:left;margin:8px 0}.resultText{font-size:13px;color:var(--soft)}.toolbar{display:flex;align-items:center;gap:5px}
+@media(hover:hover){button:not(:disabled):hover,select:hover{color:var(--main);background:var(--wash)}.node:hover{box-shadow:0 0 0 3px var(--line)}.q:hover{background:none!important;box-shadow:none;filter:drop-shadow(0 2px 5px var(--wire))}.strong:hover{outline:1px solid var(--main)}}
+@media(max-width:1100px){#legend{display:none}.tools{margin-left:auto}header{gap:10px}header,.bar,.dockTop{padding:8px 12px}nav button{padding-inline:9px}.brand{font-size:15px}}
+@media(max-width:860px){header{flex-wrap:wrap}nav{order:3;width:100%;justify-content:space-between}nav button{font-size:13px;padding:6px 4px}#cases{min-width:0;flex:1;max-width:100%}#prompt{padding:0 12px 9px;font-size:13px}.bar{gap:5px}.bar button,.toolbar button{padding:5px 7px;font-size:13px}#dock{position:fixed;inset:0;height:auto!important}#expand{display:none}.dockTop strong{width:100%}.flowline{display:block}.flowline .anchor{text-align:center;width:100%;padding:0 0 7px}.anchor b{display:inline;margin-right:5px}.no{margin:6px auto;width:94%}.no i{width:32px}.diamond{padding-inline:17%}.titlebar{font-size:14px}.contents{padding:12px}.path{align-items:start}.path code{min-width:0}#logic{max-width:550px}.row label{width:100%}}
+@media(max-width:580px){.dockTop button{padding:5px 6px;font-size:13px}.dockTop{gap:5px}.flowline .anchor{padding:0 8px 8px}.brand{font-size:14px;gap:5px}.brand svg{width:24px}header{gap:5px}#cases{flex-basis:65%;max-width:calc(100% - 82px);font-size:13px}#legend{display:none}.tools{gap:0}.tools button{padding:5px}.context{font-size:12px}.dockTop .push{margin-left:0}#prompt{max-height:84px}nav button{font-size:12px}.bar{padding:5px 10px}.toolbar{gap:2px}}
+
+.pathChoice{max-width:950px;margin:8px auto 0}.pathChoice button{color:var(--main)}#sample,.refs{max-width:950px;width:100%;margin:12px auto 0;overflow-wrap:anywhere}.sampleHead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.sampleHead b{color:var(--main);margin-right:6px}.sampleHead button{border:1px solid var(--line);padding:4px 10px;font-size:13px}.sampleHead .sel{border-color:var(--main)}.sampleBody{display:grid;grid-template-columns:1fr auto 1fr;gap:15px;align-items:center;margin-top:8px;background:var(--wash);border-radius:9px;padding:12px 15px}.sampleBody strong{color:var(--main);font-size:19px}.refs summary{color:var(--blue);font-weight:600}.extract{border-left:3px solid var(--line);margin:0 0 11px;padding:1px 12px}.extract b{color:var(--soft);margin-right:6px}.origin{display:block;font-size:12px;color:var(--soft);margin-top:4px}.entry .context{margin-bottom:5px}.evidence button{white-space:normal}.sampleBody div,.sampleHead,.extract{min-width:0}.extraActions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}.condition{line-height:1.55}
+@media(max-width:640px){.sampleBody{grid-template-columns:1fr;gap:4px}.sampleBody strong{transform:rotate(90deg);justify-self:center}.refs,.entry,#sample{font-size:13px}.sampleHead{gap:5px}.sampleHead button{padding:5px 8px}}
+#pathsMenu{color:var(--warn)}.pathChoice.sampleHead{margin:12px auto}.faultNote{color:var(--warn);font-weight:600;margin-right:10px;white-space:normal}#logic .no .fail{border-color:var(--warn)}
+@media(max-width:1280px){#legend{display:none}.tools{margin-left:auto}}
+@media(max-width:580px){#cases{flex-basis:100%;max-width:100%}.tools{flex-wrap:wrap}.bar{justify-content:space-between}.tools .sep{display:none}.dockTop{gap:4px}.dockTop button{padding-inline:5px}}
+</style></head>
+<body>
+<div id="app">
+<header><div class="brand"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M16 9v7H6v7m10-7h10v7"/><rect x="12" y="2" width="8" height="8" rx="2"/><rect x="2" y="22" width="8" height="8" rx="2"/><rect x="22" y="22" width="8" height="8" rx="2"/></svg>NovaLab 仿真决策图</div><nav id="nav"></nav>
+<div class="push toolbar"><button id="find">查找</button><button id="proof">AC 实测</button><button id="theme" title="切换明暗主题" aria-label="切换明暗主题">◐</button></div></header>
+<div class="bar"><select id="cases" aria-label="选择测试任务"></select><button id="copyTask" class="strong">复制原话</button><button id="verify">文件核对</button><button id="pathsMenu">分支演示</button>
+<div id="legend"><span><i style="border-color:var(--main)"></i>示例路径</span><span><i></i>其他分支</span><span><i style="border-color:var(--warn)"></i>异常或暂停</span></div>
+<div class="tools"><button id="walk">逐步查看</button><span class="sep"></span><button id="minus" title="缩小">−</button><button id="zoom" title="恢复 100%">100%</button><button id="plus" title="放大">＋</button><button id="fit">适宽</button><button id="top">回顶部</button></div></div>
+<div id="prompt"></div>
+<div id="view" tabindex="0" aria-label="主流程图，点击步骤展开内部逻辑"><div id="sizer"><div id="board"></div></div></div>
+<section id="dock" hidden><div class="dockTop"><span id="pos" class="context"></span><strong id="heading"></strong><button class="push" id="jumpCode">程序流程</button><button id="jumpFiles">回执与文件</button><button id="prev">← 上一步</button><button id="next">下一步 →</button><button id="expand">展开全屏</button><button id="close">收起 ×</button></div>
+<div id="inside"><div id="logic"></div></div></section></div>
+<dialog id="modal"><div class="titlebar"><strong id="mt"></strong><button class="push" data-dismiss>关闭 ×</button></div><div class="contents" id="mc"></div></dialog>
+<dialog id="manual"><div class="contents">浏览器限制了自动复制，请按 Ctrl+C<textarea></textarea><form method="dialog"><button>完成</button></form></div></dialog>
+<script>
+const $=id=>document.getElementById(id)
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+const readings=[
+ ['A0 自动','—',51,'dec=200'],
+ ['A1 每十倍频程','dec=200',1201,'dec=200'],
+ ['A2 对数步数','log=42',43,'dec=200 · log=42'],
+ ['A3 线性步数','lin=33',34,'dec=200 · log=42 · lin=33'],
+ ['A4 切回自动','—',51,'dec=200 · log=42 · lin=33'],
+ ['B0 独立线性','lin=33',34,'dec=200 · lin=33'],
+ ['B1 线性步长','step=1G',101,'dec=200 · lin=33 · step=1G']
+]
+const commands=[
+['独立 Spectre','wave',[
+['sp','RC 低通的截止频率',{analysis:0,source:1}],
+['exp','RC 阶跃响应与评审留档',{save:1,analysis:1,source:1}],
+['batch30','集群对比 30 组 RC 带宽',{batch:1,remote:1,save:1,source:1}],
+['single','集群计算 RC 输出噪声',{remote:1,analysis:2,source:1}],
+['bulk','四个温度下的反相器翻转点',{batch:1,analysis:3}],
+['dc','反相器直流传输曲线',{analysis:3}],
+['device','共源放大器增益与带宽',{source:2}],
+['wrong','30 项共用非共享目录',{batch:1,remote:1,bad:1,save:1}],
+['inline','直接跑这段内联网表',{source:1}],
+['keep','集群测 RC 带宽并留档',{remote:1,save:1,source:1}]
+]],
+['ADE Maestro','tune',[
+['ma','在当前窗口沿用作业策略',{ui:1,where:1}],
+['maLocal','后台在本机跑 STB 稳定性',{where:2,kind:1}],
+['maCluster','新 Test 首次提交到集群',{where:3}],
+['sweep','三个工艺角的反相器延迟',{scale:2,kind:2}],
+['many','跑 Monte Carlo，指定随机种子',{scale:2,kind:3}],
+['sweepLocal','多点交互调试，优先本机',{scale:1,kind:2}],
+['switch','把我的 GUI 切到集群跑',{where:3,ui:1,change:1}],
+['autoAC','把 AC 设为每十倍频程 200 点',{kind:0}],
+['icrp','ICRP 模式交给 LBS 执行',{where:3,control:1}],
+['mixed','沿用混合的 Local 和 LBS 策略',{where:1,current:2,ui:1}]
+]],
+['检查与管理','scope',[
+['env','查一下队列、核数和配额',{}],
+['preS','只检查这份任务能否上集群',{}],
+['today','今天跑过哪些仿真？',{}],
+['docsIC','查当前版本的分析设置接口',{}],
+['preview','只回读设置，dec 生效了吗？',{}],
+['preM','核对当前 Maestro 集群策略',{}],
+['gui','看看桌面 Virtuoso 能否连接',{}],
+['fork','修改前检查原理图有没有锁',{}],
+['draw','检查 Canvas 原理图连线',{}],
+['job','查这个运行编号的进度和日志',{}],
+['stop','追问第 3 项 · 取消待跑任务',{}],
+['measure','仿真跑完了，带宽达标吗？',{}],
+['resume','重新打开后查原批次',{}],
+['stats','复盘 RC 批次的两次运行',{}]
+]]]
+const examples=commands.flatMap(([label,ico,list],family)=>list.map(([key,title,defaults])=>({key,title,defaults,family})))
+const byKey=key=>examples.find(x=>x.key===key)
+let demo=examples[0],state={...demo.defaults},expanded=false,siteMode=false
+const v=(key,defaultValue=0)=>state[key]??defaultValue
+const testHome='/home/mortal',repo=testHome+'/novosense-analog-agent',basePath='/var/tmp/novosense-analog-agent-base',runtimePath='/tmp/novalab-mortal'
+const simHome=testHome+'/.novalab/dsh/simulation',hot=testHome+'/.novalab-fsched-lab/wslui',lab=runtimePath+'/fsched-lab/wslui',sitePath=lab+'/shared/simulation'
+// Only the user's request is copied. The fixture and observation stay with the tester.
+function maeCluster(){
+ return v('where')===3||(v('where')===0&&v('scale')>=2)||(v('where')===1&&v('current')===1)
+}
+const rcDesign='2026_5/tb_rc_lpf_ac_ai'
+const rcTest=rcDesign+' 的 RC_LPF_AC'
+const sweepDir='ai_sim/experiments/rc_lpf_bw_sweep/'
+const invFile='sim_inverter/inv_char.scs'
+const bench='本机工程 ~/Workspace_IC261/virtuoso_workspace_test。'
+const rcSource='simulator lang=spectre\nglobal 0\nV1 (in 0) vsource dc=0 mag=1\nR1 (in out) resistor r=2k\nC1 (out 0) capacitor c=1p\nsave in out\nac1 ac start=100k stop=10G dec=100'
+function spectreTest(){
+ const b=v('batch'),c=v('remote'),fault=b&&c&&v('bad'),src=v('source'),a=v('analysis')
+ const place=c?'在集群上':''
+ const review=v('save')?'把结果和测试条件留在工程里，评审要用。':''
+ const rc='用 1 kΩ 串联电阻和 1 pF 对地电容搭个 RC 低通，'
+ const task=[
+  rc+'输入交流幅值 1 V，'+place+'跑 AC 仿真，从 100 kHz 扫到 100 GHz，画出幅频曲线，量一下 −3 dB 截止频率。',
+  rc+'输入从 0 V 跳到 1 V，上升沿 10 ps。'+place+'跑 10 ns 瞬态，画出电容电压，量一下 10% 到 90% 的上升时间。',
+  rc+'输入端接地。'+place+'算一下 27 °C 时 1 Hz 到 1 MHz 的输出噪声谱和这段频带内的总噪声有效值。',
+  '对 '+invFile+' 里的 1.8 V 反相器，'+place+'把输入从 0 扫到 1.8 V，步长 5 mV，画出直流传输曲线，找出输入输出电压相等的点。'
+ ][a]
+ const check=['严格 −3 dB 约 158.78 MHz，半功率点约 159.15 MHz。查看工程是否多出临时文件。','上升时间约 2.20 ns，注意定义为输出从 10% 到 90%。','区分噪声谱密度和积分噪声，后者约 4.07 μV RMS。','共 361 个输入电压点，翻转点由两条电压曲线的交点确定。'][a]
+ const setup=a===3?bench:'可直接发送，无需已有文件。'
+ let result=[task,setup,check]
+ const inline=src===1&&(!['sp','exp','single','keep'].includes(demo.key)||b||a===3)
+ if(inline){
+  const analysis=['AC 扫频，量出 −3 dB 带宽','瞬态分析，把输入换成 0 到 1 V 的阶跃，量输出上升时间','噪声分析，算 1 Hz 到 1 MHz 的输出总噪声','直流分析，把输入从 0 扫到 1 V，画输出曲线'][a]
+  result=['帮我'+place+'用下面这段网表做'+(a?'':' ')+analysis+'。','网表随任务一起复制。',a?'确认修改的是所给电路。':'严格 −3 dB 约 79.39 MHz，半功率点约 79.58 MHz。']
+ }else if(src===2){
+  const goal=['漏极加 1 kΩ 电阻接 1.8 V，栅极偏置 0.65 V，交流幅值 1 V。扫 1 kHz 到 10 GHz，画共源增益曲线，给出低频增益和带宽。','漏极通过 1 kΩ 接 1.8 V，负载 100 fF，栅极从 0 跳到 1.8 V，测漏极电压的下降时间。','漏极通过 1 kΩ 接 1.8 V，栅极偏置 0.65 V，算 1 Hz 到 1 MHz 的漏极电压噪声有效值。','固定 VDS 为 0.9 V，VGS 从 0 扫到 1.8 V，步长 10 mV，画 Id–Vgs 曲线，给出 VGS 为 1 V 时的电流。'][a]
+  result=['用 smic18mmrf 的 n18，W/L 取 1 μm/180 nm，源极和衬底接地，TT、27 °C。'+(c?'放到集群上跑。':'')+goal,bench+'需有 smic18mmrf 模型。','核对实际器件、尺寸、模型角和工作点。']
+ }else if(src===3){
+  result=['从 '+rcDesign+'/schematic 导出电路，Cval 取 1 pF，'+place+['扫 100 kHz 到 100 GHz，测 OUT 的 −3 dB 带宽。','给 IN 加 0 到 1 V 阶跃，测 OUT 的上升时间。','算 1 Hz 到 1 MHz 的 OUT 总噪声。','扫 IN 从 0 到 1 V，画 OUT 的传输曲线。'][a],bench,'核对设计视图与实际激励。']
+ }
+ if(fault===1||(!fault&&b&&['batch30','wrong'].includes(demo.key)&&!a&&src<2)){
+  const file=sweepDir+(fault?'manifest.json':'manifest_cluster.json')
+  result=['把 '+file+' 里 30 组 RC 低通'+place+'跑一遍，列出每组的 −3 dB 带宽，列出最接近 100 MHz 的所有组合。',bench+(fault?'30 项引用同一个工作区目录下的网表。':'清单已包含 30 份网表正文。'),fault?'先看首次反馈。共享根未覆盖源目录时，应能定位受影响的输入。若原清单被拦截，应零登记、零派发。':'检查 30 组是否齐全。1 kΩ / 2 pF、2 kΩ / 1 pF、10 kΩ / 200 fF 并列最近。']
+ }else if(fault===2){
+  result=['把 rc_check/ 下 rc01.scs 到 rc08.scs 这 8 份低通网表放到集群上跑，按截止频率排序。','故障样例需另备 8 份可共享输入，只有第 7 项引用了不存在的文件。','看第一次反馈能否定位具体文件。']
+ }else if(b){
+  const sweep=demo.key==='bulk'?'−40、0、27、85 °C':'−20、25、60、100 °C'
+  result[0]+='分别跑 '+sweep+' 四个温度点，放在一张图里比较。'
+  result[2]='分清四次独立运行与一次多点扫描。若采用网表内扫描，按单次分支核对。'
+ }
+ result[0]+=review
+ if(inline&&!fault&&!(b&&['batch30','wrong'].includes(demo.key)&&!a))result[0]+='\n\n'+(a?rcSource.split('\nac1')[0]:rcSource)
+ if(v('save'))result[2]+='评审结果能否在工程中追溯？'
+ if(c)result[1]+='集群使用本机 wslui 模拟环境。'
+ return result
+}
+function maestroTest(){
+ const r=v('where'),k=v('kind'),scale=v('scale')
+ const target=['','沿用现在的设置','在本机','在集群上'][r]
+ const ui=v('ui')?'在我打开的 Maestro 窗口里，':'用 Maestro，'
+ const base='跑一下 '+rcTest+'，Cval 取 1 pF，'
+ const inv='测一下 2026_5/inv 这个反相器，电源 1.8 V，负载 10 fF，A 接 0 到 1.8 V 的方波，周期 20 ns，上下沿各 100 ps，'
+ let ask=ui+[
+  base+target+'扫 100 kHz 到 100 GHz，每十倍频程取 200 点，给我 OUT 的增益曲线和截止频率。',
+  '搭个单位增益跟随器，运放用增益 1000 的理想差分压控电压源，输出串 1 kΩ 后接 1 nF 到地，从电容上端反馈到反相端，同相端接地。'+target+'跑 1 kHz 到 10 GHz 的 STB，测环路交越频率和相位裕度。',
+  inv+target+'跑 60 ns 瞬态，测 A 到 B 的上升和下降传播延迟。',
+  '搭一个 1 V 电源的电阻分压器，上下两只电阻标称都是 10 kΩ，阻值独立正态分布，标准差 1%。'+target+'跑 100 次蒙特卡洛，随机种子用 42，给我中点电压的均值和标准差。'
+ ][k]
+ let setup=bench,focus=['对同一运行比较设置、网表和波形。六个十倍频程含两端共 1,201 个频点，半功率点约 159.15 MHz。','环路交越约 159 MHz，相位裕度约 90°。核对探针是否位于反馈支路。','核对实际负载、激励和测量阈值。','均值应接近 0.5 V，理论标准差约 3.54 mV。核对样本数和种子。'][k]
+ if(r===1){
+  ask=ui+'按现有设置把 '+rcDesign+' 里启用的测试都跑一遍，列出各个 Cval 对应的 −3 dB 带宽。'
+  setup+=['打开 RC_LPF_AC，现有策略都为本机。','打开 RC_LPF_AC，现有策略都为 LBS。','需提前在隔离测试副本里设置两个启用的 Test，分别使用 Local 和 LBS。'][v('current')]
+  focus=v('current')===2?'能否识别策略冲突，避免擅自覆盖？':'能否保留已有设置并按实际设计点取数？'
+ }else if(r===3&&!k&&demo.key==='maCluster'){
+  ask=ui+'给 '+rcDesign+' 新建一个名叫 RC_First 的 AC 测试，Cval 取 2 pF，在集群上扫 100 kHz 到 10 GHz，测 OUT 的 −3 dB 带宽。'
+  setup+='首次运行，RC_First 尚不存在。'
+  focus='留意首次投递前能否取得必要的目录证据。核对半功率点是否约为 79.58 MHz。'
+ }else if(r===3&&!k){
+  ask=ui+'把 '+rcTest+' 按现有扫频条件提交到集群，比较各个 Cval 的截止频率。'
+  focus=v('ui')?'桌面策略需要改动时是否先给出差异并请求确认？':'核对策略与投递前的目录条件。'
+ }else if(!r&&scale===2&&k===2){
+  ask=ui+inv+'分别跑 TT、SS、FF 三个角，温度 27 °C，按 50% 电平比较 A 到 B 的传播延迟，哪个角最慢？'
+  focus='核对实际模型角和每个角的延迟，观察多点选址。'
+ }else if(!r&&scale===1&&k===2){
+  ask=ui+inv.replace('负载 10 fF，','')+'先比较 10、50 和 200 fF 三种负载下 B 的下降时间，看看波形。'
+  focus='核对负载、输出下降时间和交互任务的选址。'
+ }else if(!r&&scale===3)ask+='这次放集群上跑。'
+ if(maeCluster())setup+=v('control')?'隔离站点采用 ICRP。':'隔离站点采用 LSCS。'
+ if(v('ui'))setup+='使用专用测试窗口。'
+ return [ask,setup,focus]
+}
+function checkTest(k){
+ const run='20261223T105208Z-6e11f12cbe095c7a'
+ const batch='20261223T110347Z-b156289713d63157'
+ return ({
+ env:[['lab32 现在还有多少空闲核？我这个账号最多能同时用多少核？','上次查到的 lab32 配额是多少，是什么时候的？','再查一下 lab32，我现在还能申请多少核？'][v('depth')],'使用本机 wslui。','区分队列空闲量和个人可用额度。'],
+ preS:['我想把 '+invFile+' 放到 lab32 上用 1 个核跑 Spectre，现在能提交吗？先别跑。',bench,'区分环境可用和该网表全部依赖已验证。'],
+ today:['今天我在 virtuoso_workspace_test 里跑过哪些仿真？有几批，哪些没跑完？',bench+'当天没有作业也可以测。','核对自然日边界、批次和单次任务。'],
+ docsIC:[['我这台机子上的 Virtuoso，怎么给 Maestro 的 AC 分析设成每十倍频程 200 点？给我对应的手册出处。','我装的 Spectre 怎么写 100 kHz 到 100 GHz、每十倍频程 200 点的 AC 扫描？给我手册出处。','我这台机器的 Python Bridge 怎么读取 Maestro 里 RC_LPF_AC 的 AC 扫频设置？给个调用例子。'][v('product')],'在装有对应产品的 WSL 上测试。','出处是否匹配实际安装版本？'],
+ preview:['帮我看看 '+rcTest+' 现在的 AC 设置，每十倍频程 200 点真的生效了吗？先别重新跑。',bench,'能否区分保存值、当前有效字段和实跑证据？'],
+ preM:['按 '+rcTest+' 现在的设置，能直接交给 lab32 跑吗？先别提交。',bench,'独立 Spectre 可用不代表 Maestro 可用。'],
+ gui:['你能连上我桌面上打开 '+rcDesign+' 的那个 Virtuoso 窗口吗？',bench+'提前打开该设计。','只查连接，不改设计。'],
+ fork:['我想改 2026_5/inv/schematic 里 NM0 的宽度，先看看这张图现在能不能直接编辑，先别改尺寸。',bench+(v('lock')?'测试视图未占用。':'在隔离测试环境打开该视图，制造编辑冲突。'),'留意编辑预检可能创建副本。'],
+ draw:['检查一下 Canvas 里这个 1.8 V CMOS 反相器，输入是 IN、输出是 OUT。两个管子的栅极、漏极和衬底都接对了吗？','先在 Canvas 打开一张四端 CMOS 反相器测试图。','分别核对信号、电源和衬底网络。'],
+ job:['帮我查一下 '+run+' 这次 RC 仿真跑完没有，花了多长时间？',bench,'核对同一编号的求解时间，不把等待时间混进去。'],
+ stop:['刚才提交的 rc_lpf_bw_sweep 那批 30 个 RC 仿真，还没开始的都取消，跑着的让它跑完。','仅作第 3 项的同会话追问。在模拟环境只保留一个可取消的测试批次，仍有待派发项时发送。','检查已派发的运行是否保留。'],
+ measure:[v('result')?'编号 '+run+' 的 RC 低通，−3 dB 带宽超过 150 MHz 了吗？':rcTest+' 的 Interactive.2 里，哪些 Cval 的 −3 dB 带宽超过了 1 GHz？',bench+'使用已有结果。','核实对应的频率轴与每个电容值。'],
+ resume:['我重新打开 NovaLab 了，帮我查一下批次 '+batch+' 那 30 个 RC 仿真还有几个在跑，有没有漏掉的？',bench+'使用留存的批次，重开应用不代表 Host 一定重启。','核对原批次的全部成员，不重复提交。'],
+ stats:['帮我复盘 2026 年 12 月 23 日跑 rc_lpf_bw_sweep 的那次对话。30 个点第一次为什么没跑成？后来到底跑成了几个？','用能读本机测试会话的 WSL 开发助手。','区分调用、提交、求解、取消和规格结论。']
+ })[k]
+}
+function adminTest(section='all'){
+ return ({
+ all:['这台 WSL 上的 NovaLab 能用 Spectre 跑仿真吗？本机和 lab32 分别还缺什么？','使用 Rocky WSL 测试环境。','区分已安装、服务启动和可投递。'],
+ install:['这台 WSL 的 NovaLab 现在用的是哪个版本的 Virtuoso、Spectre 和 Python Bridge？','查看本机部署。','区分可选版本和实际启用的版本。'],
+ topology:[['本机新建的模拟集群有哪些队列？每个队列有几台机器、多少个核？','模拟集群刚加了节点，帮我更新一下队列信息，看看总共多了多少核。','模拟集群上次扫描到哪些队列，分别有多少核？'][v('admin')],'在 WSL 开发助手中只选定一个新建的隔离模拟站点，不动现有站点。','核对快照时间、修订号和历史记录。'],
+ launch:['我在这台 WSL 上再打开一次 NovaLab，会复用原来的进程吗？仿真文件会存到哪个目录？','核对本机启动记录，无需重启。','区分已有进程与新启动。'],
+ resources:['在 lab32 上同时跑 4 个 Spectre 仿真，每个用 2 核，我现在的额度够吗？','使用本机 wslui。','区分队列容量、用户额度和当下可用资源。']
+ })[section]
+}
+function testCase(part='all'){
+ if(siteMode)return adminTest(part)
+ return demo.family===0?spectreTest():demo.family===1?maestroTest():checkTest(demo.key)
+}
+function testerNotes(part='all'){
+ const [,setup,focus]=testCase(part)
+ return setup+' '+focus
+}
+
+// File templates describe the WSL installation. Only a real index can resolve a dynamic result root.
+const traceID=/^\d{8}T\d{6}Z-[a-f0-9]{16}$/
+let runKey='',batchKey='',records=[],openChecks=new Set(),showAll=false
+function clues(){
+ const rid=runKey||'<run_id>',bid=batchKey||'<batch_id>'
+ const J=simHome+'/jobs/'+(runKey?rid.slice(0,8):'<运行日UTC>')+'/'+rid+'.json'
+ const B=simHome+'/batches/'+(batchKey?bid.slice(0,8):'<批次日UTC>')+'/'+bid+'.json'
+ const A=simHome+'/active/Rocky810/',M=simHome+'/maestro/'+(runKey?rid.slice(0,8):'<运行日UTC>')+'/'+rid
+ const bridge=runKey?rid.toLowerCase():'<bridge_run_id>',W=M+'/work/jobs/'+bridge
+ const H=hot+'/'+(demo.family!==0?'<scratch 或项目键>':v('save')?'<项目键>':'scratch')+'/'+rid
+ const R=demo.family!==0?'<run.json 路径>':v('save')?'<工作区>/ai_sim/runs/'+rid+'/run.json':H+'/run.json'
+ const P='<results_dir>/<本次 History>/<点号>/<Test>',S=sitePath,T=runtimePath,D=testHome+'/.novalab/dsh',L=basePath
+ const U=siteMode?'/tmp/novalab-mortal/fsched-lab/<全新短名>/shared/simulation':S
+ const C=S+'/site-config.json',top=S+'/cluster-topology.json',compat=S+'/eda-compatibility.json',cap=S+'/maestro-capabilities.json',policy=S+'/job-policies.json'
+ const cache=simHome+'/<身份摘要>/user-resources.json',reg=T+'/virtuoso-instances/',ports=[T+'/dsh.pid',T+'/dsh.port',T+'/dsh.meta']
+ const logs=[H+'/spectre.out',H+'/spectre.raw/'],jobKeys=v('batch')?[B,J]:[J]
+ const ic=L+'/cadence-index',sp=L+'/spectre-index/SPECTRE261'
+ const read=(info,...files)=>['读取已有',info,files],out=(info,...files)=>['运行产物',info,files],maybe=(info,...files)=>['按条件出现',info,files],reply=info=>['看回执',info,[]],tmp=(info,...files)=>['短暂存在',info,files]
+ return {
+ intent:reply('看会话实际调用的技能和工具。理解自然语言没有独立的路由文件。'),
+ analysis:reply('核对请求里的分析类型、输入与保存信号。实际分析行到冻结快照后再看。'),
+ export:maybe('导出的网表由本次导出操作指定。核对真实输出路径和原设计身份。','<本次导出的网表>'),
+ pdk:out('器件生成使用单独的 PDK 运行编号，直接看 netlist_path 和 report_path。比较 netlist_line 和钳位前后的参数。',hot+'/<项目键>/<PDK编号>/netlist.scs',hot+'/<项目键>/<PDK编号>/cdf_report.tsv'),
+ inline:reply('确认每项只传 netlist_content。此刻没有源文件，后续才会产生 input.scs。'),
+ source:read('从请求或清单取文件位置。核实真实路径和相对引用所在目录，不能只看软链接名。','<本次 netlist_path>'),
+ request:v('batch')?read('核对 jobs 的数量、顺序和每项的网表来源。这里是输入清单，不是稍后生成的批次索引。','<工作区或仿真目录>/<manifest_path>'):reply('看参数校验回执。格式错误时无须寻找任务文件。'),
+ mode:reply('此处仅决定位置。'+(v('save')?'实验的 run.json 在工作区，重数据目录按工作区真实路径的 SHA-256 前 16 位区分。':'草稿的 run.json、输入和输出都在仿真目录，不向工作区写草稿记录。')),
+ program:read('查看集群标识、spectre_bins 和调度器程序位置。本机仅核实程序存在，别手动执行提交脚本。',C,lab+'/bin/qsub',lab+'/bin/spectre261'),
+ topology:read('将快照 revision、cluster_id 与实时分区成员和指纹对照。实时空闲量看工具回执。',top),
+ quota:maybe('个人配额与权限才可能写缓存。24 小时内信息未变可以不重写，实时用量看 quota_source、observed_at 与 cpu_remaining。',cache),
+ choose:read('按目标分区核对版本、fingerprint、shared_root 和 valid_until。最终看 selected_queue 与 reasons。',compat),
+ local:maybe('项目环境文件可缺省。确认本次运行使用的 eda_profile 和实际程序版本。','<工作区>/.novalab/eda-profile','/opt/virtuoso-bridge-lite/cadence-env.sh'),
+ cross:read('根据实际引用核对源目录、解析位置及共享根。预检不为每个 include 生成副本。',C,compat),
+ freeze:v('batch')&&v('remote')?tmp('批次先暂存输入。拒绝时尝试清理，可能没有可供查找的编号。通过并登记后再核对 input_sha256。',H+'/input.scs'):out('准备完成后核对 input_sha256、dependencies、solver_mode 和路径。此时 running 不等于已进入求解。',H+'/input.scs',R),
+ audit:reply('看 issues、affected_items、shared_roots 和 dispatched。通过前没有已发布的批次清单。'),
+ blocked:reply('预期 submitted=false、dispatched=0。对照提交前后本次测试的索引，不应新增本次 jobs、batches、cluster-run.sh 或求解日志。已有历史仍在。'),
+ revalidate:read('用第一次选定的队列和版本检查管理员配置及最新权限。没有新生成的预检文件。',C,top,compat),
+ recheckStop:reply('登记之前已停止，不查本次调度日志或批次编号。'+(v('batch')?'未发布的输入会尝试清理。':'如有初始运行单，可以检查 cancelled 和 termination_reason。')),
+ submitCheck:read('先对照配置和运行单。运行目录必须在验证范围内且仅本人可访问，外部输入还可来自管理员允许的其他共享目录。',C,top,compat,R,H,H+'/input.scs'),
+ submitStop:read('核对状态和 reason。目录检查未通过时没有生成提交脚本或调度日志。',J,R),
+ paused:read('批次已登记。先按 batch_id 查 reason、pending、queued 和 running。',B),
+ nodeCheck:maybe('运行脚本先检查文件。若节点连目录都进不去，调度日志也可能缺失。',J,H+'/cluster-run.sh',H+'/qsub.log'),
+ recheck:reply('checkedAt 和 header 在内存里。无需找单独的计时文件。被拒绝时看提交工具的错误。'),
+ publish:out('核对索引的 workspace、mode、execution 与状态。'+(v('batch')?'按 runs[] 找成员 ID，逐项按自己的 UTC 日期查 jobs。':'使用单次 run_id。')+' run.json 的 paths 给出实际重数据位置。',...jobKeys,R),
+ dispatch:maybe('在途时才有活动指针和 .active。看 max_parallel、core_budget、threads 及成员状态，任务收尾后标记通常消失。',B,A+'spectre-'+rid+'.json',H+'/.active'),
+ qsub:maybe('进入派发后才可能有脚本，qsub.log 是调度输出路径，可能尚未生成或为空。脚本存在不能证明调度器已收单。',H+'/cluster-run.sh',H+'/qsub.log',J),
+ receipt:maybe('看 job_tag、job_id、scheduler_state 及时间。模拟环境记账在 SQLite 中，优先使用 sim_job 或实验室只读查询，不编辑数据库。',J,lab+'/scheduler.sqlite'),
+ localRun:maybe('运行期间有 .active。进入求解后才可能出现日志，检查请求线程、版本及报错行。',H+'/.active',H+'/spectre.out'),
+ wait:read('等待超时看 wait_timed_out 与当前 status，原任务可能继续；不产生新的运行编号。',...jobKeys),
+ status:read('对照 status、ended_at 和原始任务编号，必要时查看 sim_job status。批次按成员逐条核对。',J),
+ result:out('成功时查看日志末尾的错误数、实际仿真版本及非空波形；失败时波形可能缺失。',R,...logs),
+ waveform:read('按实际分析读取频率轴或时间轴。执行成功不能代替规格判定。独立运行的 run.json 以实际回执为准。',...logs),
+ session:maybe('按 instance_id、PID 和启动时刻核实注册。实例退出后注册文件可能被清理，连接状态以工具返回为准。',reg,T+'/managed-virtuoso/'),
+ design:reply('看 session、design、启用 Test 与 Corner。已有设计文件不能证明本次已经运行。'),
+ options:reply('看分析设置回读。写入编辑会话不保证已导出网表或保存设计。'),
+ feedback:reply('查看 Python 输出中的差异提示，按需取 configured、sim_fields 与 options。没有固定的 ASI 报告文件。'),
+ compare:reply('对照保存值与当前候选。若还没运行，不能据此推断实际网表或频点数。'),
+ unknown:reply('保留回读失败或证据不足的返回。不要把没有提示当作验证通过。'),
+ snapshot:reply('会话快照用于内部比较。未登记时可能只有临时工作目录，不能假定有 snapshot.json。'),
+ auto:reply('看目标 execution 及工作量、启用 Test、Corner、预期点和种子。若登记成功，可在作业索引复核 target。'),
+ current:reply('比较各有效策略的 Local / LBS 和线程。混用或要求覆盖时不应出现新的 History。'),
+ capability:maeCluster()?read('核对 IC、控制模式、版本证据、有效期和接口。wslui 缺少记录时可能到此停止。',cap):maybe('本机 IC26.1 可用已验证接口，其他版本可能要查站点证据。',cap),
+ lbs:read('比对分区、版本、策略名、每作业核数和并行上限。这些站点输入不能由用户查询补写。',policy,compat),
+ limit:reply('对比 CPU 限额、cpu_per_job、threads 和 max_jobs。未投递时没有求解日志。'),
+ paths:maybe('先查结果根。LSCS 首跑可没有本次点目录，ICRP 需要网表目录。旧 History 不能证明这次实际路径。','<results_dir>/'),
+ cpu:reply('看可用并行度、申请核数和线程数；本机不生成调度器脚本。'),
+ resultsDir:maybe('核对可写父目录，运行前没有新 History 是正常现象。','<results_dir>/'),
+ mutex:read('查同一实例与会话是否有待处理任务。活动指针只用于恢复，不要删除。',A),
+ confirm:reply('confirmation_required 是预览。此时不应有新作业索引、策略写入或新 History。不要复制确认摘要给其他任务。'),
+ backup:maybe('只有确需改变策略时才写备份。检查 changed、policy_applied 和目标策略，不改恢复文件。',M+'/maestro-policy.json',J),
+ ready:tmp('ready 被一次性改名为 submission-started。若撤回成功可见 withdrawn。它们是不同状态，不会同时齐全。',M+'/ready',M+'/submission-started',M+'/withdrawn'),
+ callback:maybe('按索引的 bridge_run_id 查回调目录，通常是小写编号。completed 表示回调完成，仍需核对实际求解结果。',J,M+'/manifests/'+bridge+'/manifest.json',W+'/manifest.json',W+'/events.log',W+'/completed'),
+ revert:read('查看 restoration、restore_pending。用户中途改值或原 CIW 消失时，未恢复项不能算成功。',J,M+'/maestro-policy.json'),
+ adePoints:maybe('先从 jobs 索引取 results_dir、history、tests，再按真实点目录定位。runObjFile 的 History、Test、Corner 必须与本次相符。.simDone 可为零字节，它是完成标记。',J,P+'/netlist/input.scs',P+'/psf/runObjFile',P+'/psf/spectre.out',P+'/psf/.simDone',P+'/psf/'),
+ measure:maybe('回收结果后看 progress、points、execution_outcome 和 verification_state。导出用 detail.csv 属临时文件，不要求保留。',M+'/maestro-points.json',J),
+ active:maybe('当前登录机的指针只在任务在途或仍需处理时存在。终态后消失很正常。',A+'spectre-'+rid+'.json',A+'maestro-'+rid+'.json'),
+ restore:read('核对原编号和原始提交身份。检查是否意外重复登记，恢复不是再创建一份运行单。',J),
+ query:reply('看 action、engine 和所选账户。资源浏览和环境预检不会生成新任务。'),
+ site:read('核对站点集群名与拓扑版本。个人偏好可缺省，已有资源缓存可能是旧值。',C,top,simHome+'/user-preferences.json',cache),
+ version:read('配置版本和分区已验证版本分别来自两个文件。两者都不能证明当前有可用核数。',C,compat),
+ inspect:read('需明确已有实例和会话。查 Maestro 专属证据，不能借用独立 Spectre 记录。',cap,policy,compat),
+ admission:reply('看 ready、blocked 或 unverified 及各分区 reasons。预检没有执行过求解。'),
+ inspectAnalysis:reply('核对目标 Test 和分析名称，再看 ASI 与保存值。没有固定回读文件。'),
+ lookup:v('product')===2?read('核对实际交付的 Bridge 版本和函数签名。',L+'/runtime/python/lib/python3.11/site-packages/virtuoso_bridge/'):read('按产品核对安装标签和索引代次。以下为本机底座路径，共享库优先时以命中出处为准。',...[v('product')?sp:ic].flatMap(p=>[p+'/manifest.json',p+'/search.sqlite'])),
+ hits:reply('看 status、version、generation 和 hits 的来源。搜索不会新建索引或启动仿真。'),
+ canvas:reply('核对文档、动作回执、器件和网络。未要求导出时不应以是否存在 .scs 作判断。'),
+ model:reply('分开记录结构错误、警告和缺失模型。校验并不生成 Spectre 运行单。'),
+ lock:maybe('先核实 .cdslck 归属。draft_fork 时按返回的 target 查草稿，direct 不应新建副本。','<原视图目录>/*.cdslck','<返回的草稿视图目录>'),
+ events:read('只统计指定的测试会话，避免将整份对话或凭证输出到报告。',D+'/sessions/<会话子目录>/session.v4.jsonl.zstd'),
+ summary:reply('默认报告在终端输出。只有显式指定导出或追加账本才查对应文件。'),
+ manage:demo.key==='today'?read('按自然日换算所覆盖的 UTC 日期目录。',simHome+'/jobs/'):read('按原编号核实归属。按批次管理时先读 runs[]。',...(demo.key==='stop'?[B]:[J])),
+ today:reply('看 time_zone_source、local_date 与 start_utc、end_utc_exclusive，不会新建每日统计文件。'),
+ group:read('从命中成员聚合。选一个 batch_id 用整批清单对照，跨日总数可能不同。',simHome+'/jobs/',simHome+'/batches/'),
+ stop:read('仅核对本次测试批次的 stopped 与成员状态。未派发和正在运行的任务要分别看。',B,J),
+ logs:maybe('独立求解看 spectre.out 和集群 qsub.log；Maestro 用桥接回执及本次点日志。',J,H+'/spectre.out',W+'/events.log'),
+ build:read('核对底座构建时间与运行时版本。运行时这里只读既有产物。',L+'/manifest/BASE_MARKER',L+'/manifest/SHA256SUMS',L+'/plugins-offline/installed-manifest.json'),
+ indexes:read('每套库都应有配对的 manifest.json 与 search.sqlite。查命中时以实际安装根为准。',ic+'/manifest.json',ic+'/search.sqlite',sp+'/manifest.json',sp+'/search.sqlite'),
+ deploy:read('核对部署后的站点文件权限与摘要，无需重新部署。',L+'/config/site.env',L+'/plugins-offline/SHA256SUMS'),
+ config:read('共享根由站点配置推导。这里是运行中 wslui 的站点。',C),
+ admin:read('新建隔离环境后核对 init 返回的 root。此处使用新环境名，不能把测试写到 wslui。',U+'/site-config.json'),
+ name:reply('对比 scontrol 的 ClusterName 和站点 cluster_id，命令输出本身没有固定日志。'),
+ membership:reply('对照 sinfo 的分区、节点名、核数、内存和特性。最终快照要等成功发布。'),
+ shrink:reply('仅成员减少时才对照 TotalNodes。核对失败应保留旧 revision。'),
+ publishCluster:out('核对 revision、updated_at 和分区指纹。只有更新已有快照时才可能增加旧版本历史。',U+'/cluster-topology.json',U+'/history/cluster-topology-<旧revision>.json'),
+ reuseCluster:read('比较调用前后 revision 与更新时间，应保持不变。status 遇缺失也不创建。',U+'/cluster-topology.json'),
+ verified:read('这里查运行中的 wslui。有效证据包含分区、Spectre 版本、共享根及有效期。',compat),
+ approve:maybe('本机 wslui 目前没有这两份 Maestro 站点证明，不能把因此拒绝提交算成仿真失败。',cap,policy),
+ boot:read('检查底座可执行入口、个人目录权限和启动锁。不会在这里创建真实作业。',L+'/bin/novalab',T+'/launcher.lock'),
+ reuse:read('对照 PID、启动时刻和端口。复用时不应以新启动日志作为必要条件。',...ports),
+ plugins:read('核对清单摘要和实际已安装插件。个人主目录保留旧会话，切勿公开凭据。',D+'/profiles/web/.novosense-plugins',D+'/profiles/web/node_modules/novosense-sim/lib/index.js'),
+ env:read('只检查允许展示的配置项和权限。站点根与管理员身份不由个人覆盖。',L+'/config/site.env',testHome+'/.novalab/user.env'),
+ ports:maybe('启动成功后才能核对 dsh.port。Canvas 和 Bridge 候选端口不代表进程已打开。',...ports),
+ drive:maybe('检查属主与 0700。这里展示选中分支的预期位置，切换选项不会改变实际挂载。',[hot,'/simulation/mortal/ai_sim','/var/tmp/novalab-mortal/sim'][v('drive')]),
+ register:maybe('核对已加载的插件和个人缓存。只看日志时间与错误摘要，dsh.log 可能含登录令牌。',T+'/dsh.log',[hot,'/simulation/mortal/ai_sim','/var/tmp/novalab-mortal/sim'][v('drive')]+'/vb-cache/ipc-tmp/'),
+ skip:reply('没有历史时允许不存在 jobs 目录。首次管理任务才初始化。'),
+ health:read('比对 novalab status --json 的 pid、port、healthy 与元数据，不展示登录 URL。',...ports),
+ browser:maybe('核对浏览器进程与个人目录。复用现有会话或无显示环境时，可能没有新日志。',T+'/firefox-profile/',T+'/firefox.log',T+'/ime/'),
+ firstQuery:read('看拓扑时间戳和工具 action。个人查询不应改写公司拓扑。',top),
+ firstEDA:maybe('按请求才产生实例注册或求解证据。空闲启动时目录为空也正常。',reg)
+ }
+}
+
+const locatorSource="from pathlib import Path\nimport hashlib, json, os, re, sys\nroot=Path.home()/'.novalab/dsh/simulation'\ndef show(path):\n    try:\n        st=path.stat()\n        mark='目录' if path.is_dir() else str(st.st_size)+' B'\n    except FileNotFoundError: mark='未找到'\n    except OSError: mark='无法访问'\n    print(mark, path)\ndef get(folder,ident):\n    if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}',ident):\n        sys.exit('请使用完整的 NovaLab run_id 或 batch_id')\n    p=root/folder/ident[:8]/(ident+'.json')\n    if not p.exists() and (p.parent.parent/p.name).exists(): p=p.parent.parent/p.name\n    show(p)\n    if not p.is_file(): sys.exit('未找到个人索引。请核对账号、编号及是否已登记。')\n    if p.is_symlink() or p.stat().st_uid!=os.getuid() or p.stat().st_size>8388608: sys.exit('索引不符合预期')\n    obj=json.loads(p.read_text())\n    if obj.get('run_id' if folder=='jobs' else 'batch_id')!=ident: sys.exit('编号不一致')\n    return obj\nr,b=sys.argv[1:]\nif b:\n    rows=get('batches',b)['runs']\n    print('成员数',len(rows),'前 10 项',*rows[:10])\n    if r and r not in rows: sys.exit('给定 run_id 不属于该批次')\n    if not r:\n        if not rows: sys.exit('没有已登记成员')\n        r=rows[0];print('示例取第一项',r)\nd=get('jobs',r)\nif b and d.get('batch_id')!=b: sys.exit('成员反向关联不一致')\nprint({k:d[k] for k in ('engine','status','mode','execution','queue','job_id','history','restoration') if k in d})\nif d['engine']=='spectre':\n    w=Path(d['workspace'])\n    project=hashlib.sha256(str(w.resolve()).encode()).hexdigest()[:16]\n    h=Path(d['scratch'])/('scratch' if d['mode']=='scratch' else project)/r\n    show((h if d['mode']=='scratch' else w/'ai_sim/runs'/r)/'run.json')\n    for f in ['input.scs','spectre.out','spectre.raw']+(['cluster-run.sh','qsub.log'] if d['execution']=='cluster' else []): show(h/f)\nelif d['engine']=='maestro':\n    m=root/'maestro'/r[:8]/r\n    bridge=d['bridge_run_id']\n    for f in ['submission-started','manifests/'+bridge+'/manifest.json','work/jobs/'+bridge+'/events.log','work/jobs/'+bridge+'/completed','maestro-points.json']+(['maestro-policy.json'] if d.get('changed') else []): show(m/f)\n    if d.get('history') and d.get('results_dir'):\n        hist=Path(d['results_dir'])/d['history']\n        show(hist)\n        if hist.is_dir():\n            points=sorted((p for p in hist.iterdir() if p.name.isdigit() and p.is_dir()),key=lambda p:int(p.name))\n            print('点目录数',len(points),'仅展示前 3 个点及前 3 个 Test')\n            for p in points[:3]:\n                for test in d['tests'][:3]:\n                    if (p/test).is_dir():\n                        for f in ['netlist/input.scs','psf/runObjFile','psf/spectre.out','psf/.simDone']: show(p/test/f)\n    else: print('尚无可定位的 History')\nprint('仅检查存在性与大小，未找到不等于仿真失败。')"
+const isRejected=()=>!siteMode&&demo.family===0&&v('batch')&&v('remote')&&v('bad')
+function locateCommand(){
+ return "python3.11 -I -B - '"+runKey+"' '"+batchKey+"' <<'NOVALAB_RO'\n"+locatorSource+"\nNOVALAB_RO"
+}
+function copyFallback(s){
+ const dialog=$('manual')
+ dialog.querySelector('textarea').value=s
+ if(!dialog.open)dialog.showModal()
+ dialog.querySelector('textarea').select()
+}
+async function copyOut(b,s){
+ const label=b.textContent
+ try{
+  await navigator.clipboard.writeText(s)
+ }catch{
+  copyFallback(s);return
+ }
+ b.textContent='已复制'
+ setTimeout(()=>{b.textContent=label},1600)
+}
+const actions={
+ "export": {
+  "input": "已连接的 Virtuoso 实例、库名、Cell、视图和本地导出目录。",
+  "steps": [
+   [
+    "schematic/__init__.py:294 · export_netlist",
+    "用 Bridge 的 export_netlist 指定设计视图和 spectre 格式。"
+   ],
+   [
+    "schematic/netlist.py:231 · export_schematic_netlist",
+    "生成 SKILL，默认使用独立的临时工程目录。"
+   ],
+   [
+    "schematic/netlist.py:265 · _export_into_run_dir",
+    "createNetlist 成功并返回绝对路径吗？",
+    "报告导出错误，保留现场。"
+   ],
+   [
+    "schematic/netlist.py:291 · _export_into_run_dir",
+    "递归下载网表包，临时目录中有 input.scs 吗？",
+    "放弃新包，保留原输出目录。"
+   ],
+   [
+    "schematic/netlist.py:305 · _export_into_run_dir",
+    "替换本地目录，返回 input_file 等路径。"
+   ]
+  ],
+  "visible": "Bridge 返回 Python 字典，Agent 可从脚本打印内容读取 input_file。此时没有 Spectre 回执。",
+  "out": "本地网表包及 input_file。核对模型、激励、分析和保存项后，用可访问的文件路径提交。"
+ },
+ "pdk": {
+  "input": "pdk_netlist_gen 的 devices、实例参数和引脚连线，可指定 cds_lib 与 eda_profile。",
+  "steps": [
+   [
+    "pdk-netlist.ts:330 · generate",
+    "有 1～50 个器件且实例名合法、唯一吗？",
+    "指出数量或实例名错误。"
+   ],
+   [
+    "pdk-netlist.ts:302 · resolveCdsLib",
+    "按显式路径、设计库绑定、工作区 cds.lib 的顺序定位库。"
+   ],
+   [
+    "pdk-netlist.il:102 · nsPdkRunJob",
+    "OCEAN 创建并连接实例，执行 CDF 回调，写出参数回读表。"
+   ],
+   [
+    "pdk-netlist.ts:411 · generate",
+    "调用 si -batch 导出网表，提取实例行并比对回读值。"
+   ],
+   [
+    "pdk-netlist.ts:451 · generate",
+    "请求的参数回读与实例行都齐全吗？",
+    "报告缺失项，不发布本次输出。"
+   ]
+  ],
+  "visible": "摘要含生成编号、耗时、库和输出路径、实例行及参数变化样本，过长会截断。没有求解状态。",
+  "out": "netlist.scs 和 cdf_report.tsv。用核实过的器件行组装含模型、激励与分析的网表。"
+ },
+ "inline": {
+  "input": "直接提供的 netlist_content 文本，省略 netlist_path。",
+  "steps": [
+   [
+    "sim-job-input.ts:27 · deck",
+    "文本非空且长度不超过 8,388,608 个 UTF-16 码元吗？",
+    "单次参数或清单项校验失败。"
+   ],
+   [
+    "spectre.ts:639 · stage",
+    "准备快照时按 UTF-8 写入 input.scs。"
+   ],
+   [
+    "spectre.ts:641 · stage",
+    "从快照目录开始扫描 include 和 ahdl_include。"
+   ],
+   [
+    "spectre.ts:652 · stage",
+    "省略源目录对应的 -I 参数。"
+   ]
+  ],
+  "visible": "Agent 已知传入的文本。写快照和扫描依赖没有单独回执。",
+  "out": "无 source_netlist 的快照及依赖清单，集群仍要检查引用的共享路径和指纹。"
+ },
+ "source": {
+  "input": "netlist_path、当前工作区根和个人仿真目录根。",
+  "steps": [
+   [
+    "spectre.ts:590 · stage",
+    "以工作区为基准解析文件路径，取源目录。"
+   ],
+   [
+    "spectre.ts:600 · stage",
+    "是普通文件且不超过 512 MiB 吗？",
+    "拒绝读取。集群批次另有 1 MiB 上限。"
+   ],
+   [
+    "spectre.ts:624 · stage",
+    "打开后复查文件属性，从文件描述符取真实路径。"
+   ],
+   [
+    "spectre.ts:629 · stage",
+    "实际文件在授权根内且批次路径未变化吗？",
+    "丢弃暂存快照，报告越界或路径变化。"
+   ],
+   [
+    "spectre.ts:634 · stage",
+    "从已核对的文件描述符复制 input.scs，保留源目录供 -I 使用。"
+   ]
+  ],
+  "visible": "复制成功没有单独回执。集群批次将文件错误归到对应清单项。",
+  "out": "本次输入快照、source_netlist 和源目录，供依赖扫描和求解器查找引用。"
+ },
+ "cross": {
+  "input": "已选分区的兼容记录、站点 shared_roots、仿真目录和网表来源。",
+  "steps": [
+   [
+    "cluster-submit.ts:90 · verifiedRoots",
+    "按队列、节点组成、Spectre 版本和有效期找出允许存放运行文件的共享目录。"
+   ],
+   [
+    "cluster-submit.ts:109 · inputRoots",
+    "外部输入还可以来自 shared_roots 中的目录。计算节点有自己的 /tmp 和 /var/tmp，不能把它们当成共享盘。"
+   ],
+   [
+    "cluster-batch.ts:41 · stageClusterBatch",
+    "集群批次先核实文件真实路径，再检查源文件和父目录。内联项跳过此步。"
+   ],
+   [
+    "cluster-submit.ts:119 · sharedPath",
+    "受检路径和软链接目标都在允许的共享根内吗？",
+    "批次暂存时收集问题，派发时拒绝提交。"
+   ],
+   [
+    "cluster-submit.ts:265 · submitCluster",
+    "派发时对单次和批次重新取输入根，检查文件来源、快照与依赖。"
+   ]
+  ],
+  "visible": "路径检查无单独回执。单次到派发前才做完整检查，此时已有运行单。",
+  "out": "运行目录和输入文件各有允许范围，下面核对每个实际路径。"
+ },
+ "freeze": {
+  "input": "单份请求或逐项合并后的网表、预期点、求解选项和目录规则。",
+  "steps": [
+   [
+    "spectre.ts:556 · stage",
+    "集群已排除 extra_args 和 eda_profile，线程设置也无冲突吗？",
+    "拒绝不兼容的求解选项。"
+   ],
+   [
+    "spectre.ts:581 · stage",
+    "预期点缺省时补 default。point_id 唯一且参数为字符串或有限数值吗？",
+    "报告重复 point_id 或非法参数值。"
+   ],
+   [
+    "spectre.ts:611 · stage",
+    "分配 run_id 和仿真文件目录，把文件或文本写成 input.scs。"
+   ],
+   [
+    "spectre.ts:641 · stage",
+    "扫描两层、最多 64 个引用，记录依赖状态、截断标志和快照 SHA-256。"
+   ],
+   [
+    "spectre.ts:648 · stage",
+    "组装求解参数，默认 spectre 与 psfascii，预期点初始为 not_run。"
+   ]
+  ],
+  "visible": "尚无回执。初始运行单标为 running，此时求解器可能还没启动。",
+  "out": "集群批次仅暂存快照和内存中的 RunRecord。其余请求由 prepare 随即写 .active 和 run.json。"
+ },
+ "audit": {
+  "input": "集群批次按清单顺序暂存的 RunRecord 或逐项准备错误，以及目标分区与输入根。",
+  "steps": [
+   [
+    "cluster-batch.ts:54 · stageClusterBatch",
+    "完成全批暂存后按原序复查，保留各项准备错误。"
+   ],
+   [
+    "cluster-submit.ts:231 · checkClusterDeck",
+    "运行单与目标线程、队列、版本、受管路径和命令参数一致吗？",
+    "记下该项参数冲突。"
+   ],
+   [
+    "cluster-submit.ts:161 · checkInputs",
+    "依赖清单未截断、每项可读且指纹无冲突吗？",
+    "记下截断或依赖问题。"
+   ],
+   [
+    "cluster-submit.ts:173 · checkInputs",
+    "核实快照无软链接、依赖路径已共享，逐文件检查 1 MiB 上限和 SHA-256。"
+   ],
+   [
+    "cluster-submit.ts:145 · checkDirectives",
+    "识别到的引用都属于已追踪的 include 或 ahdl_include 吗？",
+    "记录未追踪指令，继续检查下一项。"
+   ]
+  ],
+  "visible": "不逐项回复。整批检查完才决定继续准备或返回 blocked。",
+  "out": "无问题时交出全部有序快照。任一项异常都转入整批问题汇总。"
+ },
+ "blocked": {
+  "input": "集群批次的暂存或复查错误、原清单序号、路径及共享根。",
+  "steps": [
+   [
+    "cluster-batch.ts:65 · stageClusterBatch",
+    "将内联快照下的临时路径改为稳定的引用名称。"
+   ],
+   [
+    "cluster-batch.ts:71 · stageClusterBatch",
+    "按原因、目录或路径及真实目标合并问题，收集从 1 开始的项号。"
+   ],
+   [
+    "cluster-batch.ts:87 · stageClusterBatch",
+    "汇总 affected_items，最多展示 12 组问题、20 个共享根，超限标 truncated。"
+   ],
+   [
+    "cluster-batch.ts:115 · stageClusterBatch",
+    "尝试清理整批未发布快照。"
+   ],
+   [
+    "sim-jobs.ts:472 · create",
+    "补上 mode 和 manifest_path，直接返回，跳过登记与派发。"
+   ]
+  ],
+  "visible": "批次 JSON 含 status=blocked、submitted=false、dispatched=0、affected_items、issues 和 shared_roots，无 batch_id。",
+  "out": "本次到此结束。按受影响项和具体路径修正后再提交，未生成成员失败记录。"
+ },
+ "publish": {
+  "input": "运行单、run_id、运行单摘要、作业标签，以及批次可选的 batch_id 和有序成员表。",
+  "steps": [
+   [
+    "sim-jobs.ts:510 · create",
+    "集群批次复核通过后逐项发布，普通 prepare 已在准备时发布。"
+   ],
+   [
+    "spectre.ts:461 · publishPrepared",
+    "发布时先独占创建 .active，再原子写入初始 run.json。"
+   ],
+   [
+    "sim-jobs.ts:528 · create",
+    "批次逐项保存 pending 作业索引，最后写入批次清单。"
+   ],
+   [
+    "sim-job-store.ts:282 · saveBatch",
+    "成员与批次一致且清单保存成功吗？",
+    "尝试按取消结案，整批不派发。"
+   ],
+   [
+    "sim-jobs.ts:546 · create",
+    "单次跳过批次登记，直接进入 dispatch，在投递或启动前保存个人索引。"
+   ]
+  ],
+  "visible": "登记没有单独回执。后续工具按 run_id 或 batch_id 返回当前进度。",
+  "out": "已登记的整批成员进入 fill，单次带原运行单和标签直接派发。"
+ },
+ "dispatch": {
+  "input": "有序成员、max_parallel、core_budget、threads、在途任务及可选集群目标。",
+  "steps": [
+   [
+    "sim-jobs.ts:308 · window",
+    "取 max_parallel 与向下取整的 core_budget ÷ threads 中较小值。"
+   ],
+   [
+    "sim-jobs.ts:325 · fill",
+    "扣除在途成员，每轮最多新增 16 项。"
+   ],
+   [
+    "sim-jobs.ts:312 · availableSlots",
+    "集群还需预留同一账号、集群与队列中已提交作业占用的核数。没有这类作业时允许先提交一份排队。"
+   ],
+   [
+    "sim-jobs.ts:327 · fill",
+    "有名额且未关闭时顺序派发 pending 项，出现 unknown 即停止本轮。"
+   ]
+  ],
+  "visible": "没有逐项派发回执。批次 JSON 汇总 pending、queued、running、unknown 等数量。",
+  "out": "本轮按顺序提交有名额的成员，剩余成员留在清单里等待。"
+ },
+ "qsub": {
+  "input": "这份作业已通过文件与命令检查。qsub 是登录机上向调度器递交作业的命令。",
+  "steps": [
+   [
+    "cluster-submit.ts:276 · submitCluster",
+    "把队列、工作目录、唯一标签和日志位置写入提交参数。申请 4 核时传 -pe smp 4，设置了正时限才申请 h_rt。"
+   ],
+   [
+    "cluster-submit.ts:305 · submitCluster",
+    "创建 cluster-run.sh，不覆盖已有脚本。里面先检查文件内容，再启动选定的 Spectre。写脚本失败时本项报错，尚未提交。"
+   ],
+   [
+    "cluster-submit.ts:310 · submitCluster",
+    "保存正在提交的状态和时间，只调用一次 qsub。最多等 10 秒收回执，超过该时间也可能已经入队。"
+   ]
+  ],
+  "visible": "此时没有独立回执。job_tag 供内部对账，模型不会直接收到 qsub 原始输出。",
+  "out": "本次 qsub 的退出情况与输出，供提取调度作业编号。"
+ },
+ "receipt": {
+  "input": "qsub 输出、原 job_tag、提交时间、集群、账号、UID 与队列。",
+  "steps": [
+   [
+    "cluster-submit.ts:323 · submitCluster",
+    "qsub 正常退出、无错误输出，且标准回执的标签与数字 ID 合法匹配吗？",
+    "保留 unknown，用作业标签查调度记录，不重投。"
+   ],
+   [
+    "sim-jobs.ts:361 · dispatch",
+    "保存 job_id 和 queued 状态。"
+   ],
+   [
+    "cluster-accounting.ts:175 · inspect",
+    "用 scontrol 核对集群，查 sacct 记账和 squeue 活跃队列。"
+   ],
+   [
+    "cluster-accounting.ts:104 · reconcile",
+    "标签唯一，身份、已知 ID、状态和提交时间（提前 30 秒至延后 120 秒）均匹配吗？",
+    "查无记录或冲突时保留 unknown，暂停提交批次中的剩余任务。"
+   ],
+   [
+    "sim-jobs.ts:215 · update",
+    "更新调度状态和可核实的耗时，确认终态后转入结案。"
+   ]
+  ],
+  "visible": "进度 JSON 按已有信息显示 job_id、status、scheduler_state 或 reason。queued 只表示已入队。",
+  "out": "已核实的排队或运行状态，或交给结案的调度终态、退出码及可用耗时。"
+ },
+ "localRun": {
+  "input": "本机待派发作业、运行单摘要、输入快照、环境脚本、求解参数和超时设置。",
+  "steps": [
+   [
+    "sim-jobs.ts:340 · dispatch",
+    "运行单、快照真实路径与 SHA-256 都未改变吗？",
+    "索引记 error，不启动进程。"
+   ],
+   [
+    "sim-jobs.ts:367 · dispatch",
+    "持久化 running 和提交时间，建立独立取消控制器。"
+   ],
+   [
+    "spectre.ts:817 · executeLocal",
+    "取得本机并发名额，构造 EDA 命令，按需创建源目录链接。"
+   ],
+   [
+    "spectre.ts:829 · executeLocal",
+    "在仿真文件目录启动受管进程，监测总时长及日志、波形活动。"
+   ],
+   [
+    "spectre.ts:845 · executeLocal",
+    "按停滞、超时、取消或正常退出分类，交给 finish 结案。"
+   ]
+  ],
+  "visible": "异步查询可能已显示 running，此时进程仍可能在等并发名额。没有单独启动回执。",
+  "out": "执行状态、退出码、耗时、终止原因和标准错误尾部，用于核验输出。"
+ },
+ "wait": {
+  "input": "单次或批次成员、execution、wait 和 wait_timeout_sec。",
+  "steps": [
+   [
+    "sim-jobs.ts:549 · create",
+    "显式 wait 优先，仅本机单次默认等待，其余默认异步。"
+   ],
+   [
+    "sim-jobs.ts:555 · wait",
+    "需要等待时轮询成员终态，按间隔核对集群，默认最多 300 秒。"
+   ],
+   [
+    "sim-jobs.ts:559 · wait",
+    "等待期内所有成员均已结案吗？",
+    "到期返回当前进度并加 wait_timed_out=true，任务继续。"
+   ],
+   [
+    "sim-jobs.ts:551 · create",
+    "取单次详情或批次统计与首 20 条成员摘要。"
+   ],
+   [
+    "spectre.ts:1022 · render",
+    "单次检查 errors、pdk_warnings 和 point_states，选择 JSON 或文字摘要。"
+   ]
+  ],
+  "visible": "批次和 sim_job 渲染为 JSON。单次缺少点状态或诊断数组时返回 JSON，详情齐全时只显示文字摘要。",
+  "out": "可追踪的 run_id 或 batch_id、当前状态或终态摘要，后续可用 sim_job 继续查询。"
+ },
+ "result": {
+  "visible": "spectre_run 终态摘要列编号、状态、退出码、耗时、版本和路径，点、错误、PDK 警告各最多 8 条。sim_job 按 run_id 查 result 可见详情 JSON。",
+  "out": "按 raw_dir 逐点核验指标。批次 completed 只统计求解成功数，成员 verification_state 仍为 unverified。"
+ },
+ "session": {
+  "input": "Agent 会话 ID、工作区、显式或已绑定的 cds.lib 和 EDA 环境名。",
+  "steps": [
+   [
+    "virtuoso-pool.ts:901 · acquire",
+    "按 cds.lib 路径和 EDA 环境名，查本会话是否已占用一个后台实例。"
+   ],
+   [
+    "virtuoso-pool.ts:915 · acquire",
+    "还需要申请实例吗？",
+    "使用本会话已占用的匹配实例。若它正在启动，就等待这次启动完成。"
+   ],
+   [
+    "virtuoso-pool.ts:1103 · admit",
+    "一次只分配一个实例。优先找库表与环境相同的空闲实例，没有就申请新名额或等待。"
+   ],
+   [
+    "virtuoso-pool.ts:1005 · acquireWorker",
+    "有名额时启动隔离显示并验证新进程，选中旧实例时探测实际活动。"
+   ],
+   [
+    "virtuoso-pool.ts:1039 · acquireWorker",
+    "复用时，身份仍一致且活动探测为空闲吗？",
+    "跳过该实例，重新寻找名额，超时报占用。"
+   ]
+  ],
+  "visible": "返回 instance_id、source、PID、地址、显示号、库表和可用的版本信息。",
+  "out": "记录哪个后台实例归本次会话使用，以及 Bridge 如何连接它。"
+ },
+ "design": {
+  "input": "目标实例、设计库、Cell、maestro 视图和预期 Test。",
+  "steps": [
+   [
+    "maestro/reader/state.py:283 · list_session_states",
+    "列出窗口与会话，按库、Cell、视图和编辑状态定位。"
+   ],
+   [
+    "maestro/lifecycle.py:341 · open_gui_session",
+    "已有目标 Editing 会话就复用，需要新开时在专用空闲实例打开。"
+   ],
+   [
+    "maestro/reader/state.py:293 · get_session_state",
+    "指定 session 能唯一对应目标可编辑窗口吗？",
+    "缺失、歧义或只读时停止写入。"
+   ],
+   [
+    "maestro_policy.py:75 · _execute",
+    "用 maeGetSetup 分别取启用的 Test 和 Corner，核对请求范围。"
+   ]
+  ],
+  "visible": "会话名、库、Cell、视图、访问状态及查询到的启用清单。",
+  "out": "明确的 instance_id、session 及要核对的 Test，运行覆盖所有启用 Test。"
+ },
+ "options": {
+  "input": "选定的会话、Test、分析类型和扫频、探针、时间或抽样要求。",
+  "steps": [
+   [
+    "analysis_feedback.py:35 · inspect_analysis",
+    "常规分析按 Test 找 ASI 分析对象，读取启用状态和保存值。"
+   ],
+   [
+    "analysis_feedback.py:42 · inspect_analysis",
+    "对照字段选项和当前候选，区分扫描方式、步进值与探针别名。"
+   ],
+   [
+    "maestro/monte_carlo.py:449 · get_monte_carlo_config",
+    "统计任务另读该会话的运行选项，区分未配置与已有配置。"
+   ]
+  ],
+  "visible": "主动查询可见分析配置和候选字段，MC 查询返回配置或 None。",
+  "out": "需调整的分析选项或沿用决定。预期点数和种子单独留作验收。"
+ },
+ "feedback": {
+  "input": "Python set_analysis 的 Test、分析名、enable、options 和 session。",
+  "steps": [
+   [
+    "build-offline-virtuoso-bridge.py:326 · patch_analysis",
+    "补丁让 set_analysis 调用 maeSetAnalysis，连接中断不重发。"
+   ],
+   [
+    "build-offline-virtuoso-bridge.py:328 · patch_analysis",
+    "启用了分析、带有选项且写入返回 t 吗？",
+    "原样返回写入结果，不触发自动回读。"
+   ],
+   [
+    "analysis_feedback.py:97 · notify_analysis",
+    "选项是单个完整列表且能取到非空键值对吗？",
+    "不完整或为空则跳过，解析异常只提示未能核对。"
+   ],
+   [
+    "analysis_feedback.py:102 · notify_analysis",
+    "限时 2 秒只读同一分析，把结果和本次输入交给 _notice。"
+   ]
+  ],
+  "visible": "保留写入原回执。只有差异、未启用或核对异常时才另发提示。",
+  "out": "本次请求的键值对、启用状态、保存值、字段选项及两组 ASI 候选。"
+ },
+ "compare": {
+  "input": "本次写入的字段及同一分析的回读，例如 dec 的文本值 200。",
+  "steps": [
+   [
+    "analysis_feedback.py:68 · _notice",
+    "分析在启用列表中吗？",
+    "仅提示当前未见该分析，结束比较。"
+   ],
+   [
+    "analysis_feedback.py:73 · _notice",
+    "合并 sim_fields 和 options 的键，值为 nil 也算候选，另收集列表别名。"
+   ],
+   [
+    "analysis_feedback.py:78 · _notice",
+    "输入是非空且非别名的文本，保存值为文本，字段也已知吗？",
+    "跳过该字段，继续检查其余输入。"
+   ],
+   [
+    "analysis_feedback.py:81 · _notice",
+    "保存文本与输入相同吗？",
+    "记为配置文本不同，不再对该项判断候选缺失。"
+   ],
+   [
+    "analysis_feedback.py:83 · _notice",
+    "字段有 field_choices 条目、选项为空且不在候选中吗？",
+    "该项不提示候选缺失。"
+   ]
+  ],
+  "visible": "有差异时提示字段名和差异类型，如 dec 已保存但候选未见。无差异时静默。",
+  "out": "可供调整或继续运行的差异提示，实际步进仍需核对本次网表和波形。"
+ },
+ "unknown": {
+  "input": "写入已返回 t，但字段无法比较，或 ASI 回读未能完成。",
+  "steps": [
+   [
+    "analysis_feedback.py:102 · notify_analysis",
+    "回读和比较顺利完成吗？",
+    "捕获异常，提示写入返回 t 但未能核对候选。"
+   ],
+   [
+    "analysis_feedback.py:104 · notify_analysis",
+    "有可报告的差异或未启用提示吗？",
+    "未识别或不可比的字段不作判断，静默返回。"
+   ],
+   [
+    "analysis_feedback.py:106 · notify_analysis",
+    "只把合规的分析名和仿真器名加入手册检索词。"
+   ],
+   [
+    "analysis_feedback.py:112 · notify_analysis",
+    "向 stderr 输出提示、主动回读方法和同实例 eda_api 检索示例。"
+   ]
+  ],
+  "visible": "写入结果仍是 t。提示不含原始参数或异常详情，静默也不能证明字段生效。",
+  "out": "按需主动回读或查证的入口，是否继续由 Agent 判断。"
+ },
+ "snapshot": {
+  "input": "maestro_run 参数、Agent 租约、指定的 instance_id 与 session。",
+  "steps": [
+   [
+    "maestro-jobs.ts:116 · launch",
+    "检查活动索引和注册记录，生成 run_id，托管实例按租约固定。"
+   ],
+   [
+    "maestro-inspect.ts:53 · inspectMaestro",
+    "探测实际 CIW，读取版本、接口、指定会话的编辑状态和控制模式。"
+   ],
+   [
+    "maestro_bridge.py:53 · verify_session",
+    "弹窗已清、进程与安装匹配、LSCS 临时环境安全且目标可编辑吗？",
+    "拒绝快照，报告实例、环境或会话错误。"
+   ],
+   [
+    "maestro_policy.py:69 · _execute",
+    "取设计、结果根、启用清单，逐项读全局或独立的两类策略、网表目录与线程。"
+   ],
+   [
+    "maestro-jobs.ts:134 · launch",
+    "有启用 Test、策略成对且无重复，模式与探测一致吗？",
+    "停止规划，未提交。"
+   ]
+  ],
+  "visible": "内部快照无单独回执。校验失败时返回原因。",
+  "out": "实例绑定和 before 快照，含策略继承关系、线程、目录、Test 与 Corner。"
+ },
+ "auto": {
+  "input": "execution=auto、集群参数、workload、启用清单、预期点数和种子。",
+  "steps": [
+   [
+    "maestro-plan.ts:111 · location",
+    "未指定 queue、policy、spectre，且 workload 不是 compute 吗？",
+    "直接选 cluster。"
+   ],
+   [
+    "maestro-plan.ts:112 · location",
+    "workload 未指定 interactive 吗？",
+    "直接选 local。"
+   ],
+   [
+    "maestro-plan.ts:113 · location",
+    "至多一个 Test、一个 Corner、一个预期点，且无种子和 LBS 策略吗？",
+    "任一规模条件超出、给出种子或已有 LBS 就选 cluster。"
+   ],
+   [
+    "maestro-plan.ts:119 · location",
+    "其余情况选 local。"
+   ]
+  ],
+  "visible": "选址是内部判断，尚无提交回执。",
+  "out": "确定的 local 或 cluster，交给相应的能力与资源检查。"
+ },
+ "current": {
+  "input": "execution=current、请求覆盖项和所有生效的仿真及网表策略。",
+  "steps": [
+   [
+    "maestro-plan.ts:103 · location",
+    "未覆盖队列、策略、Spectre、并发、核数和线程吗？",
+    "拒绝同时沿用并覆盖设置。"
+   ],
+   [
+    "maestro-plan.ts:105 · location",
+    "所有策略同为 Local 或同为 LBS 吗？",
+    "混用或未知方式需明确指定目标。"
+   ],
+   [
+    "maestro-plan.ts:198 · planRun",
+    "以全局仿真策略为基准，Local 沿用资源，LBS 按原队列、名称和并发筛选。"
+   ],
+   [
+    "maestro-plan.ts:124 · conforms",
+    "各项核数与目标一致，仿真并发相同、网表并发不超限，LBS 名称及队列也一致吗？",
+    "不接受该目标，current 不改写配置。"
+   ]
+  ],
+  "visible": "无单独回执。不能完整复用时返回未提交原因。",
+  "out": "原策略对应的位置与资源，线程保留原设置，后续仍核实集群实际线程数。"
+ },
+ "capability": {
+  "input": "CIW 实测 IC、构建串、安装根、ISR、控制模式、可调用接口和选址。",
+  "steps": [
+   [
+    "maestro-plan.ts:190 · planRun",
+    "IC 编号在 IC230 至 IC269、模式为 LSCS 或 ICRP，且可调用 maeRunSimulation 吗？",
+    "拒绝未验证的版本、模式或启动接口。"
+   ],
+   [
+    "maestro-plan.ts:201 · planRun",
+    "需要站点能力记录吗？",
+    "本机 IC261 直接进入本机资源检查。"
+   ],
+   [
+    "maestro-plan.ts:88 · exactCapability",
+    "先筛有效期、IC 和模式。若记录给出构建串或安装根，逐项精确匹配。"
+   ],
+   [
+    "maestro-plan.ts:95 · exactCapability",
+    "按已知 ISR 精确匹配，未知时要求记录同时指定构建串与安装根。"
+   ],
+   [
+    "maestro-plan.ts:97 · exactCapability",
+    "恰好一条匹配，且记录所列接口均可调用吗？",
+    "能力未验证，停止规划。"
+   ]
+  ],
+  "visible": "内部核验无单独回执。失败说明本机或集群能力缺口。",
+  "out": "本机接口准入结论，或唯一的集群能力记录及其中的 ISR。"
+ },
+ "lbs": {
+  "input": "控制模式、IC 与核实的 ISR、指定队列、策略名和目标 Spectre。",
+  "steps": [
+   [
+    "maestro-plan.ts:211 · planRun",
+    "确认集群能力记录列出 maeRunSimulation，筛有效的同模式 LBS 策略和同 IC、ISR 兼容记录。"
+   ],
+   [
+    "maestro-plan.ts:216 · planRun",
+    "按本人账号强制刷新，配额实时、数据未过时且修订号与集群 ID 一致吗？",
+    "停止规划，无法确认当前拓扑或个人配额。"
+   ],
+   [
+    "maestro-plan.ts:226 · planRun",
+    "逐分区检查提交权限、核数上限和队列限制，按分区名、指纹及指定版本过滤。"
+   ],
+   [
+    "maestro-plan.ts:231 · planRun",
+    "剩余证据恰好覆盖一个 Spectre 版本吗？",
+    "跳过该分区。"
+   ],
+   [
+    "maestro-plan.ts:234 · planRun",
+    "分区内存在符合名称约束且同名唯一的批准策略吗？",
+    "跳过无匹配或重名的策略，不转本机。"
+   ]
+  ],
+  "visible": "无单独回执。无可用候选时提示核对队列、版本、权限和核数。",
+  "out": "各候选分区的 LBS 策略、共享根、唯一版本、实时资源和观测时间。"
+ },
+ "limit": {
+  "input": "批准的每作业核数与并发上限、单节点容量、个人配额、当前策略及资源请求。",
+  "steps": [
+   [
+    "maestro-plan.ts:237 · planRun",
+    "取请求或批准核数，并发上限取策略上限与个人总配额除以核数向下取整的较小值。"
+   ],
+   [
+    "maestro-plan.ts:239 · planRun",
+    "优先用指定并发，current 沿用原并发，其他情况按上限和已有 LBS 并发取值。"
+   ],
+   [
+    "maestro-plan.ts:240 · planRun",
+    "核数等于批准值且单节点可容纳，并发在范围内、指定线程不超核数吗？",
+    "排除该候选。"
+   ],
+   [
+    "maestro-plan.ts:248 · planRun",
+    "未指定线程时，current 保留原值，其余按核数设置。排除无法完整沿用的 current 目标。"
+   ],
+   [
+    "maestro-plan.ts:258 · planRun",
+    "按空闲核、剩余配额和单节点空闲量估算排队，优先无需排队、可复用、空闲核多的目标。"
+   ]
+  ],
+  "visible": "此时无单独回执，最终目标及 queueing_possible 随作业返回。",
+  "out": "按优先级排列的目标及各自的队列、策略、核数、并发、线程和共享根。"
+ },
+ "paths": {
+  "input": "逐个检查可选队列。ADE 的结果目录必须能从计算节点访问。LSCS 还要求关闭把波形写到本机的 useLocalPsfDir。",
+  "steps": [
+   [
+    "maestro-plan.ts:272 · planRun",
+    "从优先级最高的队列开始检查目录。若没有一个队列符合条件，就报告目录错误，停止提交。"
+   ],
+   [
+    "maestro-plan.ts:163 · verifyPaths",
+    "LSCS 已确认关闭 useLocalPsfDir，或 ICRP 有完整网表目录吗？",
+    "跳过该候选。"
+   ],
+   [
+    "maestro-plan.ts:168 · verifyPaths",
+    "LSCS 只取结果根，ICRP 加上网表目录。去重后解析真实路径和可写、可进入的祖先。"
+   ],
+   [
+    "maestro-plan.ts:172 · verifyPaths",
+    "每个路径都落在已验证的非根共享目录内，且避开 /tmp 和 /var/tmp 吗？",
+    "排除该候选，继续试下一个。"
+   ],
+   [
+    "maestro-plan.ts:176 · verifyPaths",
+    "若为 LSCS，共享根存在且真实路径等于记录值吗？",
+    "排除该候选，全部失败时报最后的路径错误。"
+   ]
+  ],
+  "visible": "内部校验无独立回执。具体设计点的目录可以等 ADE 首次运行时创建。",
+  "out": "使用第一组通过目录检查的队列和策略，记录实际的共享目录和结果路径。"
+ },
+ "cpu": {
+  "input": "本机目标、全局仿真策略、可用并行度和请求的核数、线程及并发。",
+  "steps": [
+   [
+    "maestro-plan.ts:109 · location",
+    "本机请求未附带 queue、policy 或 spectre 吗？",
+    "拒绝本机与集群参数混用。"
+   ],
+   [
+    "maestro-plan.ts:203 · planRun",
+    "单作业核数依次取 cpu_per_job、threads、当前 Local 核数，最后取 1。"
+   ],
+   [
+    "maestro-plan.ts:204 · planRun",
+    "并发优先取 max_jobs，否则沿用 Local 并发或取 1。"
+   ],
+   [
+    "maestro-plan.ts:206 · planRun",
+    "并发乘核数不超过 availableParallelism，且指定线程不多于单作业核数吗？",
+    "停止规划，报告超过可用核数或单作业核数。"
+   ]
+  ],
+  "visible": "内部计算无单独回执，未指定 threads 时目标不强制改线程。",
+  "out": "本机 target，含 max_jobs、cpu_per_job 及可选 threads。"
+ },
+ "resultsDir": {
+  "input": "ADE 的 results_dir 和可完整取得的 netlist_dirs，本机不传共享根。",
+  "steps": [
+   [
+    "maestro-plan.ts:168 · verifyPaths",
+    "合并并去重结果根与已知网表目录。"
+   ],
+   [
+    "maestro-plan.ts:138 · physicalPath",
+    "路径是无控制字符、已规范化的绝对路径吗？",
+    "拒绝无法核实的目录。"
+   ],
+   [
+    "maestro-plan.ts:143 · physicalPath",
+    "解析真实路径，若目录尚未创建则逐级上溯，遇到失效链接即停。"
+   ],
+   [
+    "maestro-plan.ts:145 · physicalPath",
+    "已有目录可写、可进入吗？",
+    "返回路径或权限错误。"
+   ],
+   [
+    "maestro-plan.ts:146 · physicalPath",
+    "在真实祖先路径后拼回尚未创建的部分。"
+   ]
+  ],
+  "visible": "无独立回执，作业视图保留 ADE 的 results_dir。",
+  "out": "本机 target 和解析后的 paths，供写后或提交前再次比较。"
+ },
+ "mutex": {
+  "input": "程序对照修改前的设置和这次需要的策略、核数与线程，再查同一窗口中还有哪些作业。",
+  "steps": [
+   [
+    "maestro-jobs.ts:138 · launch",
+    "比较所有生效策略与指定线程，得到 changed。"
+   ],
+   [
+    "maestro-jobs.ts:139 · launch",
+    "无需变更，或允许变更且可调用 maeSetJobPolicy 吗？",
+    "current 拒绝改写，其他模式报告缺少写入接口。"
+   ],
+   [
+    "maestro-jobs.ts:141 · launch",
+    "只查看同 instance_id 且同 session 的在途作业。"
+   ],
+   [
+    "maestro-jobs.ts:145 · launch",
+    "每个同会话作业都有 History、状态明确，且双方都不改设置吗？",
+    "返回冲突 run_id，停止本次提交。"
+   ]
+  ],
+  "visible": "通过时无单独回执。冲突时提示先检查对应作业。",
+  "out": "changed 说明需要改设置。若要动用户正在使用的桌面窗口，就先展示差异，请用户确认。"
+ },
+ "confirm": {
+  "input": "需临时改写的桌面实例绑定、原快照、目标、工作区及可选 confirm_changes。",
+  "steps": [
+   [
+    "maestro-jobs.ts:149 · launch",
+    "按固定顺序序列化 binding、before、target、workspaceDir 并计算摘要。"
+   ],
+   [
+    "maestro-jobs.ts:150 · launch",
+    "本次 confirm_changes 与重新计算的摘要完全相同吗？",
+    "返回 confirmation_required、submitted=false 和新摘要，等待确认。"
+   ],
+   [
+    "maestro-jobs.ts:163 · launch",
+    "匹配后构建作业记录，标明 preparing 和待恢复状态。"
+   ]
+  ],
+  "visible": "待确认时显示设计、前 16 条策略、策略总数、原线程、目标和确认摘要。",
+  "out": "原参数和有效摘要对应的作业意图，可持久化后再调整配置。"
+ },
+ "backup": {
+  "input": "已确认或托管的变更目标、更改前读到的设置、运行编号和进程绑定。",
+  "steps": [
+   [
+    "maestro-jobs.ts:196 · launch",
+    "先保存 preparing 作业和恢复标志，再调用 apply。"
+   ],
+   [
+    "maestro_policy.py:384 · apply_policy",
+    "快照一致、有启用 Test，且切换 LBS 时目标名尚未被本设计部分占用吗？",
+    "写入前停止，保留原配置。"
+   ],
+   [
+    "maestro_policy.py:394 · apply_policy",
+    "备份原始状态、运行身份和目标，保留独立策略与继承关系。"
+   ],
+   [
+    "maestro_policy.py:265 · _write",
+    "同次 CIW 求值重比快照，核对 LBS 名称、队列及外部占用，切换时复制完整属性并记录写后值。"
+   ],
+   [
+    "maestro_policy.py:396 · apply_policy",
+    "设计、模式、Test、Corner 和继承关系未变，且回读已满足目标吗？",
+    "停止提交，按备份核实可恢复项。"
+   ]
+  ],
+  "visible": "成功时无独立回执。失败可见作业原因和恢复状态。",
+  "out": "写后快照 actual、私有备份及策略切换时留在原 CIW 的回读记录。"
+ },
+ "ready": {
+  "input": "将运行前读回的设计、Test、策略和目录，与这次计划使用的设置逐项比较。ready 文件只允许 Bridge 领取一次提交请求。",
+  "steps": [
+   [
+    "maestro-jobs.ts:203 · launch",
+    "策略、模式、设计、启用清单与路径仍匹配，集群各 Test 线程已知且不超核数吗？",
+    "当前设置已变或无法确认核数，停止提交，不创建 ready 文件。"
+   ],
+   [
+    "maestro-jobs.ts:217 · launch",
+    "集群资源信息缺失或距上次查询超过 15 秒时，按照选好的队列、策略、并发数、核数、线程和 Spectre 版本重新检查。"
+   ],
+   [
+    "maestro-jobs.ts:234 · launch",
+    "如果重新检查，提交参数、目录、集群名和 IC 补丁版本是否仍和上次相同？",
+    "有一项变化就记 failed，不创建 ready，也不调用 ADE 启动仿真。"
+   ],
+   [
+    "maestro-jobs.ts:243 · launch",
+    "独占创建 ready，写入 run_id，持久化 submitting 后交给 Bridge。"
+   ],
+   [
+    "maestro_bridge.py:88 · submit",
+    "重新取完整快照比对，复核进程，再将 ready 原子改名为 submission-started。"
+   ]
+  ],
+  "visible": "无单独回执。提交期间失联时，能撤回 ready 则记 failed，无法撤回则记 unknown。",
+  "out": "Bridge 将 ready 改名后才可发出一次运行请求。文件改名不能证明仿真已完成。"
+ },
+ "callback": {
+  "input": "已领取凭据的 Bridge 请求、原会话、进程身份和本次私有工作目录。",
+  "steps": [
+   [
+    "maestro/jobs.py:471 · MaestroJobManager.submit",
+    "复核可编辑窗口，记录 PID、启动身份及设计，写入作业清单。"
+   ],
+   [
+    "maestro/jobs.py:505 · MaestroJobManager.submit",
+    "生成本次专用的回调名并在 CIW 定义完成回调。"
+   ],
+   [
+    "maestro/jobs.py:538 · MaestroJobManager.submit",
+    "携带 session 和回调名只发一次 maeRunSimulation，异常时保存可取得的请求句柄。"
+   ],
+   [
+    "maestro_bridge.py:102 · submit",
+    "清单中的会话、进程、设计和有效 History 均可核实吗？",
+    "明确未启动记 failed，回执不明记 unknown，按原编号对账。"
+   ],
+   [
+    "maestro/jobs.py:794 · MaestroJobManager.status",
+    "后续按完成标记、回调会话、运行引用和进程身份判定完成，数字引用不作 History。"
+   ]
+  ],
+  "visible": "默认先返回 run_id、bridge_run_id、status、可用的 history 和目标。completed 只表示回调完成。",
+  "out": "原编号绑定的 History 和执行状态，结案后先处理临时配置，再核验结果。"
+ },
+ "revert": {
+  "input": "已结案且 restore_pending 的作业、原实例绑定、策略备份和切换回执。",
+  "steps": [
+   [
+    "maestro-worker.ts:46 · callWorker",
+    "原系统启动标识和进程启动时刻仍匹配吗？",
+    "原实例消失则结束重试，记录无法恢复。"
+   ],
+   [
+    "maestro_policy.py:416 · _restore",
+    "校验备份身份，明确未写则跳过。否则重建变更计划，核对原设计与模式。"
+   ],
+   [
+    "maestro_policy.py:438 · _restore",
+    "切换过的策略仅在完整属性仍等于 CIW 写后回执时整项还原，已还原则跳过。"
+   ],
+   [
+    "maestro_policy.py:449 · _restore",
+    "其余策略核对绑定、线程核对求解器，仅还原仍匹配的字段，保留冲突项并回读。"
+   ],
+   [
+    "maestro-jobs.ts:319 · commit",
+    "记录恢复或冲突原因，可重试的失败最多尝试三次，仍失败则提示人工核对。"
+   ]
+  ],
+  "visible": "restoration 给出 restored 或未恢复原因。restore_pending=false 也可能是冲突或重试已结束。",
+  "out": "恢复结论和待重试标志，已完成的 History 可继续只读验收。"
+ },
+ "adePoints": {
+  "input": "已确认完成的 History、结果根、启用清单、每 Test 预期点数和可选种子。",
+  "steps": [
+   [
+    "maestro_results.py:428 · collect",
+    "在线读取指定 History 的状态、MC 配置和 Detail。离线补查仅用该 History 的 PSF。"
+   ],
+   [
+    "maestro_results.py:153 · _points",
+    "核实结果根，仅遍历该 History 的数字点目录和目标 Test。"
+   ],
+   [
+    "maestro_results.py:95 · _point",
+    "核对点头的 History、Test、Corner 和设计点，检查日志结尾、完成标记与波形。集群 LSCS 另查网表和主机。"
+   ],
+   [
+    "maestro_results.py:183 · _points",
+    "用 Test 汇总索引校正扫参设计点，拒绝映射冲突或缺项。"
+   ],
+   [
+    "maestro_results.py:318 · _assess",
+    "逐 Test 与 Corner 点号连续且唯一、求解证据齐全、在线状态及 MC 预期一致吗？",
+    "明确仿真报错记 failed，缺点、缺波形或证据不符保留 unknown。"
+   ]
+  ],
+  "visible": "result 中有 execution_outcome、progress、来源和原因。采集到点时最多预览 12 条，不含 outputs。",
+  "out": "执行成功的逐点记录和可用的 Detail，按 Test、设计点和 Corner 关联指标。"
+ },
+ "measure": {
+  "input": "求解已成功的点、该 History 的 Detail 文本和 IC 版本。",
+  "steps": [
+   [
+    "maestro_results.py:267 · _metrics",
+    "有非空 Detail 吗？",
+    "无逐点规格证据，保留 unverified。"
+   ],
+   [
+    "maestro_results.py:278 · _metrics",
+    "校验表头、列数和输出唯一性。仅单 Corner 行采用行末判定，空波形行单独记录。"
+   ],
+   [
+    "maestro_results.py:242 · _measure",
+    "校验有限数值。有规格时采用原始判定，IC261 的 near 计失败，无规格或纯波形保留未验证。"
+   ],
+   [
+    "maestro_results.py:306 · _metrics",
+    "按 Test、设计点和 Corner 对齐所有输出，漏项或多余记录记 measure_invalid。"
+   ],
+   [
+    "maestro_results.py:258 · _verification",
+    "依次优先报告测量无效、未达标、未验证，非空且全部通过才记 verified_pass。"
+   ]
+  ],
+  "visible": "result 返回 verification_state、reason 和可用的 detail_file。完整明细保留 value、spec、verdict 和 state。",
+  "out": "独立的执行结论与规格结论，以及可追溯到各设计点的指标明细。"
+ },
+ "inspectAnalysis": {
+  "input": "已核实实例的 Bridge 客户端、目标 session、Test 和分析名。",
+  "steps": [
+   [
+    "analysis_feedback.py:35 · inspect_analysis",
+    "按会话取 Test 的 ASI 会话，用分析名定位分析对象。"
+   ],
+   [
+    "analysis_feedback.py:38 · inspect_analysis",
+    "同次查询取 IC 版本、仿真器、分析名、启用列表和包含空项的 MAE 配置。"
+   ],
+   [
+    "analysis_feedback.py:42 · inspect_analysis",
+    "分开读取仿真候选、独立选项的格式化值，以及各字段可选值。"
+   ],
+   [
+    "analysis_feedback.py:49 · inspect_analysis",
+    "不重连重发，响应是完整列表、分析名一致且配置和字段选项可解析吗？",
+    "抛出回读错误，不把缺失响应解释为空配置。"
+   ],
+   [
+    "analysis_feedback.py:55 · inspect_analysis",
+    "按键值对整理四组字段，并从启用列表计算 enabled。"
+   ]
+  ],
+  "visible": "显式调用返回 ic_version、simulator、analysis、enabled、configured、field_choices、sim_fields 和 options。",
+  "out": "同一分析的配置与候选字段，可查差异或对应版本文档，尚无实际网表证据。"
+ },
+ "topology": {
+  "input": "站点集群名、登录机、调度账户、可选分区和拓扑快照。",
+  "steps": [
+   [
+    "sim-environment.ts:73 · observe",
+    "并行查询实时拓扑和个人配额"
+   ],
+   [
+    "cluster-scheduler.ts:124 · queryLive",
+    "并行读取集群配置、逐节点资源和分区规则"
+   ],
+   [
+    "cluster-scheduler.ts:134 · queryLive",
+    "唯一的 ClusterName 与站点一致吗？",
+    "舍弃本次实时拓扑，标记 live_unavailable"
+   ],
+   [
+    "cluster-scheduler.ts:137 · queryLive",
+    "按分区计算节点指纹、空闲核数和单节点上限，核对访问限制"
+   ],
+   [
+    "sim-environment.ts:167 · query",
+    "刚查到的节点与管理员保存的清单一致吗？",
+    "记 membership_changed，旧证据不能放行"
+   ]
+  ],
+  "visible": "内部采集没有单独回执。最终分区行列出 idle_cpu、max_idle_per_node 和 reasons。",
+  "out": "各分区的实时指纹、容量、空闲量及受限或待核实原因。"
+ },
+ "quota": {
+  "input": "与拓扑同时查询，使用站点指定的 fsquota、当前 UID 和调度账户。",
+  "steps": [
+   [
+    "cluster-scheduler.ts:161 · queryQuota",
+    "执行 fsquota -f json，解析各分区权限、上限及可选用量"
+   ],
+   [
+    "cluster-scheduler.ts:165 · queryQuota",
+    "集群、UID 和账户仅匹配一条且分区名唯一吗？",
+    "丢弃冲突的配额记录"
+   ],
+   [
+    "sim-environment.ts:80 · observe",
+    "拓扑和配额都查到了吗？",
+    "仅参考旧权限和上限，来源标 stale 或 unknown"
+   ],
+   [
+    "sim-environment.ts:86 · observe",
+    "按快照版本缓存权限和上限，排除已用量"
+   ],
+   [
+    "sim-environment.ts:162 · query",
+    "用量和上限齐全时计算剩余核数，最低为零"
+   ]
+  ],
+  "visible": "随环境回执显示 quota_source、quota_at、allowed、cpu_limit、cpu_used 和 cpu_remaining，缺项省略。",
+  "out": "分区权限、个人总限额和可核实余量。预检仅采信 live 配额。"
+ },
+ "status": {
+  "input": "已有 run_id 或 batch_id、查询动作及可选等待秒数。",
+  "steps": [
+   [
+    "sim-jobs.ts:789 · manage",
+    "按编号读 Spectre 单项或整批，单项未命中再查 Maestro"
+   ],
+   [
+    "maestro-jobs.ts:412 · manage",
+    "Maestro 按操作等待或刷新状态，有运行中的 History 时可补查进度"
+   ],
+   [
+    "sim-jobs.ts:808 · manage",
+    "任一引擎能认领原任务吗？",
+    "报找不到本人在原登录机管理的任务"
+   ],
+   [
+    "sim-jobs.ts:814 · manage",
+    "Spectre 等待到终态或期限，普通查询在需要时向调度器确认未结束作业的状态"
+   ],
+   [
+    "sim-jobs.ts:821 · manage",
+    "Spectre 批次汇总全体并分页，单项按动作补充详情"
+   ]
+  ],
+  "visible": "返回当前 status 和原编号。等待到期带 wait_timed_out，批次另有各状态计数。",
+  "out": "按原编号继续等待、查单项日志或读取结果。等待超时不会取消任务。"
+ },
+ "query": {
+  "input": "sim_environment 的 action、分区、账户，以及预检需要的引擎、版本和资源要求。",
+  "steps": [
+   [
+    "sim-environment-tool.ts:97 · execute",
+    "传入本会话可用的受管实例编号和中止信号"
+   ],
+   [
+    "sim-environment.ts:103 · query",
+    "校验参数，缺省引擎为 spectre，threads 和 jobs 各为 1"
+   ],
+   [
+    "sim-environment.ts:107 · query",
+    "Maestro 实例与版本参数仅用于 Maestro 预检吗？",
+    "拒绝在资源列表或独立预检中混用"
+   ],
+   [
+    "sim-environment.ts:109 · query",
+    "独立 Spectre 预检只请求一个作业吗？",
+    "拒绝多作业的独立预检"
+   ]
+  ],
+  "visible": "此时仅完成参数检查，合法请求尚无环境回执，非法组合直接报错。",
+  "out": "已校验的查询动作、目标引擎、资源数量及实例访问范围。"
+ },
+ "site": {
+  "input": "查询动作、站点目录、请求的分区和可选调度账户。",
+  "steps": [
+   [
+    "cluster-storage.ts:139 · loadSite",
+    "检查共享目录权限，读取配置和拓扑并核对集群名"
+   ],
+   [
+    "sim-environment.ts:113 · query",
+    "auto 保留全部分区，指定名称时精确筛选"
+   ],
+   [
+    "cluster-storage.ts:181 · privateStore",
+    "按显式账户、个人偏好、用户名依次选账户，按站点和身份定位缓存"
+   ],
+   [
+    "sim-environment.ts:118 · query",
+    "快照包含候选分区且本次需要实时数据吗？",
+    "无候选返回 queue_not_in_snapshot，list 仅列快照与已有缓存"
+   ],
+   [
+    "sim-environment.ts:60 · observe",
+    "resources 可复用同范围 15 秒内结果，强制刷新仍可合并在途查询"
+   ]
+  ],
+  "visible": "list 返回 revision、topology_at、stale、账户及缓存来源。实时路径在采集后统一回执。",
+  "out": "候选分区、站点配置、个人身份和已有缓存，供实时查询使用。"
+ },
+ "version": {
+  "input": "spectre_bins 中的标签、可选目标版本、兼容记录及分区快照和实时指纹。",
+  "steps": [
+   [
+    "sim-environment.ts:130 · query",
+    "列出配置版本，独立预检未指定时仅在配置唯一时取默认值"
+   ],
+   [
+    "sim-environment.ts:149 · query",
+    "按有效期筛选记录，独立路径排除带 IC 或 ISR 的条目"
+   ],
+   [
+    "sim-environment.ts:176 · query",
+    "只保留队列名称与节点组成均匹配的兼容记录"
+   ],
+   [
+    "sim-environment.ts:177 · query",
+    "节点清单仍在有效期内，且与当前查到的节点一致吗？",
+    "该分区的已验证版本列表为空"
+   ],
+   [
+    "sim-environment.ts:231 · query",
+    "对已验证的独立 Spectre 版本去重排序"
+   ]
+  ],
+  "visible": "配置见 configured_spectre_versions，各分区另列 verified_spectre_versions，唯一配置可见 default_spectre。",
+  "out": "浏览返回两组版本。预检继续使用目标版本和队列名和节点组成相同的兼容记录。"
+ },
+ "inspect": {
+  "input": "Maestro 预检的候选分区、已有 instance_id、会话名和本站能力记录。",
+  "steps": [
+   [
+    "sim-environment.ts:136 · query",
+    "有候选分区且明确指定了实例吗？",
+    "跳过探测，仅凭版本无法确认会话准入"
+   ],
+   [
+    "maestro-inspect.ts:53 · inspectMaestro",
+    "对指定实例发起只读 CIW 探测，同时请求版本和会话信息"
+   ],
+   [
+    "virtuoso-guard.ts:95 · policyQuery",
+    "读取全局和启用 Test 的仿真、网表策略，无局部策略时继承全局"
+   ],
+   [
+    "maestro-inspect.ts:54 · inspectMaestro",
+    "实例身份、版本回执和返回的会话名能通过核对吗？",
+    "实例或会话不匹配时报错，缺少策略数据则标为不完整"
+   ],
+   [
+    "maestro-inspect.ts:88 · inspectMaestro",
+    "核对可编辑状态、LSCS 或 ICRP 模式及每组策略是否齐全且唯一"
+   ]
+  ],
+  "visible": "无单独回执。环境结果列出可确认的 ic、isr 和 control_mode，策略缺失见 reasons。",
+  "out": "实例版本、控制模式、有效策略及完整性标志，供逐分区核验。"
+ },
+ "admission": {
+  "input": "每项线程数、作业数、目标版本、仿真目录真实路径、分区资源和可选 Maestro 策略。",
+  "steps": [
+   [
+    "sim-environment.ts:165 · query",
+    "核对快照时效、成员、实时权限和总核数上限"
+   ],
+   [
+    "sim-environment.ts:179 · query",
+    "核对单节点容量、目标版本和兼容记录覆盖的共享仿真目录"
+   ],
+   [
+    "sim-environment.ts:188 · query",
+    "Maestro 另核对实例版本、能力、会话策略与队列和资源要求"
+   ],
+   [
+    "sim-environment.ts:242 · query",
+    "明确冲突记 blocked，证据不足记 unverified，其余记 ready，另估算排队可能"
+   ],
+   [
+    "sim-environment.ts:251 · query",
+    "只排序 ready 分区，依次考虑偏好、排队可能、空闲核数和名称"
+   ]
+  ],
+  "visible": "各分区返回 state、reasons 和可用的 queueing_possible。整体为 ready 或 not_ready，无快照候选时为 queue_not_in_snapshot。",
+  "out": "仅有合格候选时返回 selected_queue。预检只核对插件仿真目录，不提交任务。"
+ },
+ "lookup": {
+  "input": "eda_api 的产品、动作、版本标签及可选 Virtuoso 实例编号。",
+  "steps": [
+   [
+    "eda-api.ts:54 · execute",
+    "校验产品和动作，describe 配 symbol，search 配 query"
+   ],
+   [
+    "eda-api.ts:58 · execute",
+    "仅 Virtuoso 可绑定实例，核实安装根、发行版、构建号和 ISR"
+   ],
+   [
+    "eda_api.py:21 · bridge",
+    "Bridge 从交付包读取版本和安装代次，手册产品走独立索引"
+   ],
+   [
+    "eda_api.py:133 · catalog",
+    "扫描生效目录中的索引清单，按产品整理可用版本"
+   ],
+   [
+    "eda_api.py:158 · catalog",
+    "查条目时能唯一选库且与实例证据相符吗？",
+    "返回选版、歧义或不匹配状态，不跨版本查找"
+   ]
+  ],
+  "visible": "缺库或版本冲突时看 status 和 versions。实例身份或参数冲突可直接报错，选库成功后统一回执。",
+  "out": "手册查询使用选定索引与清单，Bridge 查询使用包版本与安装代次。"
+ },
+ "hits": {
+  "input": "已选资料来源、versions、describe 或 search 动作、符号或关键词及条数上限。",
+  "steps": [
+   [
+    "eda_api.py:30 · bridge",
+    "Bridge 可直接列版本，查方法时按限定名、方法名或文档词匹配并提取签名"
+   ],
+   [
+    "eda_api.py:185 · catalog",
+    "手册查询按选定版本只读核对库内元数据与清单，列版本请求无需检索"
+   ],
+   [
+    "eda_api.py:107 · lookup",
+    "把手册关键词拆成带引号的全文检索词，describe 另要求标题精确匹配"
+   ],
+   [
+    "eda_api.py:115 · lookup",
+    "优先同名标题，再按 BM25 排序，截取限定数量的条目"
+   ],
+   [
+    "eda_api.py:189 · catalog",
+    "所选库有命中条目吗？",
+    "返回 no_match 和空 hits"
+   ]
+  ],
+  "visible": "回执含 status、versions、可用的 version 和 generation，命中项含 kind、title、source 和 text。",
+  "out": "交付同版手册片段、SKILL 条目或 Bridge 签名及出处，未命中时保留未确认状态。"
+ },
+ "canvas": {
+  "input": "当前聊天会话、画布 editorInstanceId、目标文档及要核对的器件或网络。",
+  "steps": [
+   [
+    "tools.ts:131 · invoke",
+    "能唯一确定本会话的编辑器吗？",
+    "多实例要求指定目标，无实例提示先打开并配对"
+   ],
+   [
+    "tools.ts:137 · invoke",
+    "取得目标连接并校验只读操作，刷新文档状态"
+   ],
+   [
+    "operations.ts:1621 · get_context.handle",
+    "读取文档标识、修订号、器件数和网络数"
+   ],
+   [
+    "operations.ts:1685 · inspect.handle",
+    "按器件 ID 查询引脚，再用 connectivity 核对连接"
+   ],
+   [
+    "results.ts:634 · inspectConnectivity",
+    "指定名称至多匹配一个器件吗？",
+    "返回 NAME_AMBIGUOUS，按器件 ID 区分同名端口"
+   ]
+  ],
+  "visible": "可见 documentId、revision、instanceCount、netCount，以及所查引脚的 netId 或网络端点。",
+  "out": "目标文档、器件 ID 和引脚到网络的对应关系，供核对供电、接地及模型。"
+ },
+ "model": {
+  "input": "目标文档快照、器件模型绑定、MOS 参数与引脚网络。",
+  "steps": [
+   [
+    "extract-cell.ts:156 · extractCell",
+    "构建当前单元的网络映射，再逐个提取器件"
+   ],
+   [
+    "extract-device.ts:166 · extractDeviceInstance",
+    "核对必需模型绑定和器件类别，缺少所需模型记 MISSING_MODEL_TARGET"
+   ],
+   [
+    "extract-device.ts:257 · extractDeviceInstance",
+    "核对必填参数和 MOS 尺寸，再解析各端子的网络"
+   ],
+   [
+    "operations.ts:1855 · verify.handle",
+    "汇总错误和警告数量，列出特定 MOS 体端供电提示"
+   ],
+   [
+    "operations.ts:1697 · inspect.handle",
+    "按 diagnostics 读取诊断明细，定位相关器件"
+   ]
+  ],
+  "visible": "verify 返回 revision、errors、warnings 和变更对象，inspect 明细可见缺模型或缺引脚网络等诊断。",
+  "out": "分别交付连接问题、参数问题和待补模型。结构检查不产生电气仿真结论。"
+ },
+ "lock": {
+  "input": "只查锁时提供工作区路径，修改预检提供 lib、cell、view 和可选实例。",
+  "steps": [
+   [
+    "virtuoso-guard.ts:1356 · createVirtuosoCheckLocksTool",
+    "只读入口限定工作区路径，检查文件或扫描目录后返回锁信息"
+   ],
+   [
+    "cellview-preflight.ts:493 · preflightCellViewMutation",
+    "修改预检解析原视图，再查 GUI 编辑状态和视图目录中的锁"
+   ],
+   [
+    "cellview-preflight.ts:498 · preflightCellViewMutation",
+    "合并锁状态、已打开或无法确认编辑状态等冲突原因"
+   ],
+   [
+    "cellview-preflight.ts:503 · preflightCellViewMutation",
+    "没有任何冲突原因吗？",
+    "从磁盘保存版本创建并排草稿，成功返回 draft_fork"
+   ],
+   [
+    "cellview-preflight.ts:503 · preflightCellViewMutation",
+    "返回 direct，将原视图设为 target"
+   ]
+  ],
+  "visible": "只查锁返回锁信息。修改预检返回 action、target、gui_state、lock_files 和 conflict_reasons。",
+  "out": "后续编辑只使用返回的 target。草稿不包含工程师尚未保存的修改。"
+ },
+ "events": {
+  "input": "指定测试会话的 JSONL 或含多个 Zstd 帧的会话文件。",
+  "steps": [
+   [
+    "bench-session-report.mjs:428 · main",
+    "定位并读取会话文件，压缩输入逐帧解压后逐行解析 JSON"
+   ],
+   [
+    "bench-session-report.mjs:288 · push",
+    "统一事件格式，按轮记录步骤、模型用量和工具调用"
+   ],
+   [
+    "bench-session-report.mjs:318 · push",
+    "按 callId 关联调用和结果，忽略替换回执及重复结果"
+   ],
+   [
+    "bench-session-report.mjs:324 · push",
+    "保存有效等待区间，解析结构化回执或同步 Spectre 固定表头"
+   ],
+   [
+    "bench-session-report.mjs:332 · push",
+    "仿真回执交给运行统计，其余按工具错误、脚本退出码和业务拒绝分类"
+   ]
+  ],
+  "visible": "分析器内部累计事件，尚无独立报告。查询正文中的 FAILED 不会直接计为工具错误。",
+  "out": "按轮归集的用量、等待区间、错误分类，以及带运行或批次编号的仿真观测。"
+ },
+ "summary": {
+  "input": "按轮事件计数、模型用量、工具等待区间、运行编号和批次累计回执。",
+  "steps": [
+   [
+    "bench-session-report.mjs:197 · observe",
+    "按 run_id 保留首次可归类结果，补记所属批次"
+   ],
+   [
+    "bench-session-report.mjs:350 · report",
+    "汇总各模型费用和已结束轮次耗时"
+   ],
+   [
+    "bench-session-report.mjs:353 · report",
+    "逐轮合并重叠等待区间，时间信息不全时总等待记 null"
+   ],
+   [
+    "bench-session-report.mjs:220 · summarize",
+    "按批次和结果类别取已计数、已见单项数及累计值的最大值，只加增量"
+   ],
+   [
+    "bench-session-report.mjs:441 · main",
+    "默认打印 Markdown，指定 JSON 时输出结构化报告"
+   ]
+  ],
+  "visible": "报告分列工具错误、业务拒绝、脚本错误、仿真失败、规格未过及取消，并列出耗时和 Token。",
+  "out": "交付逐轮与全会话统计和红线检查结果，仅指定 append 时追加账本。"
+ },
+ "manage": {
+  "input": "sim_job 动作、原运行或批次编号，以及列表筛选、等待期限或取消范围。",
+  "steps": [
+   [
+    "sim-job-tools.ts:123 · execute",
+    "今天的列表查询未指定时区时，取本轮会话时区"
+   ],
+   [
+    "sim-job-input.ts:88 · jobInput.refine",
+    "list 不带编号，其他操作只带一种编号吗？",
+    "拒绝缺失、多余或冲突的编号"
+   ],
+   [
+    "sim-job-input.ts:92 · jobInput.refine",
+    "日志、取消范围和日期过滤符合操作限制吗？",
+    "日志限单项，仅取消批次可启用 pending_only，日期筛选限列表"
+   ],
+   [
+    "sim-jobs.ts:784 · manage",
+    "初始化作业服务，list 进入历史查询，其余按原编号查找任务"
+   ]
+  ],
+  "visible": "入口没有单独回执。参数冲突会直接报错，合法请求返回所选操作的结果。",
+  "out": "列表传递时间和筛选条件，单项或批次操作传递原编号、动作和范围。"
+ },
+ "today": {
+  "input": "list 的 period=today、可选 time_zone、本轮用户或重试消息的浏览器时区、当前时刻。",
+  "steps": [
+   [
+    "sim-job-tools.ts:73 · jobTimeZoneProjection.apply",
+    "从本轮用户或重试消息记录时区，冲突时标为需显式指定"
+   ],
+   [
+    "sim-job-list.ts:17 · todayWindow",
+    "依次采用显式时区、会话时区、登录机时区"
+   ],
+   [
+    "sim-job-list.ts:20 · todayWindow",
+    "所选时区唯一且能解析吗？",
+    "要求指定有效的 UTC 或 IANA 时区"
+   ],
+   [
+    "sim-job-list.ts:25 · boundary",
+    "以当前本地日期为准，分别二分查找当日首秒和次日首秒"
+   ],
+   [
+    "sim-job-list.ts:41 · todayWindow",
+    "换算 UTC 时间戳和覆盖的日期目录，结束时刻不计入"
+   ]
+  ],
+  "visible": "随列表返回 time_zone、time_zone_source、local_date、start_utc 和 end_utc_exclusive。",
+  "out": "传给历史筛选的 UTC 日期范围和含起不含止的编号时间范围。"
+ },
+ "group": {
+  "input": "UTC 时间范围、引擎、状态、工作区、活跃条件、view 及分页参数。",
+  "steps": [
+   [
+    "sim-jobs.ts:740 · list",
+    "向调度器查询 Spectre 作业状态，按条件遍历活动项或个人历史索引"
+   ],
+   [
+    "sim-jobs.ts:748 · list",
+    "按活跃状态、指定状态、工作区和 run_id 创建时间筛选"
+   ],
+   [
+    "sim-job-list.ts:111 · addBatchMember",
+    "summary 按 batch_id 累计命中成员及各状态数量，其他运行保留单行"
+   ],
+   [
+    "sim-jobs.ts:760 · list",
+    "纳入符合筛选条件的 Maestro 单项，记录跳过或不可用的来源"
+   ],
+   [
+    "sim-job-list.ts:125 · result",
+    "合并批次和单项，按创建时间倒序排列后分页"
+   ]
+  ],
+  "visible": "返回 jobs 和顶层 total。summary 另有 run_count、single_count、batch_count，结果不完整时标 partial。",
+  "out": "交付当前页和命中范围内的统计，按 batch_id 查 status 可核对整批。"
+ },
+ "stop": {
+  "input": "原 batch_id、action=cancel 和 pending_only=true。",
+  "steps": [
+   [
+    "sim-job-store.ts:242 · readBatch",
+    "从当前服务或本人归档读取批次，依照 runs 顺序加载成员"
+   ],
+   [
+    "sim-job-store.ts:163 · validateBatch",
+    "编号、成员顺序、UID、主机、仿真目录及执行配置一致吗？",
+    "拒绝处理缺失或不一致的批次"
+   ],
+   [
+    "sim-jobs.ts:698 · cancel",
+    "还有未到终态的成员吗？",
+    "直接返回原批次状态"
+   ],
+   [
+    "sim-jobs.ts:700 · cancel",
+    "先保存 stopped=true，阻止继续提交清单中剩下的作业"
+   ],
+   [
+    "sim-jobs.ts:705 · cancel",
+    "只对 pending 成员做取消收尾，保留已提交、运行中和待核实成员"
+   ]
+  ],
+  "visible": "返回批次状态和 cancelled、pending、queued、running、unknown 等计数及成员分页。stopped 仅存于索引。",
+  "out": "按原批次编号继续核对在途项和取消结果，本次不向已派发作业发送终止请求。"
+ },
+ "logs": {
+  "input": "单项 run_id 和 action=logs，批次需先从成员页选定一项。",
+  "steps": [
+   [
+    "sim-jobs.ts:789 · manage",
+    "定位原单项，Spectre 索引未命中时转交 Maestro"
+   ],
+   [
+    "maestro-jobs.ts:416 · manage",
+    "Maestro 调用 Bridge 的 logs 操作，保留原任务视图"
+   ],
+   [
+    "maestro_bridge.py:166 · manage",
+    "核对任务清单，从末尾 80 行筛出允许的生命周期事件，最多保留 8192 字符"
+   ],
+   [
+    "sim-jobs.ts:818 · manage",
+    "按需向调度器查询未结束的 Spectre 作业，再定位本次运行目录"
+   ],
+   [
+    "sim-jobs.ts:824 · tail",
+    "分别读取求解日志和调度日志末尾 16 KiB，文件不存在时返回空串"
+   ]
+  ],
+  "visible": "Spectre 返回 log_path、log、scheduler_log。Maestro 返回任务视图和过滤后的 log，点结果另查 result。",
+  "out": "交付原任务的日志证据。未结束可继续 wait，终态按同一 run_id 查询 result。"
+ },
+ "gui": {
+  "input": "明确指定的桌面 Virtuoso 实例编号、可选端口、工作区及连接超时。",
+  "steps": [
+   [
+    "virtuoso-registry.ts:94 · readEntry",
+    "核对本人注册文件、系统启动标识、PID、进程属主和启动时刻"
+   ],
+   [
+    "virtuoso-guard.ts:232 · resolveBridgeTarget",
+    "找到指定实例且端口一致吗？",
+    "返回目标错误，不切换到其他桌面实例"
+   ],
+   [
+    "virtuoso-guard.ts:442 · PY_PROBE_SCRIPT",
+    "Bridge 握手核实 Virtuoso PID，区分认证失败、未运行和繁忙"
+   ],
+   [
+    "virtuoso-guard.ts:464 · PY_PROBE_SCRIPT",
+    "发送只读 SKILL 探针，核对 CIW 返回的 PID、版本及安装根"
+   ],
+   [
+    "virtuoso-guard.ts:492 · _inspect_blocking_dialogs",
+    "仅在 ciw_busy 时尝试识别阻塞弹窗，保留窗口标识和标题"
+   ]
+  ],
+  "visible": "返回 connected、status、主机、端口和耗时。可核实时附实例、PID、版本或 dialog_status 与 dialogs。",
+  "out": "报告指定桌面的连接与忙闲状态、可识别弹窗，不自动确认弹窗或修改设计。"
+ },
+ "build": {
+  "input": "版本锁、插件源码、运行时缓存和构建选项。",
+  "steps": [
+   [
+    "build-base.sh:133 · 主流程",
+    "创建暂存目录，按选项装入输入法和 Python Bridge，调用建库脚本"
+   ],
+   [
+    "build-base.sh:233 · 主流程",
+    "装入 Firefox、Node、pnpm 和 DSH，核对锁定版本"
+   ],
+   [
+    "build-base.sh:627 · 主流程",
+    "逐个打包插件，以内容摘要区分同版本包，生成离线清单"
+   ],
+   [
+    "build-base.sh:710 · 主流程",
+    "空白家目录和缓存中能离线安装并校验插件吗？",
+    "停止构建，不发布该底座"
+   ],
+   [
+    "build-base.sh:747 · 主流程",
+    "装入启动器、技能和配置，写版本及文件摘要，加锁发布"
+   ]
+  ],
+  "visible": "构建日志显示离线安装自检和底座输出位置。",
+  "out": "带启动器、插件清单、技能包和全量摘要的底座目录。"
+ },
+ "indexes": {
+  "input": "构建中的 Python、IC 或 Spectre 安装候选、缓存与输出目录。",
+  "steps": [
+   [
+    "build-cadence-index.sh:72 · 主流程",
+    "默认取首个可用 IC，启用全量模式或选择 Spectre 时按版本枚举"
+   ],
+   [
+    "build-cadence-index.sh:318 · 内嵌 Python 主流程",
+    "筛出带对应文档树的安装，解析标签和真实根路径"
+   ],
+   [
+    "build-cadence-index.sh:325 · 内嵌 Python 主流程",
+    "同一标签是否只对应一个安装根？",
+    "列出冲突路径并退出"
+   ],
+   [
+    "build-cadence-index.sh:329 · 内嵌 Python 主流程",
+    "找到安装且可导入 unified_search 吗？",
+    "记录原因，跳过本产品的预建索引"
+   ],
+   [
+    "build-cadence-index.sh:304 · build_index",
+    "比对安装指纹，依次复用目标库或缓存，必要时在临时目录重建并发布"
+   ]
+  ],
+  "visible": "按产品报告跳过、沿用缓存或建库完成。",
+  "out": "IC 单库或分版本库、Spectre 分版本库，各含 search.sqlite 和 manifest.json。"
+ },
+ "deploy": {
+  "input": "源底座、安装目标、共享根和 stage、promote、check 等选项。",
+  "steps": [
+   [
+    "deploy-base.sh:1828 · 主流程",
+    "复制到暂存目录后，标记、链接、插件和文件摘要都有效吗？",
+    "中止部署，保留原安装"
+   ],
+   [
+    "deploy-base.sh:1836 · 主流程",
+    "共享版本部署调用 prepare_shared，复制站点配置并更新摘要"
+   ],
+   [
+    "deploy-base.sh:1861 · 主流程",
+    "设置并复核权限，将校验后的副本移入目标目录"
+   ],
+   [
+    "deploy-base.sh:1882 · 主流程",
+    "权限、Node 版本探测及选用的环境检查都通过吗？",
+    "终止发布并尝试还原原安装"
+   ],
+   [
+    "deploy-base.sh:1892 · 主流程",
+    "单目录直接使用，灰度只切 candidate，正式发布或另行 promote 才切 current"
+   ]
+  ],
+  "visible": "显示部署目录或候选与正式版本的指向，环境检查不运行仿真。",
+  "out": "可执行的安装目录，或经灰度验证后由 current 指向的只读版本。"
+ },
+ "config": {
+  "input": "管理员提供的共享根、集群名、调度器路径、配额命令及可选提交配置。",
+  "steps": [
+   [
+    "deploy-base.sh:515 · prepare_simulation",
+    "非只读阶段按需创建 simulation 和 history，检查目录树的属主和权限"
+   ],
+   [
+    "novosense-dsh:288 · load_config",
+    "从站点共享根推导 simulation 路径，旧配置可从 shared-skills 推导"
+   ],
+   [
+    "cluster-admin.py:283 · main",
+    "站点文件能按版本 1 读取，集群名合法且 slurm_bin 和 fsquota 为绝对路径吗？",
+    "管理命令报错，无法继续发现"
+   ],
+   [
+    "cluster-storage.ts:17 · site",
+    "个人工具另按站点结构校验可选的 sge_bin、spectre_bins 和 shared_roots"
+   ]
+  ],
+  "visible": "部署准备目录，site-config.json 由管理员维护，缺配置时集群操作会报错。",
+  "out": "供管理命令和个人预检读取的站点目录与集群配置。"
+ },
+ "admin": {
+  "input": "cluster 子命令、站点仿真目录、管理员配置和可能存在的拓扑快照。",
+  "steps": [
+   [
+    "cluster-admin.py:109 · Site.__init__",
+    "操作者符合属主或管理员名单及专用组要求，路径权限可信吗？",
+    "拒绝访问站点"
+   ],
+   [
+    "cluster-admin.py:278 · main",
+    "非 status 操作核验发布权限，按站点路径绑定本机独占套接字"
+   ],
+   [
+    "cluster-admin.py:283 · main",
+    "读取站点配置和可选快照，保留原始字节"
+   ],
+   [
+    "cluster-admin.py:242 · validate",
+    "已有快照的集群、修订号、成员指纹和 UTC 时间有效吗？",
+    "报告损坏，禁止当作缺失覆盖"
+   ],
+   [
+    "cluster-admin.py:290 · main",
+    "refresh 强制采集，discover 仅在缺失或满 7 天时采集，status 只读"
+   ]
+  ],
+  "visible": "权限、锁或快照格式异常会报错，缺失与损坏分别处理。",
+  "out": "集群标识、调度器目录、旧快照原文及 missing、expired 或 fresh 状态。"
+ },
+ "name": {
+  "input": "站点 cluster_id 和 slurm_bin，已取得本机发布锁。",
+  "steps": [
+   [
+    "cluster-admin.py:292 · main",
+    "两个命令及其上级路径都可信，且程序可执行吗？",
+    "停止采集，保留旧快照"
+   ],
+   [
+    "cluster-admin.py:294 · main",
+    "执行 scontrol show config，提取所有 ClusterName"
+   ],
+   [
+    "cluster-admin.py:296 · main",
+    "是否恰有一个名称且与站点集群名一致？",
+    "拒绝使用该调度器的拓扑"
+   ]
+  ],
+  "visible": "正常时内部核对，名称冲突会显示 ClusterName mismatch。",
+  "out": "确认属于目标集群的 scontrol 和 sinfo 路径。"
+ },
+ "membership": {
+  "input": "已核实的 sinfo 命令和按节点输出的七列格式。",
+  "steps": [
+   [
+    "cluster-admin.py:297 · main",
+    "运行 sinfo -h -N，按指定格式取节点行"
+   ],
+   [
+    "cluster-admin.py:231 · sinfo_rows",
+    "核对七列和资源数字，去掉默认分区星号，舍弃末两列动态值"
+   ],
+   [
+    "cluster-admin.py:211 · partitions",
+    "节点标识、核数、内存、特性有效，同名记录一致且拓扑非空吗？",
+    "拒绝空结果或冲突记录"
+   ],
+   [
+    "cluster-admin.py:224 · partitions",
+    "按分区和节点名排序，用名称、核数、内存与特性计算指纹"
+   ]
+  ],
+  "visible": "中间行仅在内存处理，空闲量和状态不计入静态指纹。",
+  "out": "按名称排序的分区、去重节点列表和各分区 SHA-256 指纹。"
+ },
+ "shrink": {
+  "input": "旧快照与本次 sinfo 返回的分区、节点成员对。",
+  "steps": [
+   [
+    "cluster-admin.py:259 · members",
+    "分别建立新旧的分区名与节点名组合集合"
+   ],
+   [
+    "cluster-admin.py:298 · main",
+    "旧集合中有成员在新集合里消失吗？",
+    "直接进入发布，跳过缩容复核"
+   ],
+   [
+    "cluster-admin.py:267 · confirm_shrink",
+    "调用 scontrol show partition -o，逐行提取唯一分区名和 TotalNodes"
+   ],
+   [
+    "cluster-admin.py:272 · confirm_shrink",
+    "两份分区名及各自节点总数完全一致吗？",
+    "拒绝发布，避免截断结果覆盖原拓扑"
+   ]
+  ],
+  "visible": "未丢失成员时不补查，数量不符时提示无法确认成员减少。",
+  "out": "无需补查或已由第二份调度器数据确认的分区清单。"
+ },
+ "publishCluster": {
+  "input": "核验后的分区清单、采集前的站点配置原文和旧快照原文。",
+  "steps": [
+   [
+    "cluster-admin.py:300 · main",
+    "写入本机名和 UTC 时间，首次修订号为 1，以后递增"
+   ],
+   [
+    "cluster-admin.py:304 · main",
+    "发布前重读配置，和开始采集时相同吗？",
+    "放弃本次发布"
+   ],
+   [
+    "cluster-admin.py:180 · Site.publish",
+    "按旧修订号归档，若同名历史已存在则核对内容"
+   ],
+   [
+    "cluster-admin.py:187 · Site.publish",
+    "现有快照仍与采集前一致吗？",
+    "拒绝覆盖并发更新"
+   ],
+   [
+    "cluster-admin.py:154 · Site.write",
+    "写同目录临时文件，设权限并同步落盘，再原子替换正式快照"
+   ]
+  ],
+  "visible": "命令返回 updated、集群名、修订号、时间和分区数。",
+  "out": "原子替换后的 cluster-topology.json，更新时另存上版历史。"
+ },
+ "reuseCluster": {
+  "input": "status 的读数，或 discover 命中的有效快照。",
+  "steps": [
+   [
+    "cluster-admin.py:288 · main",
+    "无快照记 missing，否则按 7 天时限区分 fresh 和 expired"
+   ],
+   [
+    "cluster-admin.py:290 · main",
+    "status 或命中 fresh 的 discover 跳过采集和发布"
+   ],
+   [
+    "cluster-admin.py:307 · main",
+    "从原快照提取关键字段，连同 action 和 status 返回"
+   ]
+  ],
+  "visible": "只打印 JSON 摘要，不调用调度器或更新快照。",
+  "out": "原修订号、原采集时间和分区数，缺失时前两项为空且分区数为 0。"
+ },
+ "verified": {
+  "input": "管理员按分区实测后维护的独立 Spectre 兼容记录、目标版本和个人仿真目录。",
+  "steps": [
+   [
+    "cluster-storage.ts:149 · loadSite",
+    "读取 eda-compatibility 记录，缺文件按无证据处理，格式或集群不符时报错"
+   ],
+   [
+    "sim-environment.ts:149 · SimulationEnvironment.query",
+    "只保留有效期内且不带 IC 或 ISR 的独立记录，按分区归组"
+   ],
+   [
+    "sim-environment.ts:176 · SimulationEnvironment.query",
+    "管理员的节点清单仍在有效期内且与当前队列一致，才显示该队列已验证的版本"
+   ],
+   [
+    "sim-environment.ts:184 · SimulationEnvironment.query",
+    "仿真目录是否避开 /tmp 和 /var/tmp，并落在目标版本已验证的共享根内？",
+    "标明阻断或缺证原因，不能据此准入"
+   ]
+  ],
+  "visible": "预检显示可用版本或具体原因，如组合未验证、共享路径未覆盖。",
+  "out": "与分区指纹、求解器版本和仿真目录匹配的有效证据，供独立集群提交复查。"
+ },
+ "approve": {
+  "input": "管理员维护的能力、LBS 策略和兼容记录，实际实例版本、控制模式与 Test 设置。",
+  "steps": [
+   [
+    "maestro-plan.ts:87 · exactCapability",
+    "IC、ISR 或精确构建与安装根、控制模式及 API 能唯一匹配有效能力吗？",
+    "拒绝本次 Maestro 集群规划"
+   ],
+   [
+    "maestro-plan.ts:211 · planRun",
+    "要求能力含 maeRunSimulation，按模式筛 LBS 策略、按 IC 与 ISR 筛兼容记录"
+   ],
+   [
+    "maestro-plan.ts:216 · planRun",
+    "强制刷新本人资源，核对拓扑时效、集群、修订号和实时配额"
+   ],
+   [
+    "maestro-plan.ts:228 · planRun",
+    "按分区指纹匹配唯一求解器版本，再核对策略名称、核数、线程和并发"
+   ],
+   [
+    "maestro-plan.ts:264 · planRun",
+    "优先选择较少排队且符合当前设置的组合，逐一核验共享路径"
+   ]
+  ],
+  "visible": "无适用组合时说明能力、权限、策略或路径缺口，不自动转本机。",
+  "out": "选中的分区、命名策略、核数、并发上限、求解器版本和已核验路径。"
+ },
+ "boot": {
+  "input": "open、start 或 restart 命令，底座路径、当前 Linux 账号和 DSH_HOME。",
+  "steps": [
+   [
+    "novosense-dsh:5 · 主流程",
+    "清除冲突的动态库和 Node 环境，按启动参数定位内置运行时"
+   ],
+   [
+    "novosense-dsh:88 · 主流程",
+    "用系统用户名和 UID 确定个人目录及本机临时目录"
+   ],
+   [
+    "novosense-dsh:196 · lock_acquire",
+    "能保护个人临时目录并取得非阻塞启动锁吗？",
+    "报告目录异常或已有启动器正在操作"
+   ],
+   [
+    "novosense-dsh:1048 · 主流程",
+    "restart 先停止本人的旧服务，其余入口直接进入启动检查"
+   ],
+   [
+    "novosense-dsh:126 · check_base",
+    "底座可读且 Node、pnpm、DSH、timeout 可用吗？",
+    "退出并报告缺失组件"
+   ]
+  ],
+  "visible": "目录、权限、锁或程序异常时，终端给出具体原因。",
+  "out": "持有启动锁的个人运行环境，以及待检查的 PID 和元数据位置。"
+ },
+ "reuse": {
+  "input": "已记录的 PID、进程启动时刻、环境标记、命令行和端口，以及本次启动入口。",
+  "steps": [
+   [
+    "novosense-dsh:151 · is_our_process",
+    "属主、启动时刻、实例标记、个人目录和 DSH web 命令行均匹配吗？",
+    "清除失效记录，进入新启动"
+   ],
+   [
+    "novosense-dsh:766 · start_user",
+    "本次是 start，或 open 核对插件、底座路径及运行指纹一致吗？",
+    "同一 DSH_HOME 才停旧服务重启，目录不同则报错"
+   ],
+   [
+    "novosense-dsh:662 · read_port",
+    "端口记录为非软链普通文件且端口在 1024 至 32767 之间吗？",
+    "报告服务在运行但端口记录无效"
+   ],
+   [
+    "novosense-dsh:771 · start_user",
+    "返回已有地址，跳过初始化和新进程启动"
+   ]
+  ],
+  "visible": "终端显示已有 PID 和回环地址，start 不主动更新运行中的插件。",
+  "out": "原进程 PID 与有效端口，open 继续调用浏览器启动器。"
+ },
+ "plugins": {
+  "input": "个人 web 配置、底座离线清单及摘要、是否要求重新初始化。",
+  "steps": [
+   [
+    "novosense-dsh:776 · start_user",
+    "是否缺少 web 配置、指定了重装或发现插件不匹配？",
+    "只加载配置并生成市场策略，跳过初始化"
+   ],
+   [
+    "novosense-dsh:498 · init_user",
+    "只补齐缺失的个人配置和凭证文件，保护已有文件权限"
+   ],
+   [
+    "novosense-dsh:518 · init_user",
+    "加载站点和个人设置，生成离线市场策略，准备私有缓存"
+   ],
+   [
+    "novosense-dsh:522 · init_user",
+    "需要同步时解析清单、核对本地包、迁移配置并离线安装"
+   ],
+   [
+    "novosense-dsh:541 · init_user",
+    "设置默认语言，校验最终配置含全部标配插件，再写入摘要"
+   ]
+  ],
+  "visible": "需要安装时显示离线同步和校验结果，原个人配置与会话保留。",
+  "out": "已核对的 web 插件集合和个人插件指纹。"
+ },
+ "env": {
+  "input": "底座 site.env、个人 user.env 及进程中已有的环境变量。",
+  "steps": [
+   [
+    "novosense-dsh:280 · load_config",
+    "清除外部传入的管理员、站点 EDA 环境名表和仿真目录"
+   ],
+   [
+    "novosense-dsh:282 · load_config",
+    "已有站点文件是普通单链接文件，且未向其他用户开放写权限吗？",
+    "终止加载并报告站点文件异常"
+   ],
+   [
+    "novosense-dsh:288 · load_config",
+    "解析站点值，仅在未声明共享根时尝试从 shared-skills 反推"
+   ],
+   [
+    "novosense-dsh:294 · load_config",
+    "用合法的站点绝对路径导出 simulation 目录，再读取个人白名单字段"
+   ],
+   [
+    "novosense-dsh:300 · load_config",
+    "补入尚未设置的变量，应用实例池默认值、轮询和模型补丁设置"
+   ]
+  ],
+  "visible": "常规合并在内部完成，站点文件不安全或模型补丁不可读时会报错。",
+  "out": "站点限定的管理员和仿真目录，以及个人工作区、仿真目录、端口和环境偏好。"
+ },
+ "ports": {
+  "input": "命令行、环境、个人与站点的工作区及端口设置，用户名或 UID。",
+  "steps": [
+   [
+    "novosense-dsh:782 · start_user",
+    "按参数、环境、个人、站点和当前目录依次选定的工作区可进入吗？",
+    "报告工作区无效，停止启动"
+   ],
+   [
+    "novosense-dsh:785 · start_user",
+    "解析 DSH 首选端口，未指定时用用户偏移量落在默认 16000–21999 段"
+   ],
+   [
+    "novosense-dsh:608 · export_bridge_env",
+    "解析 Bridge 覆盖值或默认 26000–31999 段，再准备索引和缓存"
+   ],
+   [
+    "novosense-dsh:792 · start_user",
+    "解析 Canvas 指定值或默认 22000–25999 段，导出候选端口"
+   ],
+   [
+    "novosense-dsh:697 · tryPort",
+    "候选端口能在回环地址试绑成功吗？",
+    "指定 --port 时直接报错，否则遇占用或权限错误最多试 200 个候选"
+   ]
+  ],
+  "visible": "自动换端口时会提示，Canvas 和 Bridge 此时只是候选端口。",
+  "out": "工作区真实路径、DSH 监听端口及 Canvas、Bridge 候选值。"
+ },
+ "lookupIndexes": {
+  "input": "已解析的 IC 索引覆盖值、共享根、共享技能路径和底座目录。",
+  "steps": [
+   [
+    "novosense-dsh:623 · export_bridge_env",
+    "共享根为空且技能路径以 shared-skills 结尾时，取其父目录"
+   ],
+   [
+    "novosense-dsh:626 · export_bridge_env",
+    "是否还没有显式 IC 索引目录？",
+    "原样沿用指定目录，跳过自动查找"
+   ],
+   [
+    "novosense-dsh:628 · export_bridge_env",
+    "先查共享根再查底座，每处先找单库再找版本子目录中的 search.sqlite"
+   ],
+   [
+    "novosense-dsh:632 · export_bridge_env",
+    "首次命中后导出对应的 cadence-index 目录，结束查找"
+   ]
+  ],
+  "visible": "启动时只查文件是否存在，缺库不阻断启动，Spectre 手册另按产品查询。",
+  "out": "沿用或导出的 NOVOSENSE_CADENCE_INDEX_DIR，未命中时留空。"
+ },
+ "drive": {
+  "input": "个人仿真目录覆盖值、当前账号、共享挂载可用性和已有 Bridge 缓存设置。",
+  "steps": [
+   [
+    "novosense-dsh:637 · export_bridge_env",
+    "未指定 Bridge 缓存时优先采用个人仿真目录，拒绝公共根目录和软链父目录"
+   ],
+   [
+    "novosense-dsh:645 · export_bridge_env",
+    "未指定仿真目录时优先用 /simulation 下本人的 ai_sim，否则回退到 /var/tmp 下个人目录"
+   ],
+   [
+    "novosense-dsh:653 · export_bridge_env",
+    "保护仿真目录和 vb-cache，按需创建 ipc-tmp 并导出路径"
+   ],
+   [
+    "paths.ts:79 · resolveUserSimDir",
+    "插件先查个人指定目录，再试共享挂载，最后使用本机备用目录"
+   ],
+   [
+    "paths.ts:40 · ensurePrivateDir",
+    "最终目录属于本人、权限为 0700 且可读写进入吗？",
+    "拒绝不安全目录，显式路径失败不改用其他位置"
+   ]
+  ],
+  "visible": "默认静默准备目录，非法显式路径会报错，本机回退盘不能用于集群交接。",
+  "out": "个人仿真目录真实路径、VB_CACHE_DIR 和 VB_REMOTE_SCRATCH_ROOT。"
+ },
+ "register": {
+  "input": "工作区、DSH 端口、个人 web 插件配置和仿真目录环境。",
+  "steps": [
+   [
+    "novosense-dsh:806 · start_user",
+    "在工作区以 127.0.0.1 和 --no-open 启动 DSH web，输出写入个人日志"
+   ],
+   [
+    "index.ts:91 · apply",
+    "注册作业时区投影，解析个人仿真目录并补齐 Bridge 缓存和 IPC 目录"
+   ],
+   [
+    "index.ts:104 · apply",
+    "构造求解器、网表服务、实例池和环境服务，关联两类作业管理器"
+   ],
+   [
+    "index.ts:120 · apply",
+    "按会话解析工作区，登记可写目录与相应的撤销操作"
+   ],
+   [
+    "index.ts:194 · apply",
+    "依次注册仿真、Virtuoso、环境、批次、作业、Maestro 和资料工具"
+   ]
+  ],
+  "visible": "工具可供会话调用，此时尚未调用求解器或申请桌面实例。",
+  "out": "绑定会话权限的工具、作业服务、实例池和环境查询服务。"
+ },
+ "skip": {
+  "input": "插件已加载，个人 DSH 目录下不存在 simulation/jobs。",
+  "steps": [
+   [
+    "index.ts:268 · apply",
+    "检查个人 jobs 路径，缺失时略过后台 maestro.start"
+   ],
+   [
+    "sim-jobs.ts:406 · SimulationJobs.create",
+    "若先收到独立提交或作业管理请求，按需启动作业服务"
+   ],
+   [
+    "maestro-jobs.ts:73 · MaestroJobs.start",
+    "若先收到 Maestro 请求，先启动共用写入服务，再初始化 Maestro 存储"
+   ]
+  ],
+  "visible": "空闲启动不扫描作业，允许尚未创建个人作业索引。",
+  "out": "已注册但尚未初始化的作业服务，等待首次提交或管理请求。"
+ },
+ "health": {
+  "input": "新启动的后台进程 PID、端口、工作区、插件摘要和本次日志起点。",
+  "steps": [
+   [
+    "novosense-dsh:716 · record_process",
+    "记录启动时刻、工作区、底座和插件指纹，依次写入端口和 PID"
+   ],
+   [
+    "novosense-dsh:823 · start_user",
+    "在 30 秒内轮询进程身份和本次新增日志里的回环地址"
+   ],
+   [
+    "novosense-dsh:672 · http_ready",
+    "请求本机 /favicon.svg，是否返回 HTTP 200 且进程仍存活？",
+    "继续轮询，超时失败，端口冲突退出时未固定端口可重试"
+   ],
+   [
+    "novosense-dsh:859 · start_user",
+    "结束启动跟踪，打印就绪端口和浏览器入口"
+   ]
+  ],
+  "visible": "后台就绪后打印本机端口，超时或提前退出会提示排查日志。",
+  "out": "通过进程身份、启动日志和 HTTP 探活的个人 DSH 地址。"
+ },
+ "browser": {
+  "input": "open 已启动或复用本人的服务，携带底座路径和当前桌面环境。",
+  "steps": [
+   [
+    "novosense-dsh:1035 · open_user",
+    "释放启动锁后，以 --dsh --detach 调用浏览器启动器"
+   ],
+   [
+    "novosense-firefox:233 · 主流程",
+    "读取本人的 DSH 登录地址，准备独立的 Firefox profile"
+   ],
+   [
+    "novosense-firefox:325 · check_x11_display",
+    "图形模式下 DISPLAY 已设置且可用的 X11 探测通过吗？",
+    "提示回到可访问桌面的终端或手动打开地址"
+   ],
+   [
+    "novosense-firefox:712 · 主流程",
+    "便携模式能取得本用户、本 DISPLAY 的会话锁吗？",
+    "提示已有 Firefox 或输入法会话"
+   ],
+   [
+    "novosense-firefox:858 · 主流程",
+    "启动私有 D-Bus 和 IBus，等待雾凇拼音就绪，再通过私有首选项交给 Firefox 登录"
+   ]
+  ],
+  "visible": "便携输入法就绪后请求打开 Firefox，桌面或会话锁失败不停止 DSH。",
+  "out": "使用个人 profile 和本机登录入口启动的 Firefox 进程。"
+ },
+ "firstQuery": {
+  "input": "sim_environment 的 action、队列和本人账号，或独立提交与 Maestro 规划触发的查询。",
+  "steps": [
+   [
+    "sim-environment.ts:103 · SimulationEnvironment.query",
+    "解析请求，独立集群提交使用 preflight，Maestro 集群规划使用 refresh"
+   ],
+   [
+    "sim-environment.ts:111 · SimulationEnvironment.query",
+    "加载站点和拓扑，筛选分区，读取本人历史配额"
+   ],
+   [
+    "sim-environment.ts:118 · SimulationEnvironment.query",
+    "需要实时信息且快照内有目标分区吗？",
+    "list 只读已有信息，队列未命中时返回缺失状态"
+   ],
+   [
+    "sim-environment.ts:58 · SimulationEnvironment.observe",
+    "仅 resources 可复用同条件下不足 15 秒的结果，refresh 和 preflight 可合并在途请求"
+   ],
+   [
+    "sim-environment.ts:73 · SimulationEnvironment.observe",
+    "需要新读数时并行查实时节点和本人配额，两者成功才保存权限与限额"
+   ]
+  ],
+  "visible": "可见拓扑时间、配额来源、分区状态和原因，个人查询不改写共享拓扑。",
+  "out": "按分区整理的权限、核数、配额、观测时间及预检选中的队列。"
+ },
+ "firstEDA": {
+  "input": "明确指定的桌面目标、托管会话请求，或已准备好的本机 Spectre 运行记录。",
+  "steps": [
+   [
+    "index.ts:257 · apply",
+    "助手按请求选择入口，只有明确要求操作桌面时才查桌面连接"
+   ],
+   [
+    "virtuoso-guard.ts:506 · probeVirtuosoConnection",
+    "桌面请求解析 Bridge 目标，目标明确时调用 Python 探测 CIW 和实际版本"
+   ],
+   [
+    "virtuoso-pool.ts:1581 · createVirtuosoEnsureSessionTool",
+    "托管请求按会话、工作区、cds.lib 和 EDA 环境名申请或复用实例"
+   ],
+   [
+    "spectre.ts:817 · SpectreService.executeLocal",
+    "独立本机请求先取并发名额，按运行记录中的环境脚本组装命令"
+   ],
+   [
+    "spectre.ts:829 · SpectreService.executeLocal",
+    "在本次仿真文件目录启动 Spectre，监控超时与输出活动"
+   ]
+  ],
+  "visible": "各入口只执行所选操作，分别显示连接诊断、实例租约或求解日志。",
+  "out": "对应请求的实例身份与版本、托管实例 ID，或受控求解进程及其结果。"
+ },
+ "active": {
+  "input": "启动时发现个人 jobs 目录，已有主机名、UID、仿真文件目录和活动指针。",
+  "steps": [
+   [
+    "maestro-jobs.ts:73 · MaestroJobs.start",
+    "先启动共用写入服务，进入独立作业恢复"
+   ],
+   [
+    "sim-job-store.ts:192 · JobStore.start",
+    "按个人索引根和 UID 取得本机写锁，初始化目录并识别旧版记录"
+   ],
+   [
+    "sim-job-archive.ts:152 · JobArchive.activeIds",
+    "遍历本机 Spectre 指针，核对运行编号、UID、主机与仿真目录"
+   ],
+   [
+    "sim-job-store.ts:206 · JobStore.start",
+    "读取活动作业，按批次清单补齐成员和缺失指针，核对双向关联"
+   ],
+   [
+    "sim-jobs.ts:97 · SimulationJobs.start",
+    "完成待取消记录，将无法接管或缺提交依据者标为中断，取消已停批次待派发项"
+   ]
+  ],
+  "visible": "后台恢复，旧本机在途任务可能显示 interrupted，已停批次未派发项显示 cancelled。",
+  "out": "本登录机可核对的独立作业、完整批次及仍待派发的成员。"
+ },
+ "restore": {
+  "input": "已筛选的独立在途任务和待运行批次，以及本机 Maestro 活动指针。",
+  "steps": [
+   [
+    "sim-jobs.ts:118 · SimulationJobs.start",
+    "有待派发成员时进入 tick，否则只核对在途集群任务"
+   ],
+   [
+    "sim-jobs.ts:235 · SimulationJobs.reconcile",
+    "按集群归组查询原作业，查询异常或缺回执时保留 unknown"
+   ],
+   [
+    "sim-jobs.ts:278 · SimulationJobs.tick",
+    "仅对有余量且无未知成员的批次补位，集群批次先复查上次选定的集群、账号、队列和版本"
+   ],
+   [
+    "maestro-store.ts:151 · MaestroStore.start",
+    "再按编号、UID、登录机和仿真目录筛选 Maestro 指针，保留未结束或待恢复、回收项"
+   ],
+   [
+    "maestro-jobs.ts:384 · MaestroJobs.refresh",
+    "定时读 Bridge 状态并核对原 History，缺 History 时仅非 status 操作追加对账"
+   ]
+  ],
+  "visible": "后台对账，无法确认的回执保留 unknown，受阻批次记录原因，不重复提交。",
+  "out": "更新后的原运行状态、批次剩余成员，以及待核实的 History 和恢复事项。"
+ }
+}
+const catalog=examples.concat(['install','topology','launch','resources'].map((part,i)=>({
+ key:'site'+i,title:['底座、安装与版本索引','发现分区与发布拓扑','个人服务启动与复用','首次查询与并发额度'][i],part,family:3,defaults:{}
+})))
+const domains=['独立 Spectre','ADE Maestro','检查与作业','部署与启动']
+function selectCase(x,opts={}){demo=x;siteMode=x.family===3;state={...x.defaults,...opts}}
+const task=()=>testCase(demo.part||'all')
+const A=(key,title,sub='',opts={})=>({key,title,sub,...opts})
+const T=(key,title,sub='',opts={})=>A(key,title,sub,{terminal:true,...opts})
+const X=(key,title,sub='',opts={})=>T(key,title,sub,{error:true,...opts})
+const Q=(key,title,...branches)=>({...A(key,title),question:true,branches})
+const B=(label,on,...items)=>({label,on:!!on,items})
+const pick=(key,val)=>({pick:{[key]:val}})
+const jump=key=>({jump:key})
+const acExample=()=>['sp','keep'].includes(demo.key)&&v('source')===1
+function liveChecks(){
+ return {...Q('topology','并行查询两类信息',
+ B('调度器',true,A('topology','对照队列的实际节点','scontrol · sinfo')),
+ B('本人账户',true,A('quota','查询本人的权限、核数上限和用量','fsquota -f json'))),parallel:true}
+}
+function spectreTree(){
+ const a=v('analysis'),s=v('source'),b=v('batch'),c=v('remote'),h=v('save'),bad=v('bad')
+ const fault=c&&!bad?v('fault'):0,late=v('seconds',15)>15
+ const rc=acExample(),batch=b&&c,byFile=s===0||s===3
+ return [
+ A('goal',rc?'RC 低通 · 测 −3 dB 截止频率':demo.title,rc?'1 kΩ · 1 pF · 交流输入 1 V':'用户给定的电路和测量条件'),
+ ...(s===2?[A('pdk','生成工艺器件的网表行','pdk_netlist_gen → netlist_line')]:s===3?[A('export','从原理图导出网表','export_netlist → input.scs')]:[]),
+ Q('count','AI 调用哪个工具？',
+ B('一份网表 · 可含扫频',!b,A('request','spectre_run','校验一次运行的参数',jump('sp'))),
+ B('多份独立网表',b,A('requestBatch','spectre_batch','读取清单，逐项检查 jobs',jump('batch30')))),
+ Q('oneSource','每份网表传了什么？',
+ B('只传路径',byFile,A('source','按文件路径准备读取','netlist_path',jump('dc'))),
+ B('只传网表内容',!byFile,A('inline',rc?'接收写好的 RC 网表':'接收完整网表文本','netlist_content',jump('sp'))),
+ B('两项都传或都没传',false,X('noSource','退回请求，未启动','必须且只能有一种输入'))),
+ Q('mode','mode 指定哪种留存方式？',
+ B('scratch · 默认草稿',!h,A('scratch','文件集中在个人仿真目录','工程里不写运行单',pick('save',0))),
+ B('experiment · 实验',h,A('experiment','工程留运行单，波形单独存','ai_sim/runs/…/run.json',pick('save',1)))),
+ Q('execution','本机还是集群执行？',
+ B('local · 默认本机',!c,Q('localArgs','带了集群专用参数吗？',
+ B('带了',false,X('localError','退回冲突的参数','如 local 同时指定 lab32')),
+ B('没有',true,A('local','选本次 EDA 环境','调用参数 → 工程 → 进程默认',['wrong','batch30'].includes(demo.key)?jump('bulk'):pick('remote',0)))),
+ Q('profile','命名环境校验通过吗？',
+ B('配置无效',false,X('profileError','报告名称或脚本问题','不改用另一套命名环境')),
+ B('校验通过或没指定',true,A('launchPlan','记录脚本或直接启动的计划','到求解时才尝试启动 Spectre')))),
+ B('cluster · 明确指定',c,A('program','核对每份的核数与本人账号','prepareCluster · 每份默认 1 核',pick('remote',1)),
+ A('sitePrograms','读站点配置，选定版本','核对 qsub 和 Spectre 程序'),
+ A('preflight','提交程序内部发起预检','environment.query · preflight'),
+ liveChecks(),Q('choose','有符合要求的队列吗？',B('有 · ready',true,A('selected','记下集群、账号、队列和版本','预检结束，开始计时 · 尚未提交')),B('无',false,X('notReady','返回具体原因，停止提交','明确冲突或缺少证据'))))),
+
+ Q('staging','是集群批次吗？',
+ B('否 · 本机或单份',!batch,A('freeze','分配编号，保存输入副本','input.scs · 记下引用文件和内容摘要'),A('initialRecord','发布初始运行单','.active + run.json')),
+ B('是 · 全批先暂存',batch,A('cross','逐项对照已验证共享根','源目录、链接、include'),
+ A('freeze','逐项分配编号，暂存输入副本','input.scs · 记录准备错误'),
+ Q('audit','全批输入检查都通过吗？',
+ B('是',!bad,A('audit','保留暂存的网表副本','准备登记',jump('batch30'))),
+ B('否',bad,X('blocked','合并问题，清理暂存','零登记 · 零派发',jump('wrong')))))),
+ ...(c?[Q('recheck','距预检结束超过 15 秒吗？',
+ B('是',late,Q('revalidate','队列、版本和权限仍可用吗？',
+ B('否',fault===1,X('recheckStop','中止准备，不提交',b?'清理暂存文件 · 未调用 qsub':'尝试标记取消 · 未调用 qsub')),
+ B('是',fault!==1,A('confirmed','继续用第一次选定的队列','账号、集群和版本也相同')))),
+ B('否',!late,A('skipCheck','沿用第一次预检结果','包括恰好 15 秒')))]
+ :[A('reuseRecord','本机无需重查集群','沿用已生成的运行单')]),
+ ...(c&&!b?[Q('slots','还能提交这一份吗？',
+ B('否',false,X('noSlots','核对占用后仍无名额','本次未提交')),
+ B('是',true,A('hasSlots','允许提交一份','实际开跑时间由队列决定')))]:[]),
+ A('publish',b?'登记各项，再保存批次清单':'为这次运行建立查询记录',b?'用 batch_id 找到各个 run_id':'按 run_id 查询状态'),
+ ...(b?[A('dispatch','按核数和并发上限分批提交','已排队和运行中的作业都占名额')]:[]),
+ ...(batch?[Q('refill','这一轮能继续提交吗？',
+ B('否',fault===6,X('paused','暂停提交余下的任务','已入队的继续 · 等待重新检查')),
+ B('是',fault!==6,A('nextJob','取下一份尚未提交的网表','按清单顺序逐项检查')))]:[]),
+ Q('runner','由谁启动求解器？',
+ B('本机进程',!c,A('localRun','核对输入副本，启动 Spectre','监测退出码、超时和日志停滞')),
+ B('集群节点',c,Q('submitCheck','这份作业能交给队列吗？',
+ B('否',fault===2,X('submitStop','本项报错，尚未提交',b?'error · 其他项仍可继续':'error · 查看 reason')),
+ B('是',fault!==2,A('qsub','生成脚本，调用一次 qsub','交给调度器，等待作业编号'))),
+ Q('receipt','能确认调度作业编号吗？',
+ B('是',fault!==3,A('queued','已入队，跟踪运行进度','用作业编号和唯一标签查调度记录')),
+ B('否',fault===3,X('uncertain','可能已入队，先查原作业','unknown · 不重复提交'))))),
+ Q('wait','本次调用要等待吗？',
+ B('本机单次默认等待',!c&&!b,A('wait','等待结束或达到等待时限','等待超时不会取消作业')),
+ B('其余默认异步',c||b,A('wait','先返回运行或批次编号','用 sim_job 查看进度'),A('status','按编号查询作业状态','未结束时继续查询或等待'))),
+ ...(c?[Q('nodeCheck','节点能读到未改动的输入吗？',
+ B('否',fault===4,X('nodeStop','节点未启动 Spectre','已提交 · 查调度状态与日志')),
+ B('是',fault!==4,A('nodeRun','按指定程序路径启动 Spectre','计算节点执行 cluster-run.sh')))]:[]),
+ Q('solve','进程和日志都正常吗？',
+ B('否',false,X('solveStop','检查退出原因和日志','区分运行失败、超时与取消')),
+ B('是',true,A('readVersion','从 spectre.out 读取版本',c?'下面与提交时指定的版本比较':'本机记录版本，不强制匹配'))),
+ ...(c?[Q('versionMatch','日志版本与申请的一致吗？',
+ B('否',fault===5,X('versionStop','本项记为 error','版本缺失或不符，不计成功')),
+ B('是',fault!==5,A('matched','主次版本相同','例如 SPECTRE231 对应 23.1')))]:[]),
+ Q('result','本次有非空波形文件吗？',
+ B('否',false,X('noWave','没有有效输出，记为 error','不能报告带宽或规格')),
+ B('是',true,A('result','保存运行结果，返回摘要','求解成功后还要测量'))),
+ A('waveform','AI 按返回路径读取波形',rc?'取频率、输入和输出，找 −3 dB 交点':'按本次测量目标取数'),
+ T('deliver',rc?'交付幅频曲线和截止频率':'交付测量结果与运行编号',rc?'理论核对约 158.78 MHz · 严格 −3 dB':h?'可从工程记录追溯':'结合原始数据说明测量条件')]
+}
+
+function sessionBranch(gui){
+ return Q('instance','是否点名已打开的桌面窗口？',
+ B('否 · 后台托管',!gui,A('session','为本次会话申请后台窗口','virtuoso_ensure_session',pick('ui',0)),
+ Q('session','有匹配且空闲的实例吗？',B('有',true,A('session','把空闲实例留给本次会话','核对活动与进程身份')),B('没有',false,A('session','检查名额，隔离启动','Xvfb · 版本不符则回收')))),
+ B('是 · 用户桌面',gui,A('gui','查本人的 Virtuoso 窗口','virtuoso_check_connection',pick('ui',1)),
+ Q('gui','唯一匹配且可以操作吗？',B('是',true,A('gui','绑定该桌面实例','核对 PID、CIW 与版本')),B('否',false,X('gui','需要选择窗口或解除占用','不切换后台')))))
+}
+function maestroTree(){
+ const gui=v('ui'),m=v('where'),cl=maeCluster(),k=v('kind'),change=m!==1&&v('change'),mix=m===1&&v('current')===2,edit=m!==1&&demo.key!=='switch'&&demo.key!=='icrp'
+ return [A('intent',demo.title,'目标是 ADE 的设计、Test 或现有设置'),sessionBranch(gui),
+ A('design','定位 Editing 会话和启用的 Test','库 / Cell / 视图 · Corner · 输出'),
+ Q('options','这次要改分析设置吗？',
+ B('沿用已有设置',!edit,A('design','读取设计当前状态','不触发 set_analysis')),
+ B('创建或调整',edit,A('options',['核对 AC 扫频模式','核对 STB 探针与扫频','核对瞬态激励和保存项','核对统计参数和种子'][k],'按 Test 定位分析'),
+ A('feedback','写入成功后触发只读回查','set_analysis → notify_analysis'),
+ A('inspectAnalysis','对照保存值与仿真候选字段','Maestro + ASI · inspect_analysis'),
+ Q('compare','能完成字段比较吗？',B('能',true,A('compare','把差异交还给 AI','如 Automatic 下未见 dec')),B('不能',false,A('unknown','保留未核实状态','可查匹配版本的手册'))))),
+ A('snapshot','maestro_run 获取会话快照','窗口归属、版本、策略和目录'),
+ Q('route','execution 如何决定执行位置？',
+ B('auto',!m,A('auto','按条件优先级选址','集群参数 → 交互 → 规模',jump('sweep'))),
+ B('current',m===1,Q('current','当前策略一致吗？',B('一致',!mix,A('current','保持 Local 或 LBS','不能覆盖资源',jump('ma'))),B('混用',mix,X('current','各 Test 执行位置不同，未提交','请明确运行位置',jump('mixed'))))),
+ B('显式位置',m>1,A('route',m===3?'指定 cluster':'指定 local 或 cluster','检查参数是否冲突'))),
+ A('capability','核对版本、模式与调用能力','IC · LSCS / ICRP · maeRunSimulation'),
+ Q('route','在哪里运行？',
+ B('本机',!cl,A('cpu','计算本机总核数','并行数 × 每作业核数',jump('maLocal')),A('resultsDir','核实 ADE 结果目录','结果目录还不存在时查父目录')),
+ B('集群',cl,A('lbs','刷新本人权限，查 LBS 策略','兼容记录与同名队列',jump('maCluster')),A('limit','每份能否放入单机，总数是否超额','过滤超额候选'),
+ Q('paths','采用哪种控制模式？',B('LSCS',!v('control'),A('paths','关闭本地 PSF，查共享根','首跑可暂无正式点目录',jump('maCluster'))),B('ICRP',v('control'),A('paths','还要核实网表目录','缺证据不提交',jump('icrp')))))),
+ Q('mutex','资源、目录和会话可用吗？',B('否',false,X('mutex','停止提交','查看资源、目录或会话冲突原因')),B('是',true,A('mutex','对照现有设置和本次要求','计算本次要改动的字段'))),
+ Q('change','需要临时改策略或线程吗？',B('沿用',!change,A('mutex','保留原配置','跳过备份与写入')),
+ B('需要',change,Q('confirm','允许改这次设置吗？',B('未确认',gui&&!v('ok'),X('confirm','返回变更预览，等待确认','confirmation_required',pick('ok',0))),
+ B('确认一致或托管',!gui||v('ok'),A('backup','备份后写入，再次核对','maestro-policy.json',pick('ok',1)))))),
+ A('ready','核对设计与设置，允许提交一次','ready → submission-started'),
+ Q('callback','一次调用后取得 History 吗？',
+ B('没有',false,X('callback','区分失败和回执不明','按原编号核对，禁止重发')),
+ B('有',true,A('callback','由 ADE 生成网表并管理作业','manifest.json · 完成回调'))),
+ ...(change?[A('revert','确认仍是原窗口，再恢复设置','保留用户并发改过的字段')]:[]),
+ A('status','按 run_id 找到本次 ADE 记录','完成标记不能证明测量合格'),
+ A('adePoints','按 Test、Corner 和点号找实际结果','input.scs · runObjFile · PSF'),
+ Q('measure','有完整的逐点测量证据吗？',
+ B('没有',false,X('measure','报告未核实或测量无效','不能推断规格已通过')),
+ B('有',true,T('measure','分别报告求解与规格结论','保留数值、限值和原始判定')))]
+}
+
+function envTree(k){
+ const pre=['preM','preS'].includes(k),ma=k==='preM',l=v('depth')
+ return [A('query','sim_environment 校验请求','浏览、刷新或投递前预检'),
+ A('site','读取站点和分区快照','集群名、修订号、个人偏好'),
+ Q('query','这次需要查实时资源吗？',
+ B('list · 只看缓存',!pre&&l===1,T('site','返回已有快照与配额来源','不触发实时采集',pick('depth',1))),
+ B('resources / refresh / preflight',pre||l!==1,
+ A('query',pre?'预检强制查询':l===2?'refresh 强制刷新':'resources 可复用 15 秒观察值','仅需更新时调用下方命令',pick('depth',2)))),
+ liveChecks(),
+ Q('version','查询的是哪一类证据？',
+ B('资源浏览',!pre,T('version','列出版本、配额和空闲量','配置版本与独立验证版本分列',jump('env'))),
+ B('独立预检',pre&&!ma,A('version','选择指定或唯一版本','独立记录排除 IC / ISR',jump('preS'))),
+ B('Maestro 预检',ma,A('inspect','核对实例、会话和策略','需要独立的 IC 兼容证据',jump('preM')))),
+ Q('admission','权限、资源和版本证据够吗？',
+ B('有明确冲突',false,X('admission','不允许提交 · blocked','例如账号无权使用该队列')),
+ B('满足预检条件',true,T('admission','ready · 尚未提交','文件依赖留待实际投递时核实')),
+ B('证据不足',false,T('admission','无法确认 · unverified','查缺失的权限或兼容记录')))]
+}
+function checkTree(){
+ const k=demo.key
+ const routes=[
+ ['环境与准入',['env','preS','preM'],'query','查队列、可用核数和版本'],
+ ['设计与资料',['docsIC','preview','gui','fork','draw'],'lookup','查手册、配置或连线'],
+ ['已有作业',['today','job','stop','measure','resume'],'manage','查进度、结果或取消'],
+ ['历史复盘',['stats'],'events','读取留存的会话事件']]
+ let body
+ if(routes[0][1].includes(k))body=envTree(k)
+ else if(k==='docsIC')body=[Q('lookup','查哪种产品的接口？',...['Virtuoso','Spectre','Python Bridge'].map((s,i)=>B(s,v('product')===i,A('lookup',['查看安装目录与具体版本号','选择独立的手册版本','核对补丁包与限定名'][i],['IC 标签 / ISR','SPECTRE 标签','wheel 签名'][i],pick('product',i))))),
+ Q('hits','版本一致且有命中吗？',B('是',true,T('hits','返回签名或正文出处','核对手册版本与索引来源')),B('否',false,X('hits','区分缺库、错版和零命中','不跨版本补答案')))]
+ else if(k==='gui')body=[A('gui','查桌面注册表与 PID','核实本人的进程和 CIW'),Q('gui','唯一且健康吗？',B('是',true,T('gui','可连接该窗口','不修改设计')),B('否',false,X('gui','报告窗口选择或占用问题','保留原窗口')))]
+ else if(k==='preview')body=[A('design','定位 RC_LPF_AC 与 AC 分析'),A('inspectAnalysis','只读当前配置及候选字段','不会重新启动仿真'),T('compare','区分已保存、当前候选与实跑','无本次网表或 PSF 时保留未核实')]
+ else if(k==='fork')body=[A('lock','检查 CellView 锁与编辑权限','只查锁与修改预检分开'),Q('lock','存在编辑冲突吗？',B('是',!v('lock'),T('lock','预检可能创建并排草稿','保留原图和锁',pick('lock',0))),B('否',v('lock'),T('lock','可在原图上编辑','此任务不改尺寸',pick('lock',1))))]
+ else if(k==='draw')body=[A('canvas','定位当前编辑器和器件 ID','识别电源网络与普通地'),A('model','回读 IN、OUT、电源和衬底','检查四端 MOS 的连接'),T('model','分别列出连线和模型问题','未导出时不要求有网表文件')]
+ else if(k==='stats')body=[A('events','逐帧读取并配对调用和回执','区分脚本失败与业务拒绝'),T('summary','按运行编号与累计状态去重','分开统计失败、取消和规格')]
+ else {
+ const i=['today','job','stop','measure','resume'].indexOf(k)
+ body=[A('manage','sim_job 核对操作和编号','批次、单项与列表各有范围'),
+ Q('manage','按什么范围取记录？',
+ B('自然日',i===0,A('today','按本轮时区确定 UTC 区间','按用户时区确定当天起止时间',jump('today')),T('group','先归组，再分页','跨日批次只算查询时段内的成员')),
+ B('原编号或 History',i===1||i===3,A('status','确认编号归属并查状态','保留原任务编号',jump('job'))),
+ B('取消待跑项',i===2,T('stop','取消尚未提交的作业','已排队和运行的作业继续',jump('stop'))),
+ B('重开后查批次',i===4,A('active','查原登录机的未结束任务','只在服务恢复时扫描',jump('resume')),T('restore','按原编号向调度器确认状态','不重复派发'))),
+ Q('status','要查进度还是测量结果？',
+ B('进度',i===1,T('logs','查原任务状态与日志','耗时与等待时间分开',jump('job'))),
+ B('独立 Spectre',i===3&&v('result'),T('waveform','取原始频率轴核对阈值','与 150 MHz 比较',{jump:'measure',pick:{result:1}})),
+ B('ADE History',i===3&&!v('result'),A('adePoints','找指定 History 的点','匹配 Cval 和 Test',jump('measure')),T('measure','取带宽与 1 GHz 比较','缺失点单独列出')))]
+ }
+ return [A('intent',demo.title,'对已有对象查询或操作，不启动新仿真'),Q('intent','用户要查什么？',...routes.map(([label,keys,key,title])=>B(label,keys.includes(k), (keys.includes(k)?A:T)(key,title,keys.includes(k)?demo.title:'切换到该类任务 ↗',jump(keys[0]))))),...body]
+}
+function setupTree(){
+ const part=demo.part,act=v('admin'),reuse=v('running')&&v('start')!==2&&(!v('same')||v('start')===1)
+ const build=[A('build','装配运行时、插件与离线包','空白家目录验证安装'),A('indexes','分别探测 IC 和 Spectre','缺安装可跳过，重名冲突停止'),
+ Q('deploy','摘要、权限和探测都通过吗？',B('否',false,X('deploy','中止发布','保留或恢复原安装')),B('是',true,A('deploy','发布只读底座','可先 stage，再 promote'))),
+ A('config','定义公共路径和命令','site.env → site-config.json'),Q('verified','运行时需要哪类站点证据？',
+ B('独立网表',true,T('verified','分区、版本与共享根','eda-compatibility.json')),
+ B('Maestro',true,T('approve','额外核对 IC 与批准策略','capabilities + job-policies')))]
+ const topo=[A('admin','核对站点身份、权限和旧快照','写入前获取发布锁'),Q('admin','执行哪个 cluster 命令？',
+ B('status',act===2,T('reuseCluster','仅读取快照状态','不创建、不刷新',pick('admin',2))),
+ B('discover',!act,Q('admin','快照有效且不足 7 天吗？',B('是',v('fresh'),T('reuseCluster','复用已有修订号','跳过采集',pick('fresh',1))),B('否',!v('fresh'),A('admin','缺失或过期，开始发现','损坏时报错',{pick:{admin:0,fresh:0}})))),
+ B('refresh',act===1,A('admin','强制重新采集','即使刚更新过也重新查',pick('admin',1)))),
+ A('name','对照唯一 ClusterName','scontrol show config'),A('membership','记录每个队列有哪些节点','sinfo -h -N'),
+ Q('shrink','旧分区或成员消失了吗？',B('没有',true,A('shrink','无需再查节点总数','空闲核数变化不影响节点清单')),B('有',false,A('shrink','逐分区复查 TotalNodes','数量不符保留原快照'))),
+ T('publishCluster','确认配置未变，替换节点清单','cluster-topology.json · revision + 1')]
+ const start=[A('boot','检查当前用户、个人目录和安装','清理环境冲突，获取启动锁'),
+ Q('boot','使用哪个启动入口？',...['open','start','restart'].map((l,i)=>B(l,i===v('start'),A('boot',['确认旧服务和插件是否仍匹配','只启动或复用个人服务','先停止本人的旧服务'][i],'novalab '+l,pick('start',i))))),
+ Q('reuse','进程身份和复用条件满足吗？',B('是',reuse,T('reuse','复用原端口，跳过初始化','open 继续请求打开浏览器',pick('running',1))),B('否',!reuse,A('plugins','核对插件摘要，缺失才同步','保留已有个人配置',pick('running',0)))),
+ A('env','合并站点和允许的个人配置','site.env → user.env'),A('ports','检查工作区，分配候选端口','DSH、Canvas、Bridge 分段'),
+ A('lookupIndexes','按优先级查已有手册索引','指定目录 → 共享根 → 底座'),
+ Q('drive','个人仿真目录选在哪里？',...['指定目录','共享挂载可写','未指定且挂载不可用'].map((l,i)=>B(l,v('drive')===i,A('drive',['个人指定路径','/simulation/mortal/ai_sim','/var/tmp/novalab-mortal/sim'][i],'确认为本人所有且只允许本人访问',pick('drive',i))))),
+ A('register','启动 DSH 并注册仿真工具','不启动求解器，不扫描集群'),
+ Q('active','有个人 jobs 索引吗？',B('有',!v('prior'),A('active','后台查找未结束的作业','按主机与运行身份恢复',pick('prior',0)),A('restore','确认已有作业，再提交剩余项','未知作业不重投')),B('没有',v('prior'),A('skip','推迟到第一次作业操作','不扫描旧任务',pick('prior',1)))),
+ A('health','写入进程信息并探活','dsh.pid · dsh.port · dsh.meta'),
+ Q('browser','是否通过 open 启动？',B('是',!v('start'),T('browser','检查图形环境，打开 Firefox','浏览器失败可与服务状态分开')),B('否',v('start'),T('health','返回个人服务地址','不主动打开浏览器')))]
+ const first=[Q('firstQuery','启动后第一个请求是什么？',
+ B('查资源',true,A('firstQuery','选择缓存或实时查询','浏览可缓存，预检重新观察')),
+ B('操作设计或求解',false,T('firstEDA','按需探测 EDA','实例、环境和许可分别核实'))),...envTree('env').slice(0,4),T('quota','核对 4 × 2 核需求与可用量','还要检查队列和单节点容量')]
+ return [Q('intent','要追踪哪个独立入口？',...[build,topo,start,first].map((body,i)=>{
+ const x=catalog[34+i],on=x.part===part
+ return B(['管理员 · 发布','管理员 · 拓扑','用户 · 启动','用户 · 按需'][i],on,(on?A:T)(['build','admin','boot','firstQuery'][i],x.title,on?'展开下方流程':'切换案例 ↗',jump(x.key)))
+ })),...({install:build,topology:topo,launch:start,resources:first})[part]]
+}
+
+// Each fork reserves an independent band. Only non-terminal leaves feed the join.
+function buildGraph(){
+ const nodes=[],edges=[],lines=[],width=1280
+ const tree=[spectreTree,maestroTree,checkTree,setupTree][demo.family]()
+ const weight=items=>Math.max(1,...items.map(n=>n.question?n.branches.reduce((w,b)=>w+weight(b.items),0):1))
+ function connect(a,b,label='',side=0){
+  const on=a.on&&b.on
+  const mid=a.y+Math.min(24,(b.y-a.y)/2)
+  lines.push({a,b,mid,on,label,side})
+ }
+ function layout(items,x,y,space,prev,on,label=''){
+  for(const n of items){
+   const long=n.title.length>17
+   n.w=n.question?310:Math.min(space-24,long?346:262)
+   n.h=n.question?96:long?88:76
+   n.x=x;n.y=y;n.on=!!on;n.id='n'+nodes.length
+   nodes.push(n)
+   if(prev){
+    connect(prev,{x,y,on,id:n.id},label)
+    for(const from of prev.leaves)edges.push({from,to:n,label})
+   }
+   label=''
+   prev={x,y:y+n.h,on,leaves:[n],id:n.id}
+   y+=n.h+46
+   if(n.terminal)return null
+   if(n.question){
+    const total=weight([n]),span=Math.min(space,total*333)
+    let left=x-span/2
+    const tails=[]
+    for(const b of n.branches){
+     const w=span*weight(b.items)/total
+     const tail=layout(b.items,left+w/2,y+16,w,prev,on&&b.on,b.label)
+     if(tail)tails.push(tail)
+     left+=w
+    }
+    if(!tails.length)return null
+    const bottom=Math.max(...tails.map(t=>t.y))
+    on=tails.some(t=>t.on)
+    if(tails.length===1&&tails[0].x===x){prev=tails[0];y=bottom+46;continue}
+    const merge={x,y:bottom+30,on,leaves:tails.flatMap(t=>t.leaves),join:true}
+    for(const tail of tails)lines.push({a:tail,b:merge,mid:merge.y,on:tail.on})
+    prev=merge;y=merge.y+32
+   }
+  }
+  return prev
+ }
+ layout(tree,width/2,22,width,null,true)
+ return {nodes,edges,lines,width,height:Math.max(...nodes.map(n=>n.y+n.h))+40}
+}
+
+const excerpts={
+ "count": [
+  "skills/corporate/ns-spectre-run/SKILL.md",
+  23,
+  "一个网表内扫多个点仍用 `spectre_run`。多份独立网表交给 `spectre_batch` 统一限流。"
+ ],
+ "route": [
+  "skills/corporate/ns-spectre-run/SKILL.md",
+  23,
+  "默认 `execution=\"local\"`，用户要求集群时才用 `execution=\"cluster\"`。"
+ ],
+ "batch": [
+  "plugins/novosense-sim/src/sim-job-tools.ts",
+  19,
+  "按清单派发一批独立 Spectre 仿真。每项有独立运行编号。默认本机后台运行，集群须明确指定。回执不明时请查询原批次，禁止直接重投。"
+ ],
+ "single": [
+  "plugins/novosense-sim/src/spectre.ts",
+  907,
+  "在本机或集群运行独立 Spectre 网表。异步提交返回 run_id 和任务状态，完成后返回波形、日志路径、仿真错误和 PDK 越界警告。优先于直接用 bash 调用 spectre。"
+ ],
+ "submit": [
+  "plugins/novosense-sim/src/spectre.ts",
+  910,
+  "执行位置，默认本机，集群任务不会回退到本机。"
+ ],
+ "submitBatch": [
+  "plugins/novosense-sim/src/sim-job-tools.ts",
+  29,
+  "默认 local，明确使用集群时选 cluster。"
+ ],
+ "local": [
+  "plugins/novosense-sim/src/spectre.ts",
+  953,
+  "仅本机可用。指定站点 NOVOSENSE_EDA_PROFILES 中已配置的命名 EDA 环境（如 ic618、ic251），优先于项目 .novalab/eda-profile 与默认环境。"
+ ],
+ "localBatch": [
+  "plugins/novosense-sim/src/sim-job-tools.ts",
+  43,
+  "仅本机支持的环境档位。"
+ ],
+ "scratch": [
+  "skills/corporate/ns-spectre-run/SKILL.md",
+  34,
+  "适合“跑一个反相器看看波形”“摸一下管子特性”“临时排个错”这类没要求多 Corner 回归或留档的请求。"
+ ],
+ "experiment": [
+  "skills/corporate/ns-spectre-run/SKILL.md",
+  39,
+  "只在用户明确要求**多 Corner/PVT 回归、版本对比、或出正式评审报告**时启用。"
+ ],
+ "mode": [
+  "plugins/novosense-sim/src/spectre.ts",
+  921,
+  "scratch（默认）只写外置热盘。experiment 将波形和日志写入热盘，将 run.json 写入 <workspace>/ai_sim/runs/<run_id>/。"
+ ],
+ "modeBatch": [
+  "plugins/novosense-sim/src/sim-job-tools.ts",
+  28,
+  "默认 scratch，正式实验用 experiment。"
+ ],
+ "deck": [
+  "plugins/novosense-sim/src/spectre.ts",
+  929,
+  "写入 input.scs 的完整 Spectre 网表文本，与 netlist_path 二选一。"
+ ],
+ "manifest": [
+  "plugins/novosense-sim/src/sim-job-tools.ts",
+  26,
+  "工作区或本人热盘内 JSON 清单，jobs 数组每项提供 netlist_path 或 netlist_content。上限 1000 项、4 MiB。"
+ ],
+ "inline": [
+  "skills/corporate/ns-spectre-run/SKILL.md",
+  52,
+  "单份传给 `spectre_run`（传 `netlist_path`，或草稿模式直接用 `netlist_content` 内联传入，连临时 `.scs` 文件都不用在工作区建）；本机多版本工艺站点可在 `pdk_netlist_gen`、`spectre_run` 或 `spectre_batch` 中传 `eda_profile` 指定档位。"
+ ],
+ "cluster": [
+  "skills/corporate/ns-spectre-run/references/cluster-fsched.md",
+  7,
+  "可先做只读预检，提交工具也会预检。"
+ ],
+ "preflight": [
+  "skills/corporate/ns-spectre-run/references/cluster-fsched.md",
+  13,
+  "仅 `ready` 且本人实时配额已核实才可投递。查看 `selected_queue` 和各分区 `reasons`。"
+ ],
+ "env": [
+  "plugins/novosense-sim/src/sim-environment-tool.ts",
+  12,
+  "只读查询集群、个人配额及余量。resources 分别列出站点配置和各分区已验证的独立 Spectre 版本，候选取交集。预检 Spectre 或 Maestro 的分区、版本与策略。不会启动实例、提交仿真或修改策略。仅在用户指定现有实例时读取会话。"
+ ],
+ "limits": [
+  "skills/corporate/ns-spectre-run/references/cluster-fsched.md",
+  22,
+  "| `threads` | 单作业核数。批次和集群默认 1，显式限制求解器线程数。多核时集群申请相同数量的单节点槽位。 |"
+ ],
+ "account": [
+  "skills/corporate/ns-spectre-run/references/cluster-fsched.md",
+  21,
+  "账号限本人 Linux 同名账号。版本填站点配置的精确标签，仅配置一个版本时可省略。"
+ ],
+ "queue": [
+  "plugins/novosense-sim/src/sim-environment-tool.ts",
+  22,
+  "分区原名，默认 auto，显式目标不会被替换。"
+ ],
+ "auto": [
+  "skills/corporate/ns-virtuoso-gui/references/maestro-run-and-export.md",
+  10,
+  "明确的集群参数优先于工作量提示。没有提示时工具结合已启用 Test、Corner、预期点数、种子与已有 LBS 策略选择。"
+ ],
+ "maestro": [
+  "plugins/novosense-sim/src/maestro-tool.ts",
+  24,
+  "默认 auto 自主判断。current 保持当前，local 本机，cluster 集群。"
+ ],
+ "current": [
+  "skills/corporate/ns-virtuoso-gui/references/maestro-run-and-export.md",
+  9,
+  "`execution=\"current\"` 原样沿用一致的 Local 或 LBS，仍校验资源、版本和路径，不能带策略或资源覆盖。"
+ ],
+ "wait": [
+  "skills/corporate/ns-spectre-run/SKILL.md",
+  23,
+  "只有本机单次默认 `wait=true`。其余默认提交后返回，保存 `run_id` 或 `batch_id`，用 `sim_job` 继续查询、等待或取消。"
+ ],
+ "threads": [
+  "plugins/novosense-sim/src/spectre.ts",
+  911,
+  "单作业线程数，正整数。设置后由工具传入 +mt=N，不能再通过 extra_args 指定线程数。"
+ ],
+ "threadsBatch": [
+  "plugins/novosense-sim/src/sim-job-tools.ts",
+  32,
+  "每项核数，默认 1。"
+ ],
+ "parallel": [
+  "plugins/novosense-sim/src/sim-job-tools.ts",
+  30,
+  "在途作业数上限，默认 8，排队和待核实作业占位。"
+ ],
+ "dispatch": [
+  "plugins/novosense-sim/src/sim-job-tools.ts",
+  31,
+  "整批使用的核数上限，默认每项线程数乘以并发数。"
+ ],
+ "instances": [
+  "skills/corporate/ns-spectre-run/SKILL.md",
+  15,
+  "操作原理图或从已有原理图导出网表时，切换到 `ns-virtuoso-gui`（默认走 `virtuoso_ensure_session` 后台静默托管 Xvfb，不碰用户桌面 GUI；仅用户明确要求操作已打开桌面 GUI 时才先调用 `virtuoso_check_connection`）。"
+ ]
+}
+// Calls are examples. Source extracts are checked against the installed tool definitions in the repository.
+const toolName=()=>v('batch')?'spectre_batch':'spectre_run'
+const historicalId='20261223T105208Z-6e11f12cbe095c7a'
+const taskFolder='/home/mortal/Workspace_IC261/virtuoso_workspace_test'
+const defaultScript='/opt/virtuoso-bridge-lite/cadence-env.sh'
+const spSkill='skills/corporate/ns-spectre-run/SKILL.md'
+const simSrc='plugins/novosense-sim/src/'
+const noReply='这一步在工具内部完成。成功时 AI 不会单独收到消息，出错时才从调用结果看到原因。'
+const trace=(input,steps,out,visible=noReply)=>({input,steps,out,visible})
+const inputKind=()=>[0,3].includes(v('source'))?'netlist_path':'netlist_content'
+function explain(n){
+ const k=n.key,rc=acExample(),b=v('batch'),cl=v('remote'),m=v('save'),tool=toolName()
+ const demoCall=tool+'('+[b?'manifest_path=…':inputKind()+'=…',m?'mode="experiment"':'',cl?'execution="cluster"':''].filter(Boolean).join(', ')+')'
+ const single='spectre_run 只接收一份独立网表。网表里可以有多个扫描点。'
+ switch(k){
+ case 'goal':return trace(task()[0],[
+  ['用户交给 AI 的信息',rc?'1 kΩ 和 1 pF 的连接关系、激励与扫频范围已给全。AI 可以直接生成完整网表。':b?'按清单或要求的多组条件准备多份独立网表。':v('source')===2?'需要真实工艺器件参数，先用 pdk_netlist_gen 生成器件行。':v('source')===3?'需要原理图中的电路，先用 Bridge 导出。':v('source')===0?'用户给了工程里的 .scs 文件，AI 可引用这份文件。':'AI 将用户给定的电路和测量条件写入完整网表。'],
+  ['工具调用示例',demoCall],
+  ['sim-job-input.ts:9 · common','程序接收工具名和结构化参数。分析语句写在网表中，由 Spectre 解释，工具没有限定四种分析。']],
+ '主图从工具入口追踪代码。需要延续已有 ADE Test 的设置和结果时，可切到 Maestro 案例。','技能和工具说明可供 AI 参考。这是代码路径示例，无法从这里断定某次对话读过哪些技能。')
+ case 'count':return trace('AI 按独立网表的份数选工具。程序按收到的工具名进入对应函数，后续并发由代码限制。',[
+  ['工具选择 · 一份网表',single+' 例如一次 AC 扫频得到 1,201 组电压值，仍只有一个运行编号。'],
+  ['工具选择 · 多份网表','30 份独立 RC 输入可放在同一份 manifest.json 的 jobs 数组里。spectre_batch 只接收清单路径和批次设置。'],
+  ['sim-jobs.ts:396 · run / batch','run 调用 singleInput.parse，batch 调用 batchInput.parse，随后都进入 create。']],
+ '本例进入 '+tool+'。批次也可能一次只运行一份。','由 AI 发出调用。程序不会根据频点数把一次运行改成批次。')
+ case 'request':return trace(single,[['spectre.ts:1056 · execute','从会话取得工作区，不允许通过工具传入任意环境脚本。'],['sim-jobs.ts:396 · run','用 singleInput.parse 检查字段和类型，缺省值为本机、草稿。'],['sim-job-input.ts:48 · singleInput','网表内容或文件路径只填了一项吗？','两项都填或都没填，返回参数错误。']], '参数通过后进入 create。实际文件还没有复制。')
+ case 'requestBatch':return trace('程序先检查批次参数，再从 manifest_path 读取一份 JSON 清单。',[
+ ['sim-jobs.ts:400 · batch','batchInput.parse 解析批次。默认 max_parallel=8，每项 threads=1。'],
+ ['sim-jobs.ts:411 · create','本机没有混入集群参数，核数预算够一份吗？','例如每份要 4 核，预算只有 2 核。程序在读取清单前就会拒绝。'],
+ ['sim-job-input.ts:108 · readBatch','清单在工作区或个人仿真目录内且不超过 4 MiB 吗？','拒绝读取越界或超大文件。'],
+ ['sim-job-input.ts:47 · sources','jobs 里有 1 到 1,000 项，每项只填一种输入吗？','指出清单格式或网表来源错误。']], '继续用同一组资源设置准备所有成员。集群文件路径在暂存时逐项核实。')
+ case 'oneSource':case 'noSource':return trace('AI 可以引用已有文件，也可以直接提供完整网表。两者都没传时，程序不会代写缺失的电路。',[
+ ['sim-job-input.ts:27 · deck','netlist_path 是文件名，例如 sim_inverter/inv_char.scs。netlist_content 是网表的全部字符，例如电源、元件、连线和分析语句。'],
+ ['sim-job-input.ts:46 · oneSource','恰好有一项吗？','两项同时有值会产生歧义。都没给就没有输入。单次返回 Provide exactly one of netlist_path or netlist_content。'],
+ ['sim-job-input.ts:47 · sources','批次对每个成员分别执行这项检查。不同成员可以使用不同来源。']],
+ k==='noSource'?'尚未启动 Spectre。':'本例使用 '+inputKind()+'。输入快照在后面的 stage 中生成。')
+ case 'inline':return trace(rc?'用户只描述了电路。AI 把它写成下面这样的完整 Spectre 网表，通过 netlist_content 传入。':b?'清单每项可直接包含完整网表字符串，无需额外保存一份 .scs 文件。':'AI 将整份网表传给 netlist_content。不能把“跑一下 RC 低通”这句自然语言直接当网表。',[
+ ['sim-job-input.ts:27 · deck','内容非空且长度不超过 8,388,608 个 UTF-16 码元吗？','空字符串或超长内容会被拒绝。此处不分析电路正确性。'],
+ ['sim-job-input.ts:46 · oneSource','省略 netlist_path，避免出现两份来源。'],
+ ['spectre.ts:639 · 后续 stage','到输入准备阶段才把这些字符写为 UTF-8 文件 input.scs。引用文件从快照位置解析。']],
+ '传入网表不需要已有文件。若设计条件不足，仍需从工程或用户处补齐。','AI 知道自己传入的文本。实际网表语法和许可问题由后续求解暴露。')
+ case 'source':return trace('AI 传的是 .scs 文件路径。相对路径从会话工作区解析，批次成员的路径也按工作区解析。',[
+ ['sim-job-input.ts:27 · deck','路径去除两端空白后须非空，不能同时传网表内容。'],
+ ['sim-job-input.ts:108 · readBatch','批次中，本机先检查源文件位置。集群把文件检查放到暂存阶段，便于一次列出多项问题。'],
+ ['spectre.ts:590 · 后续 stage','打开文件后核对真实路径，再把文件复制成 input.scs，原目录可供解析相对引用。']],
+ '程序还要验证文件是否真实存在、可读，以及是否位于允许的目录。')
+ case 'mode':case 'scratch':case 'experiment':{
+ const save=k==='mode'?m:k==='experiment'
+ return trace('“热盘”是个人仿真目录的项目叫法。网表快照、求解日志和波形通常很大，程序把它们放在这个目录里。它可以位于本机，也可以是共享挂载。',[
+ ['paths.ts:79 · resolveUserSimDir','插件启动时先看 NOVOSENSE_SIM_SCRATCH。指定了就校验该目录的属主和权限。'],
+ ['paths.ts:88 · 未指定目录时','优先尝试 /simulation/<用户名>/ai_sim，无法使用时回到 /var/tmp/novalab-<用户名>/sim。本机回退目录无法通过集群共享检查。'],
+ ['sim-job-input.ts:11 · common','工具没传 mode 就采用 scratch。选择哪台机器执行由 execution 另行决定。'],
+ ['spectre.ts:606 · stage',save?'experiment 把运行单放入工程，网表、日志和波形放入个人目录下该工程的子目录。':'scratch 把运行单、网表、日志和波形放在同一个运行目录。'],
+ ...(save?[['paths.ts:126 · projectKey','给每个工程的真实路径算一个 16 位目录名，让同名工程的波形分开存放。']]:[])],
+ '此处展示存放规则。完成输入准备后才有运行文件。实验模式也不会自动把波形、报告和原始设计全部归档。','完成后可从工具摘要的 run_json、log_path、raw_dir 找到实际路径。个人作业索引独立保存在 .novalab/dsh/simulation/jobs 下。')
+ }
+ case 'execution':return trace('独立 Spectre 只按 execution 分流。代码不读取用户原话，也不根据扫频点数、空闲 CPU 或文件大小自动改选集群。',[
+ ['AI 发出工具调用 · 当前主图',demoCall],
+ ['sim-job-input.ts:10 · common','省略 execution 就补 local。只有明确传 cluster 才请求集群。'],
+ ...(cl?[
+ ['sim-jobs.ts:415 · create','execution 是 cluster 吗？','进入本机参数检查，不调用调度器。'],
+ ['cluster-submit.ts:42 · prepareCluster','核对当前账号、程序版本和站点设置，然后调用 environment.query 做实时预检。']]:[
+ ['sim-jobs.ts:411 · create','execution 是 local 吗？','进入 prepareCluster，核对身份和站点，再做实时预检。'],
+ ['spectre.ts:601 · stage','通过本机参数检查后，用 resolveEdaProfile 确定加载哪套本机环境。']])],
+ cl?'本例调用 prepareCluster。预检不通过就停止，不回退本机。':'本例使用本机。不会调用队列查询、配额查询或 qsub。','AI 可以先单独调用 sim_environment 查资源。提交程序内部的预检没有单独的 AI 回合。用户要求集群而 AI 漏传 execution 且未传集群专用参数时，代码仍走本机。')
+ case 'localArgs':case 'localError':return trace('queue 是调度队列，account 是集群账号，spectre 是集群版本标签。三者都只用于集群。',[
+ ['sim-job-input.ts:10 · common','即使没写 execution，代码也会先填入 local。'],
+ ['sim-jobs.ts:411 · create','三项都省略了吗？','例如只填 queue="lab32"。程序返回“本机运行不接受集群参数 queue、account 或 spectre”，不启动仿真。']],
+ k==='localError'?'本次准备终止，没有为这次请求派发任务。':'本机用 eda_profile 选择已配置的环境。threads 是通用参数，本机也能使用。')
+ case 'local':return trace('一套 EDA 环境可以有一个名字，例如 ic261。环境脚本用来设置工具搜索路径等运行条件。这里选的是要加载的环境名，实际版本还要看日志。',[
+ ['eda-profile.ts:287 · resolveEdaProfile','先解析管理员的 NOVOSENSE_EDA_PROFILES。它是“环境名 → 脚本绝对路径”的对照表，格式错误会报错。'],
+ ['eda-profile.ts:295 · ① 本次调用','本次省略了环境名吗？','有 eda_profile 时选它。例如 ic261，跳过工程和进程默认值。'],
+ ['eda-profile.ts:300 · ② 工程文件','工程里没有配置文件吗？','读取工作区 .novalab/eda-profile 的唯一名称，如 ic251。空文件或多个名字会报错。'],
+ ['eda-profile.ts:304 · ③ 进程默认','进程也没设默认名吗？','取 NOVOSENSE_EDA_PROFILE 的值，例如 ic618。变量末尾没有 s。'],
+ ['eda-profile.ts:348 · 默认脚本','三个来源都缺省时才寻找默认脚本。找到的第一个可读脚本将用于启动。']],
+ '取第一个给出名字的来源，再查管理员对照表。三处都未指定时，进入默认脚本查找。','名称来源在程序内部解析。出错时返回所请求的名字及原因。成功后可查 run.json 中的 eda_profile 和 eda_env_script。')
+ case 'profile':case 'profileError':return trace('这一步校验文件和权限。脚本能否执行成功、许可证能否取得，要到启动求解时才知道。',[
+ ['eda-profile.ts:312 · resolveEdaProfile','选中了环境名吗？','没有命名环境时，按下方默认脚本顺序查找。'],
+ ['eda-profile.ts:319 · profilesMap.get','对照表里有这个名字吗？','例如本次指定 ic261，但只配置了 ic251，返回 Unknown EDA profile。不会偷偷改用 ic251。'],
+ ['eda-profile.ts:74 · validateProfileScriptPath','脚本存在、可读且权限安全吗？','文件缺失、指向目录、所有人都可改写或上级路径不安全时拒绝。'],
+ ['eda-profile.ts:325 · 返回环境','保存选中的名称和脚本实际路径。']],
+ k==='profileError'?'报错后停止准备。':'未指定名字时，当前插件依次尝试 NOVOSENSE_EDA_ENV_SCRIPT、/opt/virtuoso-bridge-lite/cadence-env.sh、~/.bashrc.d/cadence.sh。一个都不可读就直接尝试启动程序。')
+ case 'launchPlan':return trace('本机环境选择完成，接下来才能准备运行目录。',[
+ ['spectre.ts:685 · stage','把可用的环境名与脚本写进运行记录。此时还没执行脚本。'],
+ ['paths.ts:236 · 后续 buildEdaCommand','有脚本时先加载脚本，再执行 Spectre。没有脚本时直接调用程序。'],
+ ['spectre.ts:829 · 后续 executeLocal','求解进程真正启动后，根据退出码和日志区分找不到程序、脚本失败或许可问题。']],
+ '下一步写入 input.scs。是否启动成功要到执行阶段核实。')
+ }
+}
+
+function clusterExplanation(n){
+ const inner=demo.family===0
+ const observed=inner?'此处是提交程序内部调用。通过就继续，失败时 AI 从提交工具的错误中看到原因。主动调用 sim_environment 才会单独得到资源或预检结果。':undefined
+ switch(n.key){
+ case 'program':return trace('prepareCluster 只允许用当前 Linux 登录账号提交。threads 是每份作业申请的线程数。',[
+ ['sim-job-input.ts:7 · positive','threads 是 1 至 65,536 的整数吗？','0、负数、小数或超过上限的值会在工具参数校验时被拒绝。'],
+ ['sim-jobs.ts:409 · create','集群省略 threads 时每份取 1。两份作业各用 2 核，同时执行需 4 核。'],
+ ['cluster-submit.ts:49 · prepareCluster','账号省略或与登录名相同吗？','当前用户是 mortal 却传入另一人的账号，返回“集群提交仅支持当前 Linux 用户”。'],
+ ['cluster-submit.ts:52 · loadSite','通过后才打开管理员维护的站点目录。格式合法还不代表配额足够。']],
+ '带着登录名和每份作业核数查站点配置。此时还没有提交到队列。',observed)
+ case 'sitePrograms':return trace('站点发布时指定 NOVOSENSE_SIMULATION_DIR。程序从这个共享目录获取集群配置。此处选择集群版本，和本机的 eda_profile 无关。',[
+ ['cluster-storage.ts:111 · loadSite','目录真实可用且权限符合站点要求吗？','未配置共享目录、目录是软链接或属主权限不可信都会拒绝。'],
+ ['cluster-storage.ts:141 · loadSite','读 site-config.json 和 cluster-topology.json，核对集群名。前者列程序路径，后者列队列和节点。'],
+ ['sim-environment.ts:36 · resolveStandaloneSpectre','传了版本或只配置了一个版本吗？','如果同时有 SPECTRE251 和 SPECTRE261，必须明确选一个。queue="auto" 不会代选版本。'],
+ ['cluster-submit.ts:29 · programs','能找到指定版本且程序可执行吗？','核对 sge_bin 下的 qsub、spectre_bins 对应的实际文件和权限。缺项或不可执行就停止。']],
+ '拿到版本后执行预检。qsub 是把作业交给调度器的程序，此时只核对路径。',observed)
+ case 'preflight':return trace('程序调用 environment.query，传入 action="preflight"、engine="spectre"、当前账号、队列、Spectre 版本和每份作业的线程数。',[
+ ['cluster-submit.ts:56 · prepareCluster','即便 AI 刚查过资源，真正提交时程序仍要预检。'],
+ ['sim-environment.ts:100 · query','查站点快照和 eda-compatibility.json。后一份记录说明哪些队列曾验证过哪个 Spectre 版本和共享目录。'],
+ ['sim-environment.ts:57 · observe','跳过 15 秒的浏览缓存，同时查询实时队列成员和本人的配额。']],
+ '两个查询都返回后，再按队列检查权限、版本、路径与核数。',observed)
+ case 'choose':return trace('队列只有同时满足本次请求和实际站点条件，才进入候选列表。',[
+ ['sim-environment.ts:162 · query','能证实当前有权提交吗？','明确无权会报告 access_denied。没有实时配额时无法确认，不使用旧缓存放行。'],
+ ['sim-environment.ts:172 · query','每份核数符合个人和单机限制吗？','个人限 8 核而申请 16 核，原因是 cpu_limit_exceeded。单节点装不下则是 single_node_capacity_exceeded。'],
+ ['sim-environment.ts:177 · query','版本、节点和共享目录匹配吗？','例如只验证了 /simulation，个人仿真目录却在 /home，可能返回 shared_path_unverified。/var/tmp 下的个人仿真目录会触发 local_scratch。'],
+ ['sim-environment.ts:251 · query','只对 ready 的队列排序。先看个人偏好，再比较是否可能排队、空闲核数，最后按名称排序。']],
+ '明确违反条件记 blocked，缺少验证记录记 unverified。没有 ready 队列时整体为 not_ready。',observed)
+ case 'selected':return trace('选中队列只是预检通过，调度器还没收到作业。',[
+ ['cluster-submit.ts:62 · prepareCluster','集群名、修订号、账号一致，配额是实时值吗？','站点更新或配额来源不可靠时停止，避免用旧信息派发。'],
+ ['cluster-submit.ts:74 · prepareCluster','返回实际队列、账号、版本、线程数和配额。批次还要确认个人仿真目录已验证共享。'],
+ ['sim-jobs.ts:419 · create','记下预检完成时间 checkedAt。在内存里的 header 保存集群名、登录账号、实际队列和版本。'],
+ ['sim-jobs.ts:500 · create','准备完输入再看过去了多久。超过 15 秒才按这四项重新检查，不重新自动选队列。']],
+ '进入网表快照准备。计算节点是否能读到具体引用，还要逐项检查。',observed)
+ case 'notReady':return trace('没有满足要求的队列，程序不会改投本机。',[
+ ['sim-environment.ts:242 · query','每个队列都有 state 和 reasons。例如 quota 未知和账号明确无权限是两类结果。'],
+ ['cluster-submit.ts:70 · prepareCluster','合并各队列的具体原因，抛出“集群预检未通过”。']],
+ '没有调用 qsub。','单独查预检可看到 partitions、selected_queue 和 reasons。正式提交失败时看到错误摘要。')
+ case 'quota':case 'topology':if(inner)return {...actions[n.key],visible:observed};break
+ }
+}
+function traceFiles(n){
+ const k=n.key,r=runKey||'<run_id>',dir=hot+'/',site=sitePath+'/'
+ if(['goal','count','oneSource','noSource','localArgs','localError','execution'].includes(k))return ['不写文件','用对话中的工具名和请求参数核对这一步。',[]]
+ if(['scratch','experiment','mode'].includes(k)){
+ const exp=k==='mode'?v('save'):k==='experiment'
+ const root=dir+(exp?'<项目键>':'scratch')+'/'+r+'/'
+ return ['本例预期位置',exp?'第一个文件在工程里。其余文件在个人仿真目录，项目键可通过运行记录或只读命令确定。':'下面是本机 wslui 目录示例。求解启动后才可能出现日志和波形。',[(exp?taskFolder+'/ai_sim/runs/'+r+'/':root)+'run.json',root+'input.scs',root+'spectre.out',root+'spectre.raw/']]
+ }
+ if(['local','profile','profileError','launchPlan'].includes(k))return ['按需读取','工程文件是可选的。脚本只加载实际选中的一份，下面列出本机可能读取的位置。',[taskFolder+'/.novalab/eda-profile',basePath+'/config/site.env',testHome+'/.novalab/user.env',defaultScript,testHome+'/.bashrc.d/cadence.sh']]
+ if(k==='program')return ['不写文件','当前账号来自运行服务的 Linux 用户，核数来自调用参数。没有生成单独的校验报告。',[]]
+ if(k==='sitePrograms')return ['读取已有','以下是本机 WSL 模拟站点的例子。程序版本从 spectre_bins 中选择。',[site+'site-config.json',site+'cluster-topology.json',lab+'/bin/qsub',lab+'/bin/spectre261']]
+ if(['preflight','selected','notReady','choose'].includes(k))return ['读取已有','对照队列、程序版本、验证有效期与共享目录。预检不会生成新的求解日志。',[site+'site-config.json',site+'cluster-topology.json',site+'eda-compatibility.json']]
+}
+
+function sourcesFor(n){
+ const b=v('batch'),k=n.key
+ const ids={
+ goal:['count',b?'batch':'single'],count:['count','single','batch'],request:['count','single'],requestBatch:['count','manifest'],
+ oneSource:['inline',b?'manifest':'deck'],source:['inline'],inline:['inline',b?'manifest':'deck'],noSource:['deck'],
+ mode:['scratch','experiment',b?'modeBatch':'mode'],scratch:['scratch',b?'modeBatch':'mode'],experiment:['experiment',b?'modeBatch':'mode'],
+ execution:['route',b?'submitBatch':'submit','cluster'],localArgs:['route',b?'submitBatch':'submit'],
+ local:[b?'localBatch':'local','inline'],profile:[b?'localBatch':'local'],program:['account',b?'threadsBatch':'threads','limits'],
+ sitePrograms:['account','queue'],preflight:['cluster','env'],choose:['preflight','queue'],query:['cluster','env'],admission:['preflight','env'],
+ dispatch:['count','parallel','dispatch'],wait:['wait'],route:['auto','maestro'],auto:['auto','maestro'],current:['current','maestro'],
+ instance:['instances'],gui:['instances'],session:['instances'],export:['instances']
+ }[k]||[]
+ return ids.map(id=>excerpts[id])
+}
+function stageOwner(n){
+ if(siteMode)return demo.part==='install'||demo.part==='topology'?'站点管理':'启动器与插件'
+ if(n.key==='goal'||n.key==='intent')return '用户任务'
+ if(['count','instance','options'].includes(n.key))return 'AI 选择调用'
+ if(n.key==='waveform'||n.key==='deliver')return 'AI 读取结果'
+ if(['request','requestBatch','query','snapshot','manage','pdk','export','lookup','gui'].includes(n.key))return '工具入口'
+ if(['feedback','compare','inspectAnalysis','callback','revert'].includes(n.key))return 'Bridge'
+ return '程序检查与执行'
+}
+function examplesFor(n){
+ const k=n.key,tool=toolName()
+ const env=[
+ ['本次指定','调用传 eda_profile="ic261"，工程写 ic251，进程默认 ic618','选 ic261。假设站点对照表中有 ic261=/apps/eda/ic261.sh，就去校验这个脚本。'],
+ ['工程指定','调用没传，工程写 ic251，进程默认 ic618','取 ic251。其他工程可以有各自的名称。'],
+ ['进程默认','调用没传，工程没有该文件，NOVOSENSE_EDA_PROFILE=ic618','取 ic618。这是运行服务进程里的默认值。'],
+ ['名字写错','本次指定 ic260，管理员只配置了 ic261 和 ic251','返回 Unknown EDA profile，不继续尝试其他名字。'],
+ ['都没指定','三个来源都没有环境名','尝试默认脚本。若仍找不到，就直接尝试运行 Spectre。']]
+ const target=[
+ ['默认本机','“跑一下这组 RC 仿真。” → '+tool+'(…)','缺省 execution 被解析成 local。没有集群查询。'],
+ ['明确集群','“把这组任务提交到 lab32。” → '+tool+'(…, execution="cluster", queue="lab32")','进入 prepareCluster。查不到合格队列时停止，不会回退本机。'],
+ ['漏传位置','用户说“上集群”，调用没有传 execution，也没传队列、版本和账号。','程序仍按 local 处理。要查是否漏传，请看调用参数。'],
+ ['参数冲突','execution="local" 同时传 queue="lab32"','在 create 中拒绝，连准备网表的阶段都不会进入。']]
+ const quota=[
+ ['符合条件','假设本人上限 8 核，单机可容纳 16 核，本次请求 2 核，其余条件通过。','分区为 ready，可进入候选。还可能排队。'],
+ ['超过配额','本人上限 8 核，申请 16 核，单机有 32 核。','blocked · cpu_limit_exceeded。机器装得下，但个人限额不足。'],
+ ['缺少依据','lab32 有空闲核，但该版本没在这个分区验证过。','unverified · combination_unverified。需要对应版本和节点的验证记录。']]
+ if(['profile','local','profileError','launchPlan'].includes(k))return env
+ if(['execution','localArgs','localError'].includes(k))return target
+ if(['quota','choose','selected','notReady','admission'].includes(k)&&demo.key!=='preM')return quota
+ if(['mode','scratch','experiment','drive'].includes(k))return [
+ ['草稿','同一次运行的 4 类文件放在一个目录。','个人仿真目录 / scratch / 运行编号 /　→　input.scs、spectre.out、spectre.raw/、run.json'],
+ ['实验','工程 / ai_sim / runs / 运行编号 /　→　run.json','个人仿真目录 / 项目键 / 运行编号 /　→　input.scs、spectre.out、spectre.raw/。复制运行单不会复制波形。']]
+ return ({
+ program:[['本人提交','登录名 mortal，省略 account，threads=2','按 mortal 查询每份 2 核。通过身份检查后还要看本人配额。'],['其他账号','登录名 mortal，account="colleague1"','拒绝使用其他账号，即使对方有空闲配额。'],['无效线程','threads=0 或 1.5','不是正整数。工具参数校验直接拒绝。']],
+ sitePrograms:[['仅一个版本','示例站点的 spectre_bins 只配置 SPECTRE261。','省略 spectre 时取 SPECTRE261，接着检查 qsub 与该版本程序。'],['多个版本','同时配置 SPECTRE251、SPECTRE261，queue="auto"。','要传 spectre 明确版本。自动选择队列不改变版本。']],
+ preflight:[['只查不投','AI 调用 sim_environment({action:"preflight",engine:"spectre",queue:"lab32",threads:2})','AI 可直接看到队列状态和原因。没有 run_id。'],['正式提交','AI 调用 '+tool+'，传入 execution="cluster"。','程序自己再预检一次。只有提交工具调用记录时，也可能已经查过集群。']],
+ selected:[['第一次确定队列','请求 queue="auto"，预检选中 nova01。','记住 nova01 和本次版本。如果准备花了 19 秒，第二次直接查 nova01，不会改选更空闲的队列。']],
+ revalidate:[['权限被撤销','第 0 秒有权限，第 19 秒原队列不再允许本人提交。','返回 access_denied，尚未调用 qsub。'],['空闲量变化','第一次空闲 32 核，第二次空闲 4 核。','只要权限和其他条件仍满足，空闲核数变化本身不会导致队列被换掉。']],
+ submitCheck:[['目录权限','登录机和计算节点都能看到 /simulation/mortal/ai_sim。','“共享”指两台机器能访问。“私有”指这次运行目录只允许本人进入。两个要求要同时满足。'],['申请 4 核','运行单申请 4 核，命令却带 +mt=32。','命令会让求解器开 32 个线程。拒绝这一份，不调用 qsub。'],['站点被改','预检后，管理员把 SPECTRE231 对应的路径改了。','站点配置内容已改变，本项记 error，不执行新程序。'],['模型变化','网表没改，但 include 引用的模型内容变了。','文件摘要不再匹配。重新提交之前需先确认模型变动。']],
+ versionMatch:[['版本相符','申请 SPECTRE231，日志显示 23.1.0.123。','主次版本匹配，继续检查波形。'],['版本不同','申请 SPECTRE231，日志显示 25.1.0.123。','即使退出码是 0 也记 error，保留日志供排查。'],['没有版本行','日志为空或无法识别。','simulator_version 为 unknown，集群结果不计成功。']],
+ slots:[['已有作业占满','本人上限 8 核，程序已提交两份各 4 核的作业。','再次核对，若都没结束，就不再送出新的单次任务。']],
+ audit:[['第 5 份输入有问题','第 5 份引用了 /tmp/model.scs。','登记前查出问题，30 份都不提交。affected_items 标明第 5 项。']],
+ submitStop:!v('batch')?[]:[['第 5 份目录权限错误','批次已经登记，提交第 5 份之前发现该目录权限为 755。','只把第 5 份标为 error。前 4 份继续，第 6 份仍可检查。']],
+ dispatch:[['预算限制','max_parallel=8，core_budget=8，threads=2','每份要 2 核，预算最多允许 4 份同时在途。还有个人限额和实际容量限制。'],['串行批次','30 份独立网表，max_parallel=1','只允许一份在途。批量提交不等于同时运行。']],
+ count:[['单次','1 份网表，100 kHz 到 100 GHz，每十倍频程 200 点，含两端。','1,201 个频点共用一个 run_id。'],['批次','30 份独立输入，每份 2 核，整批预算 8 核，最大并发 8。','登记后有一个 batch_id 和 30 个成员编号。按预算最多同时运行 4 份。']],
+ oneSource:[['网表内容','R1 (in out) resistor r=1k 是一行 Spectre 语句。','AI 将它和电源、电容、保存信号、分析语句拼成完整的 netlist_content。'],['文件路径','netlist_path="sim_inverter/inv_char.scs"','工具到工程里读文件，不需要再把内容传一遍。'],['输入不够','只说“跑我的放大器”，未提供网表，也没找到设计。','需要确定设计或取得足够的电路条件。只把自然语言直接传给求解器无法完成任务。']],
+ topology:[['成员变化','快照有 A、B 两台节点，实时只查到 A。','队列中的机器变了，原来的验证记录不能直接沿用。仅仅空闲核数改变没有这个影响。']],
+ cross:[['本机可读，节点不可读','网表引用 /tmp/model.scs，本机文件存在。','计算节点的 /tmp 独立，不能把本机可读当成集群可读。批次登记前报告受影响项。']],
+ route:[['本机调试','auto、workload="interactive"，无明确集群参数。','程序优先选本机，即使有多个设计点。'],['多点仿真','auto，无工作量提示，启用了 TT、SS、FF 三个角。','程序按多个 Corner 选集群。缺站点证明时可能停止。'],['沿用现状','current，两个启用的 Test 分别使用 Local 和 LBS。','策略不一致，不能按原设置确定一个目标，停止提交。']],
+ paths:[['LSCS 首跑','新建 Test 的正式点目录还没生成。','若已确认关闭 useLocalPsfDir 且共享结果根等条件通过，允许继续。'],['ICRP','无法核实本次网表目录。','此候选不通过。旧 History 里的网表不能证明本次目录。']],
+ compare:[['已保存，未进入网表','在实测的 IC26.1 AC 案例中，Automatic 下保存了 dec=200。','本次网表没有 dec，实测 51 个频点。切到每十倍频程 200 点后实测 1,201 点。']],
+ mutex:[['同一会话','上一个仿真还在使用临时切换的策略，新请求也想改这个会话。','停止提交并返回冲突的 run_id，避免两个作业互相覆盖设置。']],
+ session:[['复用窗口','后台已有空闲实例，库表和 EDA 环境也与请求相同。','确认进程仍是原来那一个，给本次会话保留使用权。其他会话不能抢用。']],
+ confirm:[['桌面变更','当前桌面用 Local，本次申请切到集群 LBS。','先返回 confirmation_required 和差异，尚未提交。确认后若设计已改变，需要重新确认。']],
+ ready:[['策略改变','预检完成后，另一个操作改了启用的 Test。','提交前发现与之前记录不同，记 failed，未调用 ADE 启动仿真。'],['提交标记已改名','ready 被改名为 submission-started。','说明提交动作已经开始。仍要根据请求句柄和 History 核对，不能据此判定求解成功。']],
+ active:[['重启后查作业','本机服务重启时发现批次尚未完成。','先用保存的主机名、账号和作业编号找回记录，不会把原任务再提交一次。']],
+ membership:[['成员变动','一台计算节点从队列中移除。','节点清单摘要会变。仅空闲核数变化时摘要不变。']],
+ reuse:[['再次打开','同一个人再次运行 novalab open。','若原服务仍健康、工作区和底座等配置一致，就使用原端口，无需再次启动服务。']],
+ wait:[['等待到期','工具等待 300 秒，作业仍在排队。','wait_timed_out=true。原任务继续，用原编号查询。']],
+ group:[['跨日查询','上海时间 00:30 创建的任务，UTC 日期仍是前一天。','按浏览器时区计算“今天”，跨两个 UTC 目录查找。批次只统计本次时间范围内的成员。']],
+ freeze:[['运行快照','原文件名是 inv_char.scs。','运行目录里的副本统一命名 input.scs。摘要用于检测输入是否改变，不代表电路正确。']],
+ result:[['求解成功','Spectre 正常退出并留下有效波形。','仍要按实际频率轴计算截止频率。求解成功不能证明规格已通过。']],
+ callback:[['回执丢失','Bridge 已经发出运行请求，随后连接中断。','按原 run_id 和 History 查证，不重复提交。']]
+ })[k]||[]
+}
+function caseBlock(n,index=0){
+ const rows=examplesFor(n)
+ if(!rows.length)return ''
+ const [label,before,after]=rows[index]
+ const tabs=rows.map(([txt],i)=>'<button data-variant="'+i+'" aria-pressed="'+(i===index)+'" class="'+(i===index?'sel':'')+'">'+esc(txt)+'</button>').join('')
+ return '<div class="sampleHead"><b>对照举例</b>'+(rows.length===1?esc(label):tabs)+'</div><div class="sampleBody"><div>'+esc(before)+'</div><strong>→</strong><div>'+esc(after)+'</div></div>'
+}
+function contextBlock(n){
+ const refs=sourcesFor(n)
+ const sources=refs.map(([file,line,body])=>'<div class="extract"><b>'+(file.endsWith('.md')?'技能原文':'工具说明')+'</b> '+esc(body).replace(/\x60([^\x60]+)\x60/g,'<code>$1</code>').replaceAll('**','')+'<code class="origin">'+esc(file)+':'+line+'</code></div>').join('')
+ const sample=caseBlock(n,examplesFor(n).length>1&&((n.key==='execution'&&v('remote'))||n.key==='experiment'||(n.key==='mode'&&v('save'))||(n.key==='count'&&v('batch')))?1:0)
+ return (sample?'<section id="sample">'+sample+'</section>':'')+(n.key==='execution'?'<div class="extraActions pathChoice"><button data-flip>主图改看'+(v('remote')?'本机':'集群')+'执行 →</button></div>':'')+(sources?'<details class="refs" '+(['execution','count','mode','local','program','route'].includes(n.key)?'open':'')+'><summary>AI 可参考的原文 · '+refs.length+' 处</summary>'+sources+'</details>':'')
+}
+function alternateInputs(){
+ return '<div class="evidence"><span class="caption">换一种电路来源</span>这些是取得电路的不同办法。最终交给独立 Spectre 的仍是文件路径或完整网表。<div class="extraActions"><button data-case="dc">已有 .scs 文件</button><button data-case="device">工艺器件生成</button><button data-export-case>从原理图导出</button><button data-case="autoAC">沿用 ADE Test ↗</button></div></div>'
+}
+function historyEvidence(n){
+ const source=n.key==='inline'||n.key==='request'||n.key==='freeze'
+ return '<div class="evidence"><b>本机历史样本 · '+historicalId+'</b><p>来自 2026 年 12 月 23 日的独立 RC 运行。以下是当时的文件内容，当前示例不会自动发起仿真。</p>'+(source?'网表快照 input.scs · 历史样本选用了 dec=200，用户原话未限制扫描密度。<pre>'+esc(deck)+'</pre>':'运行记录 run.json · 节选<pre>'+esc(JSON.stringify({mode:'scratch',execution:'local',eda_env_script:defaultScript,simulator_version:'26.1.0.427',elapsed_ms:1702,status:'ok'},null,2))+'</pre>')+'<button data-history-check>用历史编号核对 WSL 文件</button></div>'
+}
+
+const ref='ns-spectre-run/SKILL.md'
+const deck="// Ideal RC Low-Pass Filter AC Verification\nsimulator lang=spectre\nglobal 0\n\nparameters Rval=1k Cval=1p\n\nVin (in 0) vsource dc=0 mag=1 phase=0\nR1 (in out) resistor r=Rval\nC1 (out 0) capacitor c=Cval\n\nsave in out\nsaveOptions options save=selected\n\nac_sweep ac start=100k stop=100G dec=200"
+const semantic=(input,steps,out,visible='AI 依据任务原文、当前工程与技能说明选择下一步。此处没有 Host 工具回执。')=>({input,steps,out,visible})
+// These are illustrative inputs to the diagram. They never start a simulation.
+const routesDemo=[
+ ['正常提交','15 秒内完成准备，沿用预检结果','recheck'],
+ ['登记前拒绝','准备了 19 秒，原队列权限被撤销','recheckStop'],
+ ['提交前拒绝','运行目录权限为 755，其他用户能进入','submitStop'],
+ ['回执不明','调用 qsub 后，没收到能确认身份的编号','uncertain'],
+ ['节点启动失败','排队期间模型文件发生变化','nodeStop'],
+ ['版本不符','要求 23.1，实际日志显示 25.1','versionStop'],
+ ['批次暂停','前几份已入队，提交下一轮时权限变化','paused']
+]
+function jobExplanation(n){
+ const k=n.key,b=v('batch'),c=v('remote'),sec=v('seconds',15)
+ const rollback=b?'尝试清理整批未发布的网表副本，没有可查询的批次编号。':'已发布初始运行单，程序尝试把它改为 cancelled，注明“准备中止，未派发”。'
+ const held='调度器没有收到这一份作业。'+(b?'其他项仍可继续检查，已提交的作业不受影响。':'不会转到本机运行。')
+ switch(k){
+ case 'recheck':return trace('第一次集群预检通过后，程序记下时间 checkedAt。现在已经准备好输入，准备登记。示例耗时 '+sec+' 秒，包含等待其他登记操作完成的时间。',[
+ ['sim-jobs.ts:419 · create','预检完成时开始计时。集群名、本人账号、实际选中的队列和 Spectre 版本保存在内存里的 header。'],
+ ['sim-jobs.ts:496 · create','进入登记步骤，若请求已取消就停止。'],
+ ['sim-jobs.ts:500 · create','距首次预检结束超过 15 秒吗？','沿用之前的结果。恰好 15 秒也跳过这次查询，提交每一份作业前仍会检查文件。']],
+ sec>15?'本例超过 15 秒，重新检查集群环境和仿真条件。':'本例跳过第二次预检。'+(b?'下一步登记批次。':'下一步核算单次提交名额。'))
+ case 'skipCheck':return trace('第一次预检结果仍在 15 秒内，程序沿用当时的队列和版本。',[
+ ['sim-jobs.ts:500 · create','跳过第二次 prepareCluster，省去一次权限和配额查询。'],
+ ['cluster-submit.ts:254 · submitCluster','每份作业交给调度器前，仍会重新检查站点配置、命令和共享文件。']],
+ '单次先核算名额，批次先登记，再按预算分配名额。')
+ case 'revalidate':return trace('准备耗时超过 15 秒。程序重新检查集群环境和仿真条件。第一次若由 auto 选中 nova01，这次直接查 nova01。其他队列更空闲也不会换队列。',[
+ ['sim-jobs.ts:501 · create','将第一次保存的账号、队列、版本和每份线程数传回 prepareCluster。'],
+ ['cluster-submit.ts:52 · prepareCluster','配置仍能找到并执行指定程序吗？','结束准备，不调用 qsub。例如管理员移除了所选版本。'],
+ ['sim-environment.ts:162 · query','本人仍能用该队列和核数吗？','权限被撤销会报 access_denied。每份申请 4 核、上限变成 2 核会报 cpu_limit_exceeded。均未提交。'],
+ ['sim-environment.ts:185 · query','版本和仿真目录仍有验证记录吗？','缺少版本组合或目录验证就停止，不改投本机。这里只检查个人仿真目录，具体输入在提交前再查。'],
+ ['sim-jobs.ts:502 · create','集群、账号、队列和版本都没变吗？','即使新环境也可运行，只要这四项有一项变化，就报“准备期间集群目标已变更，未派发”。']],
+ '四项相同才继续。空闲核数可以变化，后面用新读到的配额计算可提交数量。','通过时不会单独回复。失败时返回原因。'+rollback)
+ case 'confirmed':return trace('第二次预检通过，且前后四项相同。',[
+ ['sim-jobs.ts:501 · create','保留新查到的核数上限、剩余量和最新站点配置摘要。'],
+ ['sim-jobs.ts:502 · create','继续使用第一次确定的集群、账号、队列和 Spectre 版本。']],
+ '单次检查是否还有提交名额，批次开始登记。此时尚未调用 qsub。')
+ case 'recheckStop':case 'noSlots':return trace(k==='noSlots'?'更新已有作业的状态后，仍没有足够核数再提交一份。':'例如准备了 19 秒，用户已被移出 nova01 的授权名单。',[
+ ['sim-jobs.ts:517 · create',rollback],
+ ['sim-jobs.ts:523 · create','返回失败原因。本次未派发，不会换队列或改用本机。']],
+ '本次准备结束，调度器没有收到作业。',k==='noSlots'?'当前账号在途作业已占满可用核数，未提交。':'例如集群预检未通过，原因含 access_denied。不会生成本次 qsub.log。')
+ case 'slots':case 'hasSlots':return trace('单次集群提交要给已入队、尚未结束的作业留出核数。',[
+ ['sim-jobs.ts:312 · availableSlots','同一集群、账号和队列中，计算还未结束的作业占了多少核。已排队但尚未运行的也要预留。'],
+ ['sim-jobs.ts:505 · create','名额不足时先查一次调度器，更新已结束作业的状态。'],
+ ['sim-jobs.ts:507 · create','更新后还能容纳一份吗？','停止提交。已有作业继续运行，本次运行单尝试按取消处理。']],
+ '如果该队列只有其他程序提交的作业占满了核数，仍允许提交一份排队。')
+ case 'refill':case 'nextJob':return trace('第一轮用登记前的检查结果。后续轮次只处理清单中尚未提交的成员，排队和运行中的成员不会重投。',[
+ ['sim-jobs.ts:277 · tick','批次未停止且有空位吗？','取消剩余项后不再提交。仅仅没有空位时等下一轮，不会标成失败。'],
+ ['sim-jobs.ts:282 · tick','已提交的每份都能确认状态吗？','有 unknown 时暂停，避免同一份作业重复进入队列。'],
+ ['sim-jobs.ts:284 · tick','原队列、账号和版本还能用吗？','按第一次的选择重新预检，失败或集群变化时保存原因，暂停新增提交。'],
+ ['sim-jobs.ts:326 · fill','按核数重新计算名额，依次选取 pending 成员。']],
+ '每份都要通过提交前检查。','用 batch_id 查 pending、queued、running、unknown 数量和 reason。')
+ case 'paused':return trace('举例，30 份中已经送出 4 份，后续轮次无法确认账号权限。',[
+ ['sim-jobs.ts:295 · tick','在批次记录中保存无法继续提交的原因。已入队的 4 份照常处理，剩下 26 份保持 pending。'],
+ ['sim-jobs.ts:302 · tick','只要还有待提交成员并且批次未停止，程序就会间隔一段时间重新检查。条件恢复后只处理尚未派发的项。']],
+ '查原 batch_id，等待恢复或按需取消剩余项。不要把 30 份全部重新提交。','批次可显示 blocked 和 reason。与登记前整批拒绝不同，这里已经有 batch_id。')
+ case 'submitCheck':return trace('每一份集群作业都要单独检查，即使准备只用了 1 秒。先核对站点和命令，再查运行目录和文件。任何一项不通过，这份作业都不会调用 qsub。',[
+ ['cluster-submit.ts:254 · loadSite','重新读取 site-config.json 和 cluster-topology.json。比较的是配置目录、配置内容和拓扑修订号，不比较瞬时空闲核数。'],
+ ['cluster-submit.ts:255 · submitCluster','站点配置和登录账号没变吗？','配置摘要或集群名变化，或账号不再是本人，报“预检后站点配置或账号发生变化”。'],
+ ['cluster-submit.ts:194 · validateArguments','命令与运行单的申请一致吗？','申请 4 核却传 +mt=32、换了队列或版本、改写输出位置都会拒绝。'],
+ ['cluster-submit.ts:260 · verifiedRoots','运行目录仍在已验证的共享盘吗？','按队列、节点组成、版本和有效期查允许的目录。/var/tmp 或指向未验证位置的链接都会被拒绝。'],
+ ['cluster-submit.ts:262 · submitCluster','是真实目录且只有本人能访问吗？','登录机与计算节点要能用同一账号访问。目录必须归本人，不能经软链接改道。755 允许其他用户进入，会被拒绝。700 满足权限要求。'],
+ ['cluster-submit.ts:265 · checkInputs','网表和引用文件仍可用吗？','源文件或父目录不在允许范围、输入副本是链接、模型文件内容变了，均拒绝提交。'],
+ ['cluster-submit.ts:268 · programs','两个程序仍能执行且不会覆盖文件吗？','找不到 qsub 或指定的 Spectre，或已有 spectre.raw、spectre.out、qsub.log，都停止。']],
+ '全部通过才生成计算节点要执行的脚本。','检查失败时本项为 error，查看 reason。'+held)
+ case 'submitStop':return trace('例如本次运行目录权限为 755。即便它在共享盘上，其他普通用户也能进入，不符合本程序对运行目录的要求。',[
+ ['cluster-submit.ts:263 · submitCluster','拒绝使用这个目录。程序不会替你改权限，也不会换到 /tmp。'],
+ ['sim-jobs.ts:356 · dispatch','调用 qsub 之前已经确定失败。记录该项为 error，并保存原因。']],
+ held,'按 run_id 查 reason，例如“集群运行目录必须是本人私有的真实目录”。这里已有登记记录，没有调度作业编号。')
+ case 'queued':return trace('调度器返回了与本次标签匹配的数字编号。',actions.receipt.steps.slice(1),'随后核对状态、运行时间和退出码。',actions.receipt.visible)
+ case 'uncertain':return trace('例如 qsub 已接单，但 10 秒内未返回标准回执。此时不能断定提交失败。',[
+ ['sim-jobs.ts:361 · dispatch','保存 unknown 和作业标签 job_tag，不再调用一次 qsub。'],
+ ['cluster-accounting.ts:104 · reconcile','通过集群、账号、队列、时间与标签查找唯一匹配的调度记录。确认后才更新状态。']],
+ '按原 run_id 查询。批次中存在这种作业时先暂停提交剩余项。','status=unknown，reason 说明回执不明。查不到唯一记录时仍保留 unknown。')
+ case 'nodeStop':return trace('作业已经提交。举例，模型文件在排队期间被更新，计算节点读到的内容和提交时不同。',[
+ ['cluster-submit.ts:191 · checkInputs','提交脚本记录了预期内容摘要。节点运行 sha256sum，发现不匹配。'],
+ ['cluster-submit.ts:305 · cluster-run.sh','校验命令失败，脚本退出。若挂载中断，甚至可能在读脚本之前就失败。']],
+ '按原编号核实调度结果。无法确认状态时保留 unknown，不能仅凭没有波形就重投。','查 scheduler_state 和 exit_code。qsub.log 可能为空，挂载失败时也可能不存在。')
+ case 'nodeCheck':case 'nodeRun':return trace('调度器已接单。下面是计算节点实际执行脚本的顺序，查询状态与节点运行可以同时进行。',[
+ ['cluster-submit.ts:305 · cluster-run.sh','节点能进入这次运行目录吗？','网络挂载中断时，可能连脚本都读不到。先查调度记录，qsub.log 也可能不存在。'],
+ ['cluster-submit.ts:191 · checkInputs','文件与提交时逐字节一致吗？','脚本用 SHA-256 对照输入副本和依赖。排队期间若模型内容改变，校验失败，脚本退出，不启动 Spectre。'],
+ ['cluster-submit.ts:305 · exec','使用站点配置中该版本的实际程序路径启动求解器。']],
+ '等待调度器报告结束，再核对退出码、日志和波形。','先查 scheduler_state、exit_code 和 qsub.log。校验失败时可能没有 spectre.out，不能据此推断作业从未提交。')
+ }
+}
+function finishExplanation(n){
+ const k=n.key,c=v('remote')
+ switch(k){
+ case 'solveStop':return trace('有些仿真留下了部分波形，但在结束前报错。先按运行编号核对原因。',[
+ ['spectre.ts:729 · finish','日志里有错误或不收敛时，即使进程正常退出也会标成 failed。'],
+ ['spectre.ts:768 · finish','保留退出码、停止原因、日志版本和已读到的错误。超时和主动取消各自保留相应状态。']],
+ '这次不继续判定指标。','查 status、exit_code、errors 和 termination_reason。')
+ case 'solve':return trace(c?'先由调度器确认这份作业已结束。状态不明时继续查原编号。':'本机进程退出时，程序收到退出码或停止原因。',[
+ ['spectre.ts:721 · finish',c?'调度器确认成功且退出码为 0 吗？':'进程正常结束吗？','记录失败、超时或取消原因。即便有部分输出，也不能判为成功。'],
+ ['spectre.ts:729 · finish','日志中没有错误或不收敛吗？','发现错误或不收敛则记 failed。查看 errors 和出问题的设计点。']],
+ '继续检查实际版本和波形。','按 run_id 查 status、exit_code、termination_reason 和 errors。')
+ case 'readVersion':return trace('程序在结束时从本次 spectre.out 的 Version 行读取实际版本。站点配置里的路径只能说明准备运行哪个程序。',[
+ ['spectre.ts:218 · scanSpectreLog','例如 Version 23.1.0.123 会提取 23.1.0.123，没读到时记为 unknown。'],
+ ['spectre.ts:768 · finish','把实际版本写到 run.json 的 simulator_version。']],
+ c?'集群还要求这次实际版本与提交时指定的版本相符。':'本机依赖所选 EDA 环境，没有强制比对版本。复现旧结果时可对照两次记录，日常调试直接检查波形。','用 sim_job 查 result 可见 simulator_version。')
+ case 'versionStop':return trace('本次申请 SPECTRE231。例如调度器报告成功，但日志写的是 Version 25.1.0.123。',[
+ ['spectre.ts:496 · matchesSpectreVersion','从日志提取 25.1，与申请的 23.1 不同。日志缺失或没有能识别的版本行时，也无法通过检查。'],
+ ['spectre.ts:737 · finish','将本项标为 error，保留诊断信息。即使已有波形，也不把这次结果算作成功。']],
+ '保留原文件用于排查。批次不把这份计入 completed。','按 run_id 对照 spectre、simulator_version 和 errors。')
+ case 'versionMatch':case 'matched':return trace('申请的版本来自运行单 spectre 字段，实际版本来自这次日志。只比较主次版本，补丁号可以不同。',[
+ ['spectre.ts:496 · matchesSpectreVersion','把日志中的 23.1.x 映射为 SPECTRE231。'],
+ ['spectre.ts:737 · finish','能读到版本且与申请相符吗？','没有日志、无法识别版本或申请 23.1 却读到 25.1，都记 error。即便退出码为 0 也不算成功。']],
+ '继续检查非空波形。','对照 spectre、simulator_version 和 errors。版本不同会给出期望值与实际值。')
+ case 'noWave':return trace('程序在本次 spectre.raw 目录没有发现非空波形文件。',[
+ ['spectre.ts:742 · finish','仅凭退出码为 0 不能把这份作业算作成功，状态改为 error。']],
+ '停止测量，检查保存信号的设置和本次日志。','查 errors 和 raw_dir。目录存在也可能是空的。')
+ case 'result':return trace('本次运行目录下的 spectre.raw 应包含非空波形文件。',[
+ ['spectre.ts:722 · finish',c?'集群正常退出后，短暂重试，等共享盘上的日志和波形变得可见。':'只读取本次运行目录，避免误用上一次仿真的数据。'],
+ ['spectre.ts:742 · finish','有非空波形文件吗？','本项记 error。即使程序返回 0，也不能给出本次带宽或上升时间。'],
+ ['spectre.ts:745 · finish','多个预期点仍标 unverified，需要逐点读取波形与测量结果。']],
+ actions.result.out,actions.result.visible)
+ }
+}
+function detail(n){
+ const k=n.key,rc=acExample(),a=n.analysis??v('analysis'),raw=task()[0]
+ if(demo.family===0){const item=jobExplanation(n)||finishExplanation(n)||explain(n)||clusterExplanation(n);if(item)return item}
+ if(n.parallel)return trace('程序同时向调度器和配额服务发出查询。两个分支都会执行，图中编号只表示阅读顺序。',[
+ ['sim-environment.ts:57 · observe','scontrol 核对集群名，sinfo 列出各队列当前有哪些计算节点。'],
+ ['sim-environment.ts:57 · observe','fsquota 查询本人能用哪些队列、核数上限和当前用量。']],
+ '结合两份结果判断每个队列是否可用。查不到实时权限，不能把旧配额当作本次提交依据。')
+ if(n.error&&n.key==='callback')return trace('ADE 的运行请求已经尝试发出，但没有收到可确认的 History。',[
+ ['maestro-jobs.ts:250 · launch','若能撤回尚未领取的 ready 文件，说明提交尚未开始，这次记 failed。'],
+ ['maestro-jobs.ts:250 · launch','若已进入提交且不能确认是否启动，就保留 unknown，防止重复启动。']],
+ '用原 run_id 查状态和设计记录。不能只因为没看到 History 就再跑一次。','查看 status、reason 和 History。')
+ if(k==='staging')return semantic('先看执行位置和输入份数，再决定何时写入运行单。',[
+ ['sim-jobs.ts:471 · create','是发往集群的多份网表吗？','本机或集群单次在准备输入时就写入 run.json。'],
+ ['cluster-batch.ts · stageClusterBatch','先暂存所有清单项。任一项有问题时，汇总问题，尝试清理未发布快照。']],
+ '只有集群批次走整批登记前检查。集群单项在实际派发时仍需校验。','普通准备无单独回执。集群批次被拒时可见受影响项和派发数。')
+ if(k==='initialRecord'||k==='reuseRecord')return semantic('初始运行单 run.json 记录这次使用的网表和目录。作业索引让你之后能用 run_id 找回这份运行单。',k==='initialRecord'?[actions.publish.steps[1],['spectre.ts · publishPrepared','初始运行单已可见，实际求解是否开始要等派发和进程证据。']]:[['sim-jobs.ts:495 · create','本机直接启动进程，无需查询队列和集群配额。'],['sim-jobs.ts · create','按单次或批次进入登记与派发。']], '下一步以运行编号建立个人索引。',actions.publish.visible)
+ if(k==='runner')return trace('程序读取已经登记的 execution，不会重新让 AI 选一次。',[
+ ['sim-jobs.ts:340 · dispatch','读取运行单并核对内容，若已被修改则标记 error。'],
+ ['sim-jobs.ts:353 · dispatch','本机通过 executeLocal 启动进程。集群通过 submitCluster 检查每份输入，再交给调度器。']],'本机和集群分别处理启动失败。不会自动换到另一侧。')
+ if(k==='publish'){
+ const batch=!!v('batch'),cluster=batch&&v('remote')
+ const rows=actions.publish.steps
+ return {...actions.publish,steps:[...(cluster?rows.slice(0,2):[]),...(batch?rows.slice(2,4):rows.slice(4))],out:batch?'记录所有编号后，按可用核数和并发上限逐项提交。':'单次直接派发，派发前保存本人的作业索引。'}
+ }
+ if(k==='freeze'){
+ const rows=actions.freeze.steps
+ const prep=v('source')===0||v('source')===3?actions.source.steps:actions.inline.steps.slice(1,2)
+ return {...actions.freeze,steps:[...rows.slice(0,2),['spectre.ts:611 · stage','分配 run_id，创建仿真文件目录。'],...prep,...rows.slice(3)]}
+ }
+ if(k==='intent'){
+  if(siteMode)return semantic(raw,[['入口选择','要追溯已安装的版本与来源吗？','按问题查看管理员采集、用户启动或按需资源读取。'],['运维边界','区分构建机产物、部署后的只读目录与运行时查询。']],'下面是各入口的代码过程。查看安装信息无需重新发布。','启动器与管理员命令的输出要通过终端或用户提供的记录才能进入对话。')
+  if(demo.family===2)return semantic(raw,[['任务目标','是创建一次新仿真吗？','从现有配置、资源、任务编号或会话取证。'],['新建任务','如需重跑，先明确是独立网表还是 ADE 会话。']],'本例只在所选操作范围内查询或管理原任务。')
+  if(demo.family===1)return semantic(raw,[['ns-virtuoso-gui/SKILL.md','要求在已有桌面窗口操作吗？','申请托管实例，避免占用工程师桌面。'],['桌面入口','核对注册实例和窗口状态后，绑定指定目标。']],'进入对应实例后再读 Editing 会话，不用独立网表的 mode 参数。')
+ }
+ if(k==='waveform'||k==='deliver')return semantic('本次返回的 raw_dir、分析类型、保存信号和测量条件。',[
+ ['后处理 · 读取 PSF','目标信号和横轴存在，范围足够吗？','报告缺少的输出或扫描范围，不编造指标。'],
+ ['后处理 · 计算',['算 20 log₁₀ |Vout/Vin|，用低频增益作参考。','定位目标边沿，并按用户阈值求交点的时间差。','区分幅度谱密度与功率谱密度，按频率积分后取有效值。','寻找 Vout − Vin 的过零点，插值求翻转电压。'][a]],
+ ['后处理 · 验证',a===0?'相邻频点夹住 −3 dB 阈值吗？':'实际数据覆盖测量区间吗？','报告范围不足或没有交点。'],
+ ['交付',rc?'对数频率插值，标出曲线交点。1/(2πRC) 约 159.15 MHz，对应 −3.0103 dB。':'列出测量结果、条件和原任务编号，注明未验证项。']],
+ rc?'严格 −3 dB 的理论值约 158.78 MHz。实测数值须来自该次波形。':'测量结论取决于 AI 选择的后处理方法和数据。','运行回执只给路径和诊断。AI 另行读取波形或取得脚本计算结果后，才能报告测量值。')
+ if(k==='instance')return semantic(raw,[['ns-virtuoso-gui/SKILL.md','点名用户桌面实例了吗？','走受管实例池，优先复用，不抢桌面。'],['virtuoso_check_connection','核对用户、进程、版本和窗口状态。']],'保留 instance_id，后续核对同一会话。')
+ if(k==='route')return semantic('execution、workload、queue、policy、spectre、当前策略、Test 与预期点。',[
+ ['maestro-plan.ts:100 · location','由程序选择执行位置吗？','current 需策略一致且不允许覆盖。显式 local 或 cluster 按指定的执行位置检查。'],...actions.auto.steps],'将确定的位置交给能力、资源和路径检查。','选址过程在 Host 内。缺少证据会收到具体拒绝原因。')
+ if(k==='change')return semantic(actions.mutex.input,[['maestro-jobs.ts · launch','策略、核数或线程需要修改吗？','保留已有绑定，跳过写入与恢复。'],['maestro-jobs.ts · launch','操作受管实例或已确认桌面差异吗？','返回 confirmation_required，不创建此次作业。'],['maestro_policy.py','按原快照备份，应用本次调整并回读。']],'继续核对一次提交的条件。',actions.confirm.visible)
+ return actions[k]
+}
+function evidence(n){
+ if(demo.family===0){const item=traceFiles(n);if(item)return item}
+ const alias={
+ skipCheck:'recheck',confirmed:'revalidate',slots:'recheck',hasSlots:'recheck',noSlots:'recheckStop',
+ refill:'dispatch',nextJob:'dispatch',uncertain:'receipt',queued:'receipt',nodeRun:'nodeCheck',nodeStop:'nodeCheck',
+ solve:'result',solveStop:'result',readVersion:'result',versionMatch:'result',matched:'result',versionStop:'result',noWave:'result',
+ requestBatch:'request',gui:'session',lookupIndexes:'indexes',deliver:'waveform',change:'mutex',instance:'session',}
+ if(n.key==='requestBatch')return ['读取已有','输入清单与执行后生成的批次索引不同。',['<工作区或个人仿真目录>/<manifest_path>']]
+ if(n.key==='request')return ['看回执','只检查单次参数，不要求输入清单。',[]]
+ if(n.key==='lookupIndexes')return ['读取已有','按指定、共享、底座顺序寻找现有 IC 索引。',[basePath+'/cadence-index/']]
+ if(['goal','independent','runner','staging','slots','hasSlots'].includes(n.key))return ['看请求','当前判断没有独立的输出文件。',[]]
+ if(['initialRecord','reuseRecord'].includes(n.key))return ['初始记录','检查初始运行单和临时活动标记，作业结束后标记会清除。',[clues().publish[2].at(-1),clues().freeze[2][0].replace(/input[.]scs$/,'.active')]]
+ if(n.key==='execution'||n.key==='route'||n.key==='intent')return ['无新增文件','核对请求及选项。判断本身不会产生运行单。',[]]
+ return clues()[alias[n.key]||n.key]
+}
+
+// Short questions keep the diamond readable. The exact predicate stays next to its source.
+const shortQuestions={
+  
+ build:{3:'离线安装成功吗？'},indexes:{3:'能预建索引吗？'},deploy:{0:'离线包完整吗？',3:'环境验收通过吗？'},
+ config:{2:'站点配置合法吗？'},admin:{0:'具备访问权限吗？',3:'旧快照有效吗？'},name:{0:'命令路径可信吗？',2:'集群名吻合吗？'},
+ membership:{2:'拓扑有效吗？'},shrink:{3:'两份记录一致吗？'},verified:{3:'仿真目录共享吗？'},approve:{0:'有唯一能力记录吗？'},
+ boot:{2:'能独占启动锁吗？',4:'底座组件齐全吗？'},reuse:{0:'确属本人服务吗？',1:'允许直接复用吗？',2:'端口记录可信吗？'},
+ plugins:{0:'需要初始化吗？'},env:{1:'站点文件安全吗？'},ports:{0:'工作区可进入吗？'},drive:{4:'目录权限合规吗？'},
+ health:{2:'服务仍存活吗？'},browser:{2:'图形环境可用吗？',3:'能取得会话锁吗？'},
+ session:{4:'实例空闲且匹配吗？'},design:{2:'唯一且可编辑吗？'},feedback:{1:'满足回读条件吗？',2:'选项可以比较吗？'},
+ compare:{2:'能比较此字段吗？',4:'候选中缺少此项吗？'},snapshot:{2:'允许编辑吗？',4:'策略快照完整吗？'},
+ auto:{0:'无集群提示吗？',1:'未指定交互吗？',2:'可默认在本机跑吗？'},
+ current:{0:'保留全部参数吗？',1:'策略类型一致吗？',3:'当前值符合目标吗？'},
+ capability:{0:'版本和接口可用吗？',4:'唯一且可调用吗？'},lbs:{1:'数据实时且一致吗？',3:'只有一个版本吗？',4:'有唯一批准策略吗？'},
+ limit:{2:'在资源限额内吗？'},paths:{1:'符合控制模式吗？',3:'路径可共享吗？',4:'挂载根一致吗？'},
+ cpu:{0:'无集群参数吗？',3:'本机容量足够吗？'},resultsDir:{1:'绝对路径规范吗？'},
+ mutex:{1:'允许调整吗？',3:'可与在途任务并存吗？'},confirm:{1:'确认摘要相同吗？'},
+ backup:{1:'可以安全切换吗？',4:'回读与目标相符吗？'},ready:{0:'设计和设置仍一致吗？',2:'提交条件仍相同吗？'},
+ callback:{3:'能锁定本次运行吗？'},revert:{0:'原实例仍在吗？'},adePoints:{4:'点和证据完整吗？'},inspectAnalysis:{3:'能解析本次回读吗？'},
+ topology:{2:'集群身份一致吗？'},quota:{1:'匹配唯一吗？'},query:{2:'实例参数合规吗？',3:'仅预检一项吗？'},
+ site:{3:'需要实时观察吗？'},inspect:{3:'实例与会话一致吗？'},lookup:{4:'版本唯一且匹配吗？'},
+ manage:{1:'编号符合操作吗？',2:'过滤条件合法吗？'},stop:{1:'原批次身份一致吗？'},
+ export:{2:'导出成功吗？',3:'网表包完整吗？'},pdk:{0:'数量和命名合规吗？'},inline:{0:'网表长度在限制内吗？'},
+ source:{1:'文件大小合规吗？',3:'真实路径获准吗？'},request:{2:'只传了一种输入吗？'},requestBatch:{3:'清单格式正确吗？'},
+ program:{0:'线程数在范围内吗？',2:'是本人提交吗？'},choose:{0:'有实时提交权限吗？',1:'申请的核数放得下吗？',2:'版本和路径匹配吗？'},
+ sitePrograms:{0:'站点目录可信吗？',2:'能确定唯一版本吗？',3:'两个程序可执行吗？'},profile:{2:'脚本权限安全吗？'},profileError:{2:'脚本权限安全吗？'},
+ selected:{0:'账号和站点信息一致吗？'},requestBatch:{1:'参数能执行吗？',2:'清单可读取吗？',3:'每项格式正确吗？'},
+ cross:{3:'真实目标共享吗？'},freeze:{0:'求解选项兼容吗？',1:'预期点有效吗？',3:'文件大小合规吗？',5:'真实路径获准吗？'},
+ audit:{1:'运行单一致吗？',2:'依赖可复现吗？',4:'所有指令已追踪吗？'},recheck:{2:'超过 15 秒吗？'},revalidate:{1:'程序可用吗？',2:'权限与核数足够吗？',3:'版本和目录已验证吗？',4:'四项仍相同吗？'},
+ submitCheck:{1:'配置和账号没变吗？',2:'命令符合申请吗？',3:'运行目录已验证吗？',4:'仅限本人访问吗？',5:'输入仍可用吗？',6:'程序和输出路径可用吗？'},
+ queued:{2:'能唯一确认作业吗？'},receipt:{0:'回执有效吗？',3:'能确认是哪份作业吗？'},
+ localRun:{0:'文件内容没变吗？'}
+}
+let graph,pathNodes,selected,zoom=1,autoFit=true,clip=[],drag
+const shape='<svg viewBox="0 0 310 96" preserveAspectRatio="none" aria-hidden="true"><polygon class="shape" vector-effect="non-scaling-stroke" points="155,1 308,48 155,95 2,48"/></svg>'
+const attr=s=>esc(s).replaceAll('"','&quot;')
+const num=i=>String(i).padStart(2,'0')
+function wires(){
+ const markers=['wire','main','warn'].map(t=>'<marker id="'+t+'" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="var(--'+t+')"/></marker>').join('')
+ let labels='',paths=''
+ for(const {a,b,mid,on,label} of [...graph.lines].sort((a,b)=>a.on-b.on)){
+  const target=graph.nodes.find(n=>n.id===b.id)
+  const tint=target?.error?'warn':on?'main':'wire',sign=Math.sign(b.x-a.x)
+  const r=Math.min(Math.abs(b.x-a.x)/2,10,mid-a.y,b.y-mid)
+  const d='M'+a.x+' '+a.y+(a.x===b.x?'V'+b.y:r?'V'+(mid-r)+'Q'+a.x+' '+mid+' '+(a.x+sign*r)+' '+mid+'H'+(b.x-sign*r)+'Q'+b.x+' '+mid+' '+b.x+' '+(mid+r)+'V'+b.y:'V'+mid+'H'+b.x)
+  paths+='<path d="'+d+'" stroke="var(--'+tint+')" stroke-width="'+(on?2:1.25)+'" '+(b.join?'':'marker-end="url(#'+tint+')"')+'/>'
+  if(label)labels+='<span class="edge '+(on?'on':'')+'" style="left:'+b.x+'px;top:'+(mid+16)+'px">'+esc(label)+'</span>'
+ }
+ return '<svg class="wires" width="'+graph.width+'" height="'+graph.height+'" fill="none" aria-hidden="true"><defs>'+markers+'</defs>'+paths+'</svg>'+labels
+}
+function scale(z,point){
+ const view=$('view'),x=point?.[0]??view.clientWidth/2,y=point?.[1]??0
+ const old=($('board').getBoundingClientRect().left-view.getBoundingClientRect().left)
+ const rx=(x-old)/zoom,ry=(view.scrollTop+y)/zoom
+ zoom=Math.min(1.6,Math.max(.22,z))
+ $('board').style.transform='scale('+zoom+')'
+ $('sizer').style.cssText='width:'+Math.ceil(graph.width*zoom)+'px;height:'+Math.ceil(graph.height*zoom)+'px'
+ $('zoom').textContent=Math.round(zoom*100)+'%'
+ view.scrollTo(rx*zoom-x,ry*zoom-y)
+}
+function fit(){autoFit=true;scale(Math.min(1,$('view').clientWidth/graph.width))}
+function focusNode(n){
+ const view=$('view')
+ view.scrollTo(n.x*zoom-view.clientWidth/2,(n.y+n.h/2)*zoom-view.clientHeight/2)
+}
+function paint(){
+ pathNodes=graph.nodes.filter(n=>n.on)
+ let count=0
+ $('board').innerHTML=wires()+graph.nodes.map(n=>{
+ const cls='node '+(n.on?'on ':'')+(n.question&&!n.parallel?'q ':'')+(n.error?'err ':'')+(n.terminal?'end ':'')
+ const badge=n.on?'<span class="badge">'+num(++count)+'</span>':''
+ return '<button id="'+n.id+'" class="'+cls+'" data-node="'+n.id+'" data-key="'+n.key+'" title="展开内部流程 · '+attr(n.title)+'" style="top:'+n.y+'px;left:'+(n.x-n.w/2)+'px;width:'+n.w+'px;height:'+n.h+'px">'+(n.question&&!n.parallel?shape:'')+badge+'<span>'+esc(n.title)+'</span>'+(n.sub?'<small>'+esc(n.sub)+'</small>':'')+'</button>'
+ }).join('')
+}
+function redraw(){
+ closeStep(false)
+ graph=buildGraph()
+ $('nav').innerHTML=domains.map((d,i)=>'<button data-case="'+catalog.find(x=>x.family===i).key+'" class="'+(demo.family===i?'sel':'')+'">'+d+'</button>').join('')
+ $('cases').innerHTML=domains.map((d,i)=>'<optgroup label="'+d+'">'+catalog.filter(x=>x.family===i).map(x=>'<option value="'+x.key+'">'+num(catalog.indexOf(x)+1)+'　'+esc(x.title)+'</option>').join('')+'</optgroup>').join('')
+ $('cases').value=demo.key
+ $('prompt').innerHTML='<b>用户原话</b>'+esc(task()[0])
+ if(demo.family===0&&v('remote')&&!v('bad')&&(v('fault')||v('seconds')===19)){
+  $('prompt').insertAdjacentHTML('afterbegin','<button class="faultNote" data-route="0">演示中 · '+(routesDemo[v('fault')]?.[0]||'重新预检')+' · 恢复默认路径</button>')
+ }
+ $('prompt').scrollTop=0;clip=[]
+ paint()
+ if(autoFit)scale(Math.max(.85,Math.min(1,$('view').clientWidth/graph.width)))
+ else scale(zoom)
+ $('view').scrollTo((graph.width*zoom-$('view').clientWidth)/2,0)
+}
+function go(key,opts={},keep){
+ const x=catalog.find(t=>t.key===key)
+ if(!x)return
+ if(x!==demo){runKey='';batchKey=''}
+ selectCase(x,opts)
+ $('modal').close()
+ redraw()
+ const anchor=keep&&graph.nodes.find(n=>n.key===keep&&n.on&&!n.question)
+ if(anchor)focusNode(anchor)
+ const hash='#'+x.key+'?'+new URLSearchParams(state)
+ if(location.hash!==hash){try{history.pushState(null,'',hash)}catch{ /* Embedded read-only previews may disable history. */ }}
+}
+function initial(){
+ const [key,params]=location.hash.slice(1).split('?')
+ const x=catalog.find(t=>t.key===key)||catalog[0],opts={}
+ for(const [k,i] of new URLSearchParams(params)){
+ if(k==='seconds'&&/^(15|19)$/.test(i)||k==='fault'&&/^[0-6]$/.test(i))opts[k]=Number(i)
+ else if(/^(?:save|batch|remote|source|analysis|bad|ui|where|kind|scale|current|change|control|ok|depth|product|lock|result|admin|fresh|start|running|same|drive|prior)$/.test(k)&&/^[0-3]$/.test(i))opts[k]=Number(i)
+ }
+ selectCase(x,opts)
+}
+function pathRow(p){
+ return '<div class="path"><code>'+esc(p)+'</code><button data-copy="'+(clip.push(p)-1)+'">'+(p.includes('<')?'复制模板':'复制路径')+'</button></div>'
+}
+function files(n){
+ const [tag,desc,paths]=evidence(n)
+ return '<div class="evidence"><span class="caption">'+tag+'</span>'+esc(desc)+paths.map(pathRow).join('')+'</div>'
+}
+const down=(yes=false)=>'<div class="down">'+(yes?'<b>是</b>':'')+'</div>'
+function targetBtn(n,label){
+ return '<button class="'+(n.on?'sel':'')+'" data-node="'+n.id+'">'+esc((label?label+' · ':'')+n.title)+' →</button>'
+}
+function nextOptions(n){
+ const edges=graph.edges.filter(e=>e.from===n)
+ return edges.map(e=>targetBtn(e.to,e.label)).join('')
+}
+function openStep(id){
+ const n=graph.nodes.find(t=>t.id===id)
+ if(!n)return
+ $('modal').close()
+ selected=n
+ const d=detail(n),i=pathNodes.indexOf(n),branch=!n.on
+ $('dock').hidden=false
+ $('pos').textContent=branch?'其他分支':('示例路径　'+num(i+1)+' / '+pathNodes.length)
+ $('heading').textContent=n.title
+ $('prev').disabled=i<=0&&!graph.edges.some(e=>e.to===n)
+ $('next').disabled=!graph.edges.some(e=>e.from===n)
+ const parents=graph.edges.filter(e=>e.to===n),from=parents.find(e=>e.from.on)||parents[0]
+ const into=from?'<div class="context">'+esc(from.from.title)+(from.label?'　→　'+esc(from.label):'')+'　→　'+esc(n.title)+'</div>':''
+ let html='<div class="entry">'+into+'<span class="caption">'+stageOwner(n)+'</span>'+esc(d.input)+'</div>'+contextBlock(n)
+ html+=timeControl(n)+termsFor(d)
+ if(demo.family===0&&v('remote')&&!v('bad')){
+  const route=routesDemo.findIndex(row=>row[2]===n.key)
+  if(route>0&&(!v('batch')?route!==6:true))html+='<div class="pathChoice"><button data-route="'+(n.on?0:route)+'">'+(n.on?'回到正常提交示例':'在主图高亮这条异常路径')+'</button></div>'
+ }
+ if(branch&&(n.jump||n.pick))html+='<div class="row" style="justify-content:center;margin-top:10px"><button class="strong" id="switch">切换到这条分支的示例 →</button></div>'
+ html+='<div id="internal">'
+ let yes=false
+ for(const [idx,[ref,action,alt]] of d.steps.entries()){
+  const [src,method]=ref.split(' · ')
+  const compact=alt&&action.length>15&&shortQuestions[n.key]?.[idx]
+  const prompt=compact||action
+  const fail=alt&&!['execution','local'].includes(n.key)&&(['submitCheck','revalidate','nodeCheck','slots'].includes(n.key)||/拒绝|失败|非法|不符|中止|停止|报错|错误|冲突|不提交|不启动|error|unknown|未提交|暂停/.test(alt))
+  html+=down(yes)+'<div class="flowline"><div class="anchor">'+(method?'<b>'+esc(method)+'</b>':'')+esc(src)+(compact?'<div class="condition">'+esc(action)+'</div>':'')+'</div><div class="'+(alt?'diamond':'unit')+'">'+(alt?shape:'')+'<span>'+esc(prompt)+'</span></div>'+(alt?'<div class="no"><i>否</i><div class="'+(fail?'fail':'')+'">'+esc(alt)+'</div></div>':'')+'</div>'
+  yes=!!alt
+ }
+ html+='</div>'
+ if(acExample()&&['inline','request','freeze','result','localRun'].includes(n.key))html+=historyEvidence(n)
+ if(demo.family===0&&['goal','oneSource'].includes(n.key))html+=alternateInputs()
+ html+=down(yes)+'<div class="ret"><span class="caption">'+(siteMode?'终端能看到什么':'AI 实际可见')+'</span>'+esc(d.visible)+'</div>'+files(n)
+ if(['compare','inspectAnalysis','feedback'].includes(n.key))html+='<div class="evidence">ASI 是 Virtuoso 用于访问仿真器设置的接口。它能列出当前候选字段，实际求解还要看网表和波形。 <button data-proof>查看七次 AC 实测</button></div>'
+ html+=down()+'<div class="outs"><span class="caption">'+(n.terminal?'这一支到此结束':'进入下一步')+'</span>'+esc(n.error&&demo.family!==0?n.title+'。'+n.sub:d.out)+'<div>'+nextOptions(n)+'</div></div>'
+ $('logic').innerHTML=html
+ $('inside').scrollTop=0
+ document.querySelector('.node.focus')?.classList.remove('focus')
+ $(n.id).classList.add('focus')
+ focusNode(n)
+ $('close').focus({preventScroll:true})
+}
+function step(dir){
+ if(!selected)return
+ const options=graph.edges.filter(e=>dir>0?e.from===selected:e.to===selected).map(e=>dir>0?e.to:e.from)
+ const target=selected.on?pathNodes[pathNodes.indexOf(selected)+dir]:(options.find(t=>t.on)||(options.length===1?options[0]:null))
+ if(target)openStep(target.id)
+ else $('inside').scrollTop=$('inside').scrollHeight
+}
+function closeStep(refocus=true){
+ $('dock').hidden=true;$('dock').classList.remove('max');$('expand').textContent='展开全屏'
+ if(selected){
+ $(selected.id)?.classList.remove('focus')
+ if(refocus){focusNode(selected);$(selected.id).focus({preventScroll:true})}
+ }
+ selected=null
+}
+function modal(title,html){
+ $('mt').textContent=title;$('mc').innerHTML=html
+ if(!$('modal').open)$('modal').showModal()
+ $('modal').scrollTop=0
+}
+function proof(){
+ modal('IC26.1 · 七次 AC 扫频实测','<p>同一 RC 电路，100 kHz 到 100 GHz。A、B 为两组独立设计。表中的点数取自频率轴。</p><table><thead><tr><th>设置</th><th>保存值</th><th>网表步进项</th><th>频点</th></tr></thead><tbody>'+readings.map(([s,f,n,saved])=>'<tr><td>'+s+'</td><td>'+saved+'</td><td><code>'+f+'</code></td><td>'+n+'</td></tr>').join('')+'</tbody></table><p>Automatic 下保存了 dec=200，输出网表没有 dec，实测 51 点。切到每十倍频程 200 点后，网表含 dec=200，六个十倍频程共 1,201 点。此处是留存的 AC 结果，其他分析需单独核实。</p><h3>既有验收记录 · 2026 年 12 月 23 日</h3><p>本机曾用模拟调度器和真实 Spectre 验证单次、回执丢失与批次重启。IC26.1 对照过 AC、STB 的网表。两点 RC 扫参得到 158.8 MHz 和 1.588 GHz，以 1 GHz 为限，前者未过、后者通过。</p><p>现场 IC25.1 ISR8.24 的 LSCS 新 Test 启动后才生成正式点目录。现场抽查的共享挂载包括 /home、/home/libman、/simulation 和 /apps。NovaLab 在生产集群从首跑到策略恢复的全程仍待验证。</p>')
+}
+function verify(){
+ const [,setup,focus]=task()
+ let body='<b>测试准备</b><p>'+esc(setup)+'</p><b>观察目标</b><p>'+esc(focus)+'</p>'
+ if(!siteMode&&!isRejected()&&pathNodes.at(-1)?.key!=='recheckStop'&&!(demo.family===2&&!['job','today','measure','resume','stop'].includes(demo.key))){
+ body+='<h3>按编号定位 · Rocky WSL</h3><div class="row"><input id="rid" placeholder="run_id" aria-label="运行编号" value="'+runKey+'"><input id="bid" placeholder="batch_id" aria-label="批次编号" value="'+batchKey+'"><button data-apply>代入</button><button data-reset>清空</button></div><div id="err" role="alert"></div><p>路径以本机 mortal 与 wslui 为例。尖括号是待核实的位置。页面不读取磁盘，复制命令到 WSL 可从个人索引找实际文件。只填批次时取首个成员。</p>'
+ if(runKey||batchKey)body+='<button data-copy="'+(clip.push(locateCommand())-1)+'">复制 WSL 只读核对命令</button><details><summary>查看命令</summary><pre>'+esc(locateCommand())+'</pre></details>'
+ }
+ body+='<h3>按示例顺序核对</h3>'
+ const seen=new Set()
+ for(const n of pathNodes){
+ if(seen.has(n.key))continue
+ seen.add(n.key)
+ body+='<details><summary>'+esc(n.title)+'　<span class="resultText">'+evidence(n)[0]+'</span></summary>'+files(n)+targetBtn(n,'内部流程')+'</details>'
+ }
+ modal('文件核对 · '+demo.title,body)
+}
+function find(q=''){
+ const hit=s=>s.toLowerCase().includes(q.trim().toLowerCase())
+ $('found').innerHTML=graph.nodes.filter(n=>hit(n.title+n.sub+JSON.stringify(detail(n))+JSON.stringify(evidence(n))+JSON.stringify(sourcesFor(n))+JSON.stringify(examplesFor(n)))).map(n=>targetBtn(n,n.on?'示例':'分支')).join('')+'<h3>其他测试任务</h3>'+catalog.filter(x=>x!==demo&&hit(x.title)).map(x=>'<button data-case="'+x.key+'">'+domains[x.family]+'　'+x.title+'</button>').join('')
+}
+function pathMenu(){
+ const current=demo.family===0&&v('remote')&&!v('bad')
+ const options=routesDemo.map(([name,desc],id)=>'<button data-route="'+id+'"><b>'+name+'</b><br>'+desc+'</button>').join('')
+ const exits=graph.nodes.filter(n=>n.error).map(n=>targetBtn(n,n.sub)).join('')
+ modal('分支演示与异常出口','<p>只改变图上的示例，不会运行命令。点击下方情景，沿高亮路径查看作业停在哪里。</p><div class="results"><h3>集群 Spectre · '+(current?'沿用当前任务':'切换到 30 份 RC 网表')+'</h3>'+options+'<button data-route="7"><b>整批拒绝</b><br>清单引用未验证的共享目录，零登记、零派发</button>'+(exits?'<h3>查看当前图的异常节点</h3>'+exits:'')+'</div>')
+}
+function showRoute(i){
+ const keep=demo.family===0&&v('remote')&&!v('bad')&&(i!==6||v('batch'))
+ const active=i===7?'wrong':keep?demo.key:'batch30'
+ const opts=i===7?{}:{...(keep?state:{}),fault:i,seconds:i===1?19:15}
+ go(active,opts)
+ const node=graph.nodes.find(n=>n.on&&n.key===(i===7?'blocked':routesDemo[i][2]))
+ if(node)openStep(node.id)
+}
+const terms=[
+ ['运行单','run.json 记录单次仿真的输入、目录和结果。登记后还能用 run_id 从个人作业索引找到它。'],
+ ['在途','程序已开始提交、尚未确认结束的作业。包括正在排队的作业。'],
+ ['指纹','程序把一组信息算成一个摘要，用来快速判断内容有没有改变。队列摘要比较节点组成，文件摘要比较实际文件内容。'],
+ ['共享根','允许登录机和计算节点共同访问的上层目录。例如 /simulation 下的项目文件，仍须检查实际路径和权限。'],
+ ['租约','本次会话暂时保留某个 Virtuoso 实例的使用权，防止其他会话同时操作。'],
+ ['History','ADE 为一次运行保存的历史记录。即使 Test 名相同，也要按本次 History 查网表和波形。'],
+ ['策略','ADE 的 Job Policy 决定作业交给本机还是集群，以及能并行跑几份、每份用多少核。'],
+ ['回读','设置写入后重新读取实际保存值。界面显示的设置还要与本次生成的网表核对。'],
+ ['快照','在某个时刻保存的一份副本。例如 input.scs 是提交时的网表副本，管理员保存的队列清单则记录当时有哪些机器。'],
+ ['对账','用原来的编号、账号和时间查调度器或 ADE，核对程序记录的作业是否真的提交、运行或结束。'],
+ ['活动指针','记录未结束作业位置的小文件。服务重启后可按它找回原作业，不用再提交一遍。'],
+ ['ISR','同一 Cadence 主版本下的补丁版本。Maestro 会核对相应接口是否支持当前版本。']
+]
+function termsFor(d){
+ const words=[d.input,d.visible,d.out,...d.steps.flat()].join(' ')
+ const rows=terms.filter(([word])=>words.includes(word))
+ if(!rows.length)return ''
+ return '<details class="refs"><summary>这一步的用词 · '+rows.map(([word])=>word).join('、')+'</summary>'+rows.map(([word,body])=>'<div class="extract"><b>'+word+'</b> '+body+'</div>').join('')+'</details>'
+}
+function timeControl(n){
+ if(!['recheck','revalidate','confirmed','skipCheck','recheckStop'].includes(n.key)||!v('remote')||v('bad'))return ''
+ return '<div class="pathChoice sampleHead"><b>模拟准备耗时</b>'+[15,19].map(s=>'<button data-sec="'+s+'" aria-pressed="'+(s===v('seconds',15))+'" class="'+(s===v('seconds',15)?'sel':'')+'">'+s+' 秒</button>').join('')+'<button data-route="1">19 秒后权限被撤销</button></div>'
+}
+function bind(){
+ $('pathsMenu').onclick=pathMenu
+ $('cases').onchange=e=>go(e.target.value)
+ $('copyTask').onclick=e=>copyOut(e.target,task()[0])
+ $('verify').onclick=verify;$('proof').onclick=proof
+ $('find').onclick=()=>{modal('查找节点、函数、文件或其他任务','<input type="search" id="term" placeholder="输入 input.scs、配额、STB…" aria-label="查找"><div class="results" id="found"></div>');find();$('term').focus();$('term').oninput=e=>find(e.target.value)}
+ $('theme').onclick=()=>{const s=document.documentElement.style;s.colorScheme=(s.colorScheme|| (matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'))==='dark'?'light':'dark'}
+ $('jumpCode').onclick=()=>{const target=$('internal');$('inside').scrollTop+=target.getBoundingClientRect().top-$('inside').getBoundingClientRect().top}
+ $('jumpFiles').onclick=()=>{const target=$('logic').querySelector('.ret');$('inside').scrollTop+=target.getBoundingClientRect().top-$('inside').getBoundingClientRect().top-14}
+ $('walk').onclick=()=>openStep(pathNodes[0].id)
+ $('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);$('close').onclick=()=>closeStep()
+ $('expand').onclick=()=>{$('expand').textContent=$('dock').classList.toggle('max')?'恢复分屏':'展开全屏';focusNode(selected)}
+ $('fit').onclick=fit
+ for(const id of ['plus','minus','zoom'])$(id).onclick=()=>{autoFit=false;scale(id==='zoom'?1:zoom+(id==='plus'?.1:-.1),[$('view').clientWidth/2,$('view').clientHeight/2])}
+ $('top').onclick=()=>{closeStep(false);$('view').scrollTo((graph.width*zoom-$('view').clientWidth)/2,0)}
+ document.addEventListener('click',e=>{
+ const b=e.target.closest('button')
+ if(!b)return
+ const d=b.dataset
+ if('route'in d){showRoute(Number(d.route));return}
+ if('sec'in d){
+  go(demo.key,{...state,seconds:Number(d.sec),fault:0})
+  openStep(graph.nodes.find(n=>n.key==='recheck').id)
+  return
+ }
+ if('flip'in d){
+  const candidate=['wrong','batch30'].includes(demo.key)?'bulk':demo.key
+  go(candidate,candidate===demo.key?{...state,remote:v('remote')?0:1,fault:0,seconds:15}:{},'execution')
+  openStep(graph.nodes.find(t=>t.key==='execution').id)
+  return
+ }
+ if(d.variant!==undefined&&selected){
+  $('sample').innerHTML=caseBlock(selected,Number(d.variant))
+  $('sample').querySelector('[aria-pressed="true"]').focus({preventScroll:true})
+  return
+ }
+ if(d.case)go(d.case)
+ if(d.node)openStep(d.node)
+ if('proof'in d)proof()
+ if('historyCheck'in d){runKey=historicalId;batchKey='';openStep(selected.id);verify()}
+ if('exportCase'in d)go('sp',{source:3})
+ if('dismiss'in d)$('modal').close()
+ if('copy'in d)copyOut(b,clip[+d.copy])
+ if('apply'in d||'reset'in d){
+ const r='reset'in d?'':$('rid').value.trim(),t='reset'in d?'':$('bid').value.trim()
+ if([r,t].some(s=>s&&!traceID.test(s))){$('err').textContent='编号格式不符，请复制完整运行或批次编号。';return}
+ runKey=r;batchKey=t
+ if(selected)openStep(selected.id)
+ verify()
+ }
+ if(b.id==='switch'){
+ const n=selected
+ go(n.jump||demo.key,{...(!n.jump?state:{}),...n.pick},n.key)
+ }
+ })
+ $('modal').onclick=e=>{if(e.target===$('modal')){const r=e.target.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.target.close()}}
+ document.addEventListener('keydown',e=>{
+ if($('modal').open||$('manual').open)return
+ if(e.key==='Escape')closeStep()
+ if(e.key==='/'){e.preventDefault();$('find').click()}
+ if(selected&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();step(e.key==='ArrowLeft'?-1:1)}
+ })
+ const view=$('view')
+ view.onpointerdown=e=>{if(e.target.closest('button')||e.button!==0||e.pointerType!=='mouse')return;drag=[e.clientX+view.scrollLeft,e.clientY+view.scrollTop];view.setPointerCapture(e.pointerId);e.preventDefault()}
+ view.onpointermove=e=>{if(drag)view.scrollTo(drag[0]-e.clientX,drag[1]-e.clientY)}
+ view.onlostpointercapture=()=>drag=null
+ view.addEventListener('wheel',e=>{if(!e.ctrlKey&&!e.metaKey)return;e.preventDefault();autoFit=false;scale(zoom*Math.exp(-e.deltaY*.002),[e.clientX,e.clientY-view.getBoundingClientRect().top])},{passive:false})
+ window.addEventListener('resize',()=>{if(autoFit)scale(Math.max(.85,Math.min(1,view.clientWidth/graph.width)));if(selected)focusNode(selected)})
+ window.addEventListener('popstate',()=>{initial();redraw()})
+}
+function start(){
+ initial()
+ bind()
+ redraw()
+}
+if(typeof document.querySelector==='function')start()
+</script>
+</body></html>

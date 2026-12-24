@@ -3,7 +3,7 @@
 ## 已知阻塞问题
 
 - **GUI 对话框**可能阻塞 SKILL 执行通道。常见弹窗包括 “Specify history name”、“No analyses enabled” 和 “Change Mode Confirmation”。可通过 本机 X11 检查选定 PID 对应的进程；切勿在共享 CIW 中自动关闭当前表单。参见[共享 CIW 对话框保护](shared-ciw-dialogs.md)。
-- 仿真前**必须检查并保存原理图**（`schCheck` + `dbSave`），否则生成网表会失败并弹出对话框。
+- 核实原理图已检查、网表来源与预期一致。若需 `schCheck` + `dbSave`，先确认设计修改与保存授权。仅运行不能代替授权。
 - **应在 GUI 中打开原理图**，以便 Maestro 正确引用。
 - **`maeOpenSetup` 会创建后台编辑锁**。应等到仿真或请求结果明确后，再关闭本流程打开的后台会话。超时后不要自动强制关闭会话或删除锁。
 
@@ -98,12 +98,12 @@ client.download_file('/tmp/ac_db.txt', Path('output/ac_db.txt'))
 
 <a id="complete-maestro-workflow-python"></a>
 
-## 完整的 Maestro 工作流程（Python）
+## 专用实例的 Maestro 配置示例（Python）
 
 本例管理专用 CIW 的整个会话生命周期。若 Maestro 为共享会话或已由用户打开，请按 [simulation-flow.md](simulation-flow.md) 中的步骤，明确指定会话并启用保护。
 
 ```python
-client = VirtuosoClient.from_env()
+client = VirtuosoClient.from_registry(instance_id=instance_id)
 
 # 1. Open Maestro in GUI mode (required for supported simulation flows)
 session = client.maestro.open_gui_session(lib, cell)
@@ -114,28 +114,16 @@ client.maestro.create_test(
 client.maestro.set_analysis("AC", "tran", enable=False, session=session)
 client.maestro.set_analysis(
     "AC", "ac",
-    options='(("start" "1") ("stop" "10G") ("dec" "20"))',
+    options='(("start" "1") ("stop" "10G") ("incrType" "Logarithmic") '
+            '("stepTypeLog" "Points Per Decade") ("dec" "20"))',
     session=session,
 )
 client.maestro.add_output(
     "Vout", "AC", output_type="net", signal_name="/OUT", session=session)
 client.maestro.set_var("c_val", "1p,100f", session=session)
-client.maestro.save_setup(lib=lib, cell=cell, session=session)
-
-# 3. Recommended: callback + marker polling keeps the SKILL channel free.
-# timeout is one end-to-end budget for request acceptance and completion.
-history, status = client.maestro.run_and_wait(
-    session=session, timeout=300)
-history = history.strip('"')
-
-# 4. Consume exactly the run that just completed.
-results = client.maestro.read_results(
-    session, lib=lib, cell=cell, history=history)
-# Close only after verifying a completed run and an authorized lifecycle end:
-# client.maestro.close_gui_session(session, save=False)
 ```
 
-旧的底层流程可能会先调用 `maeRunSimulation()`，再调用 `maeWaitUntilDone('All)`，这会阻塞 SKILL 通道，无法再通过 SKILL 检查状态。独立的 本机 X11 检查通道仍可使用。仅在手动诊断时保留该做法；新的自动化流程请使用 `run_and_wait()`。
+可用 [inspect_analysis](maestro-setup.md) 回读分析设置，按[标准仿真流程](simulation-flow.md)交给 `maestro_run`，用 `sim_job` 跟踪本次 History。不要自动保存设计。阻塞等待会占用 SKILL 通道，不能用重复发起仿真恢复丢失的回执。
 
 <a id="examples"></a>
 

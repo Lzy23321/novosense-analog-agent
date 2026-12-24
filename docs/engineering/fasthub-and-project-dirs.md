@@ -262,5 +262,5 @@
    3. **仅在 `/home/project/` 子树内**：优先按**黄金标志**（`env/` + `user/` + `env/project.*`）判定，其次按**脚手架标志**（`work_libs/` + `cds_master/`）判定项目根。
 3. **推荐落盘与兼容读链**：
    - **默认立即可用路径**：`<PROJ_ROOT>/env/novalab/skills/`（契合共享环境目录定位，且 `<LEADER>` 已有写权限、全员有 `0755` 读权限，**零 IT 改造即可落地**）；
-   - **兼容读取链**：依次探测 `<PROJ_ROOT>/novalab/skills/`（若后续 CAD 建项脚本预建 `2775` 全员可写目录）→ `<PROJ_ROOT>/env/novalab/skills/` →（兼顾既有手动配置的 `NOVOSENSE_PROJECT_SKILLS_DIR`）。
-4. **写入与提报降级**：普通成员无写权限时界面明确只读展示，并引导导出 `.tgz` 交给 `<LEADER>` 合入或走 SOS 提交；`<LEADER>` 有写权限时可直接通过技能中心管理项目共享技能。
+   - **兼容读取链**：依次探测 `<PROJ_ROOT>/novalab/skills/`（若后续 CAD 建项脚本预建 `2775` 专用管理组目录）→ `<PROJ_ROOT>/env/novalab/skills/` →（兼顾既有手动配置的 `NOVOSENSE_PROJECT_SKILLS_DIR`）。
+4. **写入与提报降级**：项目负责人可直接发布，或在「项目共享」初始化同级 `skills-submissions/`。满足[服务器基线](server-baseline.md)的属组和权限要求后，成员可从「我的私有」在线提报，无需写入共享技能目录。提报箱不可用时导出 `.tgz` 交负责人合入。

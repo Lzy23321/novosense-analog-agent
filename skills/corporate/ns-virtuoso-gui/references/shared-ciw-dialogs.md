@@ -49,7 +49,7 @@ report = client.dialogs.inspect()
 - **发送前预检（Preflight）**：开启守卫后，每次 SKILL 请求发出前都会并行执行只读 X11 预检与新的鉴权 PID 握手。任一环节未返回 `clear`，立即返回 `VirtuosoResult(status=ERROR)`，并在 `metadata` 中标明 `request_sent=False`、`outcome="not_started"` 和 `dialog_guard` 详情，期间**不发送任何 SKILL**。
 - **禁用盲目重试**：共享守卫模式下会强制禁用旧版连接重试（即便传入 `retry_connect=True`），防止连接重置时重复提交已发出的修改。
 - **发出后故障处理（In-flight）**：若请求已发出后发生超时或故障，守卫在剩余时间允许时会补做一次检查并报告 `outcome="unknown"`（时间耗尽则记为 `indeterminate`）。**守卫绝不会自动重试**；即便事后检查变为 `clear`，也不证明原操作未执行——重试前必须先对账核实保存、仿真或 SOS 的真实状态。
-- **Maestro 配合**：Maestro 写入报错会在 `DialogBlockedError.result`、`.inspection` 和 `.outcome` 中保留守卫证据。`run_and_wait` 等待仿真期间每 10 秒做一次带外检查（单次上限 5 秒），若发现弹窗只会中止 Python 侧等待，**不会中止正在运行的仿真**，并保留已确认的 `history`、`session`、`phase="completion_wait"` 与完成标记。待工程师处理弹窗后直接查看该 history，**切勿再次调用 `run_and_wait`**。
+- **Maestro 配合**：Maestro 写入报错会在 `DialogBlockedError.result`、`.inspection` 和 `.outcome` 中保留守卫证据。NovaLab 用 `maestro_run` 提交后遇到弹窗，保留原 `run_id`，由工程师处理弹窗后用 `sim_job` 对账。History 不明时禁止重投或取消。旧版 SDK 的 `run_and_wait` 等待仿真期间每 10 秒做一次带外检查（单次上限 5 秒），若发现弹窗只会中止 Python 侧等待，**不会中止正在运行的仿真**，并保留已确认的 `history`、`session`、`phase="completion_wait"` 与完成标记。待工程师处理弹窗后直接查看该 history，**切勿再次调用 `run_and_wait`**。
 - **单客户端作用范围**：守卫仅约束当前客户端，不是进程级独占锁；可随时调用 `client.dialogs.inspect(pid=...)` 或 `client.dialogs.disable_guard()`（解除保护，不关任何窗口）。
 
 ## 3. 会自行触发弹窗的请求：可恢复执行与回执查询

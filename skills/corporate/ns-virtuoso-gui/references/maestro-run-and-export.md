@@ -1,70 +1,46 @@
-# Maestro 运行仿真、异步作业、导出与迁移（Python API）
+# Maestro 运行、跟踪与导出
 
-## 运行仿真
-| Python | SKILL | 说明 |
-|--------|-------|-------------|
-| `client.maestro.run_simulation(*, session="", callback="", timeout=None)` | `maeRunSimulation` | 异步启动仿真，返回历史记录名；`timeout` 限制等待运行请求获受理的时间 |
-| `client.maestro.run_and_wait(*, session="", timeout=600)` | `maeRunSimulation(?callback ...)` + 本机完成标记轮询 | **推荐。** 启动并等待仿真，不阻塞 SKILL 通道；`timeout` 是覆盖请求受理和完成状态轮询的端到端总时限 |
+## 1. 明确本次运行范围
 
-```python
-# Recommended: run_and_wait (no race condition, SKILL stays free)
-history, status = client.maestro.run_and_wait(session=session, timeout=600)
+先按[会话流程](simulation-flow.md)核对库、单元、视图、窗口和 Editing 状态。`maestro_run` 只接受已打开的具体会话，运行其中**全部已启用 Test**。若用户只要其中一个，先核对启用清单，范围不符则停止，另行确认调整。不要猜当前窗口、关闭其他会话、自动保存或临时改 Test 来凑范围。只读资源评估用[集群预检](maestro-setup.md)，不启动仿真。
 
-# Or manual two-step (if you need custom callback):
-# history = client.maestro.run_simulation(session=session)
-# ... SKILL channel is free, do other work ...
+## 2. 选择执行位置
+
+1. 用户指定本机、集群、沿用现状、队列、策略、版本或核数时逐项遵守。冲突或证据不足就说明原因，不能改跑别处。`execution="current"` 原样沿用一致的 Local 或 LBS，仍校验资源、版本和路径，不能带策略或资源覆盖。`local` 不带集群参数。
+2. 未指定时用 `execution="auto"`（默认）。结合 Test、Corner、扫参、MC 点数、后仿规模和交互时延判断。少量快速调试可给 `workload="interactive"` 倾向本机，长瞬态、多点 PVT 或 MC 可给 `workload="compute"` 倾向集群。不要仅按点数设硬阈值。明确的集群参数优先于工作量提示。没有提示时工具结合已启用 Test、Corner、预期点数、种子与已有 LBS 策略选择。集群预检失败先报告阻塞原因，不自行降级到本机。
+3. LSCS、ICRP 是控制模式。Local、LBS 是分发方式。工具核对全局及各 Test 的 simulation 和 netlisting 生效策略，必要时自动规划临时调整。不要手写 Job Policy、改共享文件、调用 `qsub` 或把同批点交给 `spectre_batch`。
+
+## 3. 调用 `maestro_run`
+
+`maestro_run` 只有 `instance_id`（本次核实的 Virtuoso 实例）和 `session`（对应 Maestro Editing 会话名，非聊天会话 ID）必填。下例标识均须换成实际值。
+
+```json
+{"instance_id":"managed_xvfb-1234-56789","session":"fnxSession4","workload":"interactive"}
 ```
 
-### 可跨进程跟踪的异步作业
+| `maestro_run` 可选参数 | 用法 |
+|---|---|
+| `execution`、`workload` | 位置取 `auto`、`current`、`local`、`cluster`。仅自动选择时按需给出工作量提示。 |
+| `queue`、`policy`、`spectre` | 集群精确分区、已批准的 LBS 策略名、计算节点版本标签。未指定队列可省略或用 `auto`。按现场证据选择，不用登录机默认值代替。 |
+| `max_jobs`、`cpu_per_job`、`threads` | 并发作业数、每作业申请核数、每个求解器线程数，各为 1～65536 的整数。线程不超过每作业核数，并发乘以每作业核数受可用额度约束。未知时交给工具核对，勿照抄其他项目配置。 |
+| `expected_points`、`expected_seed` | 每个启用 Test 的预期点数为 1～10000000 的整数，预期种子为非负整数。用于核对本次结果，不设置扫描、样本数或种子。这里的点数是整数，独立 Spectre 使用点清单。 |
+| `wait`、`wait_timeout_sec` | 默认 `false`，提交后返回。要求等待时传 `true`，等待上限默认 300 秒，可设 0～86400 秒。到期只结束等待。 |
+| `confirm_changes` | 初次省略。仅在用户同意本次具体差异后原样回传工具给出的 64 位小写十六进制摘要。 |
 
-如果仿真需要在提交它的 Python 进程退出后继续运行，请使用 `MaestroJobManager`。它会注册 Cadence 完成回调，只发送一次 `maeRunSimulation`，并在本地按 `run_id` 保存作业清单。后续调用 `status()` 和 `log()` 时，只读取 Virtuoso GUI 主机上的小文件，无需发送 SKILL，也无需原来的 `VirtuosoClient` 对象。
+例如用户指定 LBS 队列和资源，已核对每个 Test 有三个 PVT 点。即使启用两个 Test 仍传 3，按六个点验收。下列参数只展示调用格式，现场组合须重新核验。
 
-```python
-from pathlib import Path
-from virtuoso_bridge import VirtuosoClient
-from virtuoso_bridge.virtuoso.maestro import MaestroJobManager
-
-root = Path("results/maestro-jobs")
-client = VirtuosoClient.from_env()
-jobs = MaestroJobManager.from_client(client, local_root=root, local_gui=True)
-job = jobs.submit(session=session, run_id="long-tran-001")
-client.close()
-
-# A later Python process can reattach without contacting the CIW.
-with MaestroJobManager.local(local_root=root) as jobs:
-    job = jobs.load("long-tran-001")
-    status = jobs.status(job)
-    print(status.state, status.history)
+```json
+{"instance_id":"managed_xvfb-1234-56789","session":"fnxSession4","execution":"cluster","queue":"rocky8","policy":"novosns","max_jobs":2,"cpu_per_job":1,"threads":1,"expected_points":3}
 ```
 
-如果已确认 Virtuoso GUI 确实在本机运行，请显式授权使用本地文件系统传输。仅凭 TCP 端点是回环地址，无法证明 GUI 位于本机：
+- 托管实例由主控自动处理临时策略。用户桌面 GUI 需要调整时，先向用户展示受影响的 Test、旧值、新值和恢复方式。收到 `confirmation_required` 且 `submitted=false` 时尚未提交。对照 `policies`、`policy_count`、`threads` 和 `target`，若摘要截断则说明范围并补查差异。用户同意后保留原参数，只补 `confirm_changes`。拒绝则停止，配置变化导致摘要失效时重新展示差异。不要自己生成摘要或用布尔值代替。
+- 工具通过 Bridge 只提交一次。记录 `run_id` 及已确认的 History。运行中保留原实例和会话，切勿因等待结束就保存或关窗。核对临时配置恢复结果，若值已被人工修改或无法确认归属，保留现状并报告差异。
 
-```python
-jobs = MaestroJobManager.from_client(
-    client,
-    local_gui=True,
-    local_root=root,
-)
-```
+## 4. 按 `run_id` 跟踪与核验
 
-后续可用 `MaestroJobManager.local()` 查询已保存句柄对应的作业。
-
-提交作业时必须指定处于 Editing 模式的具体 Maestro GUI 会话。提交操作会启用共享 CIW 对话框保护，并支持恢复正在处理的请求。启动确认丢失时，`MaestroJobSubmissionError.state` 为 `unknown`，异常中会保留生成的 `run_id`，启动请求不会重复发送。如果系统已经签发经过身份验证的请求句柄，作业清单也会保留它。恢复回执时请复用已通过身份验证的客户端。如果在另一个进程中操作，请按[共享 CIW 恢复说明](shared-ciw-dialogs.md)，使用原先可访问的端点和妥善保管的凭据重建专用于回执的客户端。普通的 `from_env()` 工厂方法可能会发出 SKILL 身份探测请求，不能用来恢复已阻塞的 CIW。已有专用于回执的 `client` 后，按以下方式核实状态，无需再次提交仿真：
-
-```python
-with MaestroJobManager.local(local_root=root) as jobs:
-    job = jobs.load("long-tran-001")
-    if job.request_handle is not None:
-        job = jobs.reconcile(job, client=client)
-```
-
-回执能否恢复，取决于守护进程的保留期限和身份是否一致。若回执已过期、守护进程已重启、端点已更改或结果无法验证，状态仍为 `unknown`，切勿据此再次调用 `maeRunSimulation`。系统也会保留提交前检查会话状态、设置回调等请求的回执。核实时只记录这些请求原来的结果，不会接着提交仿真，也不会将 `t` 当作仿真历史记录。此类前置请求的结果确认后，由于仿真从未启动，作业状态为 `failed`。启动新作业是另一项独立操作。
-
-可持久保存的句柄绑定了配置中指定和实际观测到的 GUI 主机、运行账号、作业命名空间、Virtuoso PID 以及进程启动标识。`status()`、`log()` 和 `reconcile()` 在读取本地作业文件前，会检查主机、账号或命名空间是否发生变化，发现不一致即拒绝操作。配置名称只是标签，不能用于确认传输端点的身份。默认拒绝开发阶段使用的 schema-1 清单；只有显式调用 `load(run_id, migrate_legacy=True)` 才会将其绑定到当前所选端点。若缺少原始进程的启动信息，迁移后的句柄不会根据 PID 是否存活来判断作业状态。
-
-`status().state` 的取值为 `running`、`completed`、`failed`、`missing` 或 `unknown`。它们反映观察当时的状态，未必单向变化。回调标记变得可见后，`unknown` 或 `missing` 也可能变为 `completed`。`completed` 只说明 Cadence 回调已执行；仿真器是否成功、输出是否满足指标以及设计是否通过验收，都需另行核实。
-
-生命周期日志只记录提交和完成事件。请另行查看 Maestro 历史记录和仿真器输出，以验证结果。
+- 用 `sim_job` 的 `action="list"`、`engine="maestro"` 找回编号，可加 `active_only=true`。按需组合 UTC 日期 `from_date`、`to_date`（`YYYYMMDD`，含两端）、精确状态 `status_filter` 和工作区绝对路径 `workspace`。用原编号查 `status`、`logs`、`result` 或 `wait`，不传 `batch_id`。重启后回原登录机、同一账号和个人目录核对回执。生命周期日志只能证明作业事件，求解证据另查该 History。
+- 仅按用户指示对已确认且仍在运行的单次任务调用 `cancel`，核对实例、进程、会话与非空 History，随后复查终态。History 未知、回执丢失或身份冲突时禁止取消或重投。勿猜最后一条 History、用裸调度 ID 删除、停止全会话或重启 Bridge 来恢复。
+- 分开报告**执行**和**指标**。分别查看 `execution_outcome` 和 `verification_state`。先核对本次 History 的 Test、每个 PVT 组合、扫参、MC 样本和种子，再逐点检查日志、收敛、有效输出、单位与限值。回调完成不保证求解成功。即使执行成功，未测指标仍记 `unverified`。按全部预期点作分母，列出缺失、失败与未核实项。预览截断时在 `$DSH_HOME/simulation/maestro/YYYYMMDD/<run_id>/` 按 `detail_file` 查完整证据，日期取运行编号前八位。读结果时明确传入本次 [History](maestro-snapshot-and-results.md)。
 
 ## 导出
 
@@ -98,6 +74,8 @@ client.maestro.migrate_adexl_to_maestro("myLib", "myCell")
 ```
 
 ## 保存
+
+仅在用户另行要求持久化配置且确认了目标和改动后使用。运行和临时策略确认都不授权保存。
 
 | Python | SKILL | 说明 |
 |--------|-------|-------------|

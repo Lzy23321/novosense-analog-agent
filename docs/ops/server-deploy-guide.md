@@ -11,7 +11,7 @@
 
 | 区域 | 服务器典型路径 | 谁能写 | 里面放什么 | 升级/回滚受影响吗？ |
 |---|---|---|---|---|
-| **① 共享只读底座** | `/nashome/ns503/novalab/novalab/current`（软链指向 `releases/<版本号>`） | 发布者或专用管理员组切换版本，版本内容只读 | 程序本体、离线 Node/Python、绿色 Firefox + 便携中文输入法、12 个标配插件、默认 Cadence 文档索引 | 升级建新目录并原子切换软链，旧版本自动保留可一键回滚 |
+| **① 共享只读底座** | `/nashome/ns503/novalab/novalab/current`（软链指向 `releases/<版本号>`） | 发布者或专用管理员组切换版本，版本内容只读 | 程序本体、离线 Node/Python、绿色 Firefox + 便携中文输入法、11 个标配插件、默认 Cadence 文档索引 | 升级建新目录并原子切换软链，旧版本自动保留可一键回滚 |
 | **② 团队共享数据** | `/nashome/ns503/novalab/dsh-shared/` | 按子目录分权 | `site.env`（站点配置）、自定义模型补丁（如 `site-models.patch.yml`）、`shared-skills`（公司共享技能）、`skills-submissions`（全员提报箱）、`telemetry`（团队用量）、`cadence-index`（可选多 IC 版本索引） | **完全不受影响**（独立放在版本目录外，升级/回滚不丢数据） |
 | **③ 个人配置与聊天记录** | `~/.novalab/`（每个同事家目录下各一份） | 仅本人（`0700`） | `user.env`（个人覆盖配置）、`dsh/sessions/`（**全部聊天记录**）、`dsh/skills/`（个人私有技能）、`dsh/.credentials.yaml`（个人速石 Key，`0600`）、`dsh/storages/`（工作区与 `cds.lib` 绑定） | **完全不受影响** |
 | **④ 本机临时盘与热盘** | `/tmp/novalab-<账号>/` 与 `/simulation/<账号>/ai_sim` | 仅本人（`0700`） | Firefox 临时 Profile、XDG 本地缓存（避免 NFS 崩溃）、便携输入法运行态、Virtuoso 实例注册表；`/simulation` 放 Spectre 大波形 | 临时/运行态数据，迁移服务器时**不需要拷贝** |
@@ -20,11 +20,11 @@
 
 ## 2. 第一步：把离线发布包放到服务器并校验（管理员）
 
-先通过内网文件传输工具（如 SFTP / 跳板机 / 共享盘），把构建机产出的两个文件传到服务器的接收目录（例如 `/nashome/ns503/novalab/incoming/`）：
+先通过内网文件传输工具（如 SFTP / 跳板机 / 共享盘），把构建机产出的三个文件传到服务器的接收目录（例如 `/nashome/ns503/novalab/incoming/`）：
 
 - `novalab-base-<版本号>.tar.gz`（离线底座压缩包）
 - `deploy-base.sh`（版本化部署与回滚脚本）
-- 如有 `.sha256` 校验文件，一并上传
+- `novalab-base-<版本号>.tar.gz.sha256`（压缩包校验文件）
 
 登录服务器后，先做一次完整性校验和可执行权限设置：
 
@@ -36,7 +36,7 @@ chmod +x deploy-base.sh
 
 **每条命令的作用**：
 - `cd /nashome/ns503/novalab/incoming`：进入你存放发布包的目录。
-- `sha256sum -c ...`：校验压缩包在传输过程中有没有损坏或传缺；看到 `OK` 说明文件完整（如果没传 `.sha256` 文件可跳过这行）。
+- `sha256sum -c ...`：校验压缩包在传输过程中有没有损坏或传缺；看到 `OK` 说明文件完整。
 - `chmod +x deploy-base.sh`：给部署脚本加上可执行权限。
 
 ---
@@ -443,6 +443,36 @@ unset LD_LIBRARY_PATH
 - `--all-installed`：自动扫描服务器 `/apps/Cadence` 和 `/eda/cadence` 下所有已安装的 IC 版本（也可以加 `--cds-dirs /path/IC618,/path/IC231` 手动指定目录清单），以原子替换方式安全生成 `/nashome/ns503/novalab/dsh-shared/cadence-index/IC618/search.sqlite`、`.../IC231/search.sqlite` 等（不中断正在查询的同事）。
 - **自动版本匹配**：以后每个同事启动 `novalab` 时，启动器会从 `site.env` 读取 `NOVOSENSE_SHARED_DIR` 并自动发现团队共享索引目录；AI 调用 `ns-cadence-search` 时，会按启动 `novalab` 时的环境变量 `$CDS_INST_DIR`（或 `which virtuoso` 路径）**自动匹配对应 IC 版本的索引**（跨目录优先精确匹配）；未检测到 IC 或未匹配到时，按配置目录优先级先选用最高优先级目录中的可用版本（例如共享目录中的最新 IC 版本），再依次回退到底座默认索引。普通终端手动检查时调用底座内完整路径：`/nashome/ns503/novalab/novalab/current/runtime/python/bin/ns-cadence-search status`。
 
+### 6.1 同目录升级与严格检索
+
+安装或更新 IC 后重新执行上方命令。脚本扫描安装根、版本标记和文档内容指纹，只重建变化的版本。旧格式库首次会更新。刷新期间保留普通离线查询兼容性，严格模式要求内外清单同代。已连接实例时，用 `getVersion(t)` 对照安装标签，用 `cdsGetInstPath()` 提供实际安装根。例如在个人 DSH 终端中运行以下命令。
+
+```bash
+ns-cadence-search --strict --ic-version IC261 --install-root /eda/cadence/IC261 status
+ns-cadence-search --strict --ic-version IC261 --install-root /eda/cadence/IC261 search maeGetJobPolicy --kinds skill --json
+```
+
+若同一标签有多个根，增加 `--index-dir` 指定团队索引根。仅在有明确 ISR 证据时增加 `--isr ISR16` 等参数。未知补丁或冲突将被拒绝。不应从安装目录后缀或构建号推断补丁编号。
+
+### 6.2 可选的集群环境发现
+
+在正式发布后，由指定管理员按[集群目录与配置样例](../engineering/cluster-simulation.md)填写站点共享根下的 `simulation/site-config.json`，用 `realpath` 检查并填写共享根、slurm_bin 和 fsquota 的真实绝对路径，包括 /nashome 或软件版本目录的上级链接。单管理员模式目录 0755、文件 0644，专用共管组模式目录 2775、文件 0664，也接受管理组手工保存的 0644。无共管组时只有仿真目录属主可以发布，其他已登记管理员可查状态。先确认配置中的只读命令、集群 ID 和账号返回格式，再在选定的一台登录机上运行。
+
+```bash
+novalab cluster discover
+novalab cluster status
+# 已确认扩缩容、换机或其他变更后可立即采集
+novalab cluster refresh
+```
+
+首次或快照满 7 天后 `discover` 才会运行调度命令。需要自动更新时，仅在这台机器的管理员 crontab 中增加一行，路径改成真实安装位置。每天调用一次只做过期判断，到期才发现。未安装计划任务也可以手动运行。跨主机不共享本地互斥锁，请使用单一发布主机。
+
+```text
+15 3 * * * /nashome/ns503/novalab/novalab/current/bin/novalab cluster discover
+```
+
+发现成功后按实测发布兼容记录、能力和策略。普通账号先用 `sim_environment` 的 `list`、`resources` 验证读取与本人额度，确认新增节点显示待验证。生产 fsched 返回格式未经本地实测，若本人权限或额度为未知，请对照接口样例接入真实输出。无需启动仿真。
+
 ---
 
 ## 7. 第六步：普通同事 3 分钟无 `sudo` 接入
@@ -470,7 +500,7 @@ unset LD_LIBRARY_PATH
 novalab open
 ```
 
-**作用**：这一条命令会按顺序自动完成 3 件事：① 首次运行时自动初始化 `~/.novalab/` 并安装 12 个离线插件；② 在后台启动当前账号专属端口的 NovaLab 服务；③ 弹出自带绿色 Firefox + 便携中文输入法（Rime），并自动登录你的工作台。
+**作用**：这一条命令会按顺序自动完成 3 件事：① 首次运行时自动初始化 `~/.novalab/` 并安装 11 个离线插件；② 在后台启动当前账号专属端口的 NovaLab 服务；③ 弹出自带绿色 Firefox + 便携中文输入法（Rime），并自动登录你的工作台。
 
 > **如果你是在纯 SSH 终端里操作（没有图形桌面 `DISPLAY`）**：  
 > 改用 `novalab start` 启动服务，然后敲 `novalab url` 拿到登录地址，直接贴到你本机 Windows 浏览器（需通端口或 SSH 端口转发）或远程桌面里打开即可。
@@ -515,7 +545,7 @@ unset LD_LIBRARY_PATH
 ```bash
 /nashome/ns503/novalab/novalab/candidate/bin/novalab open
 ```
-- 启动器会自动停掉当前账号的旧版进程、同步标配插件、**100% 保留原有历史对话、速石绑定和工作区**。
+- 启动器会自动停掉当前账号的旧版进程，按底座清单同步 11 个标配插件，移除已退役的标配插件。个人自装插件、历史对话、速石绑定和工作区会保留，无需手动删除个人配置目录。
 - 如果内测中途想切回旧版，直接敲平时用的正式版命令 `novalab open`（或 `novalab restart`）即可切回旧版进程，历史对话和速石绑定零损失（旧版启动器会校验旧版必需插件就位，不会主动卸载新版多装的 3 个离线插件；如需彻底还原纯净 9 插件目录，停服后删除 `~/.novalab/dsh/profiles/web` 再跑 `novalab open` 即可）。
 
 **③ 内测确认没问题后，一键切换全员底座（`--promote`）**
@@ -536,7 +566,7 @@ unset LD_LIBRARY_PATH
 ```bash
 novalab restart
 ```
-（若希望提前强制重同步一次 12 个标配插件，也可执行 `novalab sync-plugins && novalab restart`。）
+（若希望提前强制重同步一次 11 个标配插件，也可执行 `novalab sync-plugins && novalab restart`。）
 
 #### 备选：直接全员发布（无需内测、直接切换 `current`）
 
@@ -620,7 +650,7 @@ novalab start
 
 **作用**：
 - `chmod 700` / `chmod 600`：恢复安全权限（NovaLab 会严格检查密钥和个人目录不能对他人可读）。
-- `novalab init --reinit-plugins`：按新服务器底座路径干净重建 `profiles/` 里的 12 个插件，不触碰刚恢复出来的 `sessions/` 和 `skills/`。
+- `novalab init --reinit-plugins`：按新服务器底座路径干净重建 `profiles/` 里的 11 个插件，不触碰刚恢复出来的 `sessions/` 和 `skills/`。
 
 #### 场景 2：从极早期旧目录 `~/.novosense-analog-agent` 迁到新版 `~/.novalab`
 
@@ -677,7 +707,7 @@ novalab start
 | `novalab status` | 查看当前服务状态、监听端口和本机存活的 Virtuoso 实例（不泄露令牌） |
 | `novalab url` | 查看最新登录链接（含个人登录令牌，**切勿发给他人**） |
 | `novalab logs -n 100` / `novalab logs -f` | 查看最近 100 行日志 / 实时追踪个人服务日志 |
-| `novalab sync-plugins` | 底座升级后同步最新 12 个标配插件到个人目录 |
+| `novalab sync-plugins` | 底座升级后同步最新 11 个标配插件到个人目录 |
 | `novalab init --reinit-plugins` | 重建插件运行环境（迁机后或插件异常时使用，不删聊天记录） |
 | `novalab-firefox --dsh` | 单独用内置绿色中文 Firefox 打开当前用户的 NovaLab 界面 |
 | `novalab-firefox --dry-run --dsh` | 仅打印 Firefox 启动参数与隔离环境，不真正拉起浏览器（排错用） |

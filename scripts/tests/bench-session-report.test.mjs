@@ -26,9 +26,13 @@ test('benchmark includes cache writes in totals and peak, and finds errors after
   add('tool/call', { callId: 'three', name: 'read' });
   result('three', 'access denied', true);
   add('turn/end', {});
-  fs.writeFileSync(path.join(dir, 'session.v4.jsonl.zstd'), zstdCompressSync(events.map(e => JSON.stringify(e)).join('\n')));
+  fs.writeFileSync(path.join(dir, 'session.v4.jsonl.zstd'), Buffer.concat([
+    zstdCompressSync('{"type":"session"}\n'),
+    zstdCompressSync(events.map(event => JSON.stringify({ type: 'session_event', event })).join('\n')),
+  ]));
   const script = fileURLToPath(new URL('../bench-session-report.mjs', import.meta.url));
   const report = execFileSync(process.execPath, [script, dir], { encoding: 'utf8' });
+  assert.match(report, /工具等待 3ms · 工具 1 \/ 拒绝 0 \/ 脚本 1/);
   assert.match(report, /82 \(10 \/ 20 \/ 47 \/ 5\) \| 70 \| 2 \|/);
   assert.match(report, /82 \(10 新 \+ 20 缓存命中 \+ 47 缓存写入 \+ 5 输出\) \| 70 \| 2 \|/);
 });
@@ -75,8 +79,10 @@ test('CLI appends versioned JSONL, compares last matching scenario and returns 1
     { type: 'assistant/message', data: { usage: { inputTokens } } }, ...events,
     { type: 'turn/end', time: 500, data: { turn: 1 } },
   ].map(event => JSON.stringify(event)).join('\n'));
-  write(100);
+  write(150);
   assert.equal(cli('B4', '--fail-on-redline').status, 0);
+  // A previously generated row has no toolWaitMs or classified outcomes.
+  fs.appendFileSync(ledger, JSON.stringify({ schemaVersion: 1, scenario: 'B4', totalMs: 500, tokens: { total: 100 } }) + '\n');
   write(300);
   assert.equal(cli('B2').status, 0);
   const check = { type: 'tool/call', data: { name: 'virtuoso_check_connection' } };
@@ -92,5 +98,83 @@ test('CLI appends versioned JSONL, compares last matching scenario and returns 1
   assert.ok(report.versions.plugins['novosense-sim']);
   assert.ok(report.versions.plugins['@changfenhuang/dsh-genui']);
   assert.equal(readVersions(dir).sha, 'unknown');
-  assert.equal(fs.readFileSync(ledger, 'utf8').trim().split('\n').length, 3);
+  assert.equal(fs.readFileSync(ledger, 'utf8').trim().split('\n').length, 4);
+});
+
+test('protocol, rejected calls and shell exits are mutually exclusive, with no free-text FAILED matches', () => {
+  const report = analyzeSessionEvents([
+    { type: 'status', phase: 'turn_start', turn: 2, time: 0 },
+    { type: 'tool_call', callId: 'a', tool: 'canvas_edit', time: 10 },
+    { type: 'tool_call', callId: 'b', tool: 'bash', time: 15 },
+    { type: 'tool_result', callId: 'b', time: 30, result: 'Traceback (most recent call last)\n[exit code: 1]' },
+    { type: 'tool_result', callId: 'a', time: 40, result: '{"ok":false,"code":"ACTION_COMPILE_FAILED"}' },
+    { type: 'tool_result', callId: 'a', time: 42, result: { ok: false } },
+    { type: 'tool_call', callId: 'c', tool: 'bash', time: 55 },
+    { type: 'tool_result', callId: 'c', time: 60, status: 'error', result: { ok: false, exit_code: 1 } },
+    { type: 'tool_result', surfaceOp: 'replace', callId: 'd', isError: true, result: 'prior error' },
+    { type: 'tool_result', tool: 'bash', result: { exitCode: 2 } },
+    { type: 'tool_result', tool: 'bash', result: 'ERROR: harmless example\n[exit code: 0]' },
+    { type: 'tool_result', tool: 'bash', result: '{"exit_code":1,"ok":false,"status":"FAILED"}' },
+    { type: 'tool_result', tool: 'read', result: { ok: false, message: 'Read-only file system' } },
+    { type: 'tool_result', tool: 'sim_job', result: '{"jobs":[{"status":"FAILED" ... truncated' },
+    { type: 'tool_result', tool: 'sim_job', result: { log: 'ERROR: something FAILED\nTraceback' } },
+    { type: 'status', phase: 'turn_end', turn: 2, time: 80 },
+  ]);
+  assert.equal(report.toolErrors, 1);
+  assert.equal(report.businessRejections, 1);
+  assert.equal(report.scriptErrors, 2);
+  assert.equal(report.errors, 4);
+  assert.equal(report.turns[0].errs, 4);
+  assert.equal(report.turns[0].businessRejections, 1);
+  assert.equal(report.simulationFailures, 0);
+  assert.deepEqual(report.redlines, []);
+  assert.equal(report.totalMs, 80);
+  assert.equal(report.toolWaitMs, 35);
+  assert.equal(report.turns[0].toolWaitMs, 35);
+});
+
+test('Maestro verification, Spectre execution, preflight rejection and cancellation use distinct receipts', () => {
+  const spec = { run_id: 'm', status: 'completed', execution_outcome: 'succeeded', verification_state: 'verified_fail' };
+  const report = analyzeSessionEvents([
+    { type: 'tool_call', tool: 'spectre_run', callId: 'q' },
+    { type: 'tool_result', callId: 'q', result: { run_id: 'q', ok: false, status: 'queued' } },
+    { type: 'tool_result', tool: 'sim_job', result: { run_id: 'q', ok: false, status: 'cancelling', wait_timed_out: true } },
+    { type: 'tool_result', tool: 'sim_job', result: { run_id: 'q', ok: false, status: 'cancelled', exit_code: 143 } },
+    { type: 'tool_result', tool: 'spectre_batch', result: { ok: false, status: 'blocked', submitted: false, affected: 30, dispatched: 0 } },
+    { type: 'tool_result', tool: 'spectre_run', result: 'run_id: s  mode: scratch  status: failed  exit: 1  elapsed: 42ms' },
+    { type: 'tool_result', tool: 'maestro_run', result: JSON.stringify(spec) },
+    { type: 'tool_result', tool: 'sim_job', result: { jobs: [
+      spec, { run_id: 'q', status: 'cancelled' }, { run_id: 's', status: 'failed' },
+      { run_id: 'a', status: 'completed', result: { execution_outcome: 'failed' } },
+      { run_id: 'b', status: 'completed', verification_state: 'measure_invalid' },
+      { run_id: 'c', status: 'unknown', ok: false },
+    ] } },
+  ]);
+  assert.equal(report.toolWaitMs, null);
+  assert.equal(report.errors, 1);
+  assert.equal(report.businessRejections, 1);
+  assert.equal(report.toolErrors, 0);
+  assert.equal(report.simulationFailures, 2);
+  assert.equal(report.specFailures, 1);
+  assert.equal(report.cancellations, 1);
+});
+
+test('batch pages, individual receipts and summary queries count each observed outcome once across turns', () => {
+  const job = result => ({ type: 'tool_result', tool: 'sim_job', result });
+  const batch = { batch_id: 'batch', ok: false, failed: 30, cancelled: 23, status: 'failed' };
+  const report = analyzeSessionEvents([
+    { type: 'turn/start', turn: 1, time: 0 },
+    job({ run_id: 'first', status: 'error' }),
+    job({ ...batch, status: 'running', failed: 16, cancelled: 0, jobs: [{ run_id: 'second', status: 'error' }] }),
+    { type: 'turn/end', turn: 1, time: 10 },
+    { type: 'turn/start', turn: 2, time: 20 },
+    job({ view: 'summary', jobs: [{ kind: 'batch', ...batch }, { kind: 'batch', batch_id: 'other', failed: 2 }] }),
+    job({ ...batch, jobs: [{ run_id: 'first', status: 'error' }, { run_id: 'third', status: 'cancelled' }] }),
+    job({ jobs: [{ run_id: 'third', batch_id: 'batch', status: 'cancelled' }] }),
+    { type: 'turn/end', turn: 2, time: 35 },
+  ]);
+  assert.equal(report.errors, 0);
+  assert.equal(report.simulationFailures, 32);
+  assert.equal(report.cancellations, 23);
+  assert.deepEqual(report.turns.map(t => [t.simulationFailures, t.cancellations]), [[16, 0], [16, 23]]);
 });

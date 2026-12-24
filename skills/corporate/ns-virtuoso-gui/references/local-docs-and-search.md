@@ -1,8 +1,30 @@
 # 本机 Cadence 文档、SKILL Finder 与离线统一检索
 
-## 0. 底座预建只读离线索引（最快，毫秒级）
+## 按版本查手册与 SDK
 
-底座已对本机 Cadence 安装目录预建只读 SQLite 全文索引（含 1 万+ SKILL 函数与 4 万+ 官方手册页面，通过 `NOVOSENSE_CADENCE_INDEX_DIR` 自动指向，无需连 Virtuoso、无写锁冲突），优先直接用：
+只读工具 `eda_api` 通过 `product` 区分 Virtuoso、独立 Spectre 和底座实际交付的 Python Bridge。用 `action` 列版本、按 `symbol` 精确查签名或标题、按 `query` 搜关键词。可用 `limit` 控制条数（1～8，默认 4）。
+
+```json
+{"product":"virtuoso","action":"versions"}
+```
+```json
+{"product":"virtuoso","action":"describe","symbol":"maeSetAnalysis","version":"IC261"}
+```
+```json
+{"product":"virtuoso","action":"search","query":"AC Analysis Points Per Decade","instance_id":"已有实例编号"}
+```
+```json
+{"product":"spectre","action":"search","query":"AC Analysis","version":"SPECTRE261","limit":2}
+```
+```json
+{"product":"bridge","action":"describe","symbol":"client.maestro.inspect_analysis"}
+```
+
+`eda_api` 多版本时用精确 `version`。仅 Virtuoso 支持 `instance_id`，会只读探测已有实例的实际安装。普通查询不启动 GUI。结果带来源、版本和索引代次或 SDK 摘要。缺库、版本冲突和 `no_match` 分开报告，不自动换版。文档命中无法证明当前配置生效或分区兼容。
+
+## 离线命令行补充检索
+
+底座已对本机 Cadence 安装目录预建只读 SQLite 全文索引（含 1 万+ SKILL 函数与 4 万+ 官方手册页面，通过 `NOVOSENSE_CADENCE_INDEX_DIR` 自动指向，无需连 Virtuoso、无写锁冲突），普通 CLI 检索可能回退版本。示例如下。
 
 ```bash
 ns-cadence-search status
@@ -15,7 +37,7 @@ ns-cadence-search search "maeSetCorner" --kinds doc topic --limit 10
 
 如需针对当前个人工程临时自建可写索引（如 `file` 类别），再使用下方 `python3 -m virtuoso_bridge.unified_search`。只读查设计库与 Cell 列表请直接用 DSH 工具 `virtuoso_design_library`。
 
-写任何 SKILL 代码或调用陌生 PDK 单元**之前**，都应先核实本机实际安装的 Cadence 官方文档与 `.fnd` 索引，而不是靠记忆猜函数名和参数顺序——不同 Virtuoso 版本（如 IC618 vs IC231）的函数集、签名与目录结构存在真实差异。
+陌生 API 的参数顺序可查本机手册与 Finder，注意 IC618 和 IC231 等版本间的差异。
 
 ## 0. 查什么用什么（先选最短路径）
 

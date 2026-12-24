@@ -9,7 +9,7 @@ from virtuoso_bridge import VirtuosoClient
 client = VirtuosoClient.from_env()
 ```
 
-凡是需要通过 Virtuoso 执行的 Maestro 操作，都使用 `client.maestro.*`。`filter_sdb_xml`、`filter_active_state_xml` 和 `maestro_open_waveform_viewer_skill` 等纯辅助函数仍可独立调用。为兼容旧代码，仍保留 `function(client, ...)` 形式的入口。
+用 `client.maestro.*` 核实会话、配置和读取结果。运行统一用 `maestro_run`。`filter_sdb_xml`、`filter_active_state_xml` 和 `maestro_open_waveform_viewer_skill` 等纯辅助函数仍可独立调用。为兼容旧代码，仍保留 `function(client, ...)` 形式的入口。
 
 ## 两种会话模式
 
@@ -19,14 +19,14 @@ client = VirtuosoClient.from_env()
 | 读取配置 | 支持 | 支持 |
 | 写入配置 | 支持 | 支持（需要 `maeMakeEditable`） |
 | 运行仿真 | 可以启动，但 `close_session` 会取消仿真 | 支持 |
-| `run_and_wait` | 能启动，但完成回调无法可靠触发 | 启动并等待仿真完成 |
+| `maestro_run` | 不支持，完成回调不可靠 | 需绑定具体 Editing 会话 |
 | 关闭 | `close_session` → 移除锁 | `close_gui_session` |
 
 **读写配置用后台会话，运行仿真用 GUI 会话。**
 
 ## 标准仿真流程
 
-标准操作顺序（清理会话 → 打开 GUI → 运行仿真 → 读取结果）、常见问题以及优化迭代的写法，见 **[simulation-flow.md](simulation-flow.md)**。
+标准操作顺序（定位 Editing 会话 → 提交 → 按 History 读取结果）、常见问题以及优化迭代的写法，见 **[simulation-flow.md](simulation-flow.md)**。
 
 ## 会话管理
 
@@ -120,18 +120,14 @@ plan = client.maestro.configure_monte_carlo(
     config, session=session, dry_run=True,
 )
 
-# Apply once, save, then read back both options and run mode.
-applied = client.maestro.configure_monte_carlo(config, session=session)
+# Only when the configuration change has been authorized.
+applied = client.maestro.configure_monte_carlo(config, session=session, save=False)
+```
 
-# Run and protect the resulting history from Maestro retention cleanup.
-run = client.maestro.run_monte_carlo_and_wait(
-    session=session, timeout=1800, lock_result=True,
-)
+回读实际配置后，按[运行规则](maestro-run-and-export.md)用 `maestro_run` 提交一次。传 `expected_seed=12345`，按每个 Test 的实际 Corner 与样本数核实 `expected_points`，检查是否另含 Nominal。这两个参数不会改写 MC 配置。等待本次 History 确认并完成后才导出。导出目录用本人可持久访问的独立目录。
 
-# Export scalar results on the Virtuoso host, one CSV per corner.
-client.maestro.export_monte_carlo_results(
-    run.history, "/tmp/mc-results/", session=session,
-)
+```python
+client.maestro.export_monte_carlo_results(history, output_dir, session=session)
 ```
 
 导出时传给 `axlWriteMonteCarloResultsCSV` 的参数是 `?outputPath`。IC6.1.8 随附的参考表误将此关键字写为 `?outputName`，而随附示例和实际可执行函数都要求使用 `?outputPath`。
@@ -140,7 +136,7 @@ client.maestro.export_monte_carlo_results(
 
 配置读写直接针对指定 `session` 的设置数据库。读取使用 `axlGetRunOptions`/`axlGetRunOptionValue`，写入使用 `axlPutRunOption`/`axlSetRunOptionValue`。即使设置中尚未生成 `donominal`、`dutsummary`、`ignoreflag` 等可选运行项，也可以用这种方式处理。读写不依赖当前获得焦点的 Maestro 窗口，也不依赖会话级的 `ocnxlMonteCarloOptions` 命令。
 
-目标必须是一个可编辑的 Maestro GUI 会话，且事先没有未保存的设置更改。临时实验可设 `save=False`，关闭会话时不保存即可丢弃这些选项更改。超时或套接字连接中断后不会重试。如果无法确认配置已保存，或丢失了仿真启动或完成的确认信息，接口会抛出 `MaestroMonteCarloOutcomeUnknown`。先检查当前设置或历史记录，再决定是否执行另一次更改。尚未配置蒙特卡洛运行选项时，`get_monte_carlo_config()` 返回 `None`，以区别于已配置为默认值的情况。
+目标必须是一个可编辑的 Maestro GUI 会话，且事先没有未保存的设置更改。临时实验可设 `save=False`，关闭会话时不保存即可丢弃这些选项更改。超时或套接字连接中断后不会重试。配置写入返回 `MaestroMonteCarloOutcomeUnknown` 时先检查当前设置。仿真回执丢失时按原 `run_id` 对账，禁止重投。尚未配置蒙特卡洛运行选项时，`get_monte_carlo_config()` 返回 `None`，以区别于已配置为默认值的情况。
 
 **`timeout` 关键字参数**（`open_gui_session` / `close_gui_session` / `purge_maestro_cellviews`）：分别限制辅助函数中每次阻塞式 SKILL 调用的等待时间。默认 60 秒，为冷启动打开 maestro 视图（繁忙服务器上的中位耗时为 15–30 秒）和关闭时的 `dbPurge` 留足时间。系统负载很高时可调大，例如 `timeout=120`。只有在自行实现了重试或取消逻辑时才应调小。
 

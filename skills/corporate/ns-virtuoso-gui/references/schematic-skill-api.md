@@ -62,7 +62,7 @@ for i in p["instances"]:
 
 - 给 MOS 管的 D/G/S/B 打标签优先用 `add_net_label_to_transistor` —— 自动识别短线方向；端口名不区分大小写，缺少衬底端口时自动跳过
 - 优先使用 `schematic_label_instance_term` / `schematic_create_wire_between_instance_terms`，不要硬猜坐标
-- **仿真前务必 Check & Save**：执行 `schCheck` + `dbSave` —— 否则出网表时会弹出阻塞窗口导致失败
+- **原理图改动后 Check & Save**：在已授权的编辑流程执行 `schCheck` + `dbSave`，避免出网表时弹出阻塞窗口。只运行 Maestro 时核对设计状态，不擅自保存用户修改。
 - **原理图应在 GUI 中保持打开**，以便 Maestro 正确引用
 
 ## 另请参阅

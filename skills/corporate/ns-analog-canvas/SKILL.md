@@ -12,8 +12,8 @@ Analog Canvas 是 DSH 的离线原理图编辑器。会话画布保存在工作�
 
 ## 1. 边界与防走弯路
 
-- **与 Virtuoso 互相独立**：Analog Canvas 画布目前**不会**自动同步到 Cadence Virtuoso 设计库。用户问「有没有连到 Virtuoso」时，直接用 `virtuoso_list_instances` / `virtuoso_check_connection` 一步回答即可，不要去翻 Virtuoso 设计库或 `.analog-canvas` 目录自证。
-- **不要盲猜 Schema，也不要用 `bash` 翻底座源码**：下面已给出最常用动作的实测格式；仅遇到本技能未覆盖的高级动作（如自定义子电路、电感耦合）时，再按 `action` 精准查一次 `canvas_describe`。
+- 画布不会自动同步到 Virtuoso。查连接用 `virtuoso_list_instances` / `virtuoso_check_connection`。
+- 高级动作的参数按 `action` 查 `canvas_describe`。
 - **视觉检查**：`canvas_export(format="svg", outputPath="circuit.svg")` 后直接调用 `capture_screenshot(source="svg", svg_path=导出返回的路径)` 检查遮挡、走线与标注，不用 bash 转图或启动浏览器。截图不能代替连通性检查。
 
 ## 2. 标准 3 步高效绘图法
@@ -25,13 +25,13 @@ Analog Canvas 是 DSH 的离线原理图编辑器。会话画布保存在工作�
    - 配对后先用 `canvas_read(operation="get_context")` 确认当前电路。
 
 2. **按需批量放置与连线（典型小电路 2 次 `canvas_edit` 完成）**
-   - **第 1 次 `canvas_edit(operation="apply_actions", input={"actions": [...]})`** 把全部器件、电源/地符号和端口打包放进同一个 `actions` 数组（为每个器件指定清晰的 `id` 和网格坐标 `position`）；大型复杂电路可按子模块分批（每批 5～15 个动作），兼顾省 Token 与容错。
+   - 首次 `canvas_edit(operation="apply_actions", input={"actions": [...]})` 批量放置器件、供电和端口，指定唯一 `id` 和网格坐标 `position`。大图可按模块分批。
    - **如需对齐或核对引脚坐标**：调一次 `canvas_read(operation="inspect", input={"target":{"kind":"pins","instanceIds":[...]}})`。
    - **第 2 次 `canvas_edit(operation="apply_actions")`** 把全部 `connect` 连线、`add-power-rail`、`set-port-direction`、`set-property` 打包提交。
 
 3. **结构校验与交付**
-   - 调 `canvas_read(operation="verify")` 检查 ERC/悬空引脚，再按需调 `canvas_read(operation="inspect", input={"target":{"kind":"connectivity"}})` 确认关键网络（如 `IN`、`OUT`、`VDD`、`GND`）连通正确。
-   - 如需导出 SVG 或 SPICE/Spectre 网表，调 `canvas_export(format="svg"|"spice"|"spectre"|"eda-source", outputPath="<工作区相对路径>")`；仅读取网表文本可调 `canvas_read(operation="netlist_code", input={"action":"read","format":"spectre"})`。
+   - 调 `canvas_read(operation="verify")` 检查 ERC/悬空引脚，再按需调 `canvas_read(operation="inspect", input={"target":{"kind":"connectivity"}})` 确认关键网络（如下例的 `IN`、`OUT`、`VDD`、`0`）连通正确。
+   - 如需导出 SVG 或 SPICE/Spectre 网表，调 `canvas_export(format="svg"|"spice"|"spectre"|"eda-source"|"eda-source-v3", outputPath="<工作区相对路径>")`；仅读取网表文本可调 `canvas_read(operation="netlist_code", input={"action":"read","format":"spectre"})`。
 
 ## 3. 常用符号与实测批量模板（CMOS 反相器示例）
 
@@ -40,39 +40,51 @@ Analog Canvas 是 DSH 的离线原理图编辑器。会话画布保存在工作�
 - 无源器件：`resistor` `[1,2]`、`capacitor` `[1,2]`、`inductor` `[1,2]`
 - 电源、地与端口：`ground` `[0]`、`named-ground` `[P]`、`vdd-port` `[P]`、`port` `[P]`、`voltage-source` `[+,-]`、`current-source` `[+,-]`、`pulse-voltage-source` `[+,-]`
 
-**第 1 次批量放置器件（`canvas_edit`，`operation: "apply_actions"`）**：
+**放置时区分 `id` 和 `reference`**。后续连线用实例 `id` 定位。`reference` 的含义随符号变化。
+
+- MOS、电阻等普通器件用它指定唯一位号，省略时由编辑器分配。
+- `port` 和 `port-filled` 必须用它指定端口名，如 `IN`。`vdd-port` 和 `named-ground` 可用它指定供电网名，如 `AVDD` 和 `VSSA`，省略时分别默认 `VDD` 和 `VSS`。
+- `ground` 接全局地 `0`，**省略 `reference`**。即使实例 `id` 是 `GND1`，连线时引脚仍写 `"0"`。需要有名字的地端口时用 `named-ground` 的 `P` 脚。
+
+以下两段分别作为两次 `canvas_edit(operation="apply_actions")` 的 `input`，在 Analog Canvas 0.9.2（`660e36cb`）空白工程中回放验证。
+
+**第 1 次批量放置器件**
 ```json
 {
   "actions": [
-    { "kind": "place-component", "symbol": "pmos", "id": "MP1", "reference": "MP1", "position": { "x": 360, "y": 200 } },
-    { "kind": "place-component", "symbol": "nmos", "id": "MN1", "reference": "MN1", "position": { "x": 360, "y": 320 } },
-    { "kind": "place-component", "symbol": "vdd-port", "id": "VDD1", "reference": "VDD", "position": { "x": 360, "y": 120 } },
-    { "kind": "place-component", "symbol": "ground", "id": "GND1", "position": { "x": 360, "y": 400 } },
-    { "kind": "place-component", "symbol": "port", "id": "PIN_IN", "reference": "IN", "position": { "x": 220, "y": 260 } },
-    { "kind": "place-component", "symbol": "port", "id": "PIN_OUT", "reference": "OUT", "position": { "x": 500, "y": 260 } }
+    {"kind":"place-component", "symbol":"pmos", "id":"MP1", "reference":"MP1", "position":{"x":360, "y":200}},
+    {"kind":"place-component", "symbol":"nmos", "id":"MN1", "reference":"MN1", "position":{"x":360, "y":320}},
+    {"kind":"place-component", "symbol":"vdd-port", "id":"VDD1", "reference":"VDD", "position":{"x":360, "y":120}},
+    {"kind":"place-component", "symbol":"ground", "id":"GND1", "position":{"x":360, "y":400}},
+    {"kind":"place-component", "symbol":"port", "id":"PIN_IN", "reference":"IN", "position":{"x":220, "y":260}},
+    {"kind":"place-component", "symbol":"port", "id":"PIN_OUT", "reference":"OUT", "position":{"x":500, "y":260}}
   ]
 }
 ```
 
-**第 2 次批量连线与设属性（`canvas_edit`，`operation: "apply_actions"`）**：
+**第 2 次批量连线、设置端口方向与 MOS 宽长**
+
+内置 MOS 已有小写参数 `w`、`l`。用 `set-property` 更新时沿用原键名，写成 `W`、`L` 会与已有参数重名，导致整批回滚。
 ```json
 {
   "actions": [
-    { "kind": "connect", "from": { "kind": "pin", "instance": { "kind": "instance", "id": "VDD1" }, "pin": "P" }, "to": { "kind": "pin", "instance": { "kind": "instance", "id": "MP1" }, "pin": "S" } },
-    { "kind": "connect", "from": { "kind": "pin", "instance": { "kind": "instance", "id": "MP1" }, "pin": "B" }, "to": { "kind": "pin", "instance": { "kind": "instance", "id": "MP1" }, "pin": "S" } },
-    { "kind": "connect", "from": { "kind": "pin", "instance": { "kind": "instance", "id": "MP1" }, "pin": "D" }, "to": { "kind": "pin", "instance": { "kind": "instance", "id": "MN1" }, "pin": "D" } },
-    { "kind": "connect", "from": { "kind": "pin", "instance": { "kind": "instance", "id": "MN1" }, "pin": "S" }, "to": { "kind": "pin", "instance": { "kind": "instance", "id": "GND1" }, "pin": "0" } },
-    { "kind": "connect", "from": { "kind": "pin", "instance": { "kind": "instance", "id": "MN1" }, "pin": "B" }, "to": { "kind": "pin", "instance": { "kind": "instance", "id": "MN1" }, "pin": "S" } },
-    { "kind": "connect", "from": { "kind": "pin", "instance": { "kind": "instance", "id": "PIN_IN" }, "pin": "P" }, "to": { "kind": "pin", "instance": { "kind": "instance", "id": "MP1" }, "pin": "G" } },
-    { "kind": "connect", "from": { "kind": "pin", "instance": { "kind": "instance", "id": "MP1" }, "pin": "G" }, "to": { "kind": "pin", "instance": { "kind": "instance", "id": "MN1" }, "pin": "G" } },
-    { "kind": "connect", "from": { "kind": "pin", "instance": { "kind": "instance", "id": "MP1" }, "pin": "D" }, "to": { "kind": "pin", "instance": { "kind": "instance", "id": "PIN_OUT" }, "pin": "P" } },
-    { "kind": "set-port-direction", "target": { "kind": "port-name", "name": "IN" }, "direction": "input" },
-    { "kind": "set-port-direction", "target": { "kind": "port-name", "name": "OUT" }, "direction": "output" },
-    { "kind": "set-property", "target": { "kind": "instance", "id": "MP1" }, "set": { "W": "2u", "L": "180n" } },
-    { "kind": "set-property", "target": { "kind": "instance", "id": "MN1" }, "set": { "W": "1u", "L": "180n" } }
+    {"kind":"connect", "from":{"kind":"pin", "instance":{"kind":"instance", "id":"VDD1"}, "pin":"P"}, "to":{"kind":"pin", "instance":{"kind":"instance", "id":"MP1"}, "pin":"S"}},
+    {"kind":"connect", "from":{"kind":"pin", "instance":{"kind":"instance", "id":"MP1"}, "pin":"B"}, "to":{"kind":"pin", "instance":{"kind":"instance", "id":"MP1"}, "pin":"S"}},
+    {"kind":"connect", "from":{"kind":"pin", "instance":{"kind":"instance", "id":"MP1"}, "pin":"D"}, "to":{"kind":"pin", "instance":{"kind":"instance", "id":"MN1"}, "pin":"D"}},
+    {"kind":"connect", "from":{"kind":"pin", "instance":{"kind":"instance", "id":"MN1"}, "pin":"S"}, "to":{"kind":"pin", "instance":{"kind":"instance", "id":"GND1"}, "pin":"0"}},
+    {"kind":"connect", "from":{"kind":"pin", "instance":{"kind":"instance", "id":"MN1"}, "pin":"B"}, "to":{"kind":"pin", "instance":{"kind":"instance", "id":"MN1"}, "pin":"S"}},
+    {"kind":"connect", "from":{"kind":"pin", "instance":{"kind":"instance", "id":"PIN_IN"}, "pin":"P"}, "to":{"kind":"pin", "instance":{"kind":"instance", "id":"MP1"}, "pin":"G"}},
+    {"kind":"connect", "from":{"kind":"pin", "instance":{"kind":"instance", "id":"MP1"}, "pin":"G"}, "to":{"kind":"pin", "instance":{"kind":"instance", "id":"MN1"}, "pin":"G"}},
+    {"kind":"connect", "from":{"kind":"pin", "instance":{"kind":"instance", "id":"MP1"}, "pin":"D"}, "to":{"kind":"pin", "instance":{"kind":"instance", "id":"PIN_OUT"}, "pin":"P"}},
+    {"kind":"set-port-direction", "target":{"kind":"port-name", "name":"IN"}, "direction":"input"},
+    {"kind":"set-port-direction", "target":{"kind":"port-name", "name":"OUT"}, "direction":"output"},
+    {"kind":"set-property", "target":{"kind":"instance", "id":"MP1"}, "set":{"w":"2u", "l":"180n"}},
+    {"kind":"set-property", "target":{"kind":"instance", "id":"MN1"}, "set":{"w":"1u", "l":"180n"}}
   ]
 }
 ```
+
+回读时核对两管栅极接 `IN`、漏极接 `OUT`，MP1 的源极和体端接 `VDD`，MN1 的源极和体端接 `0`。本例只设置拓扑和尺寸，未绑定 MOS 模型。空白工程会报告 `MISSING_MODEL_TARGET`，导出 SPICE / Spectre 网表前需按目标工艺补齐模型并重新验证。
 
 ## 4. 深入参考（按需读取）
 

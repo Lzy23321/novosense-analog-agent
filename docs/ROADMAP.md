@@ -60,7 +60,7 @@ Phase 2（中长期战略演进）：
 - [x] `config/` 7 份零密钥配置模板（站点、个人、内网 HTTP 网关多协议、多项目工作区、凭证说明、离线商城策略 `userCatalogs: false`、版本锁）
 - [x] `scripts/` 零 `sudo` 完整脚本链（`check-env.sh`、`build-ime-runtime.sh`、`build-base.sh`、`deploy-base.sh`、`novosense-dsh`、`novosense-firefox`、`accept-colleagues.sh`、`verify-portable-ime.sh`）
 - [x] 默认中文界面（`locale: zh`）与网页内置目录选择器（`directory-picker-browse`）
-- [x] 共享只读底座内置独立 Node `26.13.1` + `pnpm 11.16.0` + DSH `0.2.3-alpha.3` + 离线侧栏/商城 `.tgz` + 便携 IBus/Rime 雾凇拼音 + 绿色中文版 `Firefox 153.8.0esr`
+- [x] 共享只读底座内置独立 Node `26.13.1` + `pnpm 11.16.0` + DSH `0.2.3-alpha.4` + 离线侧栏/商城 `.tgz` + 便携 IBus/Rime 雾凇拼音 + 绿色中文版 `Firefox 153.8.0esr`
 - [x] `colleague1` / `colleague2` 双用户并发隔离实测与 `bwrap` 全屏蔽裸机沙箱验证通过
 
 ---
@@ -98,7 +98,7 @@ Phase 2（中长期战略演进）：
   - 将 DSH 界面中的核心 Logo / 品牌标识替换为纳芯微公司相关视觉元素（优先通过独立 Cordis 插件/主题皮肤覆写或最小化可重放补丁实现，遵循升级可维护原则）；
   - 构建清晰的账号绑定机制：将 **公司账号 ↔ Linux 用户 ↔ 个人 API Key / 模型配额** 建立受控绑定（密钥仍严格隔离在个人凭证服务 `$DSH_HOME/.credentials.yaml`，零明文入库/日志，支持管理员统一配置内网网关与用户级凭证绑定）。
 - [x] **5. 全员 Token 消耗统计插件配置（M3a 已验收，`dsh-context@0.90.1` 离线净化 + 速石余额融合）**：
-  - 调研选型 DSH 社区高 Star 的 Token 消耗统计插件，验证与 DSH `0.2.3-alpha.3` 及离线环境兼容性；
+  - 调研选型 DSH 社区高 Star 的 Token 消耗统计插件，验证与 DSH `0.2.3-alpha.4` 及离线环境兼容性；
   - 打包为自包含离线 `.tgz` 上架公司离线商城并纳入底座默认预配清单，使每位工程师开箱即可查看个人会话与累计 Token 消耗量及成本估算。
 
 **验收标准**：
@@ -114,7 +114,7 @@ Phase 2（中长期战略演进）：
 **目标**：引入并离线配置 **DSH Workflow Canvas** 插件，将模拟电路研发中最耗时的评审与总结文档沉淀为可复用、可编排的标准化工作流，让 Agent 按固定工程模板自动产出高质量报告。
 
 **交付物**：
-- [ ] 调研、验证并离线打包配置 **DSH Workflow Canvas** 插件（兼容 DSH `0.2.3-alpha.3` 与只读离线商城，纳入全员标配或团队精选目录）。
+- [ ] 调研、验证并离线打包配置 **DSH Workflow Canvas** 插件（兼容 DSH `0.2.3-alpha.4` 与只读离线商城，纳入全员标配或团队精选目录）。
 - [ ] 设计并固化面向模拟电路研发的**自定义 Workflow（Flow）**，串联设计库读取、Virtuoso/Spectre 仿真数据提取、指标核对与固定格式报告生成步骤：
   - **电路架构 Review 报告 Flow**（Architecture Review Report）
   - **前仿最终报告 Flow**（Pre-Layout Simulation Final Report）
@@ -188,8 +188,8 @@ Phase 2（中长期战略演进）：
 ## 五、已拍板的关键架构决策（持续更新）
 
 - **零 `sudo`、任意目录可拷贝的共享底座**：底座脚本全部采用相对路径自定位（绝不写死 `/opt`），全程无需 `sudo`；在公司由普通账号拷到任意有权限的公共/团队目录并通过 `chmod -R a+rX`（及可选 `a-w`）开放只读共享；本机 WSL 验收默认部署到 `/var/tmp/novosense-analog-agent-base`。
-- **一站式内置运行时**：底座内置独立 Node `26.13.1` + `pnpm 11.16.0` + DSH `0.2.3-alpha.3` + 离线插件 `.tgz` + 自包含便携 IBus/Rime 雾凇拼音（`runtime/ime/`，仅服务 Firefox、零干扰 Cadence）+ 官方绿色中文版 `Firefox 153.8.0esr`（`runtime/firefox/`，含企业策略禁自动更新与遥测）。
-- **当前插件清单**。底座预装 12 个插件，含 8 个自研插件。商城展示 9 个工程工具，包括增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎、Analog Canvas、上下文洞察、动态图表与 3D 视图（`dsh-genui`）、SVG 预览和提问润色。插件市场、品牌和账号管理随底座启用。
+- **一站式内置运行时**：底座内置独立 Node `26.13.1` + `pnpm 11.16.0` + DSH `0.2.3-alpha.4` + 离线插件 `.tgz` + 自包含便携 IBus/Rime 雾凇拼音（`runtime/ime/`，仅服务 Firefox、零干扰 Cadence）+ 官方绿色中文版 `Firefox 153.8.0esr`（`runtime/firefox/`，含企业策略禁自动更新与遥测）。
+- **当前插件清单**。底座预装 11 个插件，含 7 个自研插件。商城展示 8 个工程工具，包括增强侧栏、设计库、技能中心、仿真与 PDK 网表引擎、Analog Canvas、上下文洞察、动态图表与表单（`dsh-genui`）、SVG 预览。插件市场、品牌和账号管理随底座启用。
 - **插件商城管控模式**：保持 `publicCatalog: false`、`userCatalogs: false`，公司商城「发现」页仅展示管理员审核发布的只读离线插件；个人本地开发的插件通过 DSH 原生添加入口在各自环境试用。
 - **Skill 分层治理原则（结构化记忆分层）**：Skill 按“管理员统一预置的只读共享层（沉淀公司/团队通用仿真与排错经验）”与“员工个人自建层（沉淀个人调试习惯与模块记忆）”严格分层，只读共享层随底座/团队只读目录受控发布，个人层存放在各自私有目录互不干扰。
 - **品牌化、账号绑定与用量可观测**：公司品牌 Logo 改造遵循插件/皮肤/最小补丁原则不破坏上游可升级性；通过账号体系清晰绑定「账号 ↔ Linux 用户 ↔ 个人 API Key」，并全员标配 Token 消耗统计插件。

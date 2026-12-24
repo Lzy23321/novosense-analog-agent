@@ -1,6 +1,6 @@
 ---
 name: ns-spectre-run
-description: 本技能仅用于独立 Spectre 网表仿真与波形分析。写独立网表、调用 pdk_netlist_gen 或 spectre_run、做瞬态/DC/AC/扫参、提取波形指标或排查仿真错误前先读本技能。凡涉及 Virtuoso 原理图/Symbol/版图读写、设计库管理、ADE Maestro 配置或运行、SOS 版本管理或查本机 Cadence 手册，无论当前 GUI 是否已打开，一律改用 ns-virtuoso-gui。
+description: 本技能仅用于独立 Spectre 网表仿真与波形分析。写独立网表、调用 pdk_netlist_gen、spectre_run、spectre_batch 或用 sim_job 跟踪独立网表、向 fsched 集群投递或查询独立仿真作业、做瞬态/DC/AC/扫参、提取波形指标或排查仿真错误前先读本技能。凡涉及 Virtuoso 原理图/Symbol/版图读写、设计库管理、ADE Maestro 配置或运行、SOS 版本管理或查本机 Cadence 手册，无论当前 GUI 是否已打开，一律改用 ns-virtuoso-gui。
 metadata:
   title: Spectre 独立仿真与波形分析
   category: sim-verify
@@ -12,9 +12,19 @@ metadata:
 
 本技能**仅用于独立 Spectre 网表仿真与波形分析**。独立 `.scs` 的瞬态、DC、AC、扫参、波形测量和排错可直接在本机完成，无需打开 GUI、连接 SSH 或启动 Virtuoso Bridge。
 
-严禁在 `bash` 中自行启动 `virtuoso -nograph`，也不要改用其他 Shell、Python 或临时脚本。独立器件网表用 `pdk_netlist_gen`，独立仿真用 `spectre_run`。操作原理图或从已有原理图导出网表时，切换到 `ns-virtuoso-gui`（默认走 `virtuoso_ensure_session` 后台静默托管 Xvfb，不碰用户桌面 GUI；仅用户明确要求操作已打开桌面 GUI 时才先调用 `virtuoso_check_connection`）。
+严禁在 `bash` 中自行启动 `virtuoso -nograph`，也不要改用其他 Shell、Python 或临时脚本。独立器件网表用 `pdk_netlist_gen`，单份网表用 `spectre_run`，多份网表用 `spectre_batch`。操作原理图或从已有原理图导出网表时，切换到 `ns-virtuoso-gui`（默认走 `virtuoso_ensure_session` 后台静默托管 Xvfb，不碰用户桌面 GUI；仅用户明确要求操作已打开桌面 GUI 时才先调用 `virtuoso_check_connection`）。
 
 凡涉及 Virtuoso 原理图/Symbol/版图读写、设计库管理、ADE Maestro 配置或运行、SOS 版本管理或查本机 Cadence 手册，**无论当前 GUI 是否已打开**，一律改用 `ns-virtuoso-gui`。
+
+### 选择执行位置与跟踪方式
+
+查集群用 `sim_environment`。一次 `action="resources"` 可看分区、配额、配置及验证过的 Spectre 版本。预检用 `preflight`，按请求给 `threads`、`queue`、`account`。仅唯一配置可省 `spectre`，`ready` 仅表示本次预检通过。普通本机仿真不查集群。
+
+一个网表内扫多个点仍用 `spectre_run`。多份独立网表交给 `spectre_batch` 统一限流。默认 `execution="local"`，用户要求集群时才用 `execution="cluster"`。只有本机单次默认 `wait=true`。其余默认提交后返回，保存 `run_id` 或 `batch_id`，用 `sim_job` 继续查询、等待或取消。等待超时不取消，状态未知不重投。
+
+查今日任务用 `sim_job(action="list",period="today",view="summary")`。按 `engine` 区分来源，Maestro History 交给 `ns-virtuoso-gui`，不拆点重投。
+
+涉及批次、后台任务或集群时先读[作业操作与 fsched 限制](references/cluster-fsched.md)。批量投递以此页为准，PSF 参考页仅用于后处理。集群仅用本人同名账号，禁止传 `extra_args` 或 `eda_profile`，不要自行调用 `qsub` 或 `qdel`。
 
 ## 2. 两种仿真模式（先定模式再动手）
 
@@ -38,15 +48,16 @@ metadata:
    - 有现成的原理图种子网表且用户允许复用时，优先复用。需要新增 PDK 有源或无源器件（MOS、BJT、电阻、电容、二极管、电感等）时，先从当前 `cds.lib` 确认库名，用 `virtuoso_design_library` 查实际 Cell 名。
    - 批量调用 `pdk_netlist_gen`（可按需传 `cds_lib` 显式指定工程 `cds.lib`），在隔离的临时库中用无界面 OCEAN 执行完整 CDF 回调，用 `si -batch` 导出真实实例行。直接使用返回的 `netlist_line`，避免手写时漏掉源漏面积和周长（`as/ad/ps/pd`）、分段或寄生参数。
    - 核对 `clamped_params`，向用户报告受影响的实例、参数、请求值和实际值，包括工艺最小尺寸钳位。若 `truncated` 为真，从 `netlist_path` 和 `report_path` 查完整网表及 CDF 回读记录。
-2. **用 `spectre_run` 受控跑仿真**
-   - 拼好完整网表（写上 `save <关键信号>` 和 `saveOptions options save=selected` 控制波形体积），传给 `spectre_run`（传 `netlist_path`，或草稿模式直接用 `netlist_content` 内联传入，连临时 `.scs` 文件都不用在工作区建）；多版本工艺站点（如 IC618/IC25.1/IC26.1）可在 `pdk_netlist_gen` 与 `spectre_run` 按需传 `eda_profile` 指定档位。
-   - 如果长仿真有较长时间不刷日志的求解阶段，可在 `spectre_run` 中把 `stall_timeout_sec` 调大或设为 `0`（总时长上限 `timeout_sec` 默认为 `0`，仍受站点上限约束）。
+2. **按网表数量选择仿真工具**
+   - 拼好完整网表（写上 `save <关键信号>` 和 `saveOptions options save=selected` 控制波形体积），单份传给 `spectre_run`（传 `netlist_path`，或草稿模式直接用 `netlist_content` 内联传入，连临时 `.scs` 文件都不用在工作区建）；本机多版本工艺站点可在 `pdk_netlist_gen`、`spectre_run` 或 `spectre_batch` 中传 `eda_profile` 指定档位。
+   - 如果本机长仿真有较长时间不刷日志的求解阶段，可在 `spectre_run` 中把 `stall_timeout_sec` 调大或设为 `0`（总时长上限 `timeout_sec` 默认为 `0`，仍受站点上限约束）。
 3. **怎么判断仿真真的成功了 + 后处理画图**
-   - 只有 `spectre_run` 返回 `ok: true` 且 `status: "ok"` 才算真成功；报错后目录里可能还留着旧 `.raw`，不要误读。
+   - 异步任务先用 `sim_job` 查本次结果。逐个确认 `run_id` 对应的仿真终态为 `status: "ok"`，同步 `spectre_run` 还应返回 `ok: true`。报错后不要读取残留的 `.raw`。即使有波形，指标仍须逐点测量。
    - 直接在 `bash` 里用默认 `python3`（底座已自带 Python 3.11 + `numpy` / `matplotlib` / `Pillow` + `virtuoso_bridge`）读取 `raw_dir` 里的 PSF 波形，算指标并用 `matplotlib(Agg)` 画图。因为当前会话已自动放行热盘目录，直接读写 `raw_dir` 和 `<heavy_dir>/` 即可。
+   - 长瞬态、大小未知或超限时，先读 [大波形后处理示例](references/psf-and-parallel.md)。用 `iter_psf_ascii` 按精确键和可选窗口逐点算指标，读完并确认无截断后再发布。画图只保留有界的极值预览。不要整文件读取、转列表或用 fast 绕过上限。
    - 提示：如果当前对话模型不支持图片输入，不要调用 `read_image` 去验收 PNG（会直接报错），用 Python 检查图像尺寸和关键数值指标，再用 `present` 把图呈给用户。
 4. **简明汇报**
-   说清运行模式、网表来源（`pdk_netlist_gen` / 种子网表 / 手写理想器件）、核心指标、波形图路径，以及是否出现了 `clamped_params` 或 `pdk_warnings`。
+   说清执行位置、运行模式、任务或批次编号、网表来源（`pdk_netlist_gen` / 种子网表 / 手写理想器件）、核心指标、波形图路径，以及是否出现了 `clamped_params` 或 `pdk_warnings`。
 
 **草稿示例（反相器）**
 
@@ -74,6 +85,7 @@ metadata:
 
 | 遇到什么问题再读 | 文件 |
 |---|---|
+| 批量清单、后台等待与取消、集群选队列、丢回执与 Host 重启 | [references/cluster-fsched.md](references/cluster-fsched.md) |
 | 选求解器精度、控 PSF 体积、配瞬态噪声、排查静默坑 | [references/solver-and-pitfalls.md](references/solver-and-pitfalls.md) |
 | 用 `virtuoso_bridge` 严格读取 PSF 波形与工作点、并发后处理 | [references/psf-and-parallel.md](references/psf-and-parallel.md) |
 | 写独立 `.scs` 网表、参数化模板与无原理图二阶参数处理 | [references/netlist-conventions.md](references/netlist-conventions.md) |

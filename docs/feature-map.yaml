@@ -30,10 +30,12 @@ features:
     status: active
     sources:
       - scripts/lib/eda-verifier.mjs
+      - patches/virtuoso-bridge/bounded_psf.py
       - scripts/verify-eda.mjs
       - scripts/verify
     tests:
       - scripts/tests/verify-eda.test.mjs
+      - patches/virtuoso-bridge/test_psf.py
     docs:
       - docs/engineering/rules-ledger.md
     verify:
@@ -45,7 +47,9 @@ features:
       - scripts/novosense-dsh
       - scripts/version-lock.sh
       - config/versions.lock.yaml
+      - patches/dsh-market/apply-offline.mjs
     tests:
+      - scripts/tests/dsh-market-offline.test.mjs
       - scripts/tests/launcher-and-skills.test.mjs
       - scripts/tests/versions.test.mjs
     docs:
@@ -121,19 +125,98 @@ features:
       - plugins/novosense-skill-hub/docs/DETAIL.md
     verify:
       - ./scripts/verify quick
+  - id: cluster-environment
+    name: 共享集群发现、个人余量、预检与分版本手册
+    status: active
+    sources:
+      - scripts/cluster-admin.py
+      - scripts/novalab-fsched-lab.py
+      - scripts/verify-fsched-lab.mjs
+      - scripts/novosense-dsh
+      - scripts/deploy-base.sh
+      - scripts/build-base.sh
+      - scripts/build-cadence-index.sh
+      - scripts/build-python-runtime.sh
+      - plugins/novosense-sim/src/cluster-storage.ts
+      - plugins/novosense-sim/src/cluster-admin-group.ts
+      - plugins/novosense-sim/src/cluster-scheduler.ts
+      - plugins/novosense-sim/src/maestro-inspect.ts
+      - plugins/novosense-sim/src/sim-environment.ts
+      - plugins/novosense-sim/src/sim-environment-tool.ts
+      - plugins/novosense-sim/src/eda-api.ts
+      - plugins/novosense-sim/templates/eda_api.py
+    tests:
+      - scripts/tests/cluster-admin.test.mjs
+      - scripts/tests/fsched-lab.test.mjs
+      - scripts/tests/cadence-index.test.mjs
+      - plugins/novosense-sim/tests/sim-environment.spec.ts
+      - plugins/novosense-sim/tests/eda-api.spec.ts
+    docs:
+      - docs/engineering/cluster-simulation.md
+      - docs/engineering/fsched-lab.md
+      - docs/ops/eda-index.md
+      - docs/engineering/simulation-decisions.html
+      - docs/ops/server-deploy-guide.md
+    verify:
+      - ./scripts/verify quick
   - id: novosense-sim-spectre
-    name: Spectre 独立仿真三目录、run.json 与 pdk_netlist_gen
+    name: Spectre 本机与集群仿真、批次调度、运行记录与 PDK 网表
     status: active
     sources:
       - plugins/novosense-sim/src/paths.ts
       - plugins/novosense-sim/src/spectre.ts
+      - plugins/novosense-sim/src/sim-jobs.ts
+      - plugins/novosense-sim/src/sim-job-tools.ts
+      - plugins/novosense-sim/src/sim-job-store.ts
+      - plugins/novosense-sim/src/sim-job-archive.ts
+      - plugins/novosense-sim/src/sim-job-input.ts
+      - plugins/novosense-sim/src/cluster-accounting.ts
+      - plugins/novosense-sim/src/cluster-submit.ts
+      - plugins/novosense-sim/src/cluster-batch.ts
+      - plugins/novosense-sim/src/sim-job-list.ts
       - plugins/novosense-sim/src/pdk-netlist.ts
     tests:
       - plugins/novosense-sim/tests/spectre.spec.ts
+      - plugins/novosense-sim/tests/sim-jobs.spec.ts
+      - plugins/novosense-sim/tests/cluster-accounting.spec.ts
+      - plugins/novosense-sim/tests/cluster-submit.spec.ts
+      - plugins/novosense-sim/tests/cluster-batch.spec.ts
+      - plugins/novosense-sim/tests/sim-job-list.spec.ts
       - plugins/novosense-sim/tests/pdk-netlist.spec.ts
       - plugins/novosense-sim/tests/paths-and-plugin.spec.ts
     docs:
       - docs/engineering/sim-run-records.md
+    verify:
+      - ./scripts/verify quick
+  - id: novosense-sim-maestro
+    name: Maestro 本机与 LBS 提交、配置恢复、History 跟踪和逐点验收
+    status: active
+    sources:
+      - plugins/novosense-sim/src/maestro-inspect.ts
+      - plugins/novosense-sim/src/maestro-plan.ts
+      - patches/virtuoso-bridge/analysis_feedback.py
+      - plugins/novosense-sim/src/maestro-tool.ts
+      - plugins/novosense-sim/src/maestro-jobs.ts
+      - plugins/novosense-sim/src/maestro-store.ts
+      - plugins/novosense-sim/src/maestro-worker.ts
+      - plugins/novosense-sim/templates/maestro_bridge.py
+      - plugins/novosense-sim/templates/maestro_policy.py
+      - plugins/novosense-sim/templates/maestro_results.py
+      - plugins/novosense-sim/src/sim-job-tools.ts
+      - plugins/novosense-sim/src/sim-job-input.ts
+    tests:
+      - plugins/novosense-sim/tests/virtuoso-pool.spec.ts
+      - plugins/novosense-sim/tests/sim-environment.spec.ts
+      - plugins/novosense-sim/tests/maestro-bridge.spec.ts
+      - plugins/novosense-sim/tests/maestro-jobs.spec.ts
+      - patches/virtuoso-bridge/test_analysis.py
+      - plugins/novosense-sim/tests/maestro-policy.spec.ts
+      - plugins/novosense-sim/tests/maestro-results.spec.ts
+    docs:
+      - docs/engineering/cluster-simulation.md
+      - docs/engineering/sim-run-records.md
+      - skills/corporate/ns-virtuoso-gui/references/maestro-run-and-export.md
+      - skills/corporate/ns-spectre-run/references/cluster-fsched.md
     verify:
       - ./scripts/verify quick
   - id: novosense-sim-virtuoso-guard
@@ -172,7 +255,7 @@ features:
     verify:
       - node patches/dsh-context/verify-offline-dsh-context.mjs
   - id: dsh-genui-offline
-    name: "@changfenhuang/dsh-genui 离线交互图表、表单与三维场景"
+    name: "@changfenhuang/dsh-genui 离线交互图表与表单"
     status: active
     sources:
       - patches/dsh-genui/build-offline-dsh-genui.mjs
@@ -202,25 +285,6 @@ features:
     docs:
       - plugins/novosense-svg-preview/README.md
       - plugins/novosense-svg-preview/docs/DETAIL.md
-    verify:
-      - ./scripts/verify quick
-  - id: novosense-prompt-polish
-    name: 模拟 IC 提问润色、参数核对与草稿采纳
-    status: active
-    sources:
-      - plugins/novosense-prompt-polish/src/client/index.tsx
-      - plugins/novosense-prompt-polish/src/host/polish.ts
-      - plugins/novosense-prompt-polish/src/host/validator.ts
-      - plugins/novosense-prompt-polish/src/host/routes.ts
-    tests:
-      - plugins/novosense-prompt-polish/tests/client.spec.ts
-      - plugins/novosense-prompt-polish/tests/host.spec.ts
-      - plugins/novosense-prompt-polish/tests/lifecycle.spec.ts
-      - plugins/novosense-prompt-polish/tests/routes.spec.ts
-      - plugins/novosense-prompt-polish/tests/validator.spec.ts
-    docs:
-      - plugins/novosense-prompt-polish/README.md
-      - plugins/novosense-prompt-polish/docs/DETAIL.md
     verify:
       - ./scripts/verify quick
   - id: mock-fasthub-and-gates

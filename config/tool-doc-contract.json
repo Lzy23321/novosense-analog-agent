@@ -1,15 +1,45 @@
 {
   "schemaVersion": 1,
   "tools": {
+    "eda_api": {
+      "docs": ["skills/corporate/ns-virtuoso-gui/references/local-docs-and-search.md"],
+      "internalParams": []
+    },
+    "sim_environment": {
+      "docs": ["docs/engineering/cluster-simulation.md", "skills/corporate/ns-spectre-run/SKILL.md"],
+      "internalParams": []
+    },
     "spectre_run": {
       "docs": [
         "skills/corporate/ns-spectre-run/SKILL.md",
+        "skills/corporate/ns-spectre-run/references/cluster-fsched.md",
         "skills/corporate/ns-spectre-run/references/solver-and-pitfalls.md"
       ],
-      "internalParams": [
-        "experiment_name",
-        "extra_args"
-      ]
+      "internalParams": []
+    },
+    "spectre_batch": {
+      "docs": [
+        "skills/corporate/ns-spectre-run/SKILL.md",
+        "skills/corporate/ns-spectre-run/references/cluster-fsched.md"
+      ],
+      "internalParams": []
+    },
+    "maestro_run": {
+      "docs": [
+        "skills/corporate/ns-virtuoso-gui/SKILL.md",
+        "skills/corporate/ns-virtuoso-gui/references/maestro-run-and-export.md",
+        "docs/engineering/cluster-simulation.md"
+      ],
+      "internalParams": []
+    },
+    "sim_job": {
+      "docs": [
+        "docs/engineering/sim-run-records.md",
+        "skills/corporate/ns-virtuoso-gui/references/maestro-run-and-export.md",
+        "skills/corporate/ns-spectre-run/SKILL.md",
+        "skills/corporate/ns-spectre-run/references/cluster-fsched.md"
+      ],
+      "internalParams": []
     },
     "pdk_netlist_gen": {
       "docs": [

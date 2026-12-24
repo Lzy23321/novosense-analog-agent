@@ -1,6 +1,6 @@
 # Maestro 配置写入（Test / 分析 / 变量 / Corner，Python API）
 
-> **动手前先看清现有配置**：接手已有 Maestro 时，先用 `client.maestro.open_gui_session(lib, cell)` 打开图形会话，再调用一次 `client.maestro.snapshot()` 一把看清现有 Test/DUT/变量/分析/输出/Corner（详见 [maestro-snapshot-and-results.md](maestro-snapshot-and-results.md)），不要 `cat active.state` 或盲猜 `maeGetTests`。
+> **动手前先看清现有配置**：接手已有 Maestro 时，先绑定已打开的目标 Editing 会话并核对焦点，仅在专用实例按需开窗。调用一次 `client.maestro.snapshot()` 一把看清现有 Test/DUT/变量/分析/输出/Corner（详见 [maestro-snapshot-and-results.md](maestro-snapshot-and-results.md)），不要 `cat active.state` 或盲猜 `maeGetTests`。
 
 ## 写入设置：测试
 
@@ -21,17 +21,27 @@ client.maestro.set_design("TRAN2", lib="myLib", cell="newCell")
 | Python | SKILL | 说明 |
 |--------|-------|-------------|
 | `client.maestro.set_analysis(test, analysis, *, enable=True, options="", session="")` | `maeSetAnalysis` | 启用或禁用分析，设置分析选项 |
+| `client.maestro.inspect_analysis(test, analysis, *, session="", timeout=5.0)` | `maeGetAnalysis`、`asiGetAnalysisSimFieldList` 等 | 只读查询配置、启用状态、当前候选字段和独立选项 |
 
 ```python
-# Enable transient with stop=60n
-client.maestro.set_analysis("TRAN2", "tran", options='(("stop" "60n") ("errpreset" "conservative"))')
+client.maestro.set_analysis("TRAN2", "tran", session=session,
+                            options='(("stop" "60n") ("errpreset" "conservative"))')
 
-# Enable AC
-client.maestro.set_analysis("TRAN2", "ac", options='(("start" "1") ("stop" "10G") ("dec" "20"))')
+# IC26.1 / Spectre，每十倍频程 20 点。只写 dec 可能仍在 Automatic 模式。
+client.maestro.set_analysis(
+    "TRAN2", "ac", session=session,
+    options='(("start" "1") ("stop" "10G") ("incrType" "Logarithmic") '
+            '("stepTypeLog" "Points Per Decade") ("dec" "20"))',
+)
+ac = client.maestro.inspect_analysis("TRAN2", "ac", session=session)
+print(ac["enabled"], ac["configured"]["incrType"], ac["sim_fields"].get("dec"))
 
-# Disable tran
-client.maestro.set_analysis("TRAN2", "tran", enable=False)
+client.maestro.set_analysis("TRAN2", "tran", enable=False, session=session)
 ```
+
+启用分析并写入选项返回 `t` 后，Bridge 尝试回读一次。stderr 只提示本次选项的可见偏差或回读失败，保留原返回值，不自动补写。查完整配置看 `configured`，查字段可选值看 `field_choices`。当前 ASI 候选见 `sim_fields`，独立分析选项见 `options`。选择器可能不以同名字段写入网表。IC26.1 下 STB 的 `probe` 格式值可为空，`probelist` 仍可产生有效的 `probe`。要确认实际执行效果，按本次 History 查网表、日志和 PSF，设计点数与扫频点数分开看。
+
+按当前实例的安装版本查 ADE Explorer 手册，可用 `eda_api(product="virtuoso", action="search", instance_id=instance_id, query="Explorer AC analysis Points Per Decade")`。IC26.1 的对应章节为 *Setting up AC Analysis for Spectre*。查接口定义用同一产品、实例和 `action="describe", symbol="asiGetAnalysisSimFieldList"`。Bridge 自身签名用 `eda_api(product="bridge", action="describe", symbol="client.maestro.inspect_analysis")`。
 
 ## 写入设置：输出与指标
 
@@ -132,12 +142,19 @@ client.maestro.load_corners("my_corners.csv")
 | Python | SKILL | 说明 |
 |--------|-------|-------------|
 | `client.maestro.set_current_run_mode(run_mode, *, session="")` | `maeSetCurrentRunMode` | 切换运行模式 |
-| `client.maestro.set_job_control_mode(mode, *, session="")` | `maeSetJobControlMode` | 设置 Local、LSF 等作业控制模式 |
-| `client.maestro.set_job_policy(policy, *, test_name="", job_type="", session="")` | `maeSetJobPolicy` | 设置作业策略 |
+| `client.maestro.set_job_control_mode(mode, *, session="")` | `maeSetJobControlMode` | 设置作业控制模式，IC26.1 使用 LSCS 或 ICRP |
+| `client.maestro.set_job_policy(policy, *, test_name="", job_type="", session="")` | `maeSetJobPolicy` | 传入作业策略属性列表（DPL），按目标会话、测试和作业类型应用 |
 
 ```python
-client.maestro.set_current_run_mode("Single Run, Sweeps and Corners")
-client.maestro.set_job_control_mode("Local")
+client.maestro.set_current_run_mode("Single Run, Sweeps and Corners", session=session)
 ```
 
+运行模式决定跑哪些点。作业控制模式决定由哪种 Cadence 机制管理作业。实际在本机还是集群运行取决于生效的 Job Policy。不要把 `Local` 或 `LSF` 传给 `maeSetJobControlMode`。
+
+先绑定具体实例和会话，按实际 IC 版本查对应的 SKILL Reference。检查全局及各 Test 的生效策略，尤其是 simulation 和 netlisting 的独立设置。IC26.1 可用 `maeGetJobPolicyByName` 按名获取 DPL，不能把策略名或文件路径直接作为 DPL。站点已注册的策略未必被当前测试使用。本次仿真的临时策略交给 `maestro_run` 规划、回读与恢复，不手工改共享策略文件。
+
 > 另请参阅：[maestro-run-and-export.md](maestro-run-and-export.md)（运行仿真、异步作业、导出、ADE 迁移与保存）。
+
+### 只读集群预检
+
+用户只想评估集群时调用 `sim_environment`，用 `action="preflight"`、`engine="maestro"`，传入目标 `spectre` 版本、`queue`、单作业 `threads` 和并行 `jobs`。仅在用户指定已有实例后使用 `instance_id` 和 Editing `session`。如需限定 IC 版本，另传 `ic`、`isr`。未绑定时只做预估，不为此启动 Virtuoso。缺少证据时说明原因，不更改策略或投递。查手册用实际连接返回的 IC 安装标签和安装根做严格查询，禁止把 build 后缀当 ISR。

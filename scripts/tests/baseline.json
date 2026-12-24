@@ -52,6 +52,10 @@
       "tests": 20,
       "assertions": 141
     },
+    "plugins/novosense-analog-canvas/tests/skill.test.mjs": {
+      "tests": 2,
+      "assertions": 19
+    },
     "plugins/novosense-brand/tests/brand.test.ts": {
       "tests": 9,
       "assertions": 58
@@ -225,8 +229,8 @@
       "assertions": 41
     },
     "scripts/tests/bench-session-report.test.mjs": {
-      "tests": 4,
-      "assertions": 27
+      "tests": 7,
+      "assertions": 50
     },
     "scripts/tests/cadence-index.test.mjs": {
       "tests": 14,
