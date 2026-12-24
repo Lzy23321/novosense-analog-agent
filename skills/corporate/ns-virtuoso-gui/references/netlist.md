@@ -140,19 +140,22 @@ client.execute_skill(
 )
 client.execute_skill(f'maeSaveSetup(?lib "{lib}" ?cell "{cell}" ?view "maestro" ?session "{ses}")')
 
-# 导出网表到本机目录
-client.execute_skill('maeCreateNetlistForCorner("T1" "Nominal" "/tmp/netlist_dir")')
-# 输出文件直接在本机读取：/tmp/netlist_dir/netlist/input.scs
+# 导出网表到共享目录（当前工作区或 $VB_REMOTE_SCRATCH_ROOT，勿用 /tmp）
+import os
+out_dir = os.path.join(os.environ["VB_REMOTE_SCRATCH_ROOT"], "netlist_dir")
+os.makedirs(out_dir, exist_ok=True)
+client.execute_skill(f'maeCreateNetlistForCorner("T1" "Nominal" "{out_dir}")')
+# 输出文件直接读取：f"{out_dir}/netlist/input.scs"
 ```
 
-也可以在已有 Maestro 会话的 CIW 中直接执行：
+也可以在已有 Maestro 会话的 CIW 中直接执行（`<out_dir>` 同样取当前工作区或 `$VB_REMOTE_SCRATCH_ROOT` 子目录）：
 
 ```scheme
-maeCreateNetlistForCorner("IB_PSS" "Nominal" "/tmp/netlist_dir")
-; Output: /tmp/netlist_dir/netlist/input.scs
+maeCreateNetlistForCorner("IB_PSS" "Nominal" "<out_dir>")
+; Output: <out_dir>/netlist/input.scs
 
 ; 在 Virtuoso GUI 中查看
-view("/tmp/netlist_dir/netlist/input.scs")
+view("<out_dir>/netlist/input.scs")
 ```
 
 关键要点：

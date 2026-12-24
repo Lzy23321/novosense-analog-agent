@@ -4,10 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Eval Review</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@500;600&family=Lora:wght@400;500&display=swap" rel="stylesheet">
-  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" integrity="sha384-EnyY0/GSHQGSxSgMwaIPzSESbqoOLSexfnSMN2AP+39Ckmn92stwABZynq1JyzdT" crossorigin="anonymous"></script>
+  <!-- Offline-first: no external Google Fonts or SheetJS CDN requests -->
   <style>
     :root {
       --bg: #faf9f5;
@@ -828,6 +825,10 @@
 
     // ---- XLSX rendering via SheetJS ----
     function renderXlsx(container, b64Data) {
+      if (typeof XLSX === "undefined") {
+        container.innerHTML = '<div class="empty-state">离线环境未加载 XLSX 预览库，请下载表格文件后本地查看。</div>';
+        return;
+      }
       try {
         const raw = Uint8Array.from(atob(b64Data), c => c.charCodeAt(0));
         const wb = XLSX.read(raw, { type: "array" });

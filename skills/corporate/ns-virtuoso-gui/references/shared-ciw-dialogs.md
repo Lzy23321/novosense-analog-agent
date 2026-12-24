@@ -1,6 +1,6 @@
 # 共享 CIW 弹窗保护与超时对账恢复
 
-以下保护能力需要兼容版本的客户端与运行中的 daemon 共同支持。使用前请先通过 `virtuoso-bridge status` / `doctor` 核实当前版本能力；仅仅更新脚本或文档不会升级已经在 CIW 内部运行的 daemon。如果当前环境不支持，在共享 CIW 场景下请直接与工程师人工协同。
+以下保护能力需要兼容版本的客户端与运行中的 daemon 共同支持。AI 会话内排查弹窗与连接优先使用宿主机工具 `virtuoso_check_connection` 与 `virtuoso_dismiss_dialog`；在宿主机非沙盒终端人工核实时可用 `virtuoso-bridge status` / `doctor`。仅仅更新脚本或文档不会升级已在 CIW 内运行的 daemon。
 
 **第一铁律**：人类工程师与 Bridge 可能同时操作同一个 Virtuoso 进程。进程中冒出的弹窗无法可靠判断是由哪一方触发的——哪怕它紧跟在某次 Bridge 请求之后出现。**严禁为了解除自动化阻塞而自动敲 Enter、按 Cancel 或关闭未知弹窗！**
 

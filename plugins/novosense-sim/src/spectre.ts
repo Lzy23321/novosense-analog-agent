@@ -827,9 +827,9 @@ export function createSpectreTool(
       '在本机或集群运行独立 Spectre 网表。异步提交返回 run_id 和任务状态，完成后返回波形、日志路径、仿真错误和 PDK 越界警告。优先于直接用 bash 调用 spectre。',
     isConcurrencySafe: () => true,
     parameters: {
-      execution: { type: 'string', enum: ['local', 'cluster'], default: 'local', description: '执行位置，默认本机，集群任务不会回退到本机。' },
+      execution: { type: 'string', enum: ['local', 'cluster'], default: 'local', description: '执行位置：轻量单点调试默认 local（本机），大网表/多点/长仿真在站点已配集群时可选 cluster；集群任务不会回退到本机。' },
       threads: { type: 'integer', description: '单作业线程数，正整数。设置后由工具传入 +mt=N，不能再通过 extra_args 指定线程数。' },
-      spectre: { type: 'string', description: '集群目标 Spectre 版本标签，例如 SPECTRE261。' },
+      spectre: { type: 'string', description: '仅集群可用：目标 Spectre 版本标签（如 SPECTRE261，见 sim_environment resources）。站点只配了 1 个版本时可省略，多个版本时必填。' },
       queue: { type: 'string', description: '集群分区原名，auto 表示自动选择。' },
       account: { type: 'string', description: '本人的集群调度账号。' },
       wait: { type: 'boolean', description: '是否等待任务完成，false 表示提交后返回 run_id。' },
@@ -842,11 +842,11 @@ export function createSpectreTool(
       },
       netlist_path: {
         type: 'string',
-        description: '工作区或个人仿真热盘内 .scs 网表的绝对路径或相对工作区的路径，与 netlist_content 二选一。',
+        description: '工作区或个人仿真热盘内 .scs 网表的绝对路径或相对工作区的路径，与 netlist_content 二选一；中大型电路或含相对 include 的网表优先写文件后传此项。',
       },
       netlist_content: {
         type: 'string',
-        description: '写入 input.scs 的完整 Spectre 网表文本，与 netlist_path 二选一。',
+        description: '写入 input.scs 的完整 Spectre 网表文本，与 netlist_path 二选一；仅建议用于几十行以内的简单自包含临时电路。',
       },
       experiment_name: {
         type: 'string',
@@ -866,11 +866,11 @@ export function createSpectreTool(
       extra_args: {
         type: 'array',
         items: { type: 'string' },
-        description: '仅本机可用。传给 spectre 的额外命令行参数，禁止覆盖输出路径。',
+        description: '仅本机可用，通常无需设置。仅排查收敛或需要特殊 Spectre 命令行选项（如 +diagnose、+lqtimeout）时使用，禁止覆盖输出路径或线程数。',
       },
       eda_profile: {
         type: 'string',
-        description: '仅本机可用，集群请省略。' + describeEdaProfile(),
+        description: '仅本机可用，集群请省略（集群改用 spectre 参数选版本）。' + describeEdaProfile(),
       },
       stall_timeout_sec: {
         type: 'number',
@@ -888,7 +888,7 @@ export function createSpectreTool(
       },
       expected_points: {
         type: 'array',
-        description: '预期扫参点或工艺角列表，启动 Spectre 前写入 run.json。',
+        description: '可选，单点仿真可省略。多点/多 Corner 实验用于启动前在 run.json 登记预期点清单以核对完整性（防止漏跑误报），不会修改网表或自动生成扫参。',
         items: {
           type: 'object',
           additionalProperties: false,

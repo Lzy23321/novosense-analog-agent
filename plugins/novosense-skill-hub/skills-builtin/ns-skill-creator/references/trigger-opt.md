@@ -18,7 +18,7 @@ DSH 启动菜单里只放每个常驻 Skill 的 `name + description`。如果环
 
 ## 2. 运行 DSH 触发率评测与自动调优
 
-所有脚本均调用本机 **`dsh --profile headless --json`**（使用当前用户的 `$DSH_HOME` 配置）：
+所有脚本均调用本机 **`dsh --profile headless --json`**（使用当前用户的 `$DSH_HOME` 配置）。注意：完整 `run_loop.py`（20 题 × 3 次 × 5 轮）耗时较长且消耗可观 Token，在受限沙盒下也可能因无法读取模型配置或外发请求而失败——**无论全量还是小规模试跑，启动前均须先向用户说明耗时、配额与权限要求并获明确同意**；获同意后可先用小规模题集（如 6～8 题、`--runs-per-query 1 --max-iterations 2`）试跑验证：
 
 ```bash
 # 单次摸底当前触发率（每题默认跑 3 次取触发比例）

@@ -74,12 +74,15 @@ client.execute_skill('selectResults("ac")')
 client.execute_skill('outputs()')
 client.execute_skill('sweepNames()')
 
-# Export waveform to text
+# Export waveform to text（交接路径放当前工作区或 $VB_REMOTE_SCRATCH_ROOT，勿用 /tmp）
+import os
+from pathlib import Path
+out_txt = Path(os.environ["VB_REMOTE_SCRATCH_ROOT"]) / "ac_db.txt"
 client.execute_skill(
-    'ocnPrint(dB20(mag(v("/OUT"))) ?numberNotation (quote scientific) '
-    '?numSpaces 1 ?output "/tmp/ac_db.txt")'
+    f'ocnPrint(dB20(mag(v("/OUT"))) ?numberNotation (quote scientific) '
+    f'?numSpaces 1 ?output "{out_txt}")'
 )
-client.download_file('/tmp/ac_db.txt', Path('output/ac_db.txt'))
+# 直接读取 out_txt，或拷贝到工作区 output/ac_db.txt
 ```
 
 <a id="ocean-quick-reference"></a>

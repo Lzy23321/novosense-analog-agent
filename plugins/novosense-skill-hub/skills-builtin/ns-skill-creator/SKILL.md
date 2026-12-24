@@ -1,6 +1,6 @@
 ---
 name: ns-skill-creator
-description: 完整版 Skill 创作、A/B 对照评测、盲评迭代与触发率自动优化工作流。当需要从零打造公司级核心 Skill、系统排查某个 Skill 为什么漏触发/效果不好、跑量化基准（耗时/Token/通过率）或优化 description 时使用本技能；日常随手记一条个人小经验请用 ns-skill-creator-lite。
+description: 面向管理员与进阶作者的完整版 Skill 深度创作、A/B 对照评测、盲评迭代与触发率调优工作流。仅在打造公司级核心 Skill、系统排查漏触发/效果差或跑量化基准时使用；普通工程师日常沉淀个人 Skill 请直接用轻量的 ns-skill-creator-lite。
 metadata:
   title: Skill 深度创作与评测优化（完整版）
   category: script-util
@@ -16,13 +16,13 @@ metadata:
 
 1. **明确意图与边界**：从当前对话或用户描述里定清“解决什么问题、怎么判断做好了、什么时候触发、什么时候别触发”。
 2. **起草或改写 Skill**：按人话写作原则与三层渐进式披露完成 `SKILL.md`（正文 ≤ 6,000 字符，防 DSH 压缩 8,192 截断；`description` ≤ 450 字符），细节拆 `references/`，确定性逻辑放 `scripts/`。
-3. **造 2～3 个真实提问并跑对照实验**：用 DSH 原生 `subagent` 并行跑“带 Skill”与“基线（无 Skill 或旧版）”，评测工作区统一放在外置热盘 `/var/tmp/novalab-<user>/skill-evals/<skill-name>/`，绝不污染工程工作区。
+3. **造 2～3 个真实提问并跑对照实验**：用 DSH 原生 `subagent` 并行跑“带 Skill”与“基线（无 Skill 或旧版）”，评测工作区统一放在 `$NOVOSENSE_SIM_SCRATCH/skill-evals/<skill-name>/`（未设置时放 `$VB_REMOTE_SCRATCH_ROOT/skill-evals/<skill-name>/` 或独立临时目录），绝不污染工程工作区。
 4. **双维度验收（自动打分 + 人工审阅页）**：
    - 派发 `agents/grader.md`（带模拟 IC 真值核验）逐题打分，必要时派发 `agents/comparator.md` 盲测 A/B、`agents/analyzer.md` 揭盲复盘；
    - 运行 `scripts/aggregate_benchmark.py` 汇总通过率、耗时、Token 与峰值上下文；
    - 运行 `eval-viewer/generate_review.py --static <out.html>` 生成离线单文件交互审阅页，并用 DSH 原生 `present` 交付给工程师查看。
 5. **泛化改稿迭代**：结合工程师反馈和量化短板修改 Skill，注意把问题提炼成通用规律，不要为了某一道测试题写死特判。
-6. **触发率自动优化（按需）**：构造 20 条真人口语提问（10 条该触发 + 10 条容易误判的近似反例），用 `scripts/run_loop.py` 调 `dsh --profile headless --json` 按 60% 训练 / 40% 留出测试自动迭代优化 `description`，并用 `scripts/generate_report.py` 出可视化报告。
+6. **触发率自动优化（按需，须先获用户确认）**：构造 20 条真人口语提问（10 正例 + 10 近似反例），用 `scripts/run_loop.py` 调 `dsh --profile headless --json` 自动迭代优化 `description` 并出报告。完整 5 轮约消耗几十～数百次模型调用且需非受限模型访问权限，切勿未经用户同意擅自启动。
 
 ## 2. 写好 Skill 的核心心法
 

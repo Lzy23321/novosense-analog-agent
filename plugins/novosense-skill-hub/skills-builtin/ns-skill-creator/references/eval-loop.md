@@ -1,7 +1,7 @@
 # DSH 对照实验、盲评与离线审阅循环指南
 
-所有评测临时文件统一放在外置热盘，避免污染用户工作区与 OA 设计库：
-`/var/tmp/novalab-<user>/skill-evals/<skill-name>/iteration-<N>/`
+所有评测临时文件统一放在当前用户外置仿真热盘，避免污染工程工作区与 OA 设计库：
+`$NOVOSENSE_SIM_SCRATCH/skill-evals/<skill-name>/iteration-<N>/`（若未配置 `NOVOSENSE_SIM_SCRATCH`，改用 `$VB_REMOTE_SCRATCH_ROOT/skill-evals/...` 或外置临时目录，勿硬编码 `/var/tmp/novalab-<user>`）。
 
 ## 1. 准备测试题（`evals/evals.json`）
 

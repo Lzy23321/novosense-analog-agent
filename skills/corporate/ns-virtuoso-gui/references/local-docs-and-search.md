@@ -89,7 +89,7 @@ virtuoso-bridge doc-search "net expression label"
 virtuoso-bridge doc-search "maeGetOutputValue" -n 20 --json
 virtuoso-bridge doc-search --list-roots          # 查看自动发现的文档根目录
 virtuoso-bridge doc-search --rebuild-index ...   # 文档升级后强制重建索引
-virtuoso-bridge doc-search --cache-dir /tmp/vb-docs ...
+virtuoso-bridge doc-search --cache-dir "$VB_CACHE_DIR" ...
 ```
 
 ### 标准核验顺序
@@ -110,7 +110,7 @@ virtuoso-bridge doc-search "create inherited net expression"  # 3. 概念级检�
 ```python
 from virtuoso_bridge import VirtuosoClient
 
-client = VirtuosoClient.from_env()
+client = VirtuosoClient.from_registry(instance_id="<instance_id>")  # 沙盒读不到注册表时用 VirtuosoClient.local(port=port)
 
 # 1) 搜索 SKILL 函数（mode: fuzzy / exact / prefix / suffix / regex）
 entries = client.find_skill("dbOpenCellView", mode="fuzzy", limit=20, include_desc=False)

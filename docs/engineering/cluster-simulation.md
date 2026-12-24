@@ -59,7 +59,7 @@ qsub -b y -V -wd <DIR> -q <QUEUE> [-pe smp N] -N <UNIQUE_NAME> -j y -o <LOG> "/b
 | `refresh` | 绕过 15 秒结果缓存，刷新本人视角 | 不更新公司拓扑，无法写入兼容记录。 |
 | `preflight` | 重新核对目标分区或全部候选的成员、配额、权限和证据 | 仅本次返回结论。独立 Spectre 不访问 CIW。Maestro 仅检查明确指定的现有实例。 |
 
-`resources` 返回 `configured_spectre_versions`，仅唯一配置给出 `default_spectre`。各分区 `verified_spectre_versions` 仅计未过期且与当前拓扑指纹匹配的独立 Spectre 证据。它不保证个人权限、热盘或线程满足要求。预检和提交共用选版逻辑，多版本不猜，`queue="auto"` 不换版。
+`resources` 返回 `configured_spectre_versions`，站点仅配置 1 个集群版本时给出 `default_spectre`（多版本须显式指定 `spectre`）。各分区 `verified_spectre_versions` 仅计未过期且与当前拓扑指纹匹配的独立 Spectre 证据。它不保证个人权限、热盘或线程满足要求。预检和提交共用选版逻辑，多版本不猜，`queue="auto"` 不换版。
 
 `sim_environment` 参数用 `queue` 指定精确分区，默认 `auto`；`account` 指定本人的调度账号。预检默认 `engine="spectre"`，使用目标 `spectre` 版本和单作业核数 `threads`。选 `engine="maestro"` 时另给并行作业数 `jobs`、已有 `instance_id` 和编辑会话 `session`，可额外限定 `ic` 和 `isr`。线程和并行数各默认 1。仅传 IC 和 ISR 可以预估，不能通过会话预检。
 

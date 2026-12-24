@@ -7,7 +7,7 @@ Cadence Virtuoso 符号（symbol）生成、编辑与回读的 Python 封装（�
 ```python
 from virtuoso_bridge import VirtuosoClient
 
-client = VirtuosoClient.from_env()
+client = VirtuosoClient.from_registry(instance_id="<instance_id>")  # 沙盒读不到注册表时用 VirtuosoClient.local(port=port)
 ```
 
 ## 从原理图生成符号（Generate From Schematic）

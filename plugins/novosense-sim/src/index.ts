@@ -245,18 +245,19 @@ export async function apply(context: Context): Promise<void> {
     text: () => {
       const disabledSkills = new Set((process.env.NOVOSENSE_DISABLED_SKILLS ?? '').split(',').map(s => s.trim()).filter(Boolean))
       const hideSpectreSkillHint = process.env.NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS === '1' || disabledSkills.has('ns-spectre-run')
+      const hideVirtuosoSkillHint = process.env.NOVOSENSE_DISABLE_SKILL_PROMPT_HINTS === '1' || disabledSkills.has('ns-virtuoso-gui')
       return [
         `## 仿真运行环境（novosense-sim）`,
-        `- 仅查集群、个人配额或评估仿真可行性时使用 sim_environment，不启动 Virtuoso 或投递作业。预检通过仅代表当前证据满足条件。`,
+        `- 仅查集群、个人配额或评估仿真可行性时使用 sim_environment，不启动 Virtuoso 或投递作业。`,
         ...(hideSpectreSkillHint ? [] : [`- 编写独立 Spectre 网表或调用 \`spectre_run\` 前先加载 \`ns-spectre-run\` 技能。独立批量仿真使用 spectre_batch，进度和取消使用 sim_job。探索性仿真用单点 \`scratch\` 模式，不往工作区写入临时文件。`]),
-        `- 已打开的 Maestro 编辑会话使用 maestro_run，未指定执行位置时按仿真规模自行选择，本机调试或集群分发均用 sim_job 跟踪。不得对同一批点再调用 qsub，回执待核实只查原 run_id。`,
+        `- ${hideVirtuosoSkillHint ? '' : '操作 Maestro 或调用 `maestro_run` 前先加载 `ns-virtuoso-gui` 技能。'}已打开的 Maestro 编辑会话使用 maestro_run，未指定执行位置时按仿真规模自行选择，本机调试或集群分发均用 sim_job 跟踪。不得对同一批点再调用 qsub，回执待核实只查原 run_id。`,
         `- 需要实例化工艺 PDK 器件（MOS、BJT、电阻、电容、二极管、电感等）时，先调用 \`pdk_netlist_gen\` 触发完整 CDF 回调、检查参数钳位并导出真实 Spectre 网表行。凭记忆手写简化实例行容易漏掉 \`as/ad/ps/pd\`、分段、寄生参数或工艺最小尺寸钳位。`,
         `- 在 \`workspace-write\`、\`read-only\` 等受限沙盒模式下，启用 \`bwrap\` 后端时 \`bash\` 运行在独立 PID 命名空间内（\`workspace-write\` 为 \`--unshare-pid\` + 独立 \`--tmpfs /tmp\`，\`read-only\` 为 \`--unshare-pid\` + 只读根 \`/tmp\`；若回退为 Landlock 后端则不隔离 PID），此时 \`ps\`/\`pgrep\` 看不到宿主机 Virtuoso 进程，严禁用 \`ps\` 判断宿主机 Virtuoso 存活或 \`.cdslck\` 是否陈旧。「自动审查」（\`auto-review\`）和「完全权限」（\`full-access\`）模式不经过 \`bwrap\`。`,
         `- 所有权限模式下，跨命令传递或与宿主机 Virtuoso 共享的文件一律放在当前工作区或 \`$VB_REMOTE_SCRATCH_ROOT\`（\`${vbIpcTmpDir}\`），切勿依赖 \`/tmp\`。查 Bridge 实例一律用 \`virtuoso_list_instances\` / \`virtuoso_check_connection\`，查 \`.cdslck\` 归属一律用 \`virtuoso_check_locks\`，排查宿主机弹窗一律使用 \`virtuoso_check_connection\`。`,
         `- 外置可写热盘为 \`${userSimDir}\`。已配置 \`VB_CACHE_DIR\` 和 \`VB_REMOTE_SCRATCH_ROOT\`。默认 \`python3\` 含 \`numpy\`、\`matplotlib\`、\`Pillow\`、\`virtuoso_bridge\`。`,
         `- 仅当用户明确指名/要求操作用户已打开的桌面 Cadence Virtuoso GUI（原理图、符号、版图、Maestro、SOS）时，首次操作前调用一次 \`virtuoso_check_connection\`；用户未明确要求操作桌面 GUI 时绝不主动探测、打扰或附着桌面 GUI。同一实例后续正常时无需重复检查。Bridge 断开时严禁用 \`virtuoso -nograph\` 绕过。`,
-        `- 默认走静默托管 Xvfb：无论桌面 GUI 未打开、状态未知（即使桌面已打开未挂 Bridge 的 Virtuoso）还是用户明确允许后台执行，一律直接调用一次 \`virtuoso_ensure_session\` 在独立 Xvfb 中启动或复用托管实例（绝不打扰或附着用户桌面 GUI）。本轮沿用返回的 \`instance_id\` 和端口，轮次结束后按空闲 TTL 与活跃仿真保护机制回收；多版本工艺可通过 \`eda_profile\` 切换。禁用或启动失败时说明原因和下一步，不要重试或自行启动。`,
-        `- 多个实例无法区分时，调用 \`virtuoso_list_instances\` 请用户选择 \`instance_id\`，后续操作沿用同一 ID。`,
+        `- 默认走静默托管 Xvfb：无论桌面 GUI 未打开、状态未知（即使桌面已打开未挂 Bridge 的 Virtuoso）还是用户明确允许后台执行，一律直接调用一次 \`virtuoso_ensure_session\` 在独立 Xvfb 中启动或复用托管实例（绝不打扰或附着用户桌面 GUI）。本轮沿用返回的 \`instance_id\` 和端口，轮次结束后按空闲 TTL 与活跃仿真保护机制回收；多版本 Virtuoso / Cadence 环境可通过 \`eda_profile\` 切换。禁用或启动失败时说明原因和下一步，不要重试或自行启动。`,
+        `- 存在多个 Virtuoso 实例且无法判断应连接哪一个时，调用 \`virtuoso_list_instances\` 列出候选项请用户选择 \`instance_id\`，后续操作沿用同一 ID。`,
         `- CIW 超时或报 \`IPC lane is busy\` 时，调用 \`virtuoso_check_connection\` 在宿主机读取阻塞的 X11 弹窗和对应的 \`CDS.log\`。确认弹窗后用 \`virtuoso_dismiss_dialog(window_id, expected_title, action, instance_id)\` 精准关窗，修复根因后继续。`,
         `- 编辑已有 CellView 前先调用 \`virtuoso_preflight_cellview\`。若已锁定或已在用户界面打开，只编辑自动创建的并排草稿，合并回原件前请工程师确认。`,
         `- 需要目视检查 Analog Canvas 导出的 SVG、Virtuoso 原理图或版图、ViVA 波形或桌面窗口时，直接调用 \`capture_screenshot\`，不要在 \`bash\` 中自行拼装 \`rsvg-convert\`、\`firefox\`、\`scrot\` 等截图命令。`,

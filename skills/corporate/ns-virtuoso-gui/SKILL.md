@@ -21,7 +21,7 @@ metadata:
 - **默认静默 Xvfb**：未明确要求操作桌面 GUI 时直接调 `virtuoso_ensure_session`（按需传 `cds_lib_path`、`eda_profile`），在后台隔离 Xvfb 启动/复用本会话独占实例；沿用返回 `instance_id` 和端口，轮次结束后空闲 1800 秒回收（活动仿真期不回收）；用户 GUI 永不由池回收。
 - **明确要求操作桌面 GUI 时**：先调 `virtuoso_check_connection`（可传 `port`/`cds_lib_path`/`instance_id`）查 Bridge 与 CIW；断开按提示恢复，或 `novalab virtuoso-hook install` 开启自动连接。
 - **池禁用/启动失败**：说明原因并停止重试；遇 `MANAGED_DISABLED` 请用户在工程目录启动 GUI 并连 Bridge，勿改站点配置。
-- **多实例无法区分**：调 `virtuoso_list_instances` 请用户指定 `instance_id`，勿猜端口。
+- **多实例无法判断选哪一个**：调 `virtuoso_list_instances` 列出候选项请用户指定 `instance_id`，勿猜端口。
 
 **修改已有 CellView 前**必须调 `virtuoso_preflight_cellview(lib, cell, view)`（必要时传 `cds_lib_path` 绑定目标工程），失败即停，只改 `target`。默认仅核验磁盘 `.cdslck` 与只读注册表元数据，**不向用户桌面 GUI 注入 SKILL**（仅显式指定 `instance_id` 时才探测对应实例）。存在锁、同工程桌面 GUI 或状态不明时自动建草稿 `<cell>__ai_draft_*`（不含未保存内容）。**严禁擅删活动、远程主机或无法核验的 `.cdslck` 锁**，完成后向工程师报告草稿路径、验证结果与 `engineer_notice`。
 
@@ -58,31 +58,23 @@ client = VirtuosoClient.from_registry(instance_id="<instance_id>")
 
 按需用 `read()` 读取当前任务需要的 1～2 份：
 
+### 高频日常（高层 Python SDK 与宿主工具）
 | 任务 | 分册 |
 |---|---|
-| 本机连接、多用户端口、`doctor`、`Next License` 弹窗 | [connection-and-client.md](references/connection-and-client.md) |
-| CIW 弹窗防卡死、请求回执与超时对账 | [shared-ciw-dialogs.md](references/shared-ciw-dialogs.md) |
-| 原理图读写、接地/参数避坑、Check&Save 与 CDF 回调 | [schematic-python-api.md](references/schematic-python-api.md) |
-| 自动排版画原理图（网格摆放、差分对对称布线） | [schematic-planner.md](references/schematic-planner.md) |
-| 原理图底层 SKILL 与 PDK CDF 回调（兜底） | [schematic-skill-api.md](references/schematic-skill-api.md) |
-| 照现有原理图翻画/重建新原理图 | [schematic-recreation.md](references/schematic-recreation.md) |
-| 按 Manifest JSON 坐标导入原理图（含跨工艺移植） | [schematic-manifest-import.md](references/schematic-manifest-import.md) |
-| 原理图生成 Symbol、手工绘制、引脚顺序与回读校验 | [symbol-python-api.md](references/symbol-python-api.md) |
-| 版图读写、PCell/阵列/Via/层控制、XStream Out 导 GDS | [layout-python-api.md](references/layout-python-api.md) |
-| 版图底层 SKILL 原语与视图缩放检查（兜底） | [layout-skill-api.md](references/layout-skill-api.md) |
-| 查 Maestro 全部配置（`snapshot()`）与读结果/导波形 | [maestro-snapshot-and-results.md](references/maestro-snapshot-and-results.md) |
-| 打开/关闭 Maestro（GUI vs 后台）、历史锁与 MC | [maestro-session-and-mc.md](references/maestro-session-and-mc.md) |
-| 修改 Maestro 配置（Test/DUT/分析/Output/Spec/Corner） | [maestro-setup.md](references/maestro-setup.md) |
-| Maestro 本机与集群选路、策略确认、提交与取消、导出与迁移 | [maestro-run-and-export.md](references/maestro-run-and-export.md) |
-| Maestro 底层 SKILL（兜底）：会话/测试/分析/变量 | [maestro-skill-setup.md](references/maestro-skill-setup.md) |
-| Maestro 底层 SKILL 的 Corner、回调与结果诊断 | [maestro-skill-corners-and-run.md](references/maestro-skill-corners-and-run.md) |
-| Maestro 底层 SKILL：阻塞坑点、Pnoise 与 OCEAN 速查 | [maestro-skill-pitfalls-and-ocean.md](references/maestro-skill-pitfalls-and-ocean.md) |
-| GUI 下 Maestro 完整仿真周期（与 `ns-spectre-run` 分工） | [simulation-flow.md](references/simulation-flow.md) |
-| 建库、删库、重命名、绑定工艺库、Library Manager 分类 | [library-python-api.md](references/library-python-api.md) |
-| 通过 Virtuoso 双向导出/导入网表（CDL / Spectre） | [netlist.md](references/netlist.md) |
-| 用 `si -batch` 批量导出整图网表 | [batch-netlist-si.md](references/batch-netlist-si.md) |
-| Cliosoft SOS 签出/签入/取消签出/查锁与超时对账 | [sos-python-api.md](references/sos-python-api.md) |
-| OA 目录结构、Config/Maestro 与 `data.dm` 格式 | [disk-layout.md](references/disk-layout.md) |
-| `.cdslck` 锁文件、沙盒进程可见性与故障速查 | [locks-and-sos-disk.md](references/locks-and-sos-disk.md) |
+| 原理图读写、接地/参数避坑、Check&Save 与 CDF | [schematic-python-api.md](references/schematic-python-api.md) / 自动排版 [schematic-planner.md](references/schematic-planner.md) |
+| Symbol 生成与手工绘制、引脚校验 | [symbol-python-api.md](references/symbol-python-api.md) |
+| 版图读写、PCell/阵列/Via/XStream Out 导 GDS | [layout-python-api.md](references/layout-python-api.md) |
+| Maestro 全流程与选路提交（`maestro_run`） | [simulation-flow.md](references/simulation-flow.md) / [maestro-run-and-export.md](references/maestro-run-and-export.md) |
+| Maestro 查配置/读结果、改配置、会话与 MC | [maestro-snapshot-and-results.md](references/maestro-snapshot-and-results.md) / [maestro-setup.md](references/maestro-setup.md) / [maestro-session-and-mc.md](references/maestro-session-and-mc.md) |
+| 建删库与绑定工艺库、SOS 版本管理 | [library-python-api.md](references/library-python-api.md) / [sos-python-api.md](references/sos-python-api.md) |
 | `eda_api`、离线手册与 SKILL Finder | [local-docs-and-search.md](references/local-docs-and-search.md) |
-| 连接失败、CIW 卡死、端口冲突与批处理报错排查 | [troubleshooting.md](references/troubleshooting.md) |
+| 本机连接、CIW 弹窗防卡死与排障 | [connection-and-client.md](references/connection-and-client.md) / [shared-ciw-dialogs.md](references/shared-ciw-dialogs.md) / [troubleshooting.md](references/troubleshooting.md) |
+
+### 进阶与底层 SKILL 兜底（高层接口未覆盖时再读）
+| 任务 | 分册 |
+|---|---|
+| 翻画重建原理图 / Manifest 跨工艺导入 | [schematic-recreation.md](references/schematic-recreation.md) / [schematic-manifest-import.md](references/schematic-manifest-import.md) |
+| 双向网表导导入（CDL/Spectre）与 `si -batch` | [netlist.md](references/netlist.md) / [batch-netlist-si.md](references/batch-netlist-si.md) |
+| 底层 SKILL 兜底：原理图 / 版图 | [schematic-skill-api.md](references/schematic-skill-api.md) / [layout-skill-api.md](references/layout-skill-api.md) |
+| 底层 SKILL 兜底：Maestro 配置 / Corner / 坑点与 OCEAN | [maestro-skill-setup.md](references/maestro-skill-setup.md) / [maestro-skill-corners-and-run.md](references/maestro-skill-corners-and-run.md) / [maestro-skill-pitfalls-and-ocean.md](references/maestro-skill-pitfalls-and-ocean.md) |
+| OA 磁盘目录、`data.dm`、`.cdslck` 锁与沙盒机制 | [disk-layout.md](references/disk-layout.md) / [locks-and-sos-disk.md](references/locks-and-sos-disk.md) |

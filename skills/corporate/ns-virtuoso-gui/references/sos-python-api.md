@@ -20,7 +20,7 @@ Virtuoso Bridge 可沿用 CIW 的配置和 GUI 主机连接，操作一个明确
 ```python
 from virtuoso_bridge import VirtuosoClient
 
-client = VirtuosoClient.from_env()
+client = VirtuosoClient.from_registry(instance_id="<instance_id>")  # 沙盒读不到注册表时用 VirtuosoClient.local(port=port)
 
 status = client.sos.status_cellview("LIB", "CELL", "schematic")
 checkout = client.sos.checkout_cellview(

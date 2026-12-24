@@ -9,12 +9,14 @@
 让 Virtuoso 生成 `si.env`，不必手写：
 
 ```python
-# 在本机临时目录生成 si.env
-client.execute_skill('sh("mkdir -p /tmp/si_run")')
+import os
+# 跨进程交接目录必须放在当前工作区或 $VB_REMOTE_SCRATCH_ROOT（勿用 /tmp，受限沙盒下不可见）
+run_dir = os.path.join(os.environ["VB_REMOTE_SCRATCH_ROOT"], "si_run")
+os.makedirs(run_dir, exist_ok=True)
 client.execute_skill(
-    'simInitEnvWithArgs("/tmp/si_run" "myLib" "myCell" "schematic" "spectre" nil)'
+    f'simInitEnvWithArgs("{run_dir}" "myLib" "myCell" "schematic" "spectre" nil)'
 )
-# 直接检查或修改本机文件：/tmp/si_run/si.env
+# 直接检查或修改共享目录文件：f"{run_dir}/si.env"
 ```
 
 `simInitEnvWithArgs(runDir libName cellName viewName simulator nil)` 的最后一个参数未使用，传 `nil` 即可。
@@ -37,12 +39,11 @@ client.execute_skill(
 ```python
 # 通过 bridge 在 Virtuoso 进程环境中运行 csh（注意 csh 语法用 ; 而非 &&）
 client.run_shell_command(
-    'mkdir -p /tmp/si_run ; '
-    'cp /path/to/si.env /tmp/si_run/ ; '
-    'cd /tmp/si_run ; '
+    f'mkdir -p "{run_dir}" ; '
+    f'cd "{run_dir}" ; '
     'si -batch -cdslib /path/to/cds.lib -command nl'
 )
-# 输出文件直接在本机读取：/tmp/si_run/netlist
+# 输出文件直接从共享目录读取：f"{run_dir}/netlist"
 ```
 
 关键规则：
@@ -56,7 +57,7 @@ client.run_shell_command(
 在 Virtuoso GUI 中查看生成的网表：
 
 ```scheme
-view("/tmp/si_run/netlist")
+view("<run_dir>/netlist")  ; run_dir 位于当前工作区或 $VB_REMOTE_SCRATCH_ROOT
 ```
 
 ### `si` 与 Maestro 生成的网表对比

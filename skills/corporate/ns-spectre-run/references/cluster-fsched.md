@@ -4,7 +4,7 @@
 
 ## 1. 确定目标和资源
 
-普通本机仿真跳过集群查询。用户只问资源时，调用 `sim_environment` 后停止。用户要求集群运行时，按请求核对目标分区、版本和每作业核数。可先做只读预检，提交工具也会预检。
+普通轻量本机仿真跳过集群查询。用户只问资源时，调用 `sim_environment` 后停止。需要走集群（用户要求，或未指定执行位置但仿真规模大、耗时长且站点已配集群）时，按需求核对目标分区、版本和每作业核数；可先做只读预检，提交工具也会预检。
 
 ```json
 {"action":"preflight","engine":"spectre","queue":"auto","spectre":"SPECTRE261","threads":2}
@@ -14,22 +14,22 @@
 
 | `spectre_run` 和 `spectre_batch` 共用参数 | 用法 |
 |---|---|
-| `execution` | 默认 `local`，集群用 `cluster`。 |
+| `execution` | 轻量单点默认 `local`；大网表/多点/大批量且站点已配集群时可选 `cluster`（用户指定时按用户执行）。 |
 | `mode`、`experiment_name` | 默认 `scratch`，正式留痕用 `experiment`。可附实验名。 |
 | `solver_mode`、`output_format` | 求解器默认 `spectre`，也可选 `aps`、`ax`、`cx`、`mx`。默认 `psfascii` 适合内置波形解析器。 |
 | `eda_profile` | 仅本机可选。名称见工具说明，未指定时省略。 |
-| `queue`、`account`、`spectre` | 本机不传这三项。集群用分区原名或 `auto`。账号限本人 Linux 同名账号。版本填站点配置的精确标签，仅配置一个版本时可省略。 |
+| `queue`、`account`、`spectre` | 本机不传这三项。集群用分区原名或 `auto`；账号限本人 Linux 同名账号；`spectre` 填站点配置的精确版本标签（站点只配置了 1 个版本时可省略，多个版本时必填）。 |
 | `threads` | 单作业核数。批次和集群默认 1，显式限制求解器线程数。多核时集群申请相同数量的单节点槽位。 |
 | `timeout_sec`、`stall_timeout_sec` | 总时限默认 0，仍受站点上限约束。集群正时限交由调度器执行。本机日志和波形均无更新默认 600 秒后终止，可用 0 关闭停滞检测。 |
 | `wait`、`wait_timeout_sec` | 仅本机单次默认等待。可显式开启或关闭等待，默认等 300 秒。`wait_timed_out=true` 仅表示本次等待超时，用原编号跟踪。 |
 
-`resources` 一次返回配置版本和各分区已验证的独立版本。仅唯一配置可自动选版，自动选队列不会改版本。查对应版本手册可用 `eda_api(product="spectre",action="search",query="AC Analysis",version="SPECTRE261")`。
+`resources` 一次返回站点配置的 Spectre 版本和各分区已验证的独立版本。仅站点配置了单个版本时可自动选版，多个版本须显式指定 `spectre`；自动选队列（`queue="auto"`）不会擅自改版本。查对应版本手册可用 `eda_api(product="spectre",action="search",query="AC Analysis",version="SPECTRE261")`。
 
 ## 2. 单份网表或批次清单
 
-下例假设工作区已获共享验证。集群 `netlist_path` 的原文件与源目录仍用于指纹复核及 `-I` 搜索，必须在已验证共享根内。自包含网表也可直接给 `netlist_content`，不依赖源目录。两种输入的外部引用都要能在计算节点解析。批次输入受阻时，`blocked` 返回受影响项（从 1 开始）、共享根和派发数。整批尚未登记，无需取消。
+集群计算节点看不到登录机本地盘（如 `/tmp`），因此传给集群的 `netlist_path` 及其 `include` 引用的文件都必须放在计算节点可读的共享存储目录内（如已获共享验证的工作区或个人热盘，具体允许的共享根目录以站点配置或批次/提交拦截报错返回为准；下例假设工作区已位于共享目录中）。提交后工具会自动校验这些依赖文件在排队期间未被改动，并自动把网表所在目录作为 `-I` 搜索路径传给 Spectre 以解析相对 `include`（无需手动传 `-I`）。若只是无本地相对引用的小规模自包含网表，也可直接传 `netlist_content`，不依赖源目录位置。批次输入受阻时，`blocked` 返回受影响项（从 1 开始）、允许的共享根目录和派发数，整批尚未登记，无需取消。
 
-`spectre_run` 的 `netlist_path` 和 `netlist_content` 必须二选一。前者指向当前工作区或个人热盘内的已有网表，软链接的实际目标也受此限制。后者给出完整文本。可用 `expected_points` 记录网表内扫描的预期点，确认需要重跑时用 `retry_of` 指向旧 `run_id`。仅本机单次可传 `extra_args`，不要覆盖输出路径或重复指定线程数。集群禁止传 `extra_args` 和 `eda_profile`。
+`spectre_run` 的 `netlist_path` 和 `netlist_content` 必须二选一：中大型电路或含相对 `include` 的网表优先写成 `.scs` 文件传 `netlist_path`（指向当前工作区或个人热盘内的已有网表，软链接实际目标同样受此限制）；仅几十行以内的简单自包含小电路直接传 `netlist_content`。正式多点/多 Corner 实验可用 `expected_points` 在跑前登记预期点清单以核对完整性（不会修改网表，单点可省略），确认需要重跑时用 `retry_of` 指向旧 `run_id`。`extra_args` 仅本机排查收敛或需特殊 CLI 选项时使用，禁止覆盖输出路径或线程数；集群改用 `spectre` 参数选版本且命令行/槽位严格受管，禁止传 `eda_profile` 和 `extra_args`。
 
 ```json
 {"execution":"cluster","queue":"auto","spectre":"SPECTRE261","threads":2,"netlist_path":"decks/tt.scs","wait":false}

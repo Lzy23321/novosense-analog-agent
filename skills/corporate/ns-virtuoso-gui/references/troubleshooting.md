@@ -9,8 +9,8 @@
 ### `Connection refused to 127.0.0.1:<port>`
 - **常见根因**：目标 Virtuoso 尚未启动；新开的 Virtuoso 还没加载 `virtuoso_setup.il`；或当前终端的端口环境变量与 Virtuoso daemon 实际监听端口不一致。
 - **排查与处理**：
-  1. 核对当前多用户隔离端口变量：`echo "NOVOSENSE_BRIDGE_PORT=$NOVOSENSE_BRIDGE_PORT RB_PORT=$RB_PORT RB_PORT_OVERRIDE=$RB_PORT_OVERRIDE"`（由 `novalab` 按账号派生，严禁写死 `65476`）。
-  2. 运行 `virtuoso-bridge status` 与 `virtuoso-bridge doctor` 核对端口和进程身份。
+  1. AI 会话内优先调宿主机工具 `virtuoso_list_instances` / `virtuoso_check_connection` 核对实例与端口（受限沙盒下 `bash` 里的 CLI 看不到宿主机进程）。
+  2. 宿主机终端人工排查时，核对隔离端口变量 `NOVOSENSE_BRIDGE_PORT`/`RB_PORT`（严禁写死 `65476`），再运行 `virtuoso-bridge status` 与 `virtuoso-bridge doctor`。
   3. 若 daemon 未加载，请工程师在目标 CIW 中粘贴执行工具给出的精确 `load("...virtuoso_setup.il")` 语句。
 
 ### 30 秒 Socket 超时或 `eval` 长期无响应
@@ -25,7 +25,7 @@
 - **正确处置**：非 EDA 命令执行时注意清理或隔离 Cadence 的 `LD_LIBRARY_PATH`（仅在调用 Virtuoso/Spectre/EDA 二进制时保留 EDA 环境）。
 
 ### `.il line 16` SKILL 探针失败
-- RAMIC daemon 启动脚本加载失败。运行 `virtuoso-bridge status`，将工具输出的精确 `load("...")` 语句粘贴到 CIW 执行，或通过显式 `list-windows --top-level` 确认目标窗口。
+- RAMIC daemon 启动脚本加载失败。先调用 `virtuoso_check_connection`（或在宿主机终端运行 `virtuoso-bridge status`），将输出的精确 `load("...")` 语句粘贴到 CIW 执行。
 
 ### 打开 cellview 写模式静默返回 `nil` 或报 `OPEN_FAILED`
 - 该 cellview 不存在，或目录残留 `.cdslck` 锁文件，或已被另一进程以写模式打开。打开前先用 `ddGetObj(lib cell view)` 核实，并确认无活跃编辑会话后再处理孤儿锁（跨目录复制库时记得排除 `*.cdslck*`）。
@@ -55,10 +55,10 @@ foreach(lyr ddGetLibList() printf("%s\n" lyr~>name))  ; Python 只收到 dd 对�
      reverse(out))
    ```
 2. **用 `sprintf(nil ...)` + `strcat` 拼接为单个字符串返回**；
-3. **写本机临时文件再由 Python 直接读取**（适合长诊断日志）：
+3. **写共享临时文件再由 Python 直接读取**（路径放在当前工作区或 `$VB_REMOTE_SCRATCH_ROOT`，勿用 `/tmp`）：
    ```scheme
    let((p)
-     p = outfile("/tmp/probe_<uid>.log")
+     p = outfile("<VB_REMOTE_SCRATCH_ROOT>/probe_<uid>.log")
      foreach(lyr layers fprintf(p "%s\n" lyr))
      close(p))
    ```

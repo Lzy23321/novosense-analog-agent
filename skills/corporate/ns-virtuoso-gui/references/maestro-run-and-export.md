@@ -7,7 +7,7 @@
 ## 2. 选择执行位置
 
 1. 用户指定本机、集群、沿用现状、队列、策略、版本或核数时逐项遵守。冲突或证据不足就说明原因，不能改跑别处。`execution="current"` 原样沿用一致的 Local 或 LBS，仍校验资源、版本和路径，不能带策略或资源覆盖。`local` 不带集群参数。
-2. 未指定时用 `execution="auto"`（默认）。结合 Test、Corner、扫参、MC 点数、后仿规模和交互时延判断。少量快速调试可给 `workload="interactive"` 倾向本机，长瞬态、多点 PVT 或 MC 可给 `workload="compute"` 倾向集群。不要仅按点数设硬阈值。明确的集群参数优先于工作量提示。没有提示时工具结合已启用 Test、Corner、预期点数、种子与已有 LBS 策略选择。集群预检失败先报告阻塞原因，不自行降级到本机。
+2. 未指定时用 `execution="auto"`（默认）。结合 Test、Corner、扫参、MC 点数、后仿规模和交互时延判断：在未传显式集群参数（`queue`/`policy`/`spectre`）时，传 `workload="interactive"` 会直接选本机，传 `workload="compute"` 会直接选集群；省略 `workload` 时工具自动按已启用 Test/Corner/预期点数、种子与已有 LBS 策略判断。显式集群参数优先于 `workload`。集群预检失败先报告阻塞原因，不自行降级到本机。
 3. LSCS、ICRP 是控制模式。Local、LBS 是分发方式。工具核对全局及各 Test 的 simulation 和 netlisting 生效策略，必要时自动规划临时调整。不要手写 Job Policy、改共享文件、调用 `qsub` 或把同批点交给 `spectre_batch`。
 
 ## 3. 调用 `maestro_run`
@@ -20,7 +20,7 @@
 
 | `maestro_run` 可选参数 | 用法 |
 |---|---|
-| `execution`、`workload` | 位置取 `auto`、`current`、`local`、`cluster`。仅自动选择时按需给出工作量提示。 |
+| `execution`、`workload` | 位置取 `auto`、`current`、`local`、`cluster`。`workload` 仅 `execution="auto"` 且无显式集群参数时生效：`interactive` 选本机、`compute` 选集群，省略则自动判断。 |
 | `queue`、`policy`、`spectre` | 集群精确分区、已批准的 LBS 策略名、计算节点版本标签。未指定队列可省略或用 `auto`。按现场证据选择，不用登录机默认值代替。 |
 | `max_jobs`、`cpu_per_job`、`threads` | 并发作业数、每作业申请核数、每个求解器线程数，各为 1～65536 的整数。线程不超过每作业核数，并发乘以每作业核数受可用额度约束。未知时交给工具核对，勿照抄其他项目配置。 |
 | `expected_points`、`expected_seed` | 每个启用 Test 的预期点数为 1～10000000 的整数，预期种子为非负整数。用于核对本次结果，不设置扫描、样本数或种子。这里的点数是整数，独立 Spectre 使用点清单。 |

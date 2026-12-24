@@ -6,7 +6,7 @@
 
 ```python
 from virtuoso_bridge import VirtuosoClient
-client = VirtuosoClient.from_env()
+client = VirtuosoClient.from_registry(instance_id="<instance_id>")  # 沙盒读不到注册表时用 VirtuosoClient.local(port=port)
 ```
 
 用 `client.maestro.*` 核实会话、配置和读取结果。运行统一用 `maestro_run`。`filter_sdb_xml`、`filter_active_state_xml` 和 `maestro_open_waveform_viewer_skill` 等纯辅助函数仍可独立调用。为兼容旧代码，仍保留 `function(client, ...)` 形式的入口。

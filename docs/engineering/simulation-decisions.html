@@ -3130,24 +3130,24 @@ function buildGraph(){
 
 
 const excerpts={
- modules:['skills/corporate/ns-spectre-run/SKILL.md',53,'复杂电路可分模块编写，先独立验证，再用 `include` 组装测试网表。多份子电路文件可以共用一份主网表。'],
- pointList:['plugins/novosense-sim/src/spectre.ts',891,'预期扫参点或工艺角列表，启动 Spectre 前写入 run.json。'],
+ modules:['skills/corporate/ns-spectre-run/SKILL.md',53,'复杂电路建议用 `subckt` 封装各功能模块（模块较大或需被多个测试网表复用时，可按需拆成独立 `.scs` 文件并用 `include` 组合），先验证关键模块再整机联调，修改后复测受影响模块和整机；不要原地改写正在运行中的引用文件。'],
+ pointList:['plugins/novosense-sim/src/spectre.ts',891,'可选，单点仿真可省略。多点/多 Corner 实验用于启动前在 run.json 登记预期点清单以核对完整性（防止漏跑误报），不会修改网表或自动生成扫参。'],
  pointId:['plugins/novosense-sim/src/spectre.ts',896,'本次运行内唯一的仿真点 ID。'],
- extra:['plugins/novosense-sim/src/spectre.ts',869,'仅本机可用。传给 spectre 的额外命令行参数，禁止覆盖输出路径。'],
+ extra:['plugins/novosense-sim/src/spectre.ts',869,'仅本机可用，通常无需设置。仅排查收敛或需要特殊 Spectre 命令行选项（如 +diagnose、+lqtimeout）时使用，禁止覆盖输出路径或线程数。'],
  "count": [
   "skills/corporate/ns-spectre-run/SKILL.md",
   23,
-  "一个网表内扫多个点仍用 `spectre_run`。多份独立网表交给 `spectre_batch` 统一限流。"
+  "单网表多点扫描用 `spectre_run`，多份独立网表用 `spectre_batch` 限流。"
  ],
  "route": [
   "skills/corporate/ns-spectre-run/SKILL.md",
   23,
-  "默认 `execution=\"local\"`，用户要求集群时才用 `execution=\"cluster\"`。"
+  "用户指定了本机/集群则严格遵守；未指定时按规模自判——轻量单点默认本机（`execution=\"local\"`，免排队），大网表/长瞬态/多 Corner/MC 或大批量且站点已配集群时，先查 `sim_environment` 再走集群（`execution=\"cluster\"`）。"
  ],
  "batch": [
   "plugins/novosense-sim/src/sim-job-tools.ts",
   20,
-  "按清单派发一批独立 Spectre 仿真。每项有独立运行编号。默认本机后台运行，集群须明确指定。回执不明时请查询原批次，禁止直接重投。"
+  "按清单派发一批独立 Spectre 仿真。每项有独立运行编号。默认本机后台运行，大批量在站点已配集群时可选 cluster。回执不明时请查询原批次，禁止直接重投。"
  ],
  "single": [
   "plugins/novosense-sim/src/spectre.ts",
@@ -3157,12 +3157,12 @@ const excerpts={
  "submit": [
   "plugins/novosense-sim/src/spectre.ts",
   830,
-  "执行位置，默认本机，集群任务不会回退到本机。"
+  "执行位置：轻量单点调试默认 local（本机），大网表/多点/长仿真在站点已配集群时可选 cluster；集群任务不会回退到本机。"
  ],
  "submitBatch": [
   "plugins/novosense-sim/src/sim-job-tools.ts",
   30,
-  "默认 local，明确使用集群时选 cluster。"
+  "执行位置：默认 local（本机），大批量在站点已配集群时可选 cluster。"
  ],
  "envHint": ["plugins/novosense-sim/src/eda-profile.ts",398,"用户未指定环境时请省略此参数，程序优先读取工程的 .novalab/eda-profile。指定名称会覆盖工程设置。"],
  "noEnv": ["plugins/novosense-sim/src/eda-profile.ts",391,"本机未配置可选的 Cadence 环境。请省略此参数，程序会尝试查找默认初始化脚本。"],
@@ -3189,17 +3189,17 @@ const excerpts={
  "deck": [
   "plugins/novosense-sim/src/spectre.ts",
   849,
-  "写入 input.scs 的完整 Spectre 网表文本，与 netlist_path 二选一。"
+  "写入 input.scs 的完整 Spectre 网表文本，与 netlist_path 二选一；仅建议用于几十行以内的简单自包含临时电路。"
  ],
  "manifest": [
   "plugins/novosense-sim/src/sim-job-tools.ts",
   27,
-  "工作区或本人热盘内 JSON 清单，jobs 数组每项提供 netlist_path 或 netlist_content。上限 1000 项、4 MiB。"
+  "工作区或本人热盘内 JSON 清单文件路径，格式为 {\"jobs\":[{\"netlist_path\":\"...\"}]}（每项二选一填 netlist_path 或 netlist_content，可选 expected_points、retry_of），上限 1000 项、4 MiB。"
  ],
  "inline": [
   "skills/corporate/ns-spectre-run/SKILL.md",
   52,
-  "单份主网表用 `spectre_run`，已有文件传 `netlist_path`，简单临时电路可直接传 `netlist_content`。"
+  "单份主网表用 `spectre_run`：仅几十行以内的简单自包含临时电路可直接传 `netlist_content`；中大型电路、含多个 `subckt` / 相对 `include` 或需要反复调参迭代的电路，先写成 `.scs` 文件再传 `netlist_path`。"
  ],
  "cluster": [
   "skills/corporate/ns-spectre-run/references/cluster-fsched.md",
@@ -3224,7 +3224,7 @@ const excerpts={
  "account": [
   "skills/corporate/ns-spectre-run/references/cluster-fsched.md",
   21,
-  "账号限本人 Linux 同名账号。版本填站点配置的精确标签，仅配置一个版本时可省略。"
+  "账号限本人 Linux 同名账号；`spectre` 填站点配置的精确版本标签（站点只配置了 1 个版本时可省略，多个版本时必填）。"
  ],
  "queue": [
   "plugins/novosense-sim/src/sim-environment-tool.ts",
@@ -3234,7 +3234,7 @@ const excerpts={
  "auto": [
   "skills/corporate/ns-virtuoso-gui/references/maestro-run-and-export.md",
   10,
-  "明确的集群参数优先于工作量提示。没有提示时工具结合已启用 Test、Corner、预期点数、种子与已有 LBS 策略选择。"
+  "省略 `workload` 时工具自动按已启用 Test/Corner/预期点数、种子与已有 LBS 策略判断。显式集群参数优先于 `workload`。"
  ],
  "maestro": [
   "plugins/novosense-sim/src/maestro-tool.ts",
@@ -3249,7 +3249,7 @@ const excerpts={
  "wait": [
   "skills/corporate/ns-spectre-run/SKILL.md",
   23,
-  "只有本机单次默认 `wait=true`。其余默认提交后返回，保存 `run_id` 或 `batch_id`，用 `sim_job` 继续查询、等待或取消。"
+  "仅本机单次默认 `wait=true`，其余异步返回 `run_id`/`batch_id`，用 `sim_job` 跟踪或取消；超时不取消、状态未知不重投。"
  ],
  "threads": [
   "plugins/novosense-sim/src/spectre.ts",

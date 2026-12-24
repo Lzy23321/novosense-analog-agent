@@ -84,7 +84,8 @@ maeGetSetup(?session sess ?typeName "corners")
 corner 也保存在 `maestro.sdb` 的 XML 中，可以直接解析：
 
 ```python
-client.download_file(f'{maestro_dir}/maestro.sdb', '/tmp/maestro.sdb')
+import os
+client.download_file(f'{maestro_dir}/maestro.sdb', os.path.join(os.environ['VB_REMOTE_SCRATCH_ROOT'], 'maestro.sdb'))
 # Parse <corner enabled="1">name ... </corner> blocks
 ```
 
@@ -147,7 +148,7 @@ maeGetSpecStatus("maxOut" "TRAN2")
 ; => "fail"
 
 ; Export all results to CSV
-maeExportOutputView(?fileName "/tmp/results.csv" ?view "Detail")
+maeExportOutputView(?fileName "<shared_scratch>/results.csv" ?view "Detail")  ; 放当前工作区或 $VB_REMOTE_SCRATCH_ROOT
 
 ; Close results when done
 maeCloseResults()

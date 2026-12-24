@@ -3,7 +3,7 @@ export const CURRENT_SCHEMA_VERSION = 2
 export const CORPORATE_SKILL_CATALOG = [
   { id: 'ns-spectre-run', label: 'Spectre 仿真技能 (ns-spectre-run)', description: '网表生成、器件参数核验、Spectre/集群仿真与目录留痕规范' },
   { id: 'ns-virtuoso-gui', label: 'Virtuoso 画图与查库技能 (ns-virtuoso-gui)', description: '原理图/Maestro 实机操作、SKILL 检索、多会话管理与防误操作规范' },
-  { id: 'ns-analog-canvas', label: '模拟电路画布技能 (ns-analog-canvas)', description: '离线 Analog Canvas 批量绘图、多画布并行、子助手协作与防覆盖规范' },
+  { id: 'ns-analog-canvas', label: '模拟电路画布技能 (ns-analog-canvas)', description: '离线 Analog Canvas 批量绘图、模拟排版美学、多画布并行、子助手协作与防覆盖规范' },
 ]
 
 export const CORPORATE_SKILLS = CORPORATE_SKILL_CATALOG.map(s => s.id)
@@ -29,7 +29,7 @@ export const NOVOSENSE_TOOL_CATALOG = [
   { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'spectre_run', label: 'Spectre 仿真 (spectre_run)', source: 'plugins/novosense-sim', description: '运行单份 Spectre 网表（支持本机/集群、草稿/正式实验）' },
   { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'spectre_batch', label: 'Spectre 批量仿真 (spectre_batch)', source: 'plugins/novosense-sim', description: '批量并发提交多份 Spectre 网表并统一追踪运行记录' },
   { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'maestro_run', label: 'Maestro 仿真 (maestro_run)', source: 'plugins/novosense-sim', description: '提交 ADE Maestro 仿真，默认后台运行，可选等待完成，已有作业由 sim_job 查询与跟踪' },
-  { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'sim_job', label: '仿真作业管理 (sim_job)', source: 'plugins/novosense-sim', description: '查询、等待或取消异步仿真作业及结构化回执' },
+  { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'sim_job', label: '仿真作业管理 (sim_job)', source: 'plugins/novosense-sim', description: '查询、等待、读取单项日志/结果或取消本机/集群仿真作业与批次' },
   { group: 'Spectre 与仿真作业工具（novosense-sim）', id: 'eda_api', label: '离线 EDA 文档检索 (eda_api)', source: 'plugins/novosense-sim', description: '离线检索本地 Cadence / Spectre 参考文档与 SKILL API' },
   { group: 'Virtuoso 与设计库工具（novosense-sim / design-library）', id: 'virtuoso_design_library', label: '只读查设计库 (virtuoso_design_library)', source: 'plugins/novosense-design-library', description: '只读查询 cds.lib、Library / Cell / View 清单与磁盘路径' },
   { group: 'Virtuoso 与设计库工具（novosense-sim / design-library）', id: 'virtuoso_check_connection', label: '检查连接 (virtuoso_check_connection)', source: 'plugins/novosense-sim', description: '检查 Virtuoso Bridge 连接健康状态与会话信息' },
@@ -43,7 +43,7 @@ export const NOVOSENSE_TOOL_CATALOG = [
   { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_open', headlessAvailable: false, label: '打开/检查画布 (canvas_open)', source: 'plugins/novosense-analog-canvas', description: '主会话打开或新建并配对画布；子助手静默检查配对就绪状态' },
   { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_read', headlessAvailable: false, label: '读取画布 (canvas_read)', source: 'plugins/novosense-analog-canvas', description: '读取电路上下文、引脚/连通性、ERC 校验或网表并建立版本基线' },
   { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_edit', headlessAvailable: false, label: '编辑画布 (canvas_edit)', source: 'plugins/novosense-analog-canvas', description: '批量放置连线或执行结构事务（受 FIFO 排队与乐观版本锁保护）' },
-  { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_export', headlessAvailable: false, label: '导出画布 (canvas_export)', source: 'plugins/novosense-analog-canvas', description: '导出 SVG、SPICE/Spectre 网表或工程源码（按调用者目录隔离并防并发覆盖）' },
+  { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_export', headlessAvailable: false, label: '导出画布 (canvas_export)', source: 'plugins/novosense-analog-canvas', description: '导出 SVG、SPICE/Spectre 网表或 eda-source/v3 结构化原理图（按调用者目录隔离并防并发覆盖）' },
   { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_describe', headlessAvailable: false, label: '查询画布契约 (canvas_describe)', source: 'plugins/novosense-analog-canvas', description: '按工具名、动作或编辑类型查询离线画布参数契约' },
 ]
 

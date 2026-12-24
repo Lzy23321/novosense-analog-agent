@@ -109,7 +109,7 @@ async function scan(root: string | undefined, scope: SkillScope, enabled: boolea
 }
 
 export function indexDocument(items: SkillSummary[], disk = true) {
-  const description = '按模拟 IC 分类查找公司共享技能，使用 read() 读取条目中的绝对路径。'
+  const description = '公司共享技能总目录（按模拟 IC 领域分类，收录未直接列在常驻菜单中的按需/专项技能，如深度技能评测 ns-skill-creator 及各团队沉淀的设计、仿真、版图、脚本与报告规范）。当当前任务未命中常驻核心技能，或用户想查找/复用公司已有经验与规范时，先加载本目录，再用 read() 按条目绝对路径读取目标技能。'
   const lines = ['# 公司技能总目录', '', description]
   const concise = (text: string) => text.replace(/\s+/g, ' ').trim()
   for (const c of SKILL_CATEGORIES) {

@@ -1,6 +1,6 @@
 ---
 name: ns-spectre-run
-description: 本技能仅用于独立 Spectre 网表仿真与波形分析。写独立网表、调用 pdk_netlist_gen、spectre_run、spectre_batch 或用 sim_job 跟踪独立网表、向 fsched 集群投递或查询独立仿真作业、做瞬态/DC/AC/扫参、提取波形指标或排查仿真错误前先读本技能。凡涉及 Virtuoso 原理图/Symbol/版图读写、设计库管理、ADE Maestro 配置或运行、SOS 版本管理或查本机 Cadence 手册，无论当前 GUI 是否已打开，一律改用 ns-virtuoso-gui。
+description: 本技能仅用于独立 Spectre 网表仿真与波形分析。写独立网表、调用 pdk_netlist_gen、spectre_run、spectre_batch 或用 sim_job 跟踪独立网表、向 fsched 集群投递或查询独立仿真作业、做瞬态/DC/AC/扫参/噪声/STB/PSS 等各类仿真以及提取波形指标、排查仿真错误等操作前先读本技能。凡涉及 Virtuoso 原理图/Symbol/版图读写、设计库管理、ADE Maestro 配置或运行、SOS 版本管理或查本机 Cadence 手册，无论当前 GUI 是否已打开，一律改用 ns-virtuoso-gui。
 metadata:
   title: Spectre 独立仿真与波形分析
   category: sim-verify
@@ -10,7 +10,7 @@ metadata:
 
 ## 1. 什么时候用本技能、什么时候换别的
 
-本技能**仅用于独立 Spectre 网表仿真与波形分析**。独立 `.scs` 的瞬态、DC、AC、扫参、波形测量和排错可直接在本机完成，无需打开 GUI、连接 SSH 或启动 Virtuoso Bridge。
+本技能**仅用于独立 Spectre 网表仿真与波形分析**。独立 `.scs` 的瞬态、DC、AC、扫参、噪声、STB、PSS 等各类仿真、波形测量和排错可直接在本机或 fsched 集群完成，无需打开 GUI、连接 SSH 或启动 Virtuoso Bridge。
 
 严禁在 `bash` 中自行启动 `virtuoso -nograph`，也不要改用其他 Shell、Python 或临时脚本。独立器件网表用 `pdk_netlist_gen`，单份网表用 `spectre_run`，多份网表用 `spectre_batch`。操作原理图或从已有原理图导出网表时，切换到 `ns-virtuoso-gui`（默认走 `virtuoso_ensure_session` 后台静默托管 Xvfb，不碰用户桌面 GUI；仅用户明确要求操作已打开桌面 GUI 时才先调用 `virtuoso_check_connection`）。
 
@@ -18,13 +18,13 @@ metadata:
 
 ### 选择执行位置与跟踪方式
 
-查集群用 `sim_environment`。一次 `action="resources"` 可看分区、配额、配置及验证过的 Spectre 版本。预检用 `preflight`，按请求给 `threads`、`queue`、`account`。仅唯一配置可省 `spectre`，`ready` 仅表示本次预检通过。普通本机仿真不查集群。
+查集群用 `sim_environment`：`resources` 看分区、配额和已验证版本；`preflight` 按 `threads`/`queue`/`account` 预检。仅配 1 个集群版本可省 `spectre`，多版本必填；`ready` 只代表当前预检通过，不保证排队或许可证。轻量本机免查集群。
 
-一个网表内扫多个点仍用 `spectre_run`。多份独立网表交给 `spectre_batch` 统一限流。默认 `execution="local"`，用户要求集群时才用 `execution="cluster"`。只有本机单次默认 `wait=true`。其余默认提交后返回，保存 `run_id` 或 `batch_id`，用 `sim_job` 继续查询、等待或取消。等待超时不取消，状态未知不重投。
+单网表多点扫描用 `spectre_run`，多份独立网表用 `spectre_batch` 限流。用户指定了本机/集群则严格遵守；未指定时按规模自判——轻量单点默认本机（`execution="local"`，免排队），大网表/长瞬态/多 Corner/MC 或大批量且站点已配集群时，先查 `sim_environment` 再走集群（`execution="cluster"`）。仅本机单次默认 `wait=true`，其余异步返回 `run_id`/`batch_id`，用 `sim_job` 跟踪或取消；超时不取消、状态未知不重投。
 
 查今日任务用 `sim_job(action="list",period="today",view="summary")`。按 `engine` 区分来源，Maestro History 交给 `ns-virtuoso-gui`，不拆点重投。
 
-涉及批次、后台任务或集群时先读[作业操作与 fsched 限制](references/cluster-fsched.md)。批量投递以此页为准，PSF 参考页仅用于后处理。集群仅用本人同名账号，禁止传 `extra_args` 或 `eda_profile`，不要自行调用 `qsub` 或 `qdel`。
+涉及批次、后台或集群先读[作业与 fsched](references/cluster-fsched.md)（PSF 页仅用于后处理）。集群限本人同名账号，用 `spectre` 选版，禁传 `eda_profile`（仅本机用）或 `extra_args`（槽位受管），禁调 `qsub`/`qdel`。
 
 ## 2. 两种仿真模式（先定模式再动手）
 
@@ -49,8 +49,8 @@ metadata:
    - 批量调用 `pdk_netlist_gen`（用 `cds_lib` 指定工程 `cds.lib`，需要特定 Cadence 环境时可从工具列出的名称中选填 `eda_profile`），在隔离的临时库中用无界面 OCEAN 执行完整 CDF 回调，用 `si -batch` 导出真实实例行。直接使用返回的 `netlist_line`，避免手写时漏掉源漏面积和周长（`as/ad/ps/pd`）、分段或寄生参数。
    - 核对 `clamped_params`，向用户报告受影响的实例、参数、请求值和实际值，包括工艺最小尺寸钳位。若 `truncated` 为真，从 `netlist_path` 和 `report_path` 查完整网表及 CDF 回读记录。
 2. **按网表数量选择仿真工具**
-   - 单份主网表用 `spectre_run`，已有文件传 `netlist_path`，简单临时电路可直接传 `netlist_content`。用 `save <关键信号>` 和 `saveOptions options save=selected` 控制波形体积。
-   - 复杂电路可分模块编写，先独立验证，再用 `include` 组装测试网表。多份子电路文件可以共用一份主网表。按测量结果修改相关模块，保留设计版本，复测受影响的模块和整机。运行中的引用文件不要原地改写。
+   - 单份主网表用 `spectre_run`：仅几十行以内的简单自包含临时电路可直接传 `netlist_content`；中大型电路、含多个 `subckt` / 相对 `include` 或需要反复调参迭代的电路，先写成 `.scs` 文件再传 `netlist_path`。用 `save <关键信号>` 和 `saveOptions options save=selected` 控制波形体积。
+   - 复杂电路建议用 `subckt` 封装各功能模块（模块较大或需被多个测试网表复用时，可按需拆成独立 `.scs` 文件并用 `include` 组合），先验证关键模块再整机联调，修改后复测受影响模块和整机；不要原地改写正在运行中的引用文件。
    - 本机按工具参数说明中的已配置名称选择 `eda_profile`，用户未指定时省略，优先使用工程设置。名称不代表实际 Spectre 版本或许可证可用。指定的环境无效时先说明原因，勿自行换版。
    - 如果本机长仿真有较长时间不刷日志的求解阶段，可在 `spectre_run` 中把 `stall_timeout_sec` 调大或设为 `0`（总时长上限 `timeout_sec` 默认为 `0`，仍受站点上限约束）。
 3. **怎么判断仿真真的成功了 + 后处理画图**

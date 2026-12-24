@@ -26,7 +26,7 @@ export function createMaestroTool(
       workload: {
         type: 'string',
         enum: ['interactive', 'compute'],
-        description: '自动选择时评估任务，短小调试用 interactive，长时、扫描或大规模任务用 compute。',
+        description: '可选，仅 execution=auto 且未传显式集群参数（queue/policy/spectre）时生效：短小调试传 interactive 选本机，重计算传 compute 选集群；显式集群参数优先于 workload；省略时按 Test/Corner/点数自动判断。',
       },
       queue: { type: 'string', description: '集群分区原名，默认动态选择。' },
       policy: { type: 'string', description: '已验证的集群策略名，默认按可用资源选择。' },

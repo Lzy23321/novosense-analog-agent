@@ -14,7 +14,9 @@
 
 ## 2. 启动检查与加载 Daemon
 
-首次通过 Bridge 操作当前 Virtuoso 实例前，**先调用一次 DSH 工具 `virtuoso_check_connection`**（约 2 秒内完成带认证握手与 CIW `1+1` 探活；后续同实例操作只要持续成功则无需每步重查，仅在切端口、断线、CIW 超时或用户修复后说“继续”时再查；未连通时工具会直接展示含完整 `load(...)` 路径的启动卡片并结束本轮，严禁用 `virtuoso -nograph` 绕路）。若在终端手工排查，可用下方命令：
+**默认走后台静默托管 Xvfb**：只要用户未明确要求操作已打开的桌面 Virtuoso GUI，直接调一次 `virtuoso_ensure_session`（按需传 `cds_lib_path`、`eda_profile`）启动或复用本会话独占实例，沿用返回的 `instance_id` 和端口，**不要主动探测或打扰桌面 GUI**。
+
+**仅用户明确要求操作已打开的桌面 GUI 时**：首次操作前调用一次 `virtuoso_check_connection`（约 2 秒内完成带认证握手与 CIW `1+1` 探活；后续同实例持续正常时无需重查；未连通时按工具卡片指引在 CIW 执行 `load(...)`，严禁用 `virtuoso -nograph` 绕路）。以下 CLI 命令仅在宿主机非沙盒终端手工排查时使用：
 
 执行 SKILL 前，先确认目标 Virtuoso 进程正在运行，再检查本机 Bridge 状态：
 
@@ -52,7 +54,7 @@ CLI 会自动将多条表达式包裹在 `progn` 中并返回最后一条的值�
 ```python
 from virtuoso_bridge import VirtuosoClient
 
-client = VirtuosoClient.from_env()  # 自动读取本机隔离端口
+client = VirtuosoClient.from_registry(instance_id="<instance_id>")  # 沙盒读不到注册表时改用 VirtuosoClient.local(port=port)
 result = client.execute_skill("1+2")
 print(result.status, result.output)
 ```

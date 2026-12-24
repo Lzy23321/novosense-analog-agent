@@ -7,7 +7,7 @@
 ```python
 from virtuoso_bridge import VirtuosoClient
 
-client = VirtuosoClient.from_env()
+client = VirtuosoClient.from_registry(instance_id="<instance_id>")  # 沙盒读不到注册表时用 VirtuosoClient.local(port=port)
 # 通过 client.schematic 访问 SchematicOps
 ```
 

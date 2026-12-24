@@ -6,8 +6,8 @@
 
 ```python
 from virtuoso_bridge import VirtuosoClient
-client = VirtuosoClient.from_env()
-# LayoutOps is accessed via client.layout
+client = VirtuosoClient.from_registry(instance_id=instance_id)
+# 通过 client.layout 访问
 ```
 
 ## LayoutEditor（上下文管理器）
@@ -122,7 +122,7 @@ from pathlib import Path
 
 from virtuoso_bridge import VirtuosoClient
 
-client = VirtuosoClient.from_env()
+client = VirtuosoClient.from_registry(instance_id=instance_id)
 result = client.layout.export_gds(
     "worklib",
     "top",
