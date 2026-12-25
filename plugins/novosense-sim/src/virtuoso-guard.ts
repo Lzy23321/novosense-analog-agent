@@ -19,9 +19,17 @@ import {
 } from './cdslck.ts'
 import {
   analyzeCdslckBashCommand,
+  captureCdslckSnapshots,
+  CDSLCK_MUTATION_DENIED_CODE,
   evaluateCdslckBashCommand,
   evaluateCdslckBashCommandSync,
+  formatCdslckConfirmPrompt,
+  isConfirmableCdslckTargets,
+  matchesConfirmedCdslckSnapshots,
+  mergeAskDecisions,
   toCdslckGuardDenial,
+  type CdslckBlockedTarget,
+  type ConfirmedCdslckSnapshot,
 } from './cdslck-command.ts'
 import { spawnManaged } from './process.ts'
 import { detectDirectVirtuosoCommand } from './virtuoso-command.ts'
@@ -1527,6 +1535,7 @@ export interface BashApprovalHookOptions {
     sessionId: string,
     session?: { id: string; workingDirectory?: { get(): string } },
   ) => readonly string[]
+  readonly extraGuard?: (exec: Readonly<ToolExecution>) => ToolGuardDenial | undefined
 }
 
 const directLaunchCache = new WeakMap<object, { command: string; denial: ToolGuardDenial | null }>()
@@ -1616,7 +1625,19 @@ function resolveEffectiveWorkdirSync(
 export function installVirtuosoBashApprovalHook(
   ctx: BashApprovalHookContext,
   options: BashApprovalHookOptions = {},
-): { dispose(): void } {
+): {
+  getPendingCdslckConfirmTargets(exec: Readonly<ToolExecution>): readonly CdslckBlockedTarget[] | undefined
+  markCdslckPromptMerged(exec: Readonly<ToolExecution>): void
+  dispose(): void
+} {
+  // Per-execution handoff so downstream review policy skips LLM judge and merges risk prompts.
+  const pendingCdslckConfirmTargets = new WeakMap<Readonly<ToolExecution>, readonly CdslckBlockedTarget[]>()
+  // Structural marker set ONLY when downstream reviewGuard merged these exact .cdslck details into its ask prompt.
+  const reviewMergedCdslckPrompt = new WeakSet<Readonly<ToolExecution>>()
+  // Per-execution snapshot of the exact remote_host/unknown .cdslck files approved by the user.
+  // Re-verified fresh in sync guard with 1:1 bijection so any drift (added/removed/stale/alive/owner/inode) denies.
+  const confirmedCdslckSnapshots = new WeakMap<Readonly<ToolExecution>, readonly ConfirmedCdslckSnapshot[]>()
+
   const offPre = ctx.on('tools/pre-execute', async (exec, next) => {
     const directDenial = directLaunchDenial(exec)
     if (directDenial) return { kind: 'deny', info: directDenial.info, reason: directDenial.reason ?? '已阻止直接启动 Virtuoso。' }
@@ -1627,12 +1648,44 @@ export function installVirtuosoBashApprovalHook(
         // Never cache .cdslck liveness across commands; evaluate fresh on every bash invocation.
         const { workspaceDir, allowedRoots } = resolveSessionWorkspaceForHook(exec, options)
         const effectiveWorkdir = await resolveEffectiveWorkdirAsync(exec, workspaceDir, allowedRoots)
-        const decision = await evaluateCdslckBashCommand(command, {
-          effectiveWorkdir,
-          allowedRoots,
-          signal: exec.signal,
-        })
+        let decision
+        try {
+          decision = await evaluateCdslckBashCommand(command, {
+            effectiveWorkdir,
+            allowedRoots,
+            signal: exec.signal,
+          })
+        } catch (error) {
+          if (exec.signal.aborted || (error instanceof Error && error.name === 'AbortError')) throw error
+          return {
+            kind: 'deny',
+            info: { name: 'CdslckGuardError', code: CDSLCK_MUTATION_DENIED_CODE },
+            reason: '检查 .cdslck 锁文件时发生 I/O 读取异常，为防误删活跃锁已拒绝执行。',
+          }
+        }
         if (!decision.allowed) {
+          if (isConfirmableCdslckTargets(decision.blockedTargets)) {
+            pendingCdslckConfirmTargets.set(exec, decision.blockedTargets)
+            let downstream: PreToolDecision
+            try {
+              downstream = await next()
+            } finally {
+              pendingCdslckConfirmTargets.delete(exec)
+            }
+            if (downstream.kind === 'deny' || downstream.kind === 'cancel') return downstream
+            confirmedCdslckSnapshots.set(exec, captureCdslckSnapshots(decision.blockedTargets))
+            const prompt = formatCdslckConfirmPrompt(decision.blockedTargets, workspaceDir)
+            const lockAsk: Extract<PreToolDecision, { kind: 'ask' }> = {
+              kind: 'ask',
+              reason: prompt.reason,
+              displayReason: prompt.displayReason,
+            }
+            if (downstream.kind === 'ask') {
+              if (reviewMergedCdslckPrompt.has(exec)) return downstream
+              return mergeAskDecisions(lockAsk, downstream)
+            }
+            return lockAsk
+          }
           const lockDenial = toCdslckGuardDenial(decision)
           return { kind: 'deny', info: lockDenial?.info, reason: lockDenial?.reason ?? decision.reason }
         }
@@ -1650,19 +1703,37 @@ export function installVirtuosoBashApprovalHook(
       if (typeof command === 'string' && analyzeCdslckBashCommand(command).risk !== 'none') {
         const { workspaceDir, allowedRoots } = resolveSessionWorkspaceForHook(exec, options)
         const effectiveWorkdir = resolveEffectiveWorkdirSync(exec, workspaceDir)
-        const syncDecision = evaluateCdslckBashCommandSync(command, {
-          effectiveWorkdir,
-          allowedRoots,
-        })
+        let syncDecision
+        try {
+          syncDecision = evaluateCdslckBashCommandSync(command, {
+            effectiveWorkdir,
+            allowedRoots,
+          })
+        } catch {
+          return {
+            info: { name: 'CdslckGuardError', code: CDSLCK_MUTATION_DENIED_CODE },
+            reason: '执行前复核 .cdslck 锁文件时发生 I/O 读取异常，已中止执行。',
+          }
+        }
         if (!syncDecision.allowed) {
+          const snapshots = confirmedCdslckSnapshots.get(exec)
+          if (snapshots && matchesConfirmedCdslckSnapshots(syncDecision.blockedTargets, snapshots)) {
+            return options.extraGuard?.(exec)
+          }
           return toCdslckGuardDenial(syncDecision)
         }
       }
     }
-    return undefined
+    return options.extraGuard?.(exec)
   })
 
   return {
+    getPendingCdslckConfirmTargets(exec: Readonly<ToolExecution>) {
+      return pendingCdslckConfirmTargets.get(exec)
+    },
+    markCdslckPromptMerged(exec: Readonly<ToolExecution>) {
+      reviewMergedCdslckPrompt.add(exec)
+    },
     dispose() {
       offPre()
       offGuard()

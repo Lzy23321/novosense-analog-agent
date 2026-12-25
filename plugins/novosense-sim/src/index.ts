@@ -18,6 +18,10 @@ import { createPdkNetlistTool, PdkNetlistService, type ClvCatalogLike } from './
 import { createScreenshotTool } from './screenshot.ts'
 import { createSpectreTool, resolveSpectreLimits, SpectreService } from './spectre.ts'
 import {
+  installReviewGuard,
+  type ReviewHookContext,
+} from './review/index.ts'
+import {
   type BashApprovalHookContext,
   createVirtuosoCheckLocksTool,
   createVirtuosoCheckTool,
@@ -46,8 +50,11 @@ interface AgentLike {
   readonly session: SessionLike
 }
 
-type HostContext = Context & BashApprovalHookContext & {
-  sessionProjections: { register(projection: typeof jobTimeZoneProjection): Promise<JobTimeZoneHandle> }
+type HostContext = Context & BashApprovalHookContext & ReviewHookContext & {
+  sessionProjections: {
+    register(projection: typeof jobTimeZoneProjection): Promise<JobTimeZoneHandle>
+    register<S>(projection: { key: string; stateVersion: number; stateSchema: unknown; init(): S; apply(state: S, event: { type: string; data?: Record<string, unknown> }): S }): Promise<{ stateOf(session: SessionLike): S }>
+  }
   tools: { register(tool: ToolDefinition): () => void }
   systemPrompt: {
     section(section: {
@@ -136,8 +143,17 @@ export async function apply(context: Context): Promise<void> {
     throw new Error('No workspace directory available for session ' + sessionId)
   }
 
+  let reviewGuard: Awaited<ReturnType<typeof installReviewGuard>> | undefined
   const bashApprovalHook = installVirtuosoBashApprovalHook(ctx, {
     getWorkspaceDir: tryGetWorkspaceDir,
+    extraGuard: exec => reviewGuard?.checkGuard(exec),
+  })
+  reviewGuard = await installReviewGuard(ctx, {
+    userSimDir,
+    vbCacheDir,
+    getWorkspaceDir: tryGetWorkspaceDir,
+    getUpstreamCdslckConfirmTargets: exec => bashApprovalHook.getPendingCdslckConfirmTargets(exec),
+    markUpstreamCdslckPromptMerged: exec => bashApprovalHook.markCdslckPromptMerged(exec),
   })
 
   const grantSession = (session: SessionLike): void => {
@@ -252,7 +268,7 @@ export async function apply(context: Context): Promise<void> {
         ...(hideSpectreSkillHint ? [] : [`- 编写独立 Spectre 网表或调用 \`spectre_run\` 前先加载 \`ns-spectre-run\` 技能。独立批量仿真使用 spectre_batch，进度和取消使用 sim_job。探索性仿真用单点 \`scratch\` 模式，不往工作区写入临时文件。`]),
         `- ${hideVirtuosoSkillHint ? '' : '操作 Maestro 或调用 `maestro_run` 前先加载 `ns-virtuoso-gui` 技能。'}已打开的 Maestro 编辑会话使用 maestro_run，未指定执行位置时按仿真规模自行选择，本机调试或集群分发均用 sim_job 跟踪。不得对同一批点再调用 qsub，回执待核实只查原 run_id。`,
         `- 需要实例化工艺 PDK 器件（MOS、BJT、电阻、电容、二极管、电感等）时，先调用 \`pdk_netlist_gen\` 触发完整 CDF 回调、检查参数钳位并导出真实 Spectre 网表行。凭记忆手写简化实例行容易漏掉 \`as/ad/ps/pd\`、分段、寄生参数或工艺最小尺寸钳位。`,
-        `- 在 \`workspace-write\`、\`read-only\` 等受限沙盒模式下，启用 \`bwrap\` 后端时 \`bash\` 运行在独立 PID 命名空间内（\`workspace-write\` 为 \`--unshare-pid\` + 独立 \`--tmpfs /tmp\`，\`read-only\` 为 \`--unshare-pid\` + 只读根 \`/tmp\`；若回退为 Landlock 后端则不隔离 PID），此时 \`ps\`/\`pgrep\` 看不到宿主机 Virtuoso 进程，严禁用 \`ps\` 判断宿主机 Virtuoso 存活或 \`.cdslck\` 是否陈旧。「自动审查」（\`auto-review\`）和「完全权限」（\`full-access\`）模式不经过 \`bwrap\`。`,
+        `- 在 \`workspace-write\`、\`read-only\` 等受限沙盒模式下，启用 \`bwrap\` 后端时 \`bash\` 运行在独立 PID 命名空间内（\`workspace-write\` 为 \`--unshare-pid\` + 独立 \`--tmpfs /tmp\`，\`read-only\` 为 \`--unshare-pid\` + 只读根 \`/tmp\`；若回退为 Landlock 后端则不隔离 PID），此时 \`ps\`/\`pgrep\` 看不到宿主机 Virtuoso 进程，严禁用 \`ps\` 判断宿主机 Virtuoso 存活或 \`.cdslck\` 是否陈旧。「智能审查·流畅」（\`review-balanced\`）、「智能审查·严格」（\`review-strict\`）、「自动审查」（\`auto-review\`）和「完全权限」（\`full-access\`）模式不经过 \`bwrap\`。`,
         `- 所有权限模式下，跨命令传递或与宿主机 Virtuoso 共享的文件一律放在当前工作区或 \`$VB_REMOTE_SCRATCH_ROOT\`（\`${vbIpcTmpDir}\`），切勿依赖 \`/tmp\`。查 Bridge 实例一律用 \`virtuoso_list_instances\` / \`virtuoso_check_connection\`，查 \`.cdslck\` 归属一律用 \`virtuoso_check_locks\`，排查宿主机弹窗一律使用 \`virtuoso_check_connection\`。`,
         `- 外置可写热盘为 \`${userSimDir}\`。已配置 \`VB_CACHE_DIR\` 和 \`VB_REMOTE_SCRATCH_ROOT\`。默认 \`python3\` 含 \`numpy\`、\`matplotlib\`、\`Pillow\`、\`virtuoso_bridge\`。`,
         `- 仅当用户明确指名/要求操作用户已打开的桌面 Cadence Virtuoso GUI（原理图、符号、版图、Maestro、SOS）时，首次操作前调用一次 \`virtuoso_check_connection\`；用户未明确要求操作桌面 GUI 时绝不主动探测、打扰或附着桌面 GUI。同一实例后续正常时无需重复检查。Bridge 断开时严禁用 \`virtuoso -nograph\` 绕过。`,
@@ -269,6 +285,7 @@ export async function apply(context: Context): Promise<void> {
     if (existsSync(join(process.env.DSH_HOME || join(userInfo().homedir, '.novalab/dsh'), 'simulation/jobs')))
       void maestro.start().catch(error => console.warn('[novosense-sim] 无法恢复任务', error))
     return async () => {
+      reviewGuard?.dispose()
       bashApprovalHook.dispose()
       await maestro.dispose()
       await jobs.dispose()
@@ -330,3 +347,15 @@ export {
   scanCellViewLocks,
   verifyOriginalUnchanged,
 } from './cellview-preflight.ts'
+
+export {
+  installReviewGuard,
+  extractToolActions,
+  evaluatePolicy,
+  judgeReviewAction,
+  userIntentProjection,
+  REVIEW_BALANCED_PRESET,
+  REVIEW_STRICT_PRESET,
+  REVIEW_MODE_ENV_KEY,
+  APPROVED_TARGETS_ENV_KEY,
+} from './review/index.ts'

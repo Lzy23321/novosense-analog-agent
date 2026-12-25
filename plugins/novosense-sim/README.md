@@ -37,3 +37,12 @@ DSH Host 提供独立 Spectre 单次、批次与作业管理，以及本机 `pdk
 `ctx.novosenseSim.environment.query` 和只读工具 `sim_environment` 共用快照、实时资源、个人刷新和预检逻辑。独立 Spectre 用 `execution="cluster"` 提交，仅允许本人同名账号，按 `threads` 限制求解器线程，禁止 `extra_args` 和 `eda_profile`。Maestro 仅支持现有会话预检，不纳入作业管理。
 
 管理员在 `site-config.json` 中配置 `sge_bin` 和 `spectre_bins`，后者仅有一个版本时可省略请求中的 `spectre`。共享热盘由兼容记录验证，`shared_roots` 可补充源网表和依赖目录。集群要求输入来源可查、路径可共享。派发前与计算节点启动时复查文件路径、可读性和属性，避免重复读取大文件。运行目录默认 0700，允许 0750 或 0755，拒绝同组或其他人可写的目录。站点旧版限制、身份核对和生产待验证项见[集群环境](../../docs/engineering/cluster-simulation.md)。
+
+## 智能审查与 Virtuoso 防误删
+
+插件在权限下拉菜单中默认提供两档不经过 `bwrap` 的模拟 IC 审查预设，并完整保留 `read-only`、`workspace-write`、`danger-full-access` 及上游可选 `auto-review`：
+
+- **智能审查·流畅（`review-balanced`，新会话默认）**：只读操作、自研安全仿真工具、热盘（`$NOVOSENSE_SIM_SCRATCH`）与 `__ai_draft_*` 草稿直接快通；非草稿 Virtuoso 改写与删除交由独立轻量裁判模型（默认优先 `NOVOSENSE_REVIEW_MODEL`，回退当前会话模型，8 秒超时安全降级）对照用户原话判断——符合明确用户意图静默放行，AI 擅自扩大删除范围优先带理由打回主助手纠偏，存在歧义时再弹确认框。
+- **智能审查·严格（`review-strict`）**：常规读写与改写保持宽松，但凡涉及非草稿 Virtuoso CellView、Maestro Test/History、OA 目录或 Cliosoft SOS 破坏性操作的删除/清空覆盖，一律弹人工确认。
+- **四条绝对硬红线（审查档位下直接拒绝）**：直接启动 `virtuoso`/`icfb`、删改活跃 `.cdslck`（远端/未知 `.cdslck` 展示 Host/PID/User 弹人工确认）、在 SKILL 中调用 `sh`/`system`/`ipcBeginProcess` 逃逸宿主机命令、删除整个设计库（`ddDeleteObj(lib)`）或写入只读 PDK/共享参考库（`NOVOSENSE_READONLY_PDK_ROOTS`）。
+- **多层协同覆盖**：Host 守卫覆盖 `bash` 及 `apply_patch`/`write`/`edit`/`str_replace_editor`，通过 OA/Maestro/SOS 文件指纹与 `clvCatalog` 库信息互补识别（`cds.lib` 部分无法解析时仍能管辖且不阻塞正常操作）；Virtuoso Bridge 离线补丁（`skill_guard.py`）在 SDK/CLI/Daemon 咽喉侧复核实际 SKILL 调用，普通终端脚本与 `danger-full-access` 完全不受影响。边界说明：审查档位不启用 `bwrap`，与工程师共享同一 Linux 账号及 Bridge 进程，Bridge 侧审查上下文通过宿主进程注入的 `DSH_NOVOSENSE_*` 环境变量传递；本地/共享 NFS `.il` 脚本会在加载前做静态检查，但仅存在于 SSH 远端主机的 `.il` 脚本无法在客户端预先扫描。该机制定位是面向正常研发流程的防误操作与防误删护栏，而非内核级或对抗性隔离沙盒。

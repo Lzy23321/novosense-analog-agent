@@ -235,12 +235,19 @@ features:
       - plugins/novosense-sim/src/virtuoso-guard.ts
       - plugins/novosense-sim/src/virtuoso-pool.ts
       - plugins/novosense-sim/src/cellview-preflight.ts
+      - plugins/novosense-sim/src/review/index.ts
+      - plugins/novosense-sim/src/review/actions.ts
+      - plugins/novosense-sim/src/review/policy.ts
+      - plugins/novosense-sim/src/review/judge.ts
+      - patches/virtuoso-bridge/skill_guard.py
       - scripts/novosense-dsh
     tests:
       - plugins/novosense-sim/tests/virtuoso-registry.spec.ts
       - plugins/novosense-sim/tests/virtuoso-guard.spec.ts
       - plugins/novosense-sim/tests/virtuoso-pool.spec.ts
       - plugins/novosense-sim/tests/cellview-preflight.spec.ts
+      - plugins/novosense-sim/tests/review-guard.spec.ts
+      - patches/virtuoso-bridge/test_skill_guard.py
       - scripts/tests/virtuoso-registry.test.mjs
       - scripts/tests/launcher-and-skills.test.mjs
     docs:

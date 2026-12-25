@@ -1,8 +1,8 @@
-import { readdirSync } from 'node:fs'
+import { lstatSync, readdirSync, realpathSync } from 'node:fs'
 ﻿import { constants } from 'node:fs'
 import { lstat, open, readdir } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
-import type { ToolGuardDenial } from '@deepseek-ai/dsh-tools'
+import type { PreToolDecision, ToolGuardDenial } from '@deepseek-ai/dsh-tools'
 import {
   inspectCdslckFile,
   inspectCdslckFileSync,
@@ -1603,7 +1603,7 @@ export async function evaluateCdslckBashCommand(
 
   for (const action of analysis.actions) {
     options.signal?.throwIfAborted()
-
+    try {
     if (action.unresolved || !action.target) {
       if (action.targetsCdslck) {
         blockedTargets.push({
@@ -1640,7 +1640,13 @@ export async function evaluateCdslckBashCommand(
           true,
         )
         if (globRes.outsideWorkspace) {
-          if (action.targetsCdslck) {
+          if (!isGenuineOutsideOrMissingBoundary(globRes.outsideReason)) {
+            blockedTargets.push({
+              path: resolvedTarget,
+              status: 'unknown',
+              reason: globRes.outsideReason ?? 'path_unresolvable',
+            })
+          } else if (action.targetsCdslck) {
             blockedTargets.push({
               path: resolvedTarget,
               status: 'outside_workspace',
@@ -1678,7 +1684,13 @@ export async function evaluateCdslckBashCommand(
         : []
 
       if (!boundary.allowed && encompassedRoots.length === 0) {
-        if (action.targetsCdslck) {
+        if (!isGenuineOutsideOrMissingBoundary(boundary.reason)) {
+          blockedTargets.push({
+            path: resolvedTarget,
+            status: 'unknown',
+            reason: boundary.reason ?? 'path_unresolvable',
+          })
+        } else if (action.targetsCdslck) {
           blockedTargets.push({
             path: resolvedTarget,
             status: 'outside_workspace',
@@ -1814,6 +1826,14 @@ export async function evaluateCdslckBashCommand(
         reason: inspected.reason,
       })
     }
+    } catch (error) {
+      if (isAbortError(error) || options.signal?.aborted) throw error
+      blockedTargets.push({
+        path: action.target || action.segment,
+        status: 'unknown',
+        reason: `read_failed:${errorCode(error) ?? 'io_error'}`,
+      })
+    }
   }
 
   if (blockedTargets.length > 0) {
@@ -1920,6 +1940,7 @@ export function evaluateCdslckBashCommandSync(
 
   for (const action of analysis.actions) {
     const targetLabel = action.target ?? action.segment
+    try {
     if (action.unresolved || action.workdirUnresolved) {
       if (action.targetsCdslck || action.kind === 'recursive_dir_mutation' || action.kind === 'find_delete' || action.kind === 'xargs_delete') {
         blockedTargets.push({
@@ -1950,7 +1971,9 @@ export function evaluateCdslckBashCommandSync(
       if (action.isGlob) {
         const globRes = expandWorkspaceGlobLocksSync(resolvedTarget, allowedRoots, true)
         if (globRes.outsideWorkspace) {
-          if (action.targetsCdslck) {
+          if (!isGenuineOutsideOrMissingBoundary(globRes.outsideReason)) {
+            blockedTargets.push({ path: resolvedTarget, status: 'unknown', reason: globRes.outsideReason ?? 'path_unresolvable' })
+          } else if (action.targetsCdslck) {
             blockedTargets.push({ path: resolvedTarget, status: 'outside_workspace', reason: globRes.outsideReason ?? 'outside_allowed_roots' })
           }
           continue
@@ -1965,7 +1988,9 @@ export function evaluateCdslckBashCommandSync(
 
       const boundary = isPathWithinRootsSync(resolvedTarget, allowedRoots)
       if (!boundary.allowed) {
-        if (action.targetsCdslck) {
+        if (!isGenuineOutsideOrMissingBoundary(boundary.reason)) {
+          blockedTargets.push({ path: resolvedTarget, status: 'unknown', reason: boundary.reason ?? 'path_unresolvable' })
+        } else if (action.targetsCdslck) {
           blockedTargets.push({ path: resolvedTarget, status: 'outside_workspace', reason: boundary.reason ?? 'outside_allowed_roots' })
         }
         continue
@@ -2001,6 +2026,13 @@ export function evaluateCdslckBashCommandSync(
     const inspected = inspectCdslckFileSync(boundary.canonicalPath ?? resolvedTarget, { allowedRoots })
     checkedLocks.push(inspected)
     recordUnsafeLock(inspected)
+    } catch (error) {
+      blockedTargets.push({
+        path: targetLabel,
+        status: 'unknown',
+        reason: `read_failed:${errorCode(error) ?? 'io_error'}`,
+      })
+    }
   }
 
   if (blockedTargets.length > 0) {
@@ -2014,6 +2046,182 @@ export function evaluateCdslckBashCommandSync(
   }
 
   return { allowed: true, risk: 'verified_safe', checkedLocks }
+}
+
+export interface ConfirmedCdslckSnapshot {
+  readonly path: string
+  readonly status: 'remote_host' | 'unknown'
+  readonly host?: string
+  readonly pid?: number
+  readonly user?: string
+  readonly dev?: number
+  readonly ino?: number
+  readonly mtimeMs?: number
+  readonly size?: number
+}
+
+function canonicalLockPathSync(filePath: string): string {
+  try {
+    return realpathSync(filePath)
+  } catch {
+    return filePath
+  }
+}
+
+function readLockFileIdentitySync(filePath: string): { dev: number; ino: number; mtimeMs: number; size: number } | undefined {
+  try {
+    const st = lstatSync(filePath)
+    return { dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size }
+  } catch {
+    return undefined
+  }
+}
+
+function isGenuineOutsideOrMissingBoundary(reason: string | undefined): boolean {
+  return reason === 'outside_allowed_roots'
+    || reason === 'symlink_escapes_allowed_roots'
+    || reason === 'unresolvable_parent:ENOENT'
+    || reason === 'unresolvable_parent:ENOTDIR'
+}
+
+export function isUnreadableCdslckReason(reason: string | undefined): boolean {
+  if (!reason) return false
+  return reason === 'missing_workspace_context_in_sync_guard'
+    || reason === 'symlink_forbidden'
+    || reason === 'not_regular_file'
+    || reason === 'lock_not_regular_file'
+    || reason === 'file_too_large'
+    || reason.startsWith('lock_file_too_large:')
+    || reason.startsWith('lstat_failed:')
+    || reason.startsWith('open_failed:')
+    || reason.startsWith('lock_open_failed:')
+    || reason.startsWith('read_failed:')
+    || reason.startsWith('stat_failed:')
+    || reason.startsWith('inspect_failed:')
+    || reason.startsWith('scan_failed:')
+    || reason.startsWith('path_unresolvable:')
+    || reason.startsWith('unresolvable_target:')
+    || reason.startsWith('unresolvable_parent:')
+    || reason.startsWith('root_unresolvable:')
+}
+
+export function isConfirmableCdslckStatusAndReason(
+  status: string,
+  reason: string | undefined,
+): boolean {
+  if (status !== 'remote_host' && status !== 'unknown') return false
+  return !isUnreadableCdslckReason(reason)
+}
+
+export function isConfirmableCdslckTargets(targets: readonly CdslckBlockedTarget[]): boolean {
+  return targets.length > 0 && targets.every(
+    t => isConfirmableCdslckStatusAndReason(t.status, t.reason),
+  )
+}
+
+export function captureCdslckSnapshots(targets: readonly CdslckBlockedTarget[]): readonly ConfirmedCdslckSnapshot[] {
+  const byPath = new Map<string, ConfirmedCdslckSnapshot>()
+  for (const t of targets) {
+    if (t.status !== 'remote_host' && t.status !== 'unknown') continue
+    const canon = canonicalLockPathSync(t.path)
+    const id = readLockFileIdentitySync(canon)
+    byPath.set(canon, {
+      path: canon,
+      status: t.status,
+      host: t.host,
+      pid: t.pid,
+      user: t.user,
+      dev: id?.dev,
+      ino: id?.ino,
+      mtimeMs: id?.mtimeMs,
+      size: id?.size,
+    })
+  }
+  return [...byPath.values()]
+}
+
+export function matchesConfirmedCdslckSnapshots(
+  currentTargets: readonly CdslckBlockedTarget[],
+  snapshots: readonly ConfirmedCdslckSnapshot[],
+): boolean {
+  if (!isConfirmableCdslckTargets(currentTargets) || snapshots.length === 0) return false
+  const byPath = new Map(snapshots.map(s => [s.path, s]))
+  const matchedPaths = new Set<string>()
+  for (const cur of currentTargets) {
+    const canon = canonicalLockPathSync(cur.path)
+    const snap = byPath.get(canon)
+    if (!snap) return false
+    if (cur.status !== snap.status || cur.host !== snap.host || cur.pid !== snap.pid || cur.user !== snap.user) {
+      return false
+    }
+    const curId = readLockFileIdentitySync(canon)
+    if (
+      !curId
+      || snap.dev === undefined
+      || snap.ino === undefined
+      || snap.dev !== curId.dev
+      || snap.ino !== curId.ino
+      || snap.mtimeMs !== curId.mtimeMs
+      || snap.size !== curId.size
+    ) {
+      return false
+    }
+    matchedPaths.add(canon)
+  }
+  return matchedPaths.size > 0
+}
+
+export function mergeAskDecisions(
+  primary: Extract<PreToolDecision, { kind: 'ask' }>,
+  secondary: Extract<PreToolDecision, { kind: 'ask' }>,
+): Extract<PreToolDecision, { kind: 'ask' }> {
+  const readZh = (d: Extract<PreToolDecision, { kind: 'ask' }>) =>
+    typeof d.displayReason === 'object' && d.displayReason
+      ? (d.displayReason.zh ?? d.displayReason.en ?? d.reason ?? '')
+      : (d.reason ?? '')
+  const readEn = (d: Extract<PreToolDecision, { kind: 'ask' }>) =>
+    typeof d.displayReason === 'object' && d.displayReason
+      ? (d.displayReason.en ?? d.displayReason.zh ?? d.reason ?? '')
+      : (d.reason ?? '')
+  const pZh = readZh(primary).trim()
+  const sZh = readZh(secondary).trim()
+  const pEn = readEn(primary).trim()
+  const sEn = readEn(secondary).trim()
+  const zh = sZh && sZh !== pZh ? (pZh ? `${pZh}\n${sZh}` : sZh) : pZh
+  const en = sEn && sEn !== pEn ? (pEn ? `${pEn} ${sEn}` : sEn) : pEn
+  return {
+    kind: 'ask',
+    reason: zh || primary.reason || secondary.reason,
+    displayReason: { zh, en },
+  }
+}
+
+export function formatCdslckConfirmPrompt(
+  targets: readonly CdslckBlockedTarget[],
+  workspaceDir?: string,
+): { readonly reason: string; readonly displayReason: { readonly zh: string; readonly en: string } } {
+  const shortPath = (p: string) => {
+    if (workspaceDir && p.startsWith(workspaceDir + '/')) return p.slice(workspaceDir.length + 1)
+    return p
+  }
+  const zhLines = ['检测到远端主机或状态不明的 .cdslck 锁文件（本机无法确认进程是否已退出）：']
+  const enItems: string[] = []
+  for (const item of targets.slice(0, 6)) {
+    const details: string[] = [formatStatusLabel(item.status)]
+    if (item.host) details.push(`Host=${item.host}`)
+    if (item.pid !== undefined) details.push(`PID=${item.pid}`)
+    if (item.user) details.push(`User=${item.user}`)
+    zhLines.push(`- ${shortPath(item.path)}（${details.join('，')}）`)
+    enItems.push(`${shortPath(item.path)} (${item.status}${item.host ? `, Host=${item.host}` : ''}${item.pid !== undefined ? `, PID=${item.pid}` : ''}${item.user ? `, User=${item.user}` : ''})`)
+  }
+  if (targets.length > 6) {
+    zhLines.push(`- 另有 ${targets.length - 6} 个远端/未知锁文件未展开`)
+    enItems.push(`+${targets.length - 6} more`)
+  }
+  zhLines.push('请确认对应机器上的 Virtuoso 已关闭或确属本人旧锁后再允许修改或删除。')
+  const zh = zhLines.join('\n')
+  const en = `Remote or unknown .cdslck lock file(s): ${enItems.join('; ')}. Confirm the owning Virtuoso session is closed before modifying or removing.`
+  return { reason: zh, displayReason: { zh, en } }
 }
 
 export function toCdslckGuardDenial(decision: CdslckCommandDecision): ToolGuardDenial | undefined {

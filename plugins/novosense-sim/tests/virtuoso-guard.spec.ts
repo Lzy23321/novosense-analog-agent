@@ -1013,13 +1013,28 @@ describe('virtuoso_check_locks and bash .cdslck guardrails', () => {
     }) as unknown as ToolExecution
     const next = vi.fn(async (): Promise<PreToolDecision> => ({ kind: 'ask', reason: 'approval' }))
 
-    // Alive and remote locks are DENIED before interactive approval!
-    for (const cmd of ['rm alive.oa.cdslck', 'rm -f remote.oa.cdslck', 'rm -rf alive-dir']) {
+    // Alive locks are HARD-DENIED before interactive approval!
+    for (const cmd of ['rm alive.oa.cdslck', 'rm -rf alive-dir']) {
       next.mockClear()
       const decision = await pre(bashExec(cmd), next)
       expect(next).not.toHaveBeenCalled()
       expect(decision).toMatchObject({ kind: 'deny', info: { code: 'CDSLCK_MUTATION_DENIED' } })
     }
+
+    // Remote host locks prompt for explicit human confirmation with Host/PID/User details, then pass sync guard once approved.
+    next.mockClear()
+    const remoteExec = bashExec('rm -f remote.oa.cdslck')
+    const remoteDecision = await pre(remoteExec, next)
+    expect(next).toHaveBeenCalledOnce()
+    expect(remoteDecision.kind).toBe('ask')
+    if (remoteDecision.kind === 'ask') {
+      expect(remoteDecision.displayReason?.zh).toContain('remote-box.corp')
+      expect(remoteDecision.displayReason?.zh).toContain('9999999')
+      expect(remoteDecision.displayReason?.zh).toContain('mortal')
+    }
+    expect(guard(remoteExec)).toBeUndefined()
+    // Unapproved fresh execution of the same remote lock command is still blocked by sync guard!
+    expect(guard(bashExec('rm -f remote.oa.cdslck'))).toMatchObject({ info: { code: 'CDSLCK_MUTATION_DENIED' } })
 
     // Proven local stale lock is ALLOWED (both from workspace root and via arguments.workdir inside workspace).
     next.mockClear()
