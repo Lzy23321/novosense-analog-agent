@@ -93,8 +93,8 @@
       "assertions": 6
     },
     "plugins/novosense-sim/tests/cdslck.spec.ts": {
-      "tests": 17,
-      "assertions": 93
+      "tests": 11,
+      "assertions": 54
     },
     "plugins/novosense-sim/tests/cellview-preflight.spec.ts": {
       "tests": 18,

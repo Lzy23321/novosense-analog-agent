@@ -31,7 +31,7 @@ export interface DirectVirtuosoMatch {
 
 export type DirectVirtuosoDetection = DirectVirtuosoMatch | { readonly matched: false }
 
-interface ParsedSegment {
+export interface ParsedSegment {
   tokens: string[]
   raw: string
   stdin?: string
@@ -59,7 +59,7 @@ function substitutionEnd(code: string, start: number, backtick: boolean): number
   return code.length
 }
 
-function parseShellSegments(command: string): ParsedSegment[] {
+export function parseShellSegments(command: string): ParsedSegment[] {
   const segments: ParsedSegment[] = []
   let segment: ParsedSegment = { tokens: [], raw: '', substitutions: [] }
   let redirect: string | undefined
@@ -300,7 +300,7 @@ function parseShellSegments(command: string): ParsedSegment[] {
   return segments
 }
 
-function unwrapCommandTokens(tokens: readonly string[]): readonly string[] {
+export function unwrapCommandTokens(tokens: readonly string[]): readonly string[] {
   let idx = 0
   while (idx < tokens.length) {
     const tok = tokens[idx]!
@@ -442,7 +442,7 @@ function* pythonLaunches(code: string): Generator<string | string[]> {
   }
 }
 
-function interpreterInput(args: string[], stdin: string | undefined, python: boolean, files: Map<string, string>) {
+export function interpreterInput(args: string[], stdin: string | undefined, python: boolean, files: Map<string, string>) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
     if (arg === '-') return stdin

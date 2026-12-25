@@ -42,12 +42,9 @@ function checkFirefoxMenus(menu, model) {
 
 
 function checkReviewPermissionGlyphs(source) {
-  assert.ok(source.includes('function NovosenseReviewGlyph({ mode, strokeWidth })'))
-  for (const [id, mode] of [['review-balanced', 'balanced'], ['review-strict', 'strict']]) {
-    assert.ok(source.includes('[`' + id + '`,{menu:(0,react_jsx_runtime.jsx)(NovosenseReviewGlyph,{mode:`' + mode + '`,strokeWidth:1}),trigger:(0,react_jsx_runtime.jsx)(NovosenseReviewGlyph,{mode:`' + mode + '`,strokeWidth:1.3})}]'))
-  }
+  assert.ok(source.includes('function NovosenseStandardGlyph({ strokeWidth })'))
+  assert.ok(source.includes('[`standard`,{menu:(0,react_jsx_runtime.jsx)(NovosenseStandardGlyph,{strokeWidth:1}),trigger:(0,react_jsx_runtime.jsx)(NovosenseStandardGlyph,{strokeWidth:1.3})}]'))
   assert.ok(source.includes("d: 'M8 4.6Q8.6 7.2 11.2 7.8Q8.6 8.4 8 11Q7.4 8.4 4.8 7.8Q7.4 7.2 8 4.6Z'"))
-  assert.ok(source.includes("d: 'M6.35 7.2V6.05A1.65 1.65 0 0 1 9.65 6.05V7.2'"))
 }
 
 test('DSH 0.2.3-alpha.4 real artifacts: preflight, apply, syntax, idempotence, and drift', () => {

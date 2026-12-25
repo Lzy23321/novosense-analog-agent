@@ -497,8 +497,6 @@ env -i PATH="$py_dir/bin:/usr/bin:/bin" HOME="$smoke_tmp" \
 env -i PATH="$py_dir/bin:/usr/bin:/bin" HOME="$smoke_tmp" \
   timeout 60 "$py_bin" -I -B "$repo_root/patches/virtuoso-bridge/test_skill_ascii.py"
 env -i PATH="$py_dir/bin:/usr/bin:/bin" HOME="$smoke_tmp" \
-  timeout 60 "$py_bin" -I -B "$repo_root/patches/virtuoso-bridge/test_skill_guard.py"
-env -i PATH="$py_dir/bin:/usr/bin:/bin" HOME="$smoke_tmp" \
   timeout 60 "$py_bin" -I -B "$repo_root/patches/virtuoso-bridge/test_psf.py"
 rm -rf -- "$smoke_tmp"
 trap - EXIT

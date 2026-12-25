@@ -3,16 +3,11 @@
       name: novosense-sim
 - id: permission
   config:
-    defaultPreset: !!js "process.env.DSH_PERMISSION_MODE ?? 'review-balanced'"
+    defaultPreset: !!js "process.env.DSH_PERMISSION_MODE ?? 'standard'"
     presets:
-      review-balanced:
-        name: 智能审查·流畅
-        description: 无 bwrap 沙盒；常规操作快通，涉及 Virtuoso 删除按用户意图智能判断
-        sandbox: danger-full-access
-        approval: ask
-      review-strict:
-        name: 智能审查·严格
-        description: 无 bwrap 沙盒；改写宽松，删除或清空覆盖已有 Virtuoso 设计前必须确认
+      standard:
+        name: 标准模式
+        description: 常规操作直接执行，删除等风险操作由 AI 判断是否符合任务，整库删除等重大操作始终需要确认
         sandbox: danger-full-access
         approval: ask
       read-only:

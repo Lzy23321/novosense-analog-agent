@@ -506,6 +506,60 @@ export function parseCdslckContent(content: string): ParsedCdslck {
   }
 }
 
+const cachedHostAliases = new Map<string, readonly string[]>()
+const GENERIC_LOOPBACK_NAMES = new Set(['localhost', 'localhost.localdomain', 'ip6-localhost', 'ip6-loopback'])
+
+function discoverSystemHostAliases(localHost: string): readonly string[] {
+  const key = localHost.trim().toLowerCase()
+  if (!key) return []
+  const cached = cachedHostAliases.get(key)
+  if (cached) return cached
+  const aliases = new Set<string>()
+  const shortLocal = key.includes('.') ? key.slice(0, key.indexOf('.')) : key
+  if (!key.includes('.')) {
+    aliases.add(`${key}.localdomain`)
+  }
+  try {
+    const content = readFileSync('/etc/hosts', 'utf8')
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, '').trim()
+      if (!line) continue
+      const parts = line.split(/\s+/)
+      if (parts.length < 2) continue
+      const ip = parts[0]!
+      const names = parts.slice(1).map(n => n.trim().toLowerCase()).filter(Boolean)
+      const isLoopback = ip.startsWith('127.') || ip === '::1'
+      const matchesLine = names.some(name =>
+        name === key
+        || (isLoopback && name === shortLocal)
+        || (isLoopback && name.startsWith(`${shortLocal}.`)),
+      )
+      if (!matchesLine) continue
+      for (const name of names) {
+        if (!GENERIC_LOOPBACK_NAMES.has(name) && name !== key) {
+          aliases.add(name)
+        }
+      }
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    if (code !== 'ENOENT') {
+      console.warn('[novosense-sim] Failed to read /etc/hosts for local hostname aliases:', error instanceof Error ? error.message : String(error))
+    }
+  }
+  const result = [...aliases]
+  cachedHostAliases.set(key, result)
+  return result
+}
+
+function resolveEffectiveLocalAliases(localHost: string, options: CdslckInspectOptions): readonly string[] {
+  const explicit = options.localHostAliases ?? []
+  const isCustomHost = options.localHostname !== undefined || options.hostnameProvider !== undefined
+  if (isCustomHost) return explicit
+  const discovered = discoverSystemHostAliases(localHost)
+  return explicit.length ? [...explicit, ...discovered] : discovered
+}
+
 function isLocalHostMatch(lockHost: string, localHost: string, aliases?: readonly string[]): boolean {
   const target = lockHost.trim().toLowerCase()
   if (!target) return false
@@ -542,7 +596,7 @@ export async function verifyCdslckLiveness(
     }
   }
 
-  if (!isLocalHostMatch(parsed.host, localHost, options.localHostAliases)) {
+  if (!isLocalHostMatch(parsed.host, localHost, resolveEffectiveLocalAliases(localHost, options))) {
     return {
       status: 'remote_host',
       reason: 'lock_host_mismatch',
@@ -991,12 +1045,7 @@ export function verifyCdslckLivenessSync(
   if (!lockHost || lockPid === undefined || !Number.isSafeInteger(lockPid) || lockPid <= 0) {
     return { status: 'unknown', reason: 'missing_host_or_pid', localHost }
   }
-  const allowedLocalHosts = new Set<string>([localHost.toLowerCase()])
-  for (const alias of options.localHostAliases ?? []) {
-    const a = alias.trim().toLowerCase()
-    if (a) allowedLocalHosts.add(a)
-  }
-  if (!allowedLocalHosts.has(lockHost.toLowerCase())) {
+  if (!isLocalHostMatch(lockHost, localHost, resolveEffectiveLocalAliases(localHost, options))) {
     return { status: 'remote_host', reason: `lock_owned_by_remote_host:${lockHost}`, localHost }
   }
   const proc = readProcStatSync(lockPid)

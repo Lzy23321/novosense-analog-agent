@@ -26,17 +26,17 @@ TimeEditLocked                 <readable_timestamp>
 
 ### 沙盒进程可见性与宿主机核验规则
 
-- 在 **`workspace-write`**（使用 `bwrap` 时：`--unshare-pid` 隔离宿主机 PID + `--tmpfs /tmp` 隔离临时目录）和 **`read-only`**（使用 `bwrap` 时：`--unshare-pid` 隔离宿主机 PID、只读根文件系统 `/tmp`）模式下，`bash` 内的 `ps`/`pgrep` **看不到宿主机 Virtuoso 进程**。**严禁在这些模式下用 `ps`/`pgrep` 判断宿主机 Virtuoso 是否存活或 `.cdslck` 是否已失效**。（`auto-review` 和 `full-access` 模式不运行在 `bwrap` 内。）
+- 在 **`workspace-write`**（使用 `bwrap` 时：`--unshare-pid` 隔离宿主机 PID + `--tmpfs /tmp` 隔离临时目录）和 **`read-only`**（使用 `bwrap` 时：`--unshare-pid` 隔离宿主机 PID、只读根文件系统 `/tmp`）模式下，`bash` 内的 `ps`/`pgrep` **看不到宿主机 Virtuoso 进程**。**严禁在这些模式下用 `ps`/`pgrep` 判断宿主机 Virtuoso 是否存活或 `.cdslck` 是否已失效**。（`standard`、`auto` 和 `danger-full-access` 模式不运行在 `bwrap` 内。）
 - 在**所有权限模式**下，统一通过 `virtuoso_list_instances` / `virtuoso_check_connection` 查看 Bridge 实例，通过 **`virtuoso_check_locks`** 在宿主机核验 `.cdslck` 归属与真实 `/proc` 进程存活状态。
 
-### 锁清理策略与宿主机护栏
+### 锁清理策略与只读诊断
 
-- **宿主机护栏自动拦截**：Host 侧工具护栏会自动阻止删除、移动、截断或覆写任何 **活动锁（`alive`）**、**远程主机锁（`remote_host`）** 或 **无法核验的锁（`unknown`）**，包括直接 `rm`/`unlink`/`mv`/重定向、`find -delete`、`xargs rm`、内联脚本，以及包含受保护锁的递归目录 `rm -rf`/`mv`。不要尝试换用其他 Shell、Python 或目录删除命令绕过。
-- **优先交由 Cadence CLS 自动恢复或用户本人清理**：
-  - **活动锁（`alive`）或指向用户桌面 Virtuoso 的锁** — 表示持锁进程仍在运行，**禁止删除**。需要修改已有 CellView 时先调用 `virtuoso_preflight_cellview` 自动创建并排草稿。
-  - **远程主机锁（`remote_host`）或状态不明锁（`unknown`）** — NFS 环境下本机无法证明远端主机进程已退出，**禁止删除**；交由 Cadence CLS 自动恢复（或 `clsAdminTool`）或由用户本人核实处理。
+- **直接删锁需确认，优先交由 Cadence CLS 恢复**：标准模式下直接对 `.cdslck` 执行 `rm` 会触发人工确认。不要盲目暴力删锁。
+- **分级处理原则**：
+  - **活动锁（`alive`）或同工程桌面 Virtuoso 占用** — 表示持锁进程仍在运行，**禁止删除**。调用只读 `virtuoso_preflight_cellview` / `virtuoso_check_locks` 查明事实后汇报工程师决定（等待关闭/保存，或征得同意后另存副本）。
+  - **远程主机锁（`remote_host`）或状态不明锁（`unknown`）** — NFS 环境下本机无法证明远端主机进程已退出，**禁止擅删**；交由 Cadence CLS 自动恢复（或 `clsAdminTool`）或由用户本人核实处理。
   - **`maestro.sdb.cdslck`** — Maestro 会话锁。会话正常关闭时由 `maeCloseSession(?forceClose t)` 清除。关闭后若仍有此锁，先调用 `virtuoso_check_locks` 核验持锁进程是否确实已退出；若仍为活动/远程/不明锁，交由 Cadence CLS 或用户本人处理，禁止盲目 `rm`。
-  - **仅已确认 `stale` 的本机遗留锁**：只有在 `virtuoso_check_locks` 在宿主机确认本机进程已退出/僵死或 PID 已复用（`stale`）时，才可由用户确认清理或在隔离副本中清理。
+  - **本机已确认 `stale` 的遗留锁**：进程已退出或 PID 已复用，不视为编辑冲突，可直接交由 Cadence 正常打开恢复。
 
 ### 多实例日志隔离（自定义脚本）
 
@@ -90,7 +90,7 @@ ls -la <cell>/*/master.tag
 |---------|--------------|-----|
 | `DB-260009: dbOpenBag: Fail to open prop. bag` | 用 sed 修改过 `data.dm` | 用 `cp` 从源文件恢复 |
 | `maeGetEnabledAnalysis` 返回 nil，但 `maeGetSetup` 正常 | `active.state` 中的测试名称与 `maestro.sdb` 不一致 | 用 sed 修改 `active.state` 中的单元名，使两者一致 |
-| `dbOpenCellViewByType(... "a")` 返回 nil | 存在 `.cdslck` 编辑锁 | 先调用 `virtuoso_check_locks` 核验归属与存活状态；活动/远程/不明锁交由 Cadence CLS 恢复或用户清理，改已有图先用 `virtuoso_preflight_cellview` 走草稿路径 |
+| `dbOpenCellViewByType(... "a")` 返回 nil | 存在 `.cdslck` 编辑锁 | 先调用 `virtuoso_check_locks` 或只读 `virtuoso_preflight_cellview` 核验归属与存活状态；活锁/远程锁向工程师汇报，本机死锁交由 Cadence 恢复 |
 | `maeMakeEditable` 拒绝切换为可编辑 | 仍有 `*%` SOS 标记 | 在独立副本的视图目录内执行 `rm -f -- ./*%` |
 | Config 视图变成只读，没有提示 | 同上，或 SOS 文件的权限限制 | 仅在独立副本中执行 `rm -f *%` 和 `chmod -R u+w <cell>` |
 | 历史记录选择器显示了其他 TB 的运行记录 | `results/` 是从源目录复制过来的 | 在副本中将旧 results/ 移至备份位置，再重建空目录 |

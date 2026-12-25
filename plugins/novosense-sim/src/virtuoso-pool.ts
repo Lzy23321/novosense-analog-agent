@@ -4,7 +4,7 @@ import { hostname } from 'node:os'
 import { isDeepStrictEqual, promisify } from 'node:util'
 import {
   accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync,
-  readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -130,6 +130,7 @@ interface Worker {
   probeAbort?: AbortController
   probePromise?: Promise<string>
   reason?: StopReason
+  exitSummary?: string
   closing?: Promise<void>
 }
 
@@ -726,6 +727,7 @@ export class VirtuosoPool {
   private readonly root: string
   private readonly workers = new Set<Worker>()
   private readonly reservations = new Map<string, Map<string, TurnReservation>>()
+  private readonly lastCrashBySlot = new Map<string, string>()
   private readonly shutdown = new AbortController()
   private systemd?: boolean
   readonly maxManaged: number
@@ -1309,6 +1311,51 @@ export class VirtuosoPool {
     return task
   }
 
+  private recordCrashSummary(slotKey: string, summary: string): void {
+    this.lastCrashBySlot.delete(slotKey)
+    this.lastCrashBySlot.set(slotKey, summary)
+    while (this.lastCrashBySlot.size > 16) {
+      const oldest = this.lastCrashBySlot.keys().next().value
+      if (oldest !== undefined) this.lastCrashBySlot.delete(oldest)
+      else break
+    }
+  }
+
+  private captureExitDiagnostic(worker: Worker, pid: number, code: number | null, signal: NodeJS.Signals | null): string {
+    const exitDetail = signal
+      ? `signal=${signal}`
+      : (code === 139 ? 'exit=139/SIGSEGV' : `exit=${code ?? 'unknown'}`)
+    let crashReport: string | undefined
+    let crashHint: string | undefined
+    let fd: number | undefined
+    try {
+      const cdsLogPath = join(worker.dir, 'CDS.log')
+      fd = openSync(cdsLogPath, constants.O_RDONLY | constants.O_NOFOLLOW)
+      const stat = fstatSync(fd)
+      if (stat.isFile() && stat.size > 0) {
+        const len = Math.min(4096, stat.size)
+        const buf = Buffer.allocUnsafe(len)
+        const read = readSync(fd, buf, 0, len, stat.size - len)
+        const tail = buf.subarray(0, read).toString('utf8')
+        const reportMatch = /crash report file[^\n]*?:\s*(\/[^\s\n]+)/i.exec(tail)
+        if (reportMatch?.[1]) crashReport = reportMatch[1]
+        const sigMatch = /terminated with (SIG[A-Z0-9]+)/i.exec(tail)
+        if (sigMatch?.[1]) crashHint = sigMatch[1]
+      }
+    } catch (error) {
+      const errCode = (error as NodeJS.ErrnoException | undefined)?.code
+      if (errCode !== 'ENOENT') {
+        console.warn('[novosense-sim] Virtuoso crash log read:', error instanceof Error ? error.message : String(error))
+      }
+    } finally {
+      if (fd !== undefined) closeSync(fd)
+    }
+    const cause = crashHint && !exitDetail.includes(crashHint) ? `${exitDetail} (${crashHint})` : exitDetail
+    return crashReport
+      ? `上次托管 Virtuoso（PID ${pid}）异常退出（${cause}），崩溃报告：${crashReport}`
+      : `上次托管 Virtuoso（PID ${pid}）异常退出（${cause}）`
+  }
+
   private launch(worker: Worker, launch: Launch): OwnedProcess {
     const child = (this.options.spawnProcess ?? spawnProcess)(launch)
     const exited = new Promise<void>(resolveExit => {
@@ -1321,14 +1368,22 @@ export class VirtuosoPool {
     const pid = child.pid
     const ticks = pid && readProcStartTicks(pid)
     if (!pid || ticks == null) throw new Error(`无法启动 ${launch.cmd}`)
-    const onExit = () => this.retire(worker, 'exited')
+    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (!worker.closing && !worker.reason && worker.virtuoso?.pid === pid) {
+        const summary = this.captureExitDiagnostic(worker, pid, code, signal)
+        worker.exitSummary = summary
+        this.recordCrashSummary(worker.slotKey, summary)
+      }
+      this.retire(worker, 'exited')
+    }
+    const onError = () => this.retire(worker, 'exited')
     child.once('exit', onExit)
-    child.once('error', onExit)
+    child.once('error', onError)
     return {
       pid, ticks, exited,
       detach() {
         child.off('exit', onExit)
-        child.off('error', onExit)
+        child.off('error', onError)
         child.unref()
       },
     }
@@ -1341,7 +1396,7 @@ export class VirtuosoPool {
     const check = () => {
       signal.throwIfAborted()
       if (worker.reason || !worker.server || !alive(worker.server) || (worker.virtuoso && !alive(worker.virtuoso))) {
-        throw new Error(`后台 Virtuoso 启动失败：${worker.reason ?? 'exited'}`)
+        throw new Error(`后台 Virtuoso 启动失败：${worker.exitSummary ?? worker.reason ?? 'exited'}`)
       }
     }
     try {
@@ -1460,11 +1515,20 @@ export class VirtuosoPool {
     worker.idleSince = undefined
     let released = false
     const edaProfile = profileMeta(resolvedProfile)
+    let notice: string | undefined
+    const prevCrash = this.lastCrashBySlot.get(worker.slotKey)
+    if (prevCrash) {
+      this.lastCrashBySlot.delete(worker.slotKey)
+      notice = source === 'managed_spawned'
+        ? `${prevCrash}；已重新启动新托管实例`
+        : `${prevCrash}；已切换复用同工程托管实例`
+    }
     return {
       instance: worker.instance,
       observed,
       source,
       edaProfile,
+      ...(notice ? { notice } : {}),
       get terminationReason() { return worker.reason },
       release: async () => {
         if (released) return
@@ -1512,6 +1576,7 @@ export class VirtuosoPool {
   }
 
   async dispose() {
+    this.lastCrashBySlot.clear()
     this.shutdown.abort(new Error('VirtuosoPool 已关闭'))
     for (const worker of this.workers) {
       if (worker.timer) {

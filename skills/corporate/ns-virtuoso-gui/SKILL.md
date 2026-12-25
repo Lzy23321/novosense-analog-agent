@@ -23,10 +23,10 @@ metadata:
 - **池禁用/启动失败**：说明原因并停止重试；遇 `MANAGED_DISABLED` 请用户在工程目录启动 GUI 并连 Bridge，勿改站点配置。
 - **多实例无法判断选哪一个**：调 `virtuoso_list_instances` 列出候选项请用户指定 `instance_id`，勿猜端口。
 
-**修改已有 CellView 前**必须调 `virtuoso_preflight_cellview(lib, cell, view)`（必要时传 `cds_lib_path` 绑定目标工程），失败即停，只改 `target`。默认仅核验磁盘 `.cdslck` 与只读注册表元数据，**不向用户桌面 GUI 注入 SKILL**（仅显式指定 `instance_id` 时才探测对应实例）。存在锁、同工程桌面 GUI 或状态不明时自动建草稿 `<cell>__ai_draft_*`（不含未保存内容）。**严禁擅删活动、远程主机或无法核验的 `.cdslck` 锁**，完成后向工程师报告草稿路径、验证结果与 `engineer_notice`。
+**修改已有正式 CellView 或怀疑有人正在打开同一视图前**，可调用只读 `virtuoso_preflight_cellview(lib, cell, view)`（必要时传 `cds_lib_path` 绑定目标工程，仅显式传入 `instance_id` 时探测指定实例；默认绝不向用户桌面 GUI 注入 SKILL）或 `virtuoso_check_locks` 核验磁盘活锁与 GUI 占用。本会话新建或个人实验视图可直接编辑；本机已确认死亡的 `stale` 锁不视为冲突（由 Cadence 自行恢复）。该工具保持纯只读、**不自动创建草稿**；若存在活跃锁、远程锁或桌面同工程占用，将冲突事实汇报给工程师决定（等待关闭/保存，或征得同意后另存副本），**严禁擅删活动、远程主机或无法核验的 `.cdslck` 锁**。
 
 **沙盒进程可见性与宿主机核验**：
-- 在 `workspace-write` 或 `read-only` 的 `bwrap` 沙盒下，`bash` 里的 `ps`/`pgrep` **看不到宿主机 Virtuoso 进程**，严禁用其判断存活或锁失效（`auto-review`/`full-access` 不走 `bwrap`；详解见 `references/locks-and-sos-disk.md`）。
+- 在 `workspace-write` 或 `read-only` 的 `bwrap` 沙盒下，`bash` 里的 `ps`/`pgrep` **看不到宿主机 Virtuoso 进程**，严禁用其判断存活或锁失效（`standard` / `auto` / `danger-full-access` 不走 `bwrap`；详解见 `references/locks-and-sos-disk.md`）。
 - 宿主机工具中，`virtuoso_list_instances`/`virtuoso_check_connection` 查实例与窗口，`virtuoso_check_locks`（可传 `path` 指定工作区内目录或单个 `.cdslck`）核验 `.cdslck` 归属与真实进程存活。
 
 ## 1. 选最小接口，不手写大段裸 SKILL

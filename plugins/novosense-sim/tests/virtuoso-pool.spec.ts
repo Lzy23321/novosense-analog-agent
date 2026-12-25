@@ -970,4 +970,27 @@ exec(compile(code, '<probe>', 'exec'), {'__name__': '__main__'})
     expect((await probeWorkerActivity(liveRec, { ...pyEnv, TEST_OUT: 'garbage' }, ac.signal)).state).toBe('unknown')
     expect((await probeWorkerActivity(liveRec, { ...pyEnv, TEST_OK: '0' }, ac.signal)).state).toBe('unknown')
   })
+
+  it('captures unexpected Virtuoso SIGSEGV and CDS.log crash report path and surfaces notice on next acquire', async () => {
+    const proj = project('crash-notice')
+    const pool = create()
+    const first = await pool.acquire({ workspaceDir: proj.workspaceDir })
+    const cdsLogPath = first.instance.cds_log_path
+    writeFileSync(
+      cdsLogPath,
+      '\w *WARNING* Process was terminated with SIGSEGV signal received by TID 999\n'
+      + '\o A crash report file for this error can be found at: /tmp/crashReport_test_IC26.1.log\n',
+    )
+    process.kill(first.instance.pid, 'SIGSEGV')
+    const deadline = Date.now() + 3000
+    while (!first.terminationReason && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 25))
+    }
+    expect(first.terminationReason).toBe('exited')
+    const second = await pool.acquire({ workspaceDir: proj.workspaceDir })
+    expect(second.source).toBe('managed_spawned')
+    expect(second.notice).toContain('SIGSEGV')
+    expect(second.notice).toContain('/tmp/crashReport_test_IC26.1.log')
+    await second.release()
+  })
 })

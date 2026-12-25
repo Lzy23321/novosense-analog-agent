@@ -11,7 +11,7 @@ usage() {
 用法：novalab [--base DIR] <命令> [选项]
   open [--port PORT] [--workspace DIR]     一键启动 DSH 并用内置绿色中文 Firefox 打开（推荐）
   init [--reinit-plugins]                 初始化个人配置、离线插件并自动配置 Virtuoso 钩子
-  sync-plugins                           同步十一个标配离线插件
+  sync-plugins                           同步十二个标配离线插件
   start|restart [--foreground] [--port PORT] [--workspace DIR]
   stop                                   停止个人服务
   status [--json]                         查看 DSH 和存活的 Virtuoso 实例（不输出登录令牌）
@@ -248,7 +248,7 @@ read_env() {
     if [[ $value == \"*\" || $value == \'*\' ]]; then value=${value:1:${#value}-2}; else value=${value%%[[:space:]]#*}; fi
     # Site authority must never depend on the caller's HOME, shell or user.env.
     case $key in
-      NOVOSENSE_ADMIN_USERS|NOVOSENSE_ADMIN_GROUP|NOVOSENSE_EDA_PROFILES|NOVOSENSE_READONLY_PDK_ROOTS)
+      NOVOSENSE_ADMIN_USERS|NOVOSENSE_ADMIN_GROUP|NOVOSENSE_EDA_PROFILES)
         if [[ $prefix == SITE ]]; then file_env[$key]=$value; fi
         continue ;;
       NOVOSENSE_FEEDBACK_DIR)
@@ -281,7 +281,7 @@ read_env() {
   done < "$file"
 }
 load_config() {
-  unset NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP NOVOSENSE_EDA_PROFILES NOVOSENSE_READONLY_PDK_ROOTS NOVOSENSE_SIMULATION_DIR NOVOSENSE_FEEDBACK_DIR
+  unset NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP NOVOSENSE_EDA_PROFILES NOVOSENSE_SIMULATION_DIR NOVOSENSE_FEEDBACK_DIR
   local site="$BASE_DIR/config/site.env" mode site_shared site_skills= site_feedback=
   if [[ -e $site || -L $site ]]; then
     [[ -f $site && ! -L $site && ! -L $BASE_DIR/config && $(stat -c %h -- "$site") == 1 ]] ||

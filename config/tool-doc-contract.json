@@ -90,10 +90,7 @@
         "skills/corporate/ns-virtuoso-gui/SKILL.md",
         "skills/corporate/ns-virtuoso-gui/references/locks-and-sos-disk.md"
       ],
-      "internalParams": [
-        "draft_lib",
-        "draft_cell"
-      ]
+      "internalParams": []
     },
     "virtuoso_check_locks": {
       "docs": [

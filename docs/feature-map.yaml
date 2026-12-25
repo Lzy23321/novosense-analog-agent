@@ -226,7 +226,7 @@ features:
     verify:
       - ./scripts/verify quick
   - id: novosense-sim-virtuoso-guard
-    name: 多 Virtuoso 自动接入、后台受控 Xvfb 池、防撞锁草稿与端口契约
+    name: 多 Virtuoso 自动接入、后台受控 Xvfb 池、只读锁诊断与标准模式防误删护栏
     status: active
     sources:
       - runtime/virtuoso/novosense_bridge_autoload.il
@@ -236,10 +236,8 @@ features:
       - plugins/novosense-sim/src/virtuoso-pool.ts
       - plugins/novosense-sim/src/cellview-preflight.ts
       - plugins/novosense-sim/src/review/index.ts
-      - plugins/novosense-sim/src/review/actions.ts
       - plugins/novosense-sim/src/review/policy.ts
       - plugins/novosense-sim/src/review/judge.ts
-      - patches/virtuoso-bridge/skill_guard.py
       - scripts/novosense-dsh
     tests:
       - plugins/novosense-sim/tests/virtuoso-registry.spec.ts
@@ -247,7 +245,6 @@ features:
       - plugins/novosense-sim/tests/virtuoso-pool.spec.ts
       - plugins/novosense-sim/tests/cellview-preflight.spec.ts
       - plugins/novosense-sim/tests/review-guard.spec.ts
-      - patches/virtuoso-bridge/test_skill_guard.py
       - scripts/tests/virtuoso-registry.test.mjs
       - scripts/tests/launcher-and-skills.test.mjs
     docs:

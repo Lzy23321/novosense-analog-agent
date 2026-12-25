@@ -976,86 +976,41 @@ describe('virtuoso_check_locks and bash .cdslck guardrails', () => {
     await expect(tool.execute({ max_depth: 99 }, makeExec(ws))).rejects.toThrow(/max_depth/)
   })
 
-  it('installVirtuosoBashApprovalHook blocks live/remote/unknown .cdslck mutations before approval, allows proven local stale locks, and never caches lock state', async () => {
-    root = mkdtempSync('/tmp/novosense-lock-guard-')
-    const ws = join(root, 'ws')
-    const sub = join(ws, 'sub')
-    const aliveDir = join(ws, 'alive-dir')
-    mkdirSync(sub, { recursive: true })
-    mkdirSync(aliveDir, { recursive: true })
-    const host = hostname()
-
-    const aliveFile = join(ws, 'alive.oa.cdslck')
-    const staleFile = join(ws, 'stale.oa.cdslck')
-    const remoteFile = join(ws, 'remote.oa.cdslck')
-    const subStaleFile = join(sub, 'local.oa.cdslck')
-    writeFileSync(aliveFile, `${host}:mortal:${process.pid}:virtuoso\n`)
-    writeFileSync(join(aliveDir, 'nested.oa.cdslck'), `${host}:mortal:${process.pid}:virtuoso\n`)
-    writeFileSync(staleFile, `${host}:mortal:9999999:virtuoso\n`)
-    writeFileSync(remoteFile, `remote-box.corp:mortal:9999999:virtuoso\n`)
-    writeFileSync(subStaleFile, `${host}:mortal:9999999:virtuoso\n`)
-
+  it('installVirtuosoBashApprovalHook blocks direct virtuoso launches before approval and delegates other commands to next and extraGuard', async () => {
     let pre!: Parameters<BashApprovalHookContext['on']>[1]
     let guard!: ToolGuard
+    const extraDenial = { info: { name: 'ExtraError', code: 'EXTRA_BLOCK' }, reason: 'extra blocked' }
+    const extraGuard = vi.fn((exec: Readonly<ToolExecution>) => (exec.name === 'edit' ? extraDenial : undefined))
     const hook = installVirtuosoBashApprovalHook(
       {
         on(_event, listener) { pre = listener; return () => {} },
         tools: { guard(fn) { guard = fn; return () => {} } },
       },
-      { getWorkspaceDir: () => ws },
+      { extraGuard },
     )
 
-    const bashExec = (command: string, workdir?: string) => ({
+    const bashExec = (command: string) => ({
       name: 'bash',
-      arguments: workdir ? { command, workdir } : { command },
+      arguments: { command },
       signal: new AbortController().signal,
       agent: { session: { id: 's1' } },
     }) as unknown as ToolExecution
-    const next = vi.fn(async (): Promise<PreToolDecision> => ({ kind: 'ask', reason: 'approval' }))
+    const next = vi.fn(async (): Promise<PreToolDecision> => ({ kind: 'allow' }))
 
-    // Alive locks are HARD-DENIED before interactive approval!
-    for (const cmd of ['rm alive.oa.cdslck', 'rm -rf alive-dir']) {
-      next.mockClear()
-      const decision = await pre(bashExec(cmd), next)
-      expect(next).not.toHaveBeenCalled()
-      expect(decision).toMatchObject({ kind: 'deny', info: { code: 'CDSLCK_MUTATION_DENIED' } })
-    }
-
-    // Remote host locks prompt for explicit human confirmation with Host/PID/User details, then pass sync guard once approved.
-    next.mockClear()
-    const remoteExec = bashExec('rm -f remote.oa.cdslck')
-    const remoteDecision = await pre(remoteExec, next)
-    expect(next).toHaveBeenCalledOnce()
-    expect(remoteDecision.kind).toBe('ask')
-    if (remoteDecision.kind === 'ask') {
-      expect(remoteDecision.displayReason?.zh).toContain('remote-box.corp')
-      expect(remoteDecision.displayReason?.zh).toContain('9999999')
-      expect(remoteDecision.displayReason?.zh).toContain('mortal')
-    }
-    expect(guard(remoteExec)).toBeUndefined()
-    // Unapproved fresh execution of the same remote lock command is still blocked by sync guard!
-    expect(guard(bashExec('rm -f remote.oa.cdslck'))).toMatchObject({ info: { code: 'CDSLCK_MUTATION_DENIED' } })
-
-    // Proven local stale lock is ALLOWED (both from workspace root and via arguments.workdir inside workspace).
-    next.mockClear()
-    expect((await pre(bashExec('rm -f stale.oa.cdslck'), next)).kind).toBe('ask')
-    expect(next).toHaveBeenCalledOnce()
-
-    next.mockClear()
-    expect((await pre(bashExec('rm -f local.oa.cdslck', 'sub'), next)).kind).toBe('ask')
-    expect(next).toHaveBeenCalledOnce()
-
-    // NEVER cache stale lock allowance across commands: if the same file becomes alive, the next command is DENIED!
-    writeFileSync(staleFile, `${host}:mortal:${process.pid}:virtuoso\n`)
-    next.mockClear()
-    const recheck = await pre(bashExec('rm -f stale.oa.cdslck'), next)
+    const directDecision = await pre(bashExec('virtuoso -nograph'), next)
     expect(next).not.toHaveBeenCalled()
-    expect(recheck).toMatchObject({ kind: 'deny', info: { code: 'CDSLCK_MUTATION_DENIED' } })
+    expect(directDecision).toMatchObject({ kind: 'deny', info: { code: 'DIRECT_VIRTUOSO_LAUNCH_DENIED' } })
+    expect(guard(bashExec('virtuoso -nograph'))).toMatchObject({ info: { code: 'DIRECT_VIRTUOSO_LAUNCH_DENIED' } })
 
-    // Sync guard catches high-risk/unresolved lock mutations (glob / dynamic / recursive).
-    expect(guard(bashExec('rm -f *.cdslck'))).toMatchObject({ info: { code: 'CDSLCK_MUTATION_DENIED' } })
-    expect(guard(bashExec('find . -name "*.cdslck" -delete'))).toMatchObject({ info: { code: 'CDSLCK_MUTATION_DENIED' } })
+    next.mockClear()
+    const normalDecision = await pre(bashExec('rm -f stale.oa.cdslck'), next)
+    expect(next).toHaveBeenCalledOnce()
+    expect(normalDecision).toEqual({ kind: 'allow' })
     expect(guard(bashExec('echo hello'))).toBeUndefined()
+
+    const editExec = { name: 'edit', arguments: { path: 'sch.oa' }, signal: new AbortController().signal } as unknown as ToolExecution
+    expect(guard(editExec)).toEqual(extraDenial)
+    expect(extraGuard).toHaveBeenCalledWith(editExec)
 
     hook.dispose()
   })

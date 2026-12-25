@@ -38,11 +38,12 @@ DSH Host 提供独立 Spectre 单次、批次与作业管理，以及本机 `pdk
 
 管理员在 `site-config.json` 中配置 `sge_bin` 和 `spectre_bins`，后者仅有一个版本时可省略请求中的 `spectre`。共享热盘由兼容记录验证，`shared_roots` 可补充源网表和依赖目录。集群要求输入来源可查、路径可共享。派发前与计算节点启动时复查文件路径、可读性和属性，避免重复读取大文件。运行目录默认 0700，允许 0750 或 0755，拒绝同组或其他人可写的目录。站点旧版限制、身份核对和生产待验证项见[集群环境](../../docs/engineering/cluster-simulation.md)。
 
-## 智能审查与 Virtuoso 防误删
+## 标准模式与极简防误删护栏
 
-插件在权限下拉菜单中默认提供两档不经过 `bwrap` 的模拟 IC 审查预设，并完整保留 `read-only`、`workspace-write`、`danger-full-access` 及上游可选 `auto-review`：
+插件在权限下拉菜单中提供默认的 **标准模式（`standard`）**（无 `bwrap` 隔离冲突，完整保留 `read-only`、`workspace-write`、`danger-full-access` 及上游可选 `auto` 自动审查），按「硬拒绝 → 必须人工确认 → 按需触发轻量 AI 裁判 → 直接执行」四级漏斗运行：
 
-- **智能审查·流畅（`review-balanced`，新会话默认）**：只读操作、自研安全仿真工具、热盘（`$NOVOSENSE_SIM_SCRATCH`）与 `__ai_draft_*` 草稿直接快通；非草稿 Virtuoso 改写与删除交由独立轻量裁判模型（默认优先 `NOVOSENSE_REVIEW_MODEL`，回退当前会话模型，8 秒超时安全降级）对照用户原话判断——符合明确用户意图静默放行，AI 擅自扩大删除范围优先带理由打回主助手纠偏，存在歧义时再弹确认框。
-- **智能审查·严格（`review-strict`）**：常规读写与改写保持宽松，但凡涉及非草稿 Virtuoso CellView、Maestro Test/History、OA 目录或 Cliosoft SOS 破坏性操作的删除/清空覆盖，一律弹人工确认。
-- **四条绝对硬红线（审查档位下直接拒绝）**：直接启动 `virtuoso`/`icfb`、删改活跃 `.cdslck`（远端/未知 `.cdslck` 展示 Host/PID/User 弹人工确认）、在 SKILL 中调用 `sh`/`system`/`ipcBeginProcess` 逃逸宿主机命令、删除整个设计库（`ddDeleteObj(lib)`）或写入只读 PDK/共享参考库（`NOVOSENSE_READONLY_PDK_ROOTS`）。
-- **多层协同覆盖**：Host 守卫覆盖 `bash` 及 `apply_patch`/`write`/`edit`/`str_replace_editor`，通过 OA/Maestro/SOS 文件指纹与 `clvCatalog` 库信息互补识别（`cds.lib` 部分无法解析时仍能管辖且不阻塞正常操作）；Virtuoso Bridge 离线补丁（`skill_guard.py`）在 SDK/CLI/Daemon 咽喉侧复核实际 SKILL 调用，普通终端脚本与 `danger-full-access` 完全不受影响。边界说明：审查档位不启用 `bwrap`，与工程师共享同一 Linux 账号及 Bridge 进程，Bridge 侧审查上下文通过宿主进程注入的 `DSH_NOVOSENSE_*` 环境变量传递；本地/共享 NFS `.il` 脚本会在加载前做静态检查，但仅存在于 SSH 远端主机的 `.il` 脚本无法在客户端预先扫描。该机制定位是面向正常研发流程的防误操作与防误删护栏，而非内核级或对抗性隔离沙盒。
+- **常规操作零额外开销**：读文件、常规编辑、画原理图、SDK 自动生成 Symbol、跑 Spectre/Maestro 仿真、清理个人热盘子目录直接放行，零额外模型请求和 Token 消耗；不在 Virtuoso Bridge 内部做静态 SKILL 语法树拦截。
+- **按需触发轻量 AI 裁判**：仅当 `bash` / `apply_patch` 涉及显式删除、丢弃本地 Git 改动、显式删除 CellView/Maestro、局部 SOS 丢弃或递归 `chmod/chown` 等风险操作时，才唤醒一次轻量裁判模型（默认优先 `NOVOSENSE_REVIEW_MODEL`，回退当前会话模型，8 秒超时安全降级为人工确认）。裁判对照用户最近 1~3 条原话与本会话 AI 新建产物事实判断：符合任务或仅清理本会话中间文件时静默 `allow`，涉及已有资产或存在歧义时返回 `ask` 弹出一键确认框。
+- **必须人工确认（跳过裁判）**：删除整个 Virtuoso 设计库、递归清空整个工作区或 OA 库目录、直接删除 `.cdslck`、Git 远端强推（`push --force`）、SOS 强制丢弃/永久清除历史、目标不明的动态 `ddDeleteObj`、以及高危确认弹窗的 `ok/yes/enter` 点击。
+- **硬拒绝红线**：文本工具直接改写 Cadence 二进制文件（`*.oa`/`data.dm`/`master.tag`/`maestro.sdb`）、在 Bash 中直接裸启 `virtuoso`/`icfb`/`layoutPlus`、以及清空 `/` 或 `$HOME` 或裸写块设备。
+- **权限边界**：标准模式定位为防误操作护栏，使用当前工程师 Linux 账号执行、不启用文件沙盒；共享 PDK、EDA 安装目录、正式设计库及备份恢复由 Linux 文件权限、Cliosoft SOS 权限与存储快照兜底。

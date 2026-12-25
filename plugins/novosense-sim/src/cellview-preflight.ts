@@ -452,12 +452,10 @@ async function forkResolved(
 
 export interface CellViewPreflightResult {
   conflict: boolean
-  action: 'direct' | 'draft_fork'
+  action: 'direct' | 'conflict'
   conflict_reasons: string[]
   original: CellView
   target: CellView
-  draft_dir?: string
-  source_oa_sha256?: string
   lock_files: readonly CellViewLockInfo[]
   gui_state: GuiState
   engineer_notice?: string
@@ -469,7 +467,7 @@ function summarizeLockReasons(locks: readonly CellViewLockInfo[]): string[] {
   if (locks.some(lock => lock.status === 'alive')) reasons.push('检测到活动 Cadence 锁文件')
   if (locks.some(lock => lock.status === 'remote_host')) reasons.push('检测到远程主机 Cadence 锁文件')
   if (locks.some(lock => lock.status === 'unknown')) reasons.push('检测到无法确认状态的 Cadence 锁文件')
-  if (locks.some(lock => lock.status === 'stale')) reasons.push('检测到遗留 Cadence 锁文件')
+  // Confirmed dead local stale locks are handled by Cadence CLS recovery and are not conflicts.
   return reasons
 }
 
@@ -499,13 +497,21 @@ export async function preflightCellViewMutation(input: CellViewPreflightInput, d
     ...summarizeLockReasons(locks),
     summarizeGuiReason(gui, input.instanceId !== undefined),
   ].filter(Boolean)
-  const common = { original, conflict_reasons: reasons, lock_files: locks, gui_state: gui }
-  if (!reasons.length) return { ...common, conflict: false, action: 'direct', target: original }
-  const fork = await forkResolved(input, reasons, resolved, bounded)
-  const { lib, cell, view } = fork.target
+  const common = { original, target: original, conflict_reasons: reasons, lock_files: locks, gui_state: gui }
+  if (!reasons.length) {
+    const hasStale = locks.some(lock => lock.status === 'stale')
+    return {
+      ...common,
+      conflict: false,
+      action: 'direct',
+      ...(hasStale ? { engineer_notice: '仅检测到本机已失效的遗留锁（对应进程已退出），可正常打开由 Cadence 自行恢复。' } : {}),
+    }
+  }
   return {
-    ...common, ...fork, conflict: true, action: 'draft_fork',
-    engineer_notice: `${reasons.join('，')}。已从磁盘保存版本创建草稿 ${lib}/${cell}/${view}，未改动原图。请在草稿验证完成后确认是否合并回原图。`,
+    ...common,
+    conflict: true,
+    action: 'conflict',
+    engineer_notice: `${reasons.join('，')}。预检保持只读、未自动创建草稿；请将冲突事实汇报给工程师决定（等待关闭/保存，或征得同意后另存副本），严禁擅删活跃或远程锁。`,
   }
 }
 
@@ -522,21 +528,19 @@ export function createVirtuosoPreflightTool(options: {
 }): ToolDefinition {
   return defineTool({
     name: 'virtuoso_preflight_cellview',
-    description: '修改已有 CellView 前检查磁盘锁与只读注册表元数据（默认不主动向用户桌面 GUI 注入 SKILL；仅显式传入 instance_id 时探测指定实例）。只编辑和验证返回的 target。若为 draft_fork，向工程师转达 engineer_notice，确认后再合并。',
+    description: '只读诊断已有 CellView 的磁盘锁状态与注册表桌面 GUI 占用（纯只读、不自动创建草稿、不主动向用户桌面 GUI 注入 SKILL；仅显式传入 instance_id 时探测指定实例）。本机确认死亡的 stale 锁不视为冲突；发现活锁或 GUI 占用时向工程师汇报事实并由其决定。',
     timeoutMs: 60_000,
-    isConcurrencySafe: () => false,
+    isConcurrencySafe: () => true,
     parameters: {
       ...cellViewFields,
       cds_lib_path: { type: 'string', description: 'cds.lib 路径，默认使用离会话工作区最近的 cds.lib。' },
-      draft_lib: { type: 'string', description: '发生冲突时存放草稿的可写库，默认使用原库。' },
-      draft_cell: { type: 'string', description: '草稿的新 Cell 名，须未被占用，默认 <cell>__ai_draft_<shortId>。' },
       instance_id: { type: 'string', description: '可选：仅当用户明确要求检查某个已打开的 Virtuoso 实例时传入；未传入时默认不主动探测桌面 GUI。' },
     },
     output: {
       schema: {
         type: 'object', additionalProperties: false,
         properties: {
-          conflict: { type: 'boolean', required: true }, action: { type: 'string', required: true, enum: ['direct', 'draft_fork'] },
+          conflict: { type: 'boolean', required: true }, action: { type: 'string', required: true, enum: ['direct', 'conflict'] },
           original: cellViewSchema, target: cellViewSchema,
           conflict_reasons: { type: 'array', required: true, items: { type: 'string' } },
           gui_state: { type: 'string', required: true, enum: guiStates },
@@ -554,7 +558,7 @@ export function createVirtuosoPreflightTool(options: {
               },
             },
           },
-          draft_dir: { type: 'string' }, source_oa_sha256: { type: 'string' }, engineer_notice: { type: 'string' },
+          engineer_notice: { type: 'string' },
         },
       },
       render(_args, result) {
@@ -572,7 +576,7 @@ export function createVirtuosoPreflightTool(options: {
         : undefined
       const result = await preflightCellViewMutation({
         lib: args.lib, cell: args.cell, view: args.view, cdsLibPath,
-        draftLib: args.draft_lib, draftCell: args.draft_cell, instanceId: args.instance_id,
+        instanceId: args.instance_id,
       }, { signal: exec.signal, allowedManagedIds })
       return { ...result, lock_files: [...result.lock_files] }
     },

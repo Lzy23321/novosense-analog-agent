@@ -11,16 +11,10 @@ import {
   parseCdslckContent,
   scanDirectoryCdslcks,
   verifyCdslckLiveness,
+  verifyCdslckLivenessSync,
   type ProcReader,
   type ProcStatOutcome,
 } from '../src/cdslck.ts'
-import {
-  analyzeCdslckBashCommand,
-  CDSLCK_MUTATION_DENIED_CODE,
-  evaluateCdslckBashCommand,
-  evaluateCdslckBashCommandSync,
-  toCdslckGuardDenial,
-} from '../src/cdslck-command.ts'
 
 let root: string
 let workspace: string
@@ -379,226 +373,7 @@ describe('host /proc liveness and safe file reading', () => {
   })
 })
 
-describe('bash cdslck mutation detector and evaluator', () => {
-  const bootTime = 1_700_000_000
-  const lockCreation = bootTime + 1000
-  const procReader = makeProcReader(
-    {
-      101: { kind: 'ok', state: 'S', startTicks: 100_500 },
-      103: { kind: 'permission_denied' },
-    },
-    bootTime,
-    100,
-  )
-
-  function evalOpts() {
-    return {
-      effectiveWorkdir: workspace,
-      allowedRoots: [workspace],
-      localHostname: 'compute01',
-      procReader,
-    }
-  }
-
-  it('fast-paths normal bash commands and benign read-only cdslck mentions with zero I/O', async () => {
-    const safeCommands = [
-      'ls -la',
-      'git status --short',
-      'spectre input.scs',
-      'rm temp.txt',
-      'rm -f *.log',
-      'ls -la *.cdslck*',
-      'cat lib/amp/schematic/sch.oa.cdslck',
-      'grep HostName lib/amp/schematic/sch.oa.cdslck',
-      'stat sch.oa.cdslck',
-      'echo "sch.oa.cdslck"',
-      "rsync -a --exclude='*.cdslck' --exclude='*.cdslck.*' src/ dst/",
-      "find . -name '*.cdslck*' -print",
-    ]
-    for (const cmd of safeCommands) {
-      expect(analyzeCdslckBashCommand(cmd).risk, cmd).toBe('none')
-      const res = await evaluateCdslckBashCommand(cmd, evalOpts())
-      expect(res, cmd).toEqual({ allowed: true, risk: 'none', checkedLocks: [] })
-    }
-  })
-
-  it('blocks deleting, moving, overwriting, or redirecting onto alive, remote, or unknown locks', async () => {
-    const schDir = join(workspace, 'lib/amp/schematic')
-    mkdirSync(schDir, { recursive: true })
-    writeFileSync(join(schDir, 'alive.oa.cdslck'), lockStakeText({ host: 'compute01', user: 'alice', pid: 101, creationUtc: lockCreation }))
-    writeFileSync(join(schDir, 'remote.oa.cdslck'), lockStakeText({ host: 'compute99', user: 'bob', pid: 777 }))
-    writeFileSync(join(schDir, 'unknown.oa.cdslck'), lockStakeText({ host: 'compute01', user: 'carol', pid: 103 }))
-    writeFileSync(join(schDir, 'stale.oa.cdslck'), lockStakeText({ host: 'compute01', user: 'dave', pid: 999 }))
-
-    const blockedCommands = [
-      'rm -f lib/amp/schematic/alive.oa.cdslck',
-      'unlink lib/amp/schematic/remote.oa.cdslck',
-      'mv lib/amp/schematic/alive.oa.cdslck lib/amp/schematic/moved.bak',
-      'cp /dev/null lib/amp/schematic/alive.oa.cdslck',
-      ': > lib/amp/schematic/alive.oa.cdslck',
-      'echo "" >| lib/amp/schematic/unknown.oa.cdslck',
-      'truncate -s 0 lib/amp/schematic/alive.oa.cdslck',
-      'tee lib/amp/schematic/alive.oa.cdslck',
-      "rm -f lib/amp/schematic/alive.oa.cds'lck'",
-      'rm -f lib/amp/schematic/alive.oa.cds\\lck',
-      'cd lib/amp/schematic && rm -f alive.oa.cdslck',
-      "python3 -c \"import os; os.unlink('lib/amp/schematic/alive.oa.cdslck')\"",
-      "python3 -c \"from pathlib import Path; Path('lib/amp/schematic/remote.oa.cdslck').unlink()\"",
-      "find lib/amp -name '*.cdslck*' -delete",
-      "find lib/amp -name '*.cdslck*' | xargs rm -f",
-    ]
-
-    for (const cmd of blockedCommands) {
-      const decision = await evaluateCdslckBashCommand(cmd, evalOpts())
-      expect(decision.allowed, cmd).toBe(false)
-      if (!decision.allowed) {
-        expect(decision.code).toBe(CDSLCK_MUTATION_DENIED_CODE)
-        expect(decision.reason).toContain('virtuoso_check_locks')
-        const guardDenial = toCdslckGuardDenial(decision)
-        expect(guardDenial?.info?.code).toBe(CDSLCK_MUTATION_DENIED_CODE)
-      }
-    }
-
-    // Specific live lock message includes PID and host.
-    const liveDecision = await evaluateCdslckBashCommand('rm -f lib/amp/schematic/alive.oa.cdslck', evalOpts())
-    expect(liveDecision.allowed).toBe(false)
-    if (!liveDecision.allowed) {
-      expect(liveDecision.reason).toContain('PID=101')
-      expect(liveDecision.reason).toContain('Host=compute01')
-      expect(liveDecision.reason).toContain('alive')
-    }
-
-    // Proven stale lock or nonexistent lock IS allowed.
-    const staleDecision = await evaluateCdslckBashCommand('rm -f lib/amp/schematic/stale.oa.cdslck', evalOpts())
-    expect(staleDecision.allowed).toBe(true)
-
-    const missingDecision = await evaluateCdslckBashCommand('rm -f lib/amp/schematic/nonexistent.oa.cdslck', evalOpts())
-    expect(missingDecision.allowed).toBe(true)
-  })
-
-  it('handles wildcards/globs conservatively: allows only when every match is stale, blocks mixed or truncated', async () => {
-    const staleDir = join(workspace, 'stale_only')
-    const mixedDir = join(workspace, 'mixed')
-    mkdirSync(staleDir, { recursive: true })
-    mkdirSync(mixedDir, { recursive: true })
-
-    writeFileSync(join(staleDir, 'a.oa.cdslck'), lockStakeText({ host: 'compute01', pid: 999 }))
-    writeFileSync(join(staleDir, 'a.oa.cdslck.RHEL30.compute01.999'), lockStakeText({ host: 'compute01', pid: 999 }))
-
-    writeFileSync(join(mixedDir, 'a.oa.cdslck'), lockStakeText({ host: 'compute01', pid: 999 }))
-    writeFileSync(join(mixedDir, 'b.oa.cdslck'), lockStakeText({ host: 'compute01', pid: 101, creationUtc: lockCreation }))
-
-    expect((await evaluateCdslckBashCommand('rm -f stale_only/*.cdslck*', evalOpts())).allowed).toBe(true)
-
-    const mixedRes = await evaluateCdslckBashCommand('rm -f mixed/*.cdslck*', evalOpts())
-    expect(mixedRes.allowed).toBe(false)
-    if (!mixedRes.allowed) {
-      expect(mixedRes.blockedTargets[0]).toMatchObject({ status: 'alive', pid: 101 })
-    }
-
-    // Broad non-cdslck glob that could match a live .cdslck is also checked and blocked.
-    const broadGlobRes = await evaluateCdslckBashCommand('rm -f mixed/*', evalOpts())
-    expect(broadGlobRes.allowed).toBe(false)
-
-    // Glob hitting scan limit fails closed.
-    const limitedRes = await evaluateCdslckBashCommand('rm -f stale_only/*.cdslck*', {
-      ...evalOpts(),
-      maxEntries: 1,
-    })
-    expect(limitedRes.allowed).toBe(false)
-    if (!limitedRes.allowed) {
-      expect(limitedRes.blockedTargets[0]?.status).toBe('truncated')
-    }
-  })
-
-  it('fails closed on paths outside workspace and unexpanded variables or subshells', async () => {
-    // Even if the file outside workspace is stale, never read it as an oracle — deny outright!
-    const outsideLock = join(outsideDir, 'stale.oa.cdslck')
-    writeFileSync(outsideLock, lockStakeText({ host: 'compute01', pid: 999 }))
-    const spyProc = vi.fn(() => ({ kind: 'not_found' as const }))
-    const outsideRes = await evaluateCdslckBashCommand(`rm -f ${outsideLock}`, {
-      ...evalOpts(),
-      procReader: { readProcStat: spyProc, readBootTimeSec: () => bootTime },
-    })
-    expect(outsideRes.allowed).toBe(false)
-    if (!outsideRes.allowed) {
-      expect(outsideRes.blockedTargets[0]?.status).toBe('outside_workspace')
-    }
-    expect(spyProc).not.toHaveBeenCalled()
-
-    for (const dynamicCmd of [
-      'rm -f "$LOCK_PATH.cdslck"',
-      'rm -f $DIR/*.cdslck*',
-      'rm -f $(find . -name "*.cdslck")',
-      'cd "$TARGET" && rm -f sch.oa.cdslck',
-    ]) {
-      const res = await evaluateCdslckBashCommand(dynamicCmd, evalOpts())
-      expect(res.allowed, dynamicCmd).toBe(false)
-      if (!res.allowed) {
-        expect(res.blockedTargets[0]?.status).toBe('unresolved')
-      }
-    }
-  })
-
-  it('blocks recursive directory removal or move when any live, remote, unknown, or truncated lock exists inside', async () => {
-    const liveCell = join(workspace, 'lib/amp_live/schematic')
-    const cleanCell = join(workspace, 'lib/amp_clean/schematic')
-    mkdirSync(liveCell, { recursive: true })
-    mkdirSync(cleanCell, { recursive: true })
-    writeFileSync(join(liveCell, 'sch.oa.cdslck'), lockStakeText({ host: 'compute01', user: 'alice', pid: 101, creationUtc: lockCreation }))
-    writeFileSync(join(cleanCell, 'sch.oa'), 'data')
-
-    const rmLive = await evaluateCdslckBashCommand('rm -rf lib/amp_live', evalOpts())
-    expect(rmLive.allowed).toBe(false)
-    if (!rmLive.allowed) {
-      expect(rmLive.reason).toContain('PID=101')
-      expect(rmLive.reason).toContain('sch.oa.cdslck')
-    }
-
-    const mvLive = await evaluateCdslckBashCommand('mv lib/amp_live lib/amp_backup', evalOpts())
-    expect(mvLive.allowed).toBe(false)
-
-    const pyRmtreeLive = await evaluateCdslckBashCommand("python3 -c \"import shutil; shutil.rmtree('lib/amp_live')\"", evalOpts())
-    expect(pyRmtreeLive.allowed).toBe(false)
-
-    const rmClean = await evaluateCdslckBashCommand('rm -rf lib/amp_clean', evalOpts())
-    expect(rmClean.allowed).toBe(true)
-
-    // Non-cdslck rm -rf on a disjoint outside directory does not read outside workspace or spuriously fail.
-    const outsideScratch = await evaluateCdslckBashCommand(`rm -rf ${outsideDir}`, evalOpts())
-    expect(outsideScratch.allowed).toBe(true)
-  })
-
-  it('provides a conservative synchronous fallback for ctx.tools.guard()', () => {
-    expect(evaluateCdslckBashCommandSync('ls -la').allowed).toBe(true)
-    expect(evaluateCdslckBashCommandSync('cat sch.oa.cdslck').allowed).toBe(true)
-
-    mkdirSync(join(workspace, 'lib'), { recursive: true })
-    writeFileSync(join(workspace, 'lib', 'active.oa.cdslck'), `LockStakeVersion 1.1\nLoginName alice\nHostName ${osHostname()}\nProcessIdentifier ${process.pid}\n`)
-    const wildcardSync = evaluateCdslckBashCommandSync('rm -f lib/*.cdslck*', {
-      effectiveWorkdir: workspace,
-      allowedRoots: [workspace],
-    })
-    expect(wildcardSync.allowed).toBe(false)
-
-    const varSync = evaluateCdslckBashCommandSync('rm -f "$DIR/sch.oa.cdslck"', {
-      effectiveWorkdir: workspace,
-      allowedRoots: [workspace],
-    })
-    expect(varSync.allowed).toBe(false)
-
-    const outsideSync = evaluateCdslckBashCommandSync(`rm -f ${outsideDir}/sch.oa.cdslck`, {
-      effectiveWorkdir: workspace,
-      allowedRoots: [workspace],
-    })
-    expect(outsideSync.allowed).toBe(false)
-    if (!outsideSync.allowed) {
-      expect(outsideSync.blockedTargets[0]?.status).toBe('outside_workspace')
-    }
-  })
-})
-
-describe('Review B cdslck & bash guard regression tests', () => {
+describe('cdslck parser comment-separated duplicate field regression', () => {
   it('flags duplicate PID separated by ordinary # comment as ambiguous/unknown (B-P2-1)', () => {
     const content = [
       'LockStakeVersion 1.1',
@@ -611,75 +386,27 @@ describe('Review B cdslck & bash guard regression tests', () => {
     const parsed = parseCdslckContent(content)
     expect(parsed.ambiguous).toBe(true)
   })
+})
 
-  it('blocks rm -rf lib/*, mv lib/* dest/, rm lib/cell/layout*, >& redirect, find ! -name, and multi-cd in both async and sync guards (B-P1-5 & B-P1-6)', async () => {
-    const ws = mkdtempSync(join(tmpdir(), 'cdslck-revb-'))
-    try {
-      const cellDir = join(ws, 'lib', 'cell')
-      mkdirSync(cellDir, { recursive: true })
-      writeFileSync(join(cellDir, 'mysymbol.oa.cdslck'), 'LockStakeVersion 1.1\nLoginName colleague\nHostName remote-compute-node.invalid\nProcessIdentifier 99998\n')
-      const remoteLock = join(cellDir, 'layout.oa.cdslck')
-      writeFileSync(remoteLock, [
-        'LockStakeVersion 1.1',
-        'LoginName colleague',
-        'HostName remote-compute-node.invalid',
-        'ProcessIdentifier 99999',
-      ].join('\n'))
-      const staleLock = join(cellDir, 'stale.oa.cdslck')
-      writeFileSync(staleLock, [
-        'LockStakeVersion 1.1',
-        'LoginName localuser',
-        `HostName ${osHostname()}`,
-        'ProcessIdentifier 99999999',
-      ].join('\n'))
+describe('local host FQDN alias matching', () => {
+  it('treats <shortHostname>.localdomain as local in both async and sync liveness checks', async () => {
+    const localShort = osHostname().trim()
+    const fqdn = localShort.includes('.') ? localShort : `${localShort}.localdomain`
+    const parsed = parseCdslckContent(lockStakeText({
+      host: fqdn,
+      user: 'mortal',
+      pid: 999_999_991,
+      creationUtc: 1_700_000_000,
+    }))
 
-      const opts = { effectiveWorkdir: ws, allowedRoots: [ws] }
-      const mustBlock = [
-        'rm -rf lib/*',
-        'mv lib/* dest/',
-        'rm lib/cell/layout*',
-        'echo hello >& lib/cell/layout.oa.cdslck',
-        'find lib ! -name "*.tmp" -delete',
-        'cd lib && cd cell && rm layout.oa.cdslck',
-        'rm -f lib/cell/*symbol*',
-        'rm -f lib/cell/*symbol*ck',
-        'rm -f lib/cell/mysymbol.oa.cds???',
-        'rm -f lib/cell/*symbol*c[jk]',
-        'rm -f lib/cell/*symbol*c[!K]',
-        'rm -f lib/cell/{layout,sch}.oa.cdslck',
-      ]
-      for (const cmd of mustBlock) {
-        const asyncRes = await evaluateCdslckBashCommand(cmd, opts)
-        expect(asyncRes.allowed, `async should block: ${cmd}`).toBe(false)
-        const syncRes = evaluateCdslckBashCommandSync(cmd, opts)
-        expect(syncRes.allowed, `sync should block: ${cmd}`).toBe(false)
-      }
+    const asyncRes = await verifyCdslckLiveness(parsed, {
+      procReader: makeProcReader({}),
+    })
+    expect(asyncRes.status).toBe('stale')
+    expect(asyncRes.reason).toBe('pid_not_found')
 
-      // Non-lock globs keep the zero-I/O fast path (risk: 'none').
-      for (const safeCmd of ['rm -f lib/cell/*.log', 'rm -f lib/cell/*.oa', 'rm -f lib/cell/*.v2']) {
-        const asyncSafe = await evaluateCdslckBashCommand(safeCmd, opts)
-        expect(asyncSafe, `async should allow: ${safeCmd}`).toMatchObject({ allowed: true, risk: 'none' })
-        const syncSafe = evaluateCdslckBashCommandSync(safeCmd, opts)
-        expect(syncSafe, `sync should allow: ${safeCmd}`).toMatchObject({ allowed: true, risk: 'none' })
-      }
-
-      // Proven local stale single lock MUST pass BOTH pre-execute (async) and final guard (sync)!
-      const staleAsync = await evaluateCdslckBashCommand('rm lib/cell/stale.oa.cdslck', opts)
-      expect(staleAsync.allowed).toBe(true)
-      const staleSync = evaluateCdslckBashCommandSync('rm lib/cell/stale.oa.cdslck', opts)
-      expect(staleSync.allowed).toBe(true)
-
-      // If lock turns live before final sync guard executes, sync guard catches it!
-      writeFileSync(staleLock, [
-        'LockStakeVersion 1.1',
-        'LoginName localuser',
-        `HostName ${osHostname()}`,
-        `ProcessIdentifier ${process.pid}`,
-      ].join('\n'))
-      const nowLiveSync = evaluateCdslckBashCommandSync('rm lib/cell/stale.oa.cdslck', opts)
-      expect(nowLiveSync.allowed).toBe(false)
-    } finally {
-      rmSync(ws, { recursive: true, force: true })
-    }
+    const syncRes = verifyCdslckLivenessSync(parsed)
+    expect(syncRes.status).toBe('stale')
+    expect(syncRes.reason).toMatch(/local_pid_not_found/)
   })
 })
