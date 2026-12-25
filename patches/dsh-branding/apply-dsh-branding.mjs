@@ -120,6 +120,67 @@ function anchorModelSelect(source) {
   ].join(''))
 }
 
+
+// Serialized into @deepseek-ai/dsh-client-ui-permission-presets, where react_jsx_runtime exists.
+function NovosenseReviewGlyph({ mode, strokeWidth }) {
+  const { jsx, jsxs } = react_jsx_runtime
+  const shield = jsx('path', {
+    vectorEffect: 'non-scaling-stroke',
+    d: 'M6.59624 2.14853C7.50155 1.80917 8.49914 1.80919 9.40444 2.14859L14 4V7.11961C14 11.6089 10.5565 13.5975 8.00035 14.5779C5.44423 13.5975 2 11.6089 2 7.11961V4L6.59624 2.14853Z',
+    stroke: 'currentColor',
+    strokeLinejoin: 'round',
+  })
+  const props = {
+    width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none',
+    xmlns: 'http://www.w3.org/2000/svg', 'aria-hidden': 'true', strokeWidth,
+  }
+  if (mode === 'strict') {
+    return jsxs('svg', {
+      ...props,
+      children: [
+        shield,
+        jsx('path', {
+          vectorEffect: 'non-scaling-stroke',
+          d: 'M6.35 7.2V6.05A1.65 1.65 0 0 1 9.65 6.05V7.2',
+          stroke: 'currentColor',
+          strokeLinecap: 'round',
+        }),
+        jsx('rect', {
+          vectorEffect: 'non-scaling-stroke',
+          x: 5.3, y: 7.2, width: 5.4, height: 3.8, rx: 0.85,
+          stroke: 'currentColor',
+          strokeLinejoin: 'round',
+        }),
+        jsx('circle', { cx: 8, cy: 9.1, r: 0.6, fill: 'currentColor', stroke: 'none' }),
+      ],
+    })
+  }
+  return jsxs('svg', {
+    ...props,
+    children: [
+      shield,
+      jsx('path', {
+        vectorEffect: 'non-scaling-stroke',
+        d: 'M8 4.6Q8.6 7.2 11.2 7.8Q8.6 8.4 8 11Q7.4 8.4 4.8 7.8Q7.4 7.2 8 4.6Z',
+        stroke: 'currentColor',
+        strokeLinejoin: 'round',
+      }),
+    ],
+  })
+}
+
+function addReviewPermissionGlyphs(source) {
+  const tail = '[AUTO_REVIEW_PRESET,{menu:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives_client.PermissionIconAutoReviewRegular,{}),trigger:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives_client.PermissionIconAutoReviewMedium,{})}]]);'
+  const entry = (id, mode) =>
+    `[\`${id}\`,{menu:(0,react_jsx_runtime.jsx)(NovosenseReviewGlyph,{mode:\`${mode}\`,strokeWidth:1}),trigger:(0,react_jsx_runtime.jsx)(NovosenseReviewGlyph,{mode:\`${mode}\`,strokeWidth:1.3})}]`
+  const branded = [
+    tail.slice(0, -3),
+    entry('review-balanced', 'balanced'),
+    entry('review-strict', 'strict'),
+  ].join(',') + ']);' + NovosenseReviewGlyph.toString()
+  return replaceOnce(source, tail, branded)
+}
+
 const changes = [
   ['dsh-client-ui-layout', 'lib/client.js', s => replaceOnce(s,
     'const productTitle=`DeepSeek Harness`;', 'const productTitle=`纳芯智研 · NovaLab`;')],
@@ -161,6 +222,7 @@ const changes = [
   ...['standard', 'ptc', 'cordis'].map(preset => ['dsh-web-app', `presets/${preset}.patch.yml`, disableWeb]),
   ['dsh-client-ui-primitives', 'lib/client.js', anchorMenu],
   ['dsh-client-ui-model-selection', 'lib/client.js', anchorModelSelect],
+  ['dsh-client-ui-permission-presets', 'lib/client.js', addReviewPermissionGlyphs],
 ]
 
 function checkSyntax(file) {

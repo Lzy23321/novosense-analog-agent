@@ -40,6 +40,16 @@ function checkFirefoxMenus(menu, model) {
   assert.ok(model.includes('@position-try --dsh-model-window{left:12px;right:12px;top:max(12px, var(--dsh-frame-overlay-top,12px));bottom:12px;'))
 }
 
+
+function checkReviewPermissionGlyphs(source) {
+  assert.ok(source.includes('function NovosenseReviewGlyph({ mode, strokeWidth })'))
+  for (const [id, mode] of [['review-balanced', 'balanced'], ['review-strict', 'strict']]) {
+    assert.ok(source.includes('[`' + id + '`,{menu:(0,react_jsx_runtime.jsx)(NovosenseReviewGlyph,{mode:`' + mode + '`,strokeWidth:1}),trigger:(0,react_jsx_runtime.jsx)(NovosenseReviewGlyph,{mode:`' + mode + '`,strokeWidth:1.3})}]'))
+  }
+  assert.ok(source.includes("d: 'M8 4.6Q8.6 7.2 11.2 7.8Q8.6 8.4 8 11Q7.4 8.4 4.8 7.8Q7.4 7.2 8 4.6Z'"))
+  assert.ok(source.includes("d: 'M6.35 7.2V6.05A1.65 1.65 0 0 1 9.65 6.05V7.2'"))
+}
+
 test('DSH 0.2.3-alpha.4 real artifacts: preflight, apply, syntax, idempotence, and drift', () => {
   const root = mkdtempSync(join(tmpdir(), 'novosense-brand-test-'))
   const read = file => readFileSync(file, 'utf8')
@@ -75,6 +85,7 @@ test('DSH 0.2.3-alpha.4 real artifacts: preflight, apply, syntax, idempotence, a
       ['dsh-web-app', 'presets/cordis.patch.yml'],
       ['dsh-client-ui-primitives', 'lib/client.js'],
       ['dsh-client-ui-model-selection', 'lib/client.js'],
+      ['dsh-client-ui-permission-presets', 'lib/client.js'],
     ]
     const files = targets.map(([pkg, path]) => {
       copy(pkg, 'package.json')
@@ -85,14 +96,14 @@ test('DSH 0.2.3-alpha.4 real artifacts: preflight, apply, syntax, idempotence, a
     assert.deepEqual(files.map(read), originals)
 
     // Drift in the final target must fail before the first target is modified.
-    const model = files.at(-1)
-    chmodSync(model, 0o644)
-    writeFileSync(model, originals.at(-1).replace('position-anchor:var(--dsh-model-anchor)', 'position-anchor:auto'))
+    const permissions = files.at(-1)
+    chmodSync(permissions, 0o644)
+    writeFileSync(permissions, originals.at(-1).replace('PermissionIconAutoReviewMedium', 'PermissionIconDrifted'))
     const rejected = run()
     assert.equal(rejected.status, 1)
     assert.match(rejected.stderr, /Expected one original or branded match/)
     assert.deepEqual(files.slice(0, -1).map(read), originals.slice(0, -1))
-    writeFileSync(model, originals.at(-1))
+    writeFileSync(permissions, originals.at(-1))
 
     const first = run()
     assert.equal(first.status, 0, first.stderr)
@@ -122,6 +133,7 @@ test('DSH 0.2.3-alpha.4 real artifacts: preflight, apply, syntax, idempotence, a
       assert.equal(branded[index], originals[index].replace('          - id: tool-web\n', '          - id: tool-web\n            disabled: true\n'))
     }
     checkFirefoxMenus(branded[11], branded[12])
+    checkReviewPermissionGlyphs(branded[13])
     for (const file of files.filter(file => file.endsWith('.js'))) execFileSync(process.execPath, ['--check', file], { timeout: 30_000 })
 
     const stat = () => files.map(file => statSync(file, { bigint: true }).mtimeNs)
