@@ -1,0 +1,7 @@
+- insert:
+    - id: novosense-feedback
+      name: novosense-feedback
+- id: command-feedback
+  disabled: true
+- id: ui-message-feedback
+  disabled: true

@@ -162,11 +162,11 @@ worker_init() {
   "$NODE" - "$BASE_DIR/plugins-offline/installed-manifest.json" "$DSH_HOME/profiles/web/package.json" <<'JS'
 const assert = require('node:assert/strict');
 const expected = require(process.argv[2]).plugins.map(p => p.name);
-assert.equal(new Set(expected).size, 11);
+assert.equal(new Set(expected).size, 12);
 const bundles = require(process.argv[3]).dsh.profile.bundles;
 for (const name of expected) assert.ok(bundles.includes(name), '未启用标配插件 ' + name);
 JS
-  pass "$USER_KEY 干净离线 init 和十一个标配离线插件的最终配置校验通过"
+  pass "$USER_KEY 干净离线 init 和十二个标配离线插件的最终配置校验通过"
   worker_cli init || fail '重复 init 失败'
   pass "$USER_KEY 重复 init 可用"
 }
@@ -356,6 +356,13 @@ finish() {
   if ((!KEEP || rc != 0)); then
     if [[ -n $MOCK_PID ]]; then kill "$MOCK_PID" 2>/dev/null || true; wait "$MOCK_PID" 2>/dev/null || true; fi
     if ((!changed)); then
+      if [[ -d $REPORT_DIR/fb-host/feedback ]]; then
+        case ${RUNNER[${TEST_USERS[0]}]:-} in
+          self) rm -rf -- "$REPORT_DIR/fb-host/feedback" 2>/dev/null || true ;;
+          sudo) sudo -n -H -u "${TEST_USERS[0]}" rm -rf -- "$REPORT_DIR/fb-host/feedback" 2>/dev/null || true ;;
+          su) su -s /bin/bash "${TEST_USERS[0]}" -c "rm -rf -- $(printf '%q' "$REPORT_DIR/fb-host/feedback")" 2>/dev/null || true ;;
+        esac
+      fi
       if [[ -d $REPORT_DIR/base ]]; then find "$REPORT_DIR/base" -type d -exec chmod u+w -- {} +; fi
       rm -rf -- "$REPORT_DIR"
     fi
@@ -393,11 +400,26 @@ if [[ $MODE == auto ]]; then
 fi
 mkdir -m 0755 "$REPORT_DIR/shared-skills"
 mkdir -m 1733 "$REPORT_DIR/skills-submissions"
+mkdir -m 0755 "$REPORT_DIR/fb-host"
 if [[ $MODE == auto ]]; then
   setfacl -m "u:${TEST_USERS[0]}:rwx,d:u:${TEST_USERS[0]}:rwx,d:u:${TEST_USERS[1]}:r-x,d:o::r-x" "$REPORT_DIR/shared-skills"
   setfacl -m "u:${TEST_USERS[0]}:rwx,d:u:${TEST_USERS[0]}:r-x" "$REPORT_DIR/skills-submissions"
+  setfacl -m "u:${TEST_USERS[0]}:rwx" "$REPORT_DIR/fb-host"
+  fb_setup='set -e; umask 022; mkdir -m 0755 "$1" "$1/triage"; mkdir -m 0700 "$1/inbox"; setfacl --set="u::rwx,g::rwx,o::rwx,u:$2:rwx,m::rwx" -- "$1/inbox"; setfacl -d --set="u::rwx,u:$2:r-x,g::---,o::---,m::r-x" -- "$1/inbox"; chmod 01777 -- "$1/inbox"'
+  case ${RUNNER[${TEST_USERS[0]}]} in
+    self) bash -c "$fb_setup" _ "$REPORT_DIR/fb-host/feedback" "${TEST_USERS[0]}" ;;
+    sudo) sudo -n -H -u "${TEST_USERS[0]}" bash -c "$fb_setup" _ "$REPORT_DIR/fb-host/feedback" "${TEST_USERS[0]}" ;;
+    su)
+      printf -v fb_cmd 'bash -c %q _ %q %q' "$fb_setup" "$REPORT_DIR/fb-host/feedback" "${TEST_USERS[0]}"
+      su -s /bin/bash "${TEST_USERS[0]}" -c "$fb_cmd" ;;
+  esac
 else
   chmod 0755 "$REPORT_DIR/shared-skills" "$REPORT_DIR/skills-submissions"
+  mkdir -m 0755 "$REPORT_DIR/fb-host/feedback" "$REPORT_DIR/fb-host/feedback/triage"
+  mkdir -m 0700 "$REPORT_DIR/fb-host/feedback/inbox"
+  setfacl --set="u::rwx,g::rwx,o::rwx,u:${TEST_USERS[0]}:rwx,m::rwx" -- "$REPORT_DIR/fb-host/feedback/inbox"
+  setfacl -d --set="u::rwx,u:${TEST_USERS[0]}:r-x,g::---,o::---,m::r-x" -- "$REPORT_DIR/fb-host/feedback/inbox"
+  chmod 01777 -- "$REPORT_DIR/fb-host/feedback/inbox"
 fi
 setsid "$NODE" "$REPORT_DIR/account.mjs" mock "$REPORT_DIR/mock.port" "${TEST_USERS[@]}" </dev/null >"$REPORT_DIR/mock.log" 2>&1 &
 MOCK_PID=$!
@@ -422,7 +444,7 @@ done
 # process command line stays under the same base that the launcher records.
 ln -s -- "$BASE_DIR/dsh/node_modules/.bin/dsh" "$test_base/dsh/node_modules/.bin/dsh"
 ln -s -- "$BASE_DIR/dsh/node_modules/@deepseek-ai" "$test_base/dsh/node_modules/@deepseek-ai"
-printf 'NOVOSENSE_ADMIN_USERS=%s\nNOVOSENSE_ADMIN_GROUP=\n' "${TEST_USERS[0]}" > "$test_base/config/site.env"
+printf 'NOVOSENSE_ADMIN_USERS=%s\nNOVOSENSE_ADMIN_GROUP=\nNOVOSENSE_FEEDBACK_DIR=%s\n' "${TEST_USERS[0]}" "$REPORT_DIR/fb-host/feedback" > "$test_base/config/site.env"
 chmod 0444 "$test_base/config/site.env"
 find "$test_base" -type d -exec chmod 0555 -- {} +
 for user in "${TEST_USERS[@]}"; do

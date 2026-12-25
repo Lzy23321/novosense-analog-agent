@@ -17,7 +17,7 @@ function checkVoiceBundles(source, client) {
     const contents = new RegExp(`const ${name}\\s*=\\s*(?:new Set\\()?\\[([^\\]]*)\\]`).exec(source)?.[1]
     assert.ok(contents, name)
     if (name === 'HIDDEN_BUNDLES') {
-      for (const pkg of ['@deepseek-ai/dsh-client-ui-environment', 'novosense-brand', 'novosense-account-admin', 'dshmarket']) {
+      for (const pkg of ['@deepseek-ai/dsh-client-ui-environment', 'novosense-brand', 'novosense-account-admin', 'novosense-feedback', 'dshmarket']) {
         assert.equal(contents.split(pkg).length - 1, 1, name + ': ' + pkg)
       }
     }
@@ -123,7 +123,7 @@ test('DSH 0.2.3-alpha.4 real artifacts: preflight, apply, syntax, idempotence, a
     assert.ok(branded[5].includes('"hero.headline":`探寻未见之微`'))
     assert.ok(branded[5].includes('"hero.headline":`Explore the Unseen`'))
     assert.ok(branded[5].includes('false&&(0,react_jsx_runtime.jsx)(`span`,{className:HeroShell_module_css_default.previewBadge,children:t(`hero.preview`)})'))
-    for (const core of ['novosense-brand', 'novosense-account-admin', 'dshmarket']) {
+    for (const core of ['novosense-brand', 'novosense-account-admin', 'novosense-feedback', 'dshmarket']) {
       assert.ok(branded[6].includes('`' + core + '`'), 'client HIDDEN_BUNDLES missing ' + core)
       assert.equal(branded[7].split('"' + core + '"').length - 1, 2, 'official bundles missing ' + core)
     }

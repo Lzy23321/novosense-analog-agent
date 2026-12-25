@@ -251,6 +251,9 @@ read_env() {
       NOVOSENSE_ADMIN_USERS|NOVOSENSE_ADMIN_GROUP|NOVOSENSE_EDA_PROFILES|NOVOSENSE_READONLY_PDK_ROOTS)
         if [[ $prefix == SITE ]]; then file_env[$key]=$value; fi
         continue ;;
+      NOVOSENSE_FEEDBACK_DIR)
+        if [[ $prefix == SITE ]]; then site_feedback=$value; fi
+        continue ;;
       NOVOSENSE_SHARED_DIR|NOVOSENSE_SHARED_SKILLS_DIR)
         # Keep literal site values separate from personal index/skill overrides.
         if [[ $prefix == SITE ]]; then
@@ -278,8 +281,8 @@ read_env() {
   done < "$file"
 }
 load_config() {
-  unset NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP NOVOSENSE_EDA_PROFILES NOVOSENSE_READONLY_PDK_ROOTS NOVOSENSE_SIMULATION_DIR
-  local site="$BASE_DIR/config/site.env" mode site_shared site_skills=
+  unset NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP NOVOSENSE_EDA_PROFILES NOVOSENSE_READONLY_PDK_ROOTS NOVOSENSE_SIMULATION_DIR NOVOSENSE_FEEDBACK_DIR
+  local site="$BASE_DIR/config/site.env" mode site_shared site_skills= site_feedback=
   if [[ -e $site || -L $site ]]; then
     [[ -f $site && ! -L $site && ! -L $BASE_DIR/config && $(stat -c %h -- "$site") == 1 ]] ||
       die 2 '站点配置必须是普通单链接文件'
@@ -295,6 +298,14 @@ load_config() {
   if [[ ${site_shared:-} == /* && $site_shared != / && $site_shared != *//* &&
         $site_shared != *[\$\~\`]* && "/$site_shared/" != */../* && "/$site_shared/" != */./* ]]; then
     export NOVOSENSE_SIMULATION_DIR="${site_shared%/}/simulation"
+  fi
+  local fb_dir=${site_feedback:-}
+  if [[ -z $fb_dir && -n ${NOVOSENSE_SIMULATION_DIR:-} ]]; then
+    fb_dir="${site_shared%/}/feedback"
+  fi
+  if [[ -n $fb_dir && $fb_dir == /* && $fb_dir != / && $fb_dir != *//* &&
+        $fb_dir != *[\$\~\`]* && "/$fb_dir/" != */../* && "/$fb_dir/" != */./* ]]; then
+    export NOVOSENSE_FEEDBACK_DIR="${fb_dir%/}"
   fi
   if [[ $COMMAND != cluster ]]; then read_env "$PERSONAL_DIR/user.env" USER; fi
   local key
@@ -375,7 +386,7 @@ const items = plugins.map(({ name, version, tarball }) => {
   if (!version || !/^\.\/tarballs\/[\w.+-]+\.tgz$/.test(tarball)) throw new Error('Invalid offline tarball');
   return { name, version, tarball: path.join(dir, tarball) };
 });
-const required = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context', '@changfenhuang/dsh-genui', 'novosense-svg-preview'];
+const required = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context', '@changfenhuang/dsh-genui', 'novosense-svg-preview', 'novosense-feedback'];
 if (items.length !== required.length || !required.every(name => items.some(item => item.name === name))) process.exit(1);
 process.stdout.write(JSON.stringify(items));
 JS
@@ -462,7 +473,7 @@ check_plugins() {
     rm -f -- "$dump"; die 5 'DSH 最终配置校验失败，请检查个人配置和插件'
   fi
   local plugin
-  for plugin in better-sidebar dsh-market novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context @changfenhuang/dsh-genui novosense-svg-preview; do
+  for plugin in better-sidebar dsh-market novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context @changfenhuang/dsh-genui novosense-svg-preview novosense-feedback; do
     grep -Fq -- "$plugin" "$dump" || { rm -f -- "$dump"; die 5 "最终配置缺少 $plugin"; }
   done
   rm -f -- "$dump"
@@ -535,7 +546,7 @@ JS
       [[ -r ${tb#*@file:} ]] || die 3 "缺少离线插件包：${tb#*@file:}"
     done
     profile_plugins migrate || die 5 '无法更新 web 插件清单，请检查个人配置、文件权限或正在进行的插件操作'
-    printf '正在从本地离线包同步十一个标配插件……\n'
+    printf '正在从本地离线包同步十二个标配插件……\n'
     (cd -- "$DSH_HOME" && timeout 180s "$DSH_BIN" plugin --profile web add --offline --ignore-scripts "${tarballs[@]}") ||
       die 5 '离线插件安装失败'
   fi
@@ -543,7 +554,7 @@ JS
   check_plugins
   sha256sum < "$BASE_DIR/plugins-offline/SHA256SUMS" > "$DSH_HOME/profiles/web/.novosense-plugins"
   ensure_virtuoso_hook_auto
-  printf '个人初始化完成：%s（十一个标配插件已校验）\n' "$DSH_HOME"
+  printf '个人初始化完成：%s（十二个标配插件已校验）\n' "$DSH_HOME"
 }
 valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 >= 1024 && 10#$1 < 32768)); }
 check_range() {

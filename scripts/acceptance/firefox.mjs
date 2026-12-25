@@ -300,6 +300,7 @@ async function verifyBrowser() {
     }
     await visibleText('引用电路')
     await visibleText('创建 Skill')
+    await until('输入框右下角 bug 按钮可见', () => evaluate(`!!document.querySelector(${JSON.stringify('button.nfb-composer-bug[aria-label="提交 BUG (/feedback)"]')})?.offsetWidth`))
     assert.equal(await evaluate("document.querySelectorAll('[data-testid=ns-polish-prompt],.npp-trigger,.npp-menu').length"), 0)
     if (admin) {
       await viewport(390, 844)
@@ -329,7 +330,34 @@ async function verifyBrowser() {
     await screenshot('member-home-light')
     const entries = await evaluate(`[...document.querySelectorAll('button, a, [role="menuitem"], [role="tab"]')]
       .filter(el => el.getClientRects().length).map(el => [el.innerText, el.getAttribute('aria-label'), el.title].join(' ')).join(' ')`)
-    assert.doesNotMatch(entries, /公司用量|管理员管理|审核台/, '普通同事页面不应显示管理员入口')
+    assert.doesNotMatch(entries, /公司用量|管理员管理|审核台|反馈与 BUG 管理/, '普通同事页面不应显示管理员入口')
+    const fbDenied = await evaluate(`(async () => {
+      const r = await fetch('/api/novosense-feedback/admin/list', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', redirect: 'error'
+      })
+      const payload = await r.json()
+      return { status: r.status, code: payload?.error?.code }
+    })()`)
+    assert.deepEqual(fbDenied, { status: 403, code: 'errForbidden' }, '普通同事不应能访问反馈管理接口')
+    await click('button[aria-label="提交 BUG (/feedback)"]')
+    await visibleText('提交 BUG')
+    await visibleText('在当前会话中 AI 分析后提交')
+    await visibleText('新建独立诊断会话')
+    await visibleText('跳过 AI 直接提交')
+    await call('input.performActions', { context, actions: [{ type: 'key', id: 'keyboard', actions: [{ type: 'keyDown', value: '\uE00C' }, { type: 'keyUp', value: '\uE00C' }] }] })
+    await until('按 Esc 关闭提交 BUG 弹窗', () => evaluate('!document.querySelector(".nfb-modal")'))
+    await click('button.nfb-launcher-trigger[aria-label="更多"]')
+    await until('更多菜单展开', () => evaluate('!!document.querySelector(".nfb-menu")?.offsetWidth'))
+    const memberMoreText = await evaluate('document.querySelector(".nfb-menu")?.innerText || ""')
+    assert.ok(memberMoreText.includes('设置') && memberMoreText.includes('意见反馈') && memberMoreText.includes('我的提报'), memberMoreText)
+    assert.doesNotMatch(memberMoreText, /登录 DeepSeek/)
+    await button('我的提报')
+    await visibleText('Spectre Monte Carlo 启动异常')
+    await visibleText('处理中')
+    await visibleText('已复现，正在修复')
+    await screenshot('member-feedback-reports-light')
+    await click('.nfb-modal button[aria-label="关闭"]')
+    await until('关闭我的提报弹窗', () => evaluate('!document.querySelector(".nfb-modal")'))
     assert.equal(await evaluate('!!document.querySelector(".naa-page, .naa-dialog[open]")'), false, '普通同事首页不应出现管理页或绑定弹窗')
     await click('button[aria-label="打开右侧边栏"]')
     await button(skillHub)
@@ -388,7 +416,7 @@ async function verifyBrowser() {
   const names = ['@changfenhuang/dsh-genui', 'dsh-better-sidebar', 'dsh-context', 'novosense-analog-canvas', 'novosense-design-library', 'novosense-sim', 'novosense-skill-hub', 'novosense-svg-preview']
   assert.equal(count, 8)
   assert.deepEqual(plugins.map(p => p.name).sort(), names)
-  assert.deepEqual(installed.map(p => p.name).sort(), [...names, 'dshmarket', 'novosense-account-admin', 'novosense-brand'].sort())
+  assert.deepEqual(installed.map(p => p.name).sort(), [...names, 'dshmarket', 'novosense-account-admin', 'novosense-brand', 'novosense-feedback'].sort())
   for (const { description } of plugins) assert.match(description.zh, /\p{Script=Han}/u)
   await button('插件市场')
   await visibleText('发现适用于 纳芯智研 · NovaLab 的离线插件')
@@ -400,17 +428,17 @@ async function verifyBrowser() {
     return visible.length && plugins.every(p => visible.some(card => card.name === p.name && card.text.includes(p.description.zh))) && visible
   })
   assert.deepEqual(cards.map(card => card.name).sort(), names)
-  assert.doesNotMatch(await evaluate('document.body.innerText'), /没能加载|没有可用的插件|novosense-brand|novosense-account-admin|dshmarket|DeepSeek Harness|dsh-market|v1\.86\.0/)
+  assert.doesNotMatch(await evaluate('document.body.innerText'), /没能加载|没有可用的插件|novosense-brand|novosense-account-admin|novosense-feedback|dshmarket|DeepSeek Harness|dsh-market|v1\.86\.0/)
   await screenshot('market-light')
   await click('button,[role="tab"]', `已安装 (${count})`)
   await visibleText('更新检查')
   const marketInstalledText = await evaluate('document.body.innerText')
   for (const visible of names) assert.ok(marketInstalledText.includes(visible), '插件市场已安装页缺少：' + visible)
-  assert.doesNotMatch(marketInstalledText, /novosense-brand|novosense-account-admin|dshmarket/)
+  assert.doesNotMatch(marketInstalledText, /novosense-brand|novosense-account-admin|novosense-feedback|dshmarket/)
   await button('插件')
   for (const { description } of plugins) await visibleText(description.zh)
   const hiddenInstalled = installed.filter(p => !names.includes(p.name))
-  assert.equal(hiddenInstalled.length, 3)
+  assert.equal(hiddenInstalled.length, 4)
   const installedPageText = await evaluate('document.body.innerText')
   for (const hidden of hiddenInstalled) {
     assert.equal(installedPageText.includes(hidden.description.zh), false, '核心底座插件不应出现在已安装插件列表中：' + hidden.name)
@@ -490,11 +518,48 @@ async function verifyBrowser() {
   }
   await focusInput('.naa-filters input')
   await screenshot('company-light')
-  await click('button[aria-label="账号菜单"]')
+  await button('反馈与 BUG 管理')
+  await until('管理员面板加载', () => evaluate('!!document.querySelector(".nfb-admin")?.offsetWidth'))
+  await focusInput('.nfb-filter-input')
+  if (users.length >= 2) {
+    await visibleText('Spectre Monte Carlo 启动异常')
+    await evaluate(`(() => {
+      const sel = document.querySelector('.nfb-triage-form select')
+      if (sel) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set
+        setter.call(sel, 'in_progress')
+        sel.dispatchEvent(new Event('change', { bubbles: true }))
+      }
+      const area = document.querySelector('.nfb-triage-form textarea')
+      if (area) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+        setter.call(area, '已复现，正在修复')
+        area.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+    })()`)
+    await click('.nfb-triage-form button[type="submit"]')
+    await visibleText('已保存')
+  }
+  await screenshot('feedback-admin-light')
+  await click('.nfb-admin-actions button', '导出 Markdown')
+  await visibleText('导出汇总')
+  await call('input.performActions', { context, actions: [{ type: 'key', id: 'keyboard', actions: [{ type: 'keyDown', value: '\uE00C' }, { type: 'keyUp', value: '\uE00C' }] }] })
+  await until('按 Esc 关闭导出弹窗', () => evaluate('!document.querySelector(".nfb-modal")'))
+  await click('button.nfb-launcher-trigger[aria-label="更多"]')
+    await until('更多菜单展开', () => evaluate('!!document.querySelector(".nfb-menu")?.offsetWidth'))
+  const adminMoreText = await evaluate('document.querySelector(".nfb-menu")?.innerText || ""')
+  assert.ok(adminMoreText.includes('设置') && adminMoreText.includes('意见反馈') && adminMoreText.includes('我的提报'), adminMoreText)
+  assert.doesNotMatch(adminMoreText, /登录 DeepSeek/)
   await button('设置')
   await button('深色')
   await button('关闭')
   await until('深色主题', () => evaluate('getComputedStyle(document.body).colorScheme === "dark"'))
+  await viewport(390,844)
+  await widthCheck('.nfb-admin')
+  await focusInput('.nfb-filter-input')
+  await screenshot('feedback-admin-dark-390')
+  await viewport(1440,900)
+  await button('全公司用量')
   await viewport(390,844)
   await widthCheck('.naa-page')
   await focusInput('.naa-filters input')

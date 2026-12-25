@@ -29,25 +29,35 @@ function build(work) {
   // A development fixture can still contain a retired bundle. The release
   // comparison below still checks every package in the delivered manifest.
   const current = read(join(baseCatalog, 'installed-manifest.json')).plugins.filter(p => p.name !== 'novosense-prompt-polish')
+  const fbVersion = lockedValue('novosense-feedback', 'plugins')
+  const hasFeedback = current.some(p => p.name === 'novosense-feedback')
   const archives = current.map(({ name, tarball }) => {
     if (name === 'dshmarket') return 'tarballs/dshmarket-' + version + '.tgz'
     copyFileSync(join(baseCatalog, tarball), join(dir, tarball))
     return tarball.slice(2)
   })
+  if (!hasFeedback) archives.push('tarballs/novosense-feedback-' + fbVersion + '.tgz')
   execFileSync('bash', ['-euo', 'pipefail', '-c', `
-    repo=$1 work=$2 offline_dir=$3 tarballs=$3/tarballs version=$4
-    shift 4
+    repo=$1 work=$2 offline_dir=$3 tarballs=$3/tarballs version=$4 fb_version=$5 pack_fb=$6
+    shift 6
     archives=("$@")
+    offline=true
+    cache="$repo/.runtime/cache"
     offline_args=(--offline)
     ${fragment(/^die\(\).*\nlog\(\).*/m)}
     ${fragment(/^bounded\(\).*/m)}
+    ${fragment(/^install_with_local_cache\(\) \{[\s\S]*?^\}/m)}
     ${fragment(/^check_tree\(\)[\s\S]*?^\}/m)}
     ${fragment(/^check_private_keys\(\)[\s\S]*?^\)$/m)}
     build_plugin "$repo/upstream/dsh-market" dshmarket "$version" js-yaml argparse undici
+    if [[ $pack_fb == 1 ]]; then
+      build_plugin "$repo/plugins/novosense-feedback" novosense-feedback "$fb_version"
+    fi
     ${fragment(/^node - "\$offline_dir"[\s\S]*?^NODE$/m)}
-  `, 'test', repo, work, dir, version, ...archives], {
+  `, 'test', repo, work, dir, version, fbVersion, hasFeedback ? '0' : '1', ...archives], {
     timeout: 120000, encoding: 'utf8', stdio: 'pipe',
-    env: { ...process.env, dsh_version: lockedValue("dsh"), HOME: work, npm_config_cache: npmCache, npm_config_offline: 'true',
+    env: { ...process.env, dsh_version: lockedValue("dsh"), pnpm_version: lockedValue("pnpm"), HOME: work, npm_config_cache: npmCache, npm_config_offline: 'true',
+      PNPM_CONFIG_STORE_DIR: join(repo, '.runtime/cache/pnpm/store'),
       PNPM_CONFIG_OFFLINE: 'true', PATH: join(baseDir, 'runtime/pnpm/bin') + ':' + process.env.PATH },
   })
   return dir
@@ -62,9 +72,9 @@ test('packed dshmarket uses local declarations for discovery, install and all up
   const dir = build(work)
   const installed = read(join(dir, 'installed-manifest.json')).plugins
   const catalog = read(join(dir, 'plugins.json'))
-  assert.equal(installed.length, 11)
+  assert.equal(installed.length, 12)
   assert.equal(catalog.count, 8)
-  assert.deepEqual(catalog.plugins, installed.filter(p => !['dshmarket', 'novosense-brand', 'novosense-account-admin'].includes(p.name)))
+  assert.deepEqual(catalog.plugins, installed.filter(p => !['dshmarket', 'novosense-brand', 'novosense-account-admin', 'novosense-feedback'].includes(p.name)))
   for (const p of installed) {
     const pkg = JSON.parse(execFileSync('tar', ['-xzOf', join(dir, p.tarball), 'package/package.json'], { timeout: 10000 }))
     assert.deepEqual([p.name, p.npm, p.install, p.version], [pkg.name, pkg.name, pkg.name, pkg.version])

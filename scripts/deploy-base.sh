@@ -468,6 +468,13 @@ verify_site_shared_alignment() {
     [[ $actual_val == "$expected_root" ]] ||
       die "site.env path mismatch: NOVOSENSE_SHARED_DIR='$actual_val' != '$expected_root'; align $site_path, pass --shared-dir, or use --no-shared-dir"
   fi
+  if [[ -n ${site_vals[NOVOSENSE_FEEDBACK_DIR]:-} ]]; then
+    actual_val=${site_vals[NOVOSENSE_FEEDBACK_DIR]}
+    [[ $actual_val == /* && $actual_val != *//* && $actual_val != *[\$\~\`]* && $actual_val != */../* && $actual_val != */.. && $actual_val != */./* && $actual_val != */. ]] ||
+      die "site.env NOVOSENSE_FEEDBACK_DIR must be a canonical static absolute path: '$actual_val'"
+    [[ $actual_val == "$expected_root/feedback" ]] ||
+      die "site.env path mismatch: NOVOSENSE_FEEDBACK_DIR='$actual_val' != '$expected_root/feedback'; align $site_path, pass --shared-dir, or use --no-shared-dir"
+  fi
   for expected_key in NOVOSENSE_SHARED_SKILLS_DIR:shared-skills NOVOSENSE_SKILL_SUBMISSIONS_DIR:skills-submissions NOVOSENSE_TELEMETRY_DIR:telemetry; do
     skey=${expected_key%%:*}
     expected_sub=${expected_key#*:}
@@ -576,7 +583,7 @@ validate_shared_site_readonly() {
   [[ -d $shared_dir && ! -L $shared_dir ]] || die "shared directory does not exist or is invalid: $shared_dir"
   parent_dir=$(dirname -- "$shared_dir")
   while [[ ! -e $parent_dir ]]; do parent_dir=$(dirname -- "$parent_dir"); done
-  for path in "$shared_dir/shared-skills" "$shared_dir/skills-submissions" "$shared_dir/telemetry" "$shared_dir/simulation"; do
+  for path in "$shared_dir/shared-skills" "$shared_dir/skills-submissions" "$shared_dir/telemetry" "$shared_dir/simulation" "$shared_dir/feedback" "$shared_dir/feedback/inbox" "$shared_dir/feedback/triage"; do
     [[ ! -L $path ]] || die "refusing symlink: $path"
   done
   live_site="$shared_dir/site.env"
@@ -602,6 +609,13 @@ validate_shared_site_readonly() {
     done
     admin_owned "$live_site" && [[ $(stat -c %a -- "$live_site") == 664 ]] ||
       die "unsafe shared site.env ownership or mode (expected 664): $live_site"
+    for path in "$shared_dir/feedback" "$shared_dir/feedback/triage"; do
+      if [[ -e $path ]]; then
+        [[ -d $path && ! -L $path ]] || die "invalid shared feedback directory: $path"
+        admin_owned "$path" && [[ $(stat -c %a -- "$path") == 2775 ]] ||
+          die "unsafe shared feedback directory ownership or mode (expected 2775): $path"
+      fi
+    done
     for path in "$shared_dir/skills-submissions" "$shared_dir/telemetry"; do
       [[ -d $path && ! -L $path ]] || die "missing shared dropbox directory: $path"
       local drop_uid drop_gid drop_mode
@@ -609,6 +623,14 @@ validate_shared_site_readonly() {
       [[ ,$admin_uids, == *",$drop_uid,"* && $drop_gid == "$admin_gid" && $drop_mode == 3777 ]] ||
         die "unsafe shared dropbox ownership, group or mode (expected 3777): $path"
     done
+    if [[ -e $shared_dir/feedback/inbox ]]; then
+      path="$shared_dir/feedback/inbox"
+      [[ -d $path && ! -L $path ]] || die "invalid shared feedback inbox directory: $path"
+      local fb_uid fb_gid fb_mode
+      read -r fb_uid fb_gid fb_mode < <(stat -c '%u %g %a' -- "$path") || die "cannot stat $path"
+      [[ ,$admin_uids, == *",$fb_uid,"* && $fb_gid == "$admin_gid" && $fb_mode == 3777 ]] ||
+        die "unsafe shared feedback inbox ownership, group or mode (expected 3777): $path"
+    fi
     if [[ -e $shared_dir/site-models.patch.yml || -L $shared_dir/site-models.patch.yml ]]; then
       safe_file "$shared_dir/site-models.patch.yml"
       admin_owned "$shared_dir/site-models.patch.yml" && [[ $(stat -c %a -- "$shared_dir/site-models.patch.yml") == 664 ]] ||
@@ -622,9 +644,23 @@ validate_shared_site_readonly() {
       mode=$(stat -c %a -- "$path")
       (( (8#$mode & 022) == 0 )) || die "unsafe writable shared directory: $path"
     done
+    for path in "$shared_dir/feedback" "$shared_dir/feedback/triage"; do
+      if [[ -e $path ]]; then
+        [[ -d $path && ! -L $path && -O $path ]] || die "not a publisher-owned shared feedback directory: $path"
+        mode=$(stat -c %a -- "$path")
+        (( (8#$mode & 022) == 0 )) || die "unsafe writable shared feedback directory: $path"
+      fi
+    done
     for path in "$shared_dir/skills-submissions" "$shared_dir/telemetry"; do
       [[ -d $path && ! -L $path && -O $path ]] || die "missing or foreign shared dropbox directory: $path"
     done
+    if [[ -e $shared_dir/feedback/inbox ]]; then
+      [[ -d $shared_dir/feedback/inbox && ! -L $shared_dir/feedback/inbox && -O $shared_dir/feedback/inbox ]] ||
+        die "invalid or foreign shared feedback inbox directory: $shared_dir/feedback/inbox"
+      mode=$(stat -c %a -- "$shared_dir/feedback/inbox")
+      [[ $mode == 1777 || $mode == 3777 ]] ||
+        die "unsafe shared feedback inbox mode (expected 1777 or 3777): $shared_dir/feedback/inbox ($mode)"
+    fi
   fi
 
   verify_site_shared_alignment "$live_site" "$shared_dir"
@@ -640,12 +676,135 @@ validate_shared_site_readonly() {
     # Restore live site_vals after checking release snapshot
     site_vals=()
     for key in "${!live_vals[@]}"; do site_vals[$key]=${live_vals[$key]}; done
-    for key in NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP NOVOSENSE_SHARED_DIR NOVOSENSE_SHARED_SKILLS_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_TELEMETRY_DIR NOVOSENSE_FASTHUB_URL NOVOSENSE_SITE_MODELS_PATCH NOVOSENSE_EDA_PROFILES NOVOSENSE_EDA_PROFILE; do
+    for key in NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP NOVOSENSE_SHARED_DIR NOVOSENSE_SHARED_SKILLS_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_TELEMETRY_DIR NOVOSENSE_FEEDBACK_DIR NOVOSENSE_FASTHUB_URL NOVOSENSE_SITE_MODELS_PATCH NOVOSENSE_EDA_PROFILES NOVOSENSE_EDA_PROFILE; do
       if [[ ${live_vals[$key]:-} != "${release_vals[$key]:-}" ]]; then
         die "security-sensitive site.env drift for $key between $live_site and staged $release_site; re-run --stage before --promote"
       fi
     done
   fi
+}
+
+prepare_feedback_dirs() {
+  local path
+  for path in "$shared_dir/feedback" "$shared_dir/feedback/inbox" "$shared_dir/feedback/triage"; do
+    [[ ! -L $path ]] || die "refusing symlink: $path"
+  done
+  if [[ -n $admin_group ]]; then
+    for path in "$shared_dir/feedback" "$shared_dir/feedback/triage"; do
+      owned_directory "$path" 2775
+    done
+  else
+    for path in "$shared_dir/feedback" "$shared_dir/feedback/triage"; do
+      owned_directory "$path" 0755
+    done
+  fi
+  if [[ ! -d $shared_dir/feedback/inbox ]]; then
+    configure_dropbox_dir "$shared_dir/feedback/inbox"
+  fi
+}
+
+configure_dropbox_dir() {
+  local path=$1 current_user
+  current_user=$(id -un)
+  local -a acl_users=("$current_user")
+  local -A acl_seen=(["$current_user"]=1)
+  local raw_admins="${site_vals[NOVOSENSE_ADMIN_USERS]:-}" admin_entry
+  raw_admins=${raw_admins//,/ }
+  for admin_entry in $raw_admins; do
+    [[ $admin_entry =~ ^[A-Za-z_][A-Za-z0-9._-]*$ ]] || continue
+    [[ -z ${acl_seen[$admin_entry]:-} ]] || continue
+    if id -u -- "$admin_entry" >/dev/null 2>&1; then
+      acl_users+=("$admin_entry")
+      acl_seen[$admin_entry]=1
+    else
+      log "WARNING: NOVOSENSE_ADMIN_USERS entry '$admin_entry' not found on this host; skipping ACL entry."
+    fi
+  done
+
+  local access_acl="" default_acl="" u
+  for u in "${acl_users[@]}"; do
+    access_acl+="${access_acl:+,}u:${u}:rwx"
+    default_acl+="${default_acl:+,}u:${u}:r-x"
+  done
+  local full_access_acl="u::rwx,g::rwx,o::rwx,${access_acl},m::rwx"
+  local full_default_acl="u::rwx,${default_acl},g::---,o::---,m::r-x"
+
+  local setfacl_err="" acl_supported facl_out expected_csv dir_gid
+  [[ ! -L $path ]] || die "refusing symlink: $path"
+  if [[ ! -e $path ]]; then mkdir -m 0700 -- "$path"; fi
+  [[ -d $path ]] || die "not a directory: $path"
+  if [[ -n $admin_group ]]; then
+    if [[ -O $path ]]; then
+      if command -v setfacl >/dev/null; then
+        if ! setfacl_err=$(LC_ALL=C setfacl -b -k -- "$path" 2>&1); then
+          acl_unavailable "$setfacl_err" || die "failed to clear administrator ACL on $path: $setfacl_err"
+        fi
+      fi
+      if [[ $(stat -c %g -- "$path") != "$admin_gid" ]]; then chgrp -- "$admin_group" "$path"; fi
+      chmod 3777 -- "$path"
+    fi
+    [[ ,$admin_uids, == *",$(stat -c %u -- "$path"),"* && $(stat -c %g -- "$path") == "$admin_gid" &&
+       $(stat -c %a -- "$path") == 3777 ]] || die "unsafe sticky administrator directory: $path"
+    if command -v getfacl >/dev/null; then
+      if facl_out=$(LC_ALL=C getfacl -cp -- "$path" 2>&1); then
+        if grep -Eq '^(default:|user:[^:]|group:[^:])' <<<"$facl_out"; then
+          die "unexpected inherited or named ACL on $path; ask its owner to migrate it"
+        fi
+      else
+        acl_unavailable "$facl_out" || die "failed to verify ACL on $path: $facl_out"
+      fi
+    fi
+    return 0
+  fi
+  [[ -O $path ]] || die "not a publisher-owned directory: $path"
+  acl_supported=yes
+  if ! command -v setfacl >/dev/null; then
+    acl_supported=no
+  elif ! setfacl_err=$(LC_ALL=C setfacl --set="$full_access_acl" -- "$path" 2>&1); then
+    if acl_unavailable "$setfacl_err"; then
+      acl_supported=no
+    else
+      [[ -z $setfacl_err ]] || printf '%s\n' "$setfacl_err" >&2
+      die "failed to configure administrator access ACL on $path"
+    fi
+  elif ! setfacl_err=$(LC_ALL=C setfacl -d --set="$full_default_acl" -- "$path" 2>&1); then
+    if acl_unavailable "$setfacl_err"; then
+      acl_supported=no
+    else
+      [[ -z $setfacl_err ]] || printf '%s\n' "$setfacl_err" >&2
+      die "failed to configure default administrator read ACL on $path"
+    fi
+  fi
+
+  if [[ $acl_supported == no ]]; then
+    dir_gid=$(stat -c %g -- "$path")
+    verify_admin_group "$dir_gid" "$(IFS=,; printf '%s' "${acl_users[*]}")"
+    log "WARNING: filesystem at $path does not support POSIX ACL or setfacl is missing; verified private/admin group (gid $dir_gid), applying mode 3777 (SGID + sticky)."
+    chmod 3777 -- "$path" ||
+      die "failed to configure verified SGID+sticky (3777) fallback on $path"
+    [[ $(stat -c %a -- "$path" 2>/dev/null) == 3777 && $(stat -c %g -- "$path" 2>/dev/null) == "$dir_gid" ]] ||
+      die "failed to verify mode 3777 and group gid $dir_gid on $path after NFSv3 fallback"
+    return 0
+  fi
+
+  command -v getfacl >/dev/null || die 'setfacl and getfacl are required to verify default administrator ACL'
+  chmod 01777 -- "$path"
+  facl_out=$(getfacl -p -- "$path" 2>/dev/null) || die "failed to verify ACL on $path"
+  expected_csv=$(IFS=,; printf '%s' "${acl_users[*]}")
+  for u in "${acl_users[@]}"; do
+    awk -F: -v user="$u" '$1 == "default" && $2 == "user" && $3 == user && $4 ~ /^r-x([[:space:]]|$)/ { found = 1 } END { exit !found }' <<<"$facl_out" ||
+      die "ACL verification failed on $path (missing exact default:user:${u}:r-x)"
+  done
+  awk -F: -v csv="$expected_csv" '
+    BEGIN { n = split(csv, a, ","); for (i = 1; i <= n; i++) ok[a[i]] = 1 }
+    $1 == "user" && $2 != "" && !($2 in ok) { bad = 1 }
+    $1 == "default" && $2 == "user" && $3 != "" && !($3 in ok) { bad = 1 }
+    END { exit bad }
+  ' <<<"$facl_out" || die "ACL verification failed on $path (unexpected stale user ACL entry remains)"
+  grep -Eq '^default:group::---' <<<"$facl_out" ||
+    die "ACL verification failed on $path (missing default:group::---)"
+  grep -Eq '^default:other::---' <<<"$facl_out" ||
+    die "ACL verification failed on $path (missing default:other::---)"
 }
 
 owned_directory() {
@@ -1388,6 +1547,9 @@ if [[ $promote_mode == true ]]; then
     if [[ -n $explicit_shared || -n $target_derived_shared || $any_group_managed == true || -e $resolved_shared || -L $resolved_shared ]]; then
       validate_shared_site_readonly "$resolved_shared" "$target_dir/config/site.env"
       prepare_simulation
+      if [[ $sync_only == false ]]; then
+        prepare_feedback_dirs
+      fi
       prefix="$target_dir"
       sync_builtin_skills
     else
@@ -1586,7 +1748,7 @@ prepare_shared() {
   acquire_local_lock "$shared_dir"
   parent_dir=$(dirname -- "$shared_dir")
   while [[ ! -e $parent_dir ]]; do parent_dir=$(dirname -- "$parent_dir"); done
-  for path in "$shared_dir/shared-skills" "$shared_dir/skills-submissions" "$shared_dir/telemetry" "$shared_dir/simulation"; do
+  for path in "$shared_dir/shared-skills" "$shared_dir/skills-submissions" "$shared_dir/telemetry" "$shared_dir/simulation" "$shared_dir/feedback" "$shared_dir/feedback/inbox" "$shared_dir/feedback/triage"; do
     [[ ! -L $path ]] || die "refusing symlink: $path"
   done
   site="$shared_dir/site.env"
@@ -1639,7 +1801,8 @@ prepare_shared() {
         defaults["NOVOSENSE_SHARED_SKILLS_DIR"] = root "/shared-skills"
         defaults["NOVOSENSE_SKILL_SUBMISSIONS_DIR"] = root "/skills-submissions"
         defaults["NOVOSENSE_TELEMETRY_DIR"] = root "/telemetry"
-        n = split("NOVOSENSE_CANVAS_PORT_BASE NOVOSENSE_CANVAS_PORT_SPAN NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN NOVOSENSE_MANAGED_VIRTUOSO_MAX NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB NOVOSENSE_DEFAULT_LOCALE NOVOSENSE_ALLOW_NATIVE_PICKER NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP NOVOSENSE_SHARED_DIR NOVOSENSE_CADENCE_INDEX_DIR NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SHARED_SKILLS_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN NOVOSENSE_BRIDGE_PORT_BASE NOVOSENSE_BRIDGE_PORT_SPAN NOVOSENSE_SIM_SCRATCH NOVOSENSE_EDA_PROFILES NOVOSENSE_EDA_PROFILE NOVOSENSE_EDA_ENV_SCRIPT NOVOSENSE_OCEAN_IDLE_TTL_SEC NOVOSENSE_SPECTRE_MAX_CONCURRENCY NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC NOVOSENSE_PORT NOVOSENSE_CANVAS_PORT NOVOSENSE_BRIDGE_PORT NOVOSENSE_DSH_PORT NOVOSENSE_DEFAULT_WORKSPACE NOVOSENSE_SITE_MODELS_PATCH NOVOSENSE_IME_DIR NOVOSENSE_FIREFOX_BIN", allowed_list, " ")
+        defaults["NOVOSENSE_FEEDBACK_DIR"] = root "/feedback"
+        n = split("NOVOSENSE_CANVAS_PORT_BASE NOVOSENSE_CANVAS_PORT_SPAN NOVOSENSE_BRIDGE_DYNAMIC_PORT_BASE NOVOSENSE_BRIDGE_DYNAMIC_PORT_SPAN NOVOSENSE_MANAGED_VIRTUOSO_MAX NOVOSENSE_MANAGED_VIRTUOSO_IDLE_TTL_SEC NOVOSENSE_MANAGED_VIRTUOSO_MEM_MAX_MB NOVOSENSE_DEFAULT_LOCALE NOVOSENSE_ALLOW_NATIVE_PICKER NOVOSENSE_FASTHUB_URL NOVOSENSE_ADMIN_USERS NOVOSENSE_ADMIN_GROUP NOVOSENSE_SHARED_DIR NOVOSENSE_CADENCE_INDEX_DIR NOVOSENSE_TELEMETRY_DIR NOVOSENSE_SHARED_SKILLS_DIR NOVOSENSE_SKILL_SUBMISSIONS_DIR NOVOSENSE_FEEDBACK_DIR NOVOSENSE_PROJECT_SKILLS_DIR NOVOSENSE_NFS_POLLING NOVOSENSE_CHOKIDAR_INTERVAL NOVOSENSE_PORT_BASE NOVOSENSE_PORT_SPAN NOVOSENSE_BRIDGE_PORT_BASE NOVOSENSE_BRIDGE_PORT_SPAN NOVOSENSE_SIM_SCRATCH NOVOSENSE_EDA_PROFILES NOVOSENSE_EDA_PROFILE NOVOSENSE_EDA_ENV_SCRIPT NOVOSENSE_OCEAN_IDLE_TTL_SEC NOVOSENSE_SPECTRE_MAX_CONCURRENCY NOVOSENSE_SPECTRE_MAX_TIMEOUT_SEC NOVOSENSE_PORT NOVOSENSE_CANVAS_PORT NOVOSENSE_BRIDGE_PORT NOVOSENSE_DSH_PORT NOVOSENSE_DEFAULT_WORKSPACE NOVOSENSE_SITE_MODELS_PATCH NOVOSENSE_IME_DIR NOVOSENSE_FIREFOX_BIN", allowed_list, " ")
         for (i = 1; i <= n; i++) allowed[allowed_list[i]] = 1
       }
       {
@@ -1708,7 +1871,7 @@ prepare_shared() {
     configure_admin_group
   fi
   if [[ -n $admin_group ]]; then
-    for path in "$releases_dir" "$releases_root" "$shared_dir" "$shared_dir/shared-skills"; do
+    for path in "$releases_dir" "$releases_root" "$shared_dir" "$shared_dir/shared-skills" "$shared_dir/feedback" "$shared_dir/feedback/triage"; do
       owned_directory "$path" 2775
     done
     shared_mode "$site" 664
@@ -1717,120 +1880,17 @@ prepare_shared() {
       shared_mode "$shared_dir/site-models.patch.yml" 664
     fi
   else
-    owned_directory "$shared_dir/shared-skills" 0755
+    for path in "$shared_dir/shared-skills" "$shared_dir/feedback" "$shared_dir/feedback/triage"; do
+      owned_directory "$path" 0755
+    done
     chmod 0644 -- "$site"
   fi
 
   verify_site_shared_alignment "$site" "$shared_dir"
   prepare_simulation
 
-  # Collect current publisher plus all resolvable local/NIS admins from NOVOSENSE_ADMIN_USERS for ACLs.
-  local -a acl_users=("$current_user")
-  local -A acl_seen=(["$current_user"]=1)
-  local raw_admins="${site_vals[NOVOSENSE_ADMIN_USERS]:-}" admin_entry
-  raw_admins=${raw_admins//,/ }
-  for admin_entry in $raw_admins; do
-    [[ $admin_entry =~ ^[A-Za-z_][A-Za-z0-9._-]*$ ]] || continue
-    [[ -z ${acl_seen[$admin_entry]:-} ]] || continue
-    if id -u -- "$admin_entry" >/dev/null 2>&1; then
-      acl_users+=("$admin_entry")
-      acl_seen[$admin_entry]=1
-    else
-      log "WARNING: NOVOSENSE_ADMIN_USERS entry '$admin_entry' not found on this host; skipping ACL entry."
-    fi
-  done
-
-  local access_acl="" default_acl="" u
-  for u in "${acl_users[@]}"; do
-    access_acl+="${access_acl:+,}u:${u}:rwx"
-    default_acl+="${default_acl:+,}u:${u}:r-x"
-  done
-  local full_access_acl="u::rwx,g::rwx,o::rwx,${access_acl},m::rwx"
-  local full_default_acl="u::rwx,${default_acl},g::---,o::---,m::r-x"
-
-  local setfacl_err="" acl_supported facl_out expected_csv dir_gid
-  for path in "$shared_dir/skills-submissions" "$shared_dir/telemetry"; do
-    [[ ! -L $path ]] || die "refusing symlink: $path"
-    if [[ ! -e $path ]]; then mkdir -m 0700 -- "$path"; fi
-    [[ -d $path ]] || die "not a directory: $path"
-    if [[ -n $admin_group ]]; then
-      # These are the only world-writable objects. Require sticky + SGID, and
-      # never change another publisher's ACL, owner, group or mode.
-      if [[ -O $path ]]; then
-        if command -v setfacl >/dev/null; then
-          if ! setfacl_err=$(LC_ALL=C setfacl -b -k -- "$path" 2>&1); then
-            acl_unavailable "$setfacl_err" || die "failed to clear administrator ACL on $path: $setfacl_err"
-          fi
-        fi
-        if [[ $(stat -c %g -- "$path") != "$admin_gid" ]]; then chgrp -- "$admin_group" "$path"; fi
-        chmod 3777 -- "$path"
-      fi
-      [[ ,$admin_uids, == *",$(stat -c %u -- "$path"),"* && $(stat -c %g -- "$path") == "$admin_gid" &&
-         $(stat -c %a -- "$path") == 3777 ]] || die "unsafe sticky administrator directory: $path"
-      if command -v getfacl >/dev/null; then
-        if facl_out=$(LC_ALL=C getfacl -cp -- "$path" 2>&1); then
-          if grep -Eq '^(default:|user:[^:]|group:[^:])' <<<"$facl_out"; then
-            die "unexpected inherited or named ACL on $path; ask its owner to migrate it"
-          fi
-        else
-          acl_unavailable "$facl_out" || die "failed to verify ACL on $path: $facl_out"
-        fi
-      fi
-      continue
-    fi
-    [[ -O $path ]] || die "not a publisher-owned directory: $path"
-    acl_supported=yes
-    # Atomically replace access and default ACLs so revoked admins never retain stale read rights.
-    # On NFSv3 mounts without POSIX ACL support (ENOTSUP), allow SGID+sticky (3777) ONLY when the
-    # directory group is verified to contain no non-admin peers, and verify mode 3777 sticks.
-    if ! command -v setfacl >/dev/null; then
-      acl_supported=no
-    elif ! setfacl_err=$(LC_ALL=C setfacl --set="$full_access_acl" -- "$path" 2>&1); then
-      if acl_unavailable "$setfacl_err"; then
-        acl_supported=no
-      else
-        [[ -z $setfacl_err ]] || printf '%s\n' "$setfacl_err" >&2
-        die "failed to configure administrator access ACL on $path"
-      fi
-    elif ! setfacl_err=$(LC_ALL=C setfacl -d --set="$full_default_acl" -- "$path" 2>&1); then
-      if acl_unavailable "$setfacl_err"; then
-        acl_supported=no
-      else
-        [[ -z $setfacl_err ]] || printf '%s\n' "$setfacl_err" >&2
-        die "failed to configure default administrator read ACL on $path"
-      fi
-    fi
-
-    if [[ $acl_supported == no ]]; then
-      dir_gid=$(stat -c %g -- "$path")
-      verify_admin_group "$dir_gid" "$(IFS=,; printf '%s' "${acl_users[*]}")"
-      log "WARNING: filesystem at $path does not support POSIX ACL or setfacl is missing; verified private/admin group (gid $dir_gid), applying mode 3777 (SGID + sticky)."
-      chmod 3777 -- "$path" ||
-        die "failed to configure verified SGID+sticky (3777) fallback on $path"
-      [[ $(stat -c %a -- "$path" 2>/dev/null) == 3777 && $(stat -c %g -- "$path" 2>/dev/null) == "$dir_gid" ]] ||
-        die "failed to verify mode 3777 and group gid $dir_gid on $path after NFSv3 fallback"
-      continue
-    fi
-
-    command -v getfacl >/dev/null || die 'setfacl and getfacl are required to verify default administrator ACL'
-    chmod 01777 -- "$path"
-    facl_out=$(getfacl -p -- "$path" 2>/dev/null) || die "failed to verify ACL on $path"
-    expected_csv=$(IFS=,; printf '%s' "${acl_users[*]}")
-    for u in "${acl_users[@]}"; do
-      awk -F: -v user="$u" '$1 == "default" && $2 == "user" && $3 == user && $4 ~ /^r-x([[:space:]]|$)/ { found = 1 } END { exit !found }' <<<"$facl_out" ||
-        die "ACL verification failed on $path (missing exact default:user:${u}:r-x)"
-    done
-    # Ensure no stale/revoked named user entries remain in access or default ACLs.
-    awk -F: -v csv="$expected_csv" '
-      BEGIN { n = split(csv, a, ","); for (i = 1; i <= n; i++) ok[a[i]] = 1 }
-      $1 == "user" && $2 != "" && !($2 in ok) { bad = 1 }
-      $1 == "default" && $2 == "user" && $3 != "" && !($3 in ok) { bad = 1 }
-      END { exit bad }
-    ' <<<"$facl_out" || die "ACL verification failed on $path (unexpected stale user ACL entry remains)"
-    grep -Eq '^default:group::---' <<<"$facl_out" ||
-      die "ACL verification failed on $path (missing default:group::---)"
-    grep -Eq '^default:other::---' <<<"$facl_out" ||
-      die "ACL verification failed on $path (missing default:other::---)"
+  for path in "$shared_dir/skills-submissions" "$shared_dir/telemetry" "$shared_dir/feedback/inbox"; do
+    configure_dropbox_dir "$path"
   done
 
   install -m 0644 -- "$site" "$copy/config/site.env"

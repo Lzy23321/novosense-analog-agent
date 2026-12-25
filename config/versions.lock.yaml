@@ -22,3 +22,4 @@ plugins:
   dsh-context: "0.90.1"
   "@changfenhuang/dsh-genui": "0.18.2"
   novosense-svg-preview: "0.1.0"
+  novosense-feedback: "0.1.0"

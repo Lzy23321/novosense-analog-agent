@@ -32,7 +32,7 @@ code = replaceOnce(code, /\/\* @__PURE__ \*\/ \(0, react_jsx_runtime\.jsx\)\("a"
 code = replaceOnce(code, /\/\* @__PURE__ \*\/ \(0, react_jsx_runtime\.jsxs\)\("span", \{\s*className: Market_module_css_default\.version,\s*title: t\("versionHint"\),\s*children: \["v", version\]\s*\}\), /g, '', 'header version badge')
 
 // Hide core platform bundles from dshmarket's Installed tab, count, and grouping.
-const hideCore = 'name !== "novosense-brand" && name !== "novosense-account-admin"'
+const hideCore = 'name !== "novosense-brand" && name !== "novosense-account-admin" && name !== "novosense-feedback"'
 code = replaceOnce(
   code,
   /installedOtherCount = Object\.keys\(installed\)\.filter\(\(name\) => name !== selfName && !dependencyOnlyNames\.has\(name\)\)\.length;/g,

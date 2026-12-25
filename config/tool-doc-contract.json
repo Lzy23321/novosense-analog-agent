@@ -191,6 +191,18 @@
         "field",
         "editKind"
       ]
+    },
+    "feedback_collect_diagnostics": {
+      "docs": [
+        "plugins/novosense-feedback/skills-builtin/ns-bug-diagnose/SKILL.md"
+      ],
+      "internalParams": []
+    },
+    "feedback_prepare_report": {
+      "docs": [
+        "plugins/novosense-feedback/skills-builtin/ns-bug-diagnose/SKILL.md"
+      ],
+      "internalParams": []
     }
   },
   "retiredPhrases": [

@@ -425,7 +425,7 @@ build_plugin() (
       pkg.packageManager = "pnpm@" + process.argv[1];
       fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
     ' "$pnpm_version"
-    if [[ $name == novosense-analog-canvas || $name == novosense-skill-hub || $name == novosense-svg-preview ]]; then
+    if [[ $name == novosense-analog-canvas || $name == novosense-skill-hub || $name == novosense-svg-preview || $name == novosense-feedback ]]; then
       install_with_local_cache pnpm install --frozen-lockfile --ignore-scripts --fetch-retries=0 "${offline_args[@]}"
     else
       bounded pnpm install --frozen-lockfile --ignore-scripts "${offline_args[@]}"
@@ -535,6 +535,9 @@ NODE
     if [[ $name == novosense-skill-hub ]]; then
       [[ -f $archive/skills-builtin/ns-skill-creator-lite/SKILL.md && -f $archive/skills-builtin/ns-skill-creator/SKILL.md && -f $archive/skills-builtin/ns-skill-creator/scripts/run_eval.py ]] || die "$package is missing builtin ns-skill-creator skills"
     fi
+    if [[ $name == novosense-feedback ]]; then
+      [[ -f $archive/skills-builtin/ns-bug-diagnose/SKILL.md ]] || die "$package is missing builtin ns-bug-diagnose skill"
+    fi
     if [[ $name == novosense-sim ]]; then
       [[ -f $archive/templates/pdk-netlist.il && -f $archive/templates/novosense_cdf_engine.il ]] || die "$package is missing CDF/OCEAN templates"
       cmp -s "$archive/templates/novosense_cdf_engine.il" "$repo/patches/virtuoso-bridge/novosense_cdf_engine.il" || die "$package novosense_cdf_engine.il drifted from patches/virtuoso-bridge/novosense_cdf_engine.il"
@@ -622,7 +625,7 @@ build_genui() (
   ' "$version" "$genui_commit"
 )
 
-names=(dsh-better-sidebar dshmarket novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context @changfenhuang/dsh-genui novosense-svg-preview)
+names=(dsh-better-sidebar dshmarket novosense-design-library novosense-brand novosense-account-admin novosense-skill-hub novosense-sim novosense-analog-canvas dsh-context @changfenhuang/dsh-genui novosense-svg-preview novosense-feedback)
 archives=()
 for name in "${names[@]}"; do
   version=$(locked_plugin_version "$name")
@@ -674,6 +677,8 @@ const entries = [
     'Offline interactive charts and forms'],
   ['novosense-svg-preview', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-svg-preview',
     'Safe SVG preview and export'],
+  ['novosense-feedback', 'novosense', 'https://github.com/Lzy23321/novosense-analog-agent/tree/main/plugins/novosense-feedback',
+    'Local feedback, BUG diagnosis and admin triage'],
 ];
 const hostDeps = deps => Object.fromEntries(Object.entries(deps ?? {}).filter(([key]) => key.startsWith('@deepseek-ai/')));
 if (tarballs.length !== entries.length) throw new Error('Offline archive count differs from plugin list');

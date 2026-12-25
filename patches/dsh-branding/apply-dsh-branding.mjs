@@ -204,19 +204,19 @@ const changes = [
   ['dsh-client-ui-plugin-manager', 'lib/client.js', s => replaceOnce(
     hideVoiceBundles(s, true),
     '`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`,`@deepseek-ai/dsh-client-ui-environment`]);',
-    '`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`,`@deepseek-ai/dsh-client-ui-environment`,`novosense-brand`,`novosense-account-admin`,`dshmarket`]);',
+    '`@deepseek-ai/dsh-experimental-tool-worktree`,`@deepseek-ai/dsh-cua-mcp`,`@deepseek-ai/dsh-client-ui-environment`,`novosense-brand`,`novosense-account-admin`,`novosense-feedback`,`dshmarket`]);',
   )],
   ['dsh-official-bundles', 'lib/index.js', s => {
     s = hideVoiceBundles(s, false)
     s = replaceOnce(
       s,
       '\t"@deepseek-ai/dsh-tools",\n\t"@deepseek-ai/dsh-hmr"\n]);',
-      '\t"@deepseek-ai/dsh-tools",\n\t"@deepseek-ai/dsh-hmr",\n\t"novosense-brand",\n\t"novosense-account-admin",\n\t"dshmarket"\n]);',
+      '\t"@deepseek-ai/dsh-tools",\n\t"@deepseek-ai/dsh-hmr",\n\t"novosense-brand",\n\t"novosense-account-admin",\n\t"novosense-feedback",\n\t"dshmarket"\n]);',
     )
     return replaceOnce(
       s,
       '\t"@deepseek-ai/dsh-experimental-tool-worktree",\n\t"@deepseek-ai/dsh-cua-mcp",\n\t"@deepseek-ai/dsh-client-ui-environment"\n]);',
-      '\t"@deepseek-ai/dsh-experimental-tool-worktree",\n\t"@deepseek-ai/dsh-cua-mcp",\n\t"@deepseek-ai/dsh-client-ui-environment",\n\t"novosense-brand",\n\t"novosense-account-admin",\n\t"dshmarket"\n]);',
+      '\t"@deepseek-ai/dsh-experimental-tool-worktree",\n\t"@deepseek-ai/dsh-cua-mcp",\n\t"@deepseek-ai/dsh-client-ui-environment",\n\t"novosense-brand",\n\t"novosense-account-admin",\n\t"novosense-feedback",\n\t"dshmarket"\n]);',
     )
   }],
   ...['standard', 'ptc', 'cordis'].map(preset => ['dsh-web-app', `presets/${preset}.patch.yml`, disableWeb]),

@@ -287,6 +287,27 @@ features:
       - node patches/dsh-genui/verify.mjs
       - node patches/dsh-genui/verify-loader.mjs
       - ./scripts/verify quick
+  - id: novosense-feedback
+    name: 本地意见反馈、对话级 BUG 第一性原理诊断提报与管理员分诊排期面板
+    status: active
+    sources:
+      - plugins/novosense-feedback/src/index.ts
+      - plugins/novosense-feedback/src/host/storage.ts
+      - plugins/novosense-feedback/src/host/service.ts
+      - plugins/novosense-feedback/src/host/tools.ts
+      - plugins/novosense-feedback/src/host/routes.ts
+      - plugins/novosense-feedback/src/client/index.tsx
+      - plugins/novosense-feedback/skills-builtin/ns-bug-diagnose/SKILL.md
+    tests:
+      - plugins/novosense-feedback/tests/manifest.spec.ts
+      - plugins/novosense-feedback/tests/storage.spec.ts
+      - plugins/novosense-feedback/tests/tools-and-service.spec.ts
+      - plugins/novosense-feedback/tests/routes-and-client.spec.ts
+    docs:
+      - plugins/novosense-feedback/README.md
+      - plugins/novosense-feedback/docs/DETAIL.md
+    verify:
+      - ./scripts/verify quick
   - id: novosense-svg-preview
     name: 对话内 SVG 安全预览、放大与导出
     status: active

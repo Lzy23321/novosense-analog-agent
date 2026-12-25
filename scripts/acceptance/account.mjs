@@ -58,6 +58,22 @@ if (phase === 'mock') {
     assert.match(await get('/favicon.svg'), /<svg/)
     assert.equal(state.bound, false)
     assert.equal((await account('verifyAndBind', { apiKey: testKey(user) })).data.ok, true)
+    const fbStatus = (await post('/api/novosense-feedback/getStatus')).data
+    assert.equal(fbStatus.username, user)
+    assert.equal(fbStatus.isAdmin, state.isAdmin)
+    assert.equal(fbStatus.configured, true)
+    if (!state.isAdmin) {
+      const denied = await post('/api/novosense-feedback/admin/list', {}, 403)
+      assert.equal(denied.error.code, 'errForbidden')
+      const created = await post('/api/novosense-feedback/submit', {
+        type: 'bug_direct',
+        category: 'eda_sim',
+        title: 'Spectre Monte Carlo 启动异常',
+        body: '扫角阶段子进程退出码 134，请求排查环境配置。',
+      })
+      assert.equal(created.ok, true)
+      assert.equal(created.data.ticket.reporter, user)
+    }
   } else {
     assert.equal(state.bound, true)
     assert.equal(state.keyTail, testKey(user).slice(-4))

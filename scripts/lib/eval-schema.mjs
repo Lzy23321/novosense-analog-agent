@@ -46,6 +46,8 @@ export const NOVOSENSE_TOOL_CATALOG = [
   { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_save', headlessAvailable: false, label: '保存画布 (canvas_save)', source: 'plugins/novosense-analog-canvas', description: '为已配对画布命名并保存为本地 .icproj.json 工程文件（与 UI 复用同一保存事务与排队门禁）' },
   { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_export', headlessAvailable: false, label: '导出画布 (canvas_export)', source: 'plugins/novosense-analog-canvas', description: '导出 SVG、SPICE/Spectre 网表或 eda-source/v3 结构化原理图（按调用者目录隔离并防并发覆盖）' },
   { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_describe', headlessAvailable: false, label: '查询画布契约 (canvas_describe)', source: 'plugins/novosense-analog-canvas', description: '按工具名、动作或编辑类型查询离线画布参数契约' },
+  { group: '意见反馈与 BUG 诊断工具（novosense-feedback）', id: 'feedback_collect_diagnostics', headlessAvailable: false, label: '采集诊断环境 (feedback_collect_diagnostics)', source: 'plugins/novosense-feedback', description: '只读采集当前底座版本、插件清单与运行日志尾部用于 BUG 根因定位' },
+  { group: '意见反馈与 BUG 诊断工具（novosense-feedback）', id: 'feedback_prepare_report', headlessAvailable: false, label: '生成 BUG 草稿 (feedback_prepare_report)', source: 'plugins/novosense-feedback', description: '按第一性原理归因生成待人工确认的 BUG 报告草稿并弹窗，绝不直写反馈箱' },
 ]
 
 export const ALL_TOOL_CATALOG = [...DSH_BUILTIN_TOOL_CATALOG, ...NOVOSENSE_TOOL_CATALOG]

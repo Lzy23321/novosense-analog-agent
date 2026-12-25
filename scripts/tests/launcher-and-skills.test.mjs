@@ -291,7 +291,7 @@ function prepareDsh(base, web = 'env > "$HOME/child.env"\nsleep 0.2') {
   fs.mkdirSync(path.join(base, 'runtime/node/bin'), { recursive: true });
   fs.symlinkSync(process.execPath, path.join(base, 'runtime/node/bin/node'));
   write(path.join(base, 'runtime/pnpm/bin/pnpm'), '#!/bin/sh\nexit 0\n', 0o700);
-  const bundles = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context', '@changfenhuang/dsh-genui', 'novosense-svg-preview'];
+  const bundles = ['dsh-better-sidebar', 'dshmarket', 'novosense-design-library', 'novosense-brand', 'novosense-account-admin', 'novosense-skill-hub', 'novosense-sim', 'novosense-analog-canvas', 'dsh-context', '@changfenhuang/dsh-genui', 'novosense-svg-preview', 'novosense-feedback'];
   const plugins = bundles.map(name => ({ name, version: '1', tarball: './tarballs/' + name.replace(/^@/, '').replace('/', '-') + '.tgz' }));
   for (const { tarball } of plugins) write(path.join(base, 'plugins-offline', tarball), '');
   write(path.join(base, 'plugins-offline/installed-manifest.json'), JSON.stringify({ plugins }));
@@ -310,10 +310,10 @@ test('sync-plugins passes the scoped GenUI package as one named local archive an
   run(script('novalab'), sync, env);
   const args = fs.readFileSync(path.join(home, 'plugin-args'), 'utf8').trim().split('\n');
   assert.deepEqual(args.slice(0, 6), ['plugin', '--profile', 'web', 'add', '--offline', '--ignore-scripts']);
-  assert.equal(args.length, 17);
+  assert.equal(args.length, 18);
   assert.ok(!args.some(arg => arg.startsWith('novosense-prompt-polish@')));
   const offline = path.join(base, 'plugins-offline');
-  for (const name of ['@changfenhuang/dsh-genui', 'novosense-svg-preview']) {
+  for (const name of ['@changfenhuang/dsh-genui', 'novosense-svg-preview', 'novosense-feedback']) {
     const file = name === '@changfenhuang/dsh-genui' ? 'changfenhuang-dsh-genui' : name;
     assert.ok(args.includes(name + '@file:' + path.join(offline, 'tarballs', file + '.tgz')));
   }
@@ -758,18 +758,21 @@ test('cluster uses isolated bundled Python with site authority and no DSH setup'
 test('DSH takes simulation from literal site root while preserving personal shared directory overrides', t => {
   const { base, home, env } = launcherFixture(t);
   prepareDsh(base);
-  write(path.join(home, '.novalab/user.env'), 'NOVOSENSE_SHARED_DIR=/personal\nNOVOSENSE_SIMULATION_DIR=/personal\n');
+  write(path.join(home, '.novalab/user.env'), 'NOVOSENSE_SHARED_DIR=/personal\nNOVOSENSE_SIMULATION_DIR=/personal\nNOVOSENSE_FEEDBACK_DIR=/personal-fb\n');
   const launch = () => {
     run(script('novalab'), ['--base', base, 'start', '--foreground', '--workspace', home], {
-      ...env, NOVOSENSE_SIMULATION_DIR: '/caller', NOVOSENSE_SIM_SCRATCH: path.join(home, 'scratch'),
+      ...env, NOVOSENSE_SIMULATION_DIR: '/caller', NOVOSENSE_FEEDBACK_DIR: '/caller-fb', NOVOSENSE_SIM_SCRATCH: path.join(home, 'scratch'),
     });
     return fs.readFileSync(path.join(home, 'child.env'), 'utf8');
   };
-  assert.doesNotMatch(launch(), /^NOVOSENSE_SIMULATION_DIR=/m);
+  const noSite = launch();
+  assert.doesNotMatch(noSite, /^NOVOSENSE_SIMULATION_DIR=/m);
+  assert.doesNotMatch(noSite, /^NOVOSENSE_FEEDBACK_DIR=/m);
   write(path.join(base, 'config/site.env'), 'NOVOSENSE_SHARED_DIR=/site\nNOVOSENSE_SIMULATION_DIR=/ignored\n');
   const child = launch();
   assert.match(child, /^NOVOSENSE_SHARED_DIR=\/personal$/m);
   assert.match(child, /^NOVOSENSE_SIMULATION_DIR=\/site\/simulation$/m);
+  assert.match(child, /^NOVOSENSE_FEEDBACK_DIR=\/site\/feedback$/m);
 });
 
 test('NOVOSENSE_EDA_PROFILES is site-only without $HOME expansion while NOVOSENSE_EDA_PROFILE allows user/env override', t => {

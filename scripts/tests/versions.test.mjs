@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { baseDir, lockedValue } from './test-environment.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
-const plugins = ['brand', 'account-admin', 'design-library', 'skill-hub', 'sim', 'analog-canvas', 'svg-preview'].map(id => `novosense-${id}`);
+const plugins = ['brand', 'account-admin', 'design-library', 'skill-hub', 'sim', 'analog-canvas', 'svg-preview', 'feedback'].map(id => `novosense-${id}`);
 const runtimeKeys = ['node', 'pnpm', 'dsh', 'python', 'firefox', 'firefoxLang', 'analogCanvas', 'analogCanvasCommit', 'dshGenuiCommit', 'dshGenuiOfflineSha256', 'dshGenuiPatchDir'];
 
 function fixture(context, scripts) {
@@ -77,9 +77,9 @@ if (process.env.NOVOSENSE_TEST_MODE === 'release') {
     execFileSync('sha256sum', ['--check', '--strict', '--quiet', 'SHA256SUMS'], { cwd: offline, timeout: 30000 });
     const installed = JSON.parse(readFileSync(join(offline, 'installed-manifest.json'), 'utf8')).plugins;
     const catalog = JSON.parse(readFileSync(join(offline, 'plugins.json'), 'utf8'));
-    assert.equal(installed.length, 11);
+    assert.equal(installed.length, 12);
     assert.equal(catalog.count, 8);
-    assert.deepEqual(catalog.plugins, installed.filter(p => !['dshmarket', 'novosense-account-admin', 'novosense-brand'].includes(p.name)));
+    assert.deepEqual(catalog.plugins, installed.filter(p => !['dshmarket', 'novosense-account-admin', 'novosense-brand', 'novosense-feedback'].includes(p.name)));
     assert.deepEqual(installed.map(p => p.name).sort(), [
       ...plugins, '@changfenhuang/dsh-genui', 'dshmarket', 'dsh-better-sidebar', 'dsh-context',
     ].sort());
@@ -103,7 +103,7 @@ if (process.env.NOVOSENSE_TEST_MODE === 'release') {
         assert.doesNotMatch(entries, /skills-builtin\/ns-prompt-polish\//);
       }
       for (const file of ['lib/index.js', 'lib/client.js']) {
-        const bundled = execFileSync('tar', ['-xzOf', join(offline, tarball), `package/${file}`], { timeout: 10000, encoding: 'utf8' });
+        const bundled = execFileSync('tar', ['-xzOf', join(offline, tarball), `package/${file}`], { timeout: 10000, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
         const fresh = readFileSync(join(repo, 'plugins', name, file), 'utf8');
         const normalize = text => name === 'novosense-design-library' && file === 'lib/client.js'
           ? text.replace(/^(\s*\/\/ \\0clv-css:)\/[^\n]+\/novosense-design-library\/src\/client\/styles\.css\.mjs$/m, '$1styles.css.mjs')

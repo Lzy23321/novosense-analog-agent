@@ -160,7 +160,7 @@ test('shared and nested skill symlinks are rejected without moving current or ov
   const { root, shared, live, current, release, deploy } = fixture(t);
   const victim = join(root, 'victim');
   mkdirSync(victim, { mode: 0o700 });
-  for (const name of ['', 'shared-skills', 'skills-submissions', 'telemetry', 'simulation', 'site.env']) {
+  for (const name of ['', 'shared-skills', 'skills-submissions', 'telemetry', 'simulation', 'feedback', 'site.env']) {
     const link = join(shared, name);
     symlinkSync(victim, link);
     const result = release('bad');
@@ -484,6 +484,7 @@ test('independently built offline plugins enforce the same administrator and NSS
   const canonical = policy(source('skill-hub/src/shared/admin-group.ts'));
   assert.ok(canonical);
   assert.equal(policy(source('account-admin/src/host/telemetry.ts')), canonical);
+  assert.equal(policy(source('feedback/src/host/admin-group.ts')), canonical);
 });
 
 function managed(t) {
@@ -924,4 +925,24 @@ exec /bin/rm "$@"
   assert.doesNotMatch(res.stderr, /failed at line/);
   assert.equal(readlinkSync(join(releases, 'candidate')), 'releases/v1');
   assert.equal(existsSync(join(releases, 'releases/v1/manifest/BASE_MARKER')), true);
+});
+
+test('legacy site without feedback stays read-only on --stage and initializes feedback dirs on --promote', t => {
+  const { shared, releases, base, deploy } = fixture(t);
+  deploy('v1');
+  rmSync(join(shared, 'feedback'), { recursive: true, force: true });
+  assert.equal(existsSync(join(shared, 'feedback')), false);
+  const stageRes = spawnSync('bash', [script, '--source', base, '--releases-dir', releases, '--release-id', 'v2', '--stage', '--sync-builtin-skills', 'auto'], {
+    encoding: 'utf8', timeout: 15000,
+  });
+  assert.equal(stageRes.status, 0, stageRes.stderr);
+  assert.equal(existsSync(join(shared, 'feedback')), false, '--stage must remain read-only');
+  const promoteRes = spawnSync('bash', [script, '--releases-dir', releases, '--promote', '--sync-builtin-skills', 'auto'], {
+    encoding: 'utf8', timeout: 15000,
+  });
+  assert.equal(promoteRes.status, 0, promoteRes.stderr);
+  assert.equal(existsSync(join(shared, 'feedback', 'inbox')), true, '--promote must initialize feedback/inbox');
+  assert.equal(existsSync(join(shared, 'feedback', 'triage')), true, '--promote must initialize feedback/triage');
+  assert.equal(statSync(join(shared, 'feedback', 'inbox')).mode & 0o1007, 0o1007);
+  assert.equal(statSync(join(shared, 'feedback', 'triage')).mode & 0o022, 0);
 });
