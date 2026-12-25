@@ -12,6 +12,8 @@ export interface CanvasSessionRecord {
   defaultLibraryPath?: string
   detached: boolean
   ownerGeneration?: number
+  createdAt: number
+  lastActiveAt: number
   state: EditorLiveState
   iframe: HTMLIFrameElement | null
   stopBridge?: () => void
@@ -132,6 +134,26 @@ export class CanvasSessionManager {
     return this.dirtySessions().length > 0
   }
 
+  touch(editorInstanceId: string, now = Date.now()) {
+    const record = this.sessions.get(editorInstanceId)
+    if (!record) return
+    record.lastActiveAt = now
+  }
+
+  touchSession(sessionId: string, now = Date.now()) {
+    for (const record of this.sessions.values()) {
+      if (record.sessionId === sessionId) record.lastActiveAt = now
+    }
+  }
+
+  backgroundDirtySessions(excludeSessions: ReadonlySet<string>) {
+    return this.list().filter(item =>
+      !excludeSessions.has(item.sessionId) &&
+      !item.detached &&
+      (item.state.dirty || item.state.unsafe || item.state.pendingEdits),
+    )
+  }
+
   register(input: {
     editorInstanceId: string
     sessionId: string
@@ -144,9 +166,11 @@ export class CanvasSessionManager {
     dirty?: boolean
     ownerGeneration?: number
   }): CanvasSessionRecord {
+    const now = Date.now()
     const existing = this.sessions.get(input.editorInstanceId)
     const entrySurface: EntrySurface = input.sessionId === STANDALONE_SESSION_ID ? 'main' : 'sidebar'
     if (existing) {
+      existing.lastActiveAt = now
       if (existing.tabId !== input.tabId) {
         this.tabIndex.delete(this.tabKey(existing.sessionId, existing.tabId))
         existing.tabId = input.tabId
@@ -175,6 +199,8 @@ export class CanvasSessionManager {
       defaultLibraryPath: input.defaultLibraryPath,
       detached: input.detached ?? false,
       ownerGeneration: input.ownerGeneration,
+      createdAt: now,
+      lastActiveAt: now,
       state: {
         ...initialState(input.title ?? ''),
         filePath: input.filePath ?? null,
@@ -268,7 +294,10 @@ export class CanvasSessionManager {
             reply({ status: 'cancelled' })
           }
         }
-        else if (message.type === 'state') this.updateState(editorInstanceId, message.state)
+        else if (message.type === 'state') {
+          if (message.ownerGeneration !== undefined) record.ownerGeneration = message.ownerGeneration
+          this.updateState(editorInstanceId, message.state)
+        }
       })
     }
     return frame

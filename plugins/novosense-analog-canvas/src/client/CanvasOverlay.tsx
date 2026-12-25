@@ -32,6 +32,8 @@ function GuardDialog({ prompt, coordinator, locale }: { prompt: GuardPrompt; coo
   const onCancel = () => {
     if (prompt.busy) return
     if (prompt.kind === 'leave-main') coordinator.dismissLeavePrompt()
+    else if (prompt.kind === 'background-dirty') coordinator.dismissBackgroundDirtyPrompt()
+    else if (prompt.kind === 'conflict-move') coordinator.dismissConflictPrompt()
     else coordinator.continueEditingPrompt()
   }
 
@@ -64,6 +66,106 @@ function GuardDialog({ prompt, coordinator, locale }: { prompt: GuardPrompt; coo
             onClick={() => coordinator.continueEditingPrompt()}>{text.continueEditing}</button>
           <button type="button" className="ns-canvas-button ns-canvas-danger" disabled={busy}
             onClick={() => void coordinator.discardAndClosePrompt()}>{text.discardAndClose}</button>
+        </div>
+      </div>
+    </dialog>, document.body)
+  }
+
+  if (prompt.kind === 'conflict-move') {
+    const {
+      owner, projectTitle, projectName, sourceLabel, sourceKind, inCurrentPage,
+      dirty, bound, paired, agentBusy, standaloneActive, defaultLibraryPath,
+      canNavigateSource, busy, error, customError, filePath,
+    } = prompt
+    const displayName = projectTitle || text.untitled
+    const source = sourceLabel || (sourceKind === 'main' ? text.standaloneWorkbench : text.otherSession)
+    const description = standaloneActive
+      ? formatMessage(text.conflictMoveStandaloneDesc, { name: displayName, source })
+      : agentBusy
+        ? formatMessage(text.conflictMoveBusyDesc, { name: displayName, source })
+        : dirty
+          ? formatMessage(text.conflictMoveDirtyDesc, { name: displayName, source })
+          : formatMessage(text.conflictMoveCleanDesc, { name: displayName, source })
+    const errorText = customError || (error ? text[error] : undefined)
+    const previewPath = bound && filePath
+      ? filePath
+      : `${defaultLibraryPath}/${(projectName.trim() || displayName)}/`
+    const canMove = !standaloneActive && !agentBusy
+
+    return createPortal(<dialog className="ns-canvas-base ns-canvas-dialog ns-canvas-guard-dialog" ref={dialog} aria-labelledby={titleId}
+      onCancel={event => { event.preventDefault(); onCancel() }}
+      onClick={event => { if (event.target === event.currentTarget) onCancel() }}>
+      <div className="ns-canvas-picker">
+        <header className="ns-canvas-row">
+          <h2 className="ns-canvas-title" id={titleId}>{text.conflictMoveTitle}</h2>
+        </header>
+        <p className="ns-canvas-guard-desc">{description}</p>
+        {canMove && paired && <p className="ns-canvas-guard-note">{text.conflictMovePairedHint}</p>}
+        {canMove && !inCurrentPage && <p className="ns-canvas-guard-note">{text.conflictMoveExternalWindowHint}</p>}
+        {canMove && dirty && !bound && <label className="ns-canvas-field">{text.projectNameLabel}
+          <input className="ns-canvas-input" value={projectName} disabled={busy}
+            placeholder={text.projectNamePlaceholder}
+            onChange={event => coordinator.setPromptProjectName(owner.editorInstanceId, event.currentTarget.value)} />
+        </label>}
+        {canMove && dirty && <div className="ns-canvas-subhint" title={previewPath}>{formatMessage(text.saveLocationHint, { path: previewPath })}</div>}
+        {errorText && <div className="ns-canvas-error" role="alert">{errorText}</div>}
+        <div className="ns-canvas-guard-actions">
+          {canMove && <button type="button" className="ns-canvas-button ns-canvas-primary" disabled={busy}
+            onClick={() => void coordinator.confirmConflictMove()}>
+            {busy ? text.moving : dirty ? text.saveAndMoveHere : text.moveHere}
+          </button>}
+          {canNavigateSource && <button type="button" className="ns-canvas-button" disabled={busy}
+            onClick={() => coordinator.jumpToConflictSource()}>{text.goToSource}</button>}
+          <button type="button" className="ns-canvas-button" disabled={busy}
+            onClick={() => coordinator.dismissConflictPrompt()}>{canMove ? text.cancel : text.close}</button>
+        </div>
+      </div>
+    </dialog>, document.body)
+  }
+
+  if (prompt.kind === 'background-dirty') {
+    const { items, projectNames, busy } = prompt
+    const description = formatMessage(text.backgroundDirtyDesc, { count: items.length })
+
+    return createPortal(<dialog className="ns-canvas-base ns-canvas-dialog ns-canvas-guard-dialog" ref={dialog} aria-labelledby={titleId}
+      onCancel={event => { event.preventDefault(); onCancel() }}
+      onClick={event => { if (event.target === event.currentTarget) onCancel() }}>
+      <div className="ns-canvas-picker">
+        <header className="ns-canvas-row">
+          <h2 className="ns-canvas-title" id={titleId}>{text.backgroundDirtyTitle}</h2>
+        </header>
+        <p className="ns-canvas-guard-desc">{description}</p>
+        <div className="ns-canvas-guard-items">
+          {items.map(item => {
+            const displayName = item.projectTitle || text.untitled
+            const currentName = projectNames[item.editorInstanceId] ?? item.projectTitle
+            const errorText = item.customError || (item.error ? text[item.error] : undefined)
+            const sourceText = item.sourceLabel || (item.sessionId === STANDALONE_SESSION_ID ? text.standaloneWorkbench : text.otherSession)
+            const previewPath = item.bound && item.filePath
+              ? item.filePath
+              : `${item.defaultLibraryPath}/${(currentName.trim() || displayName)}/`
+            return <div className="ns-canvas-guard-item" key={item.editorInstanceId}>
+              <div className="ns-canvas-guard-item-header">
+                <div className="ns-canvas-guard-name">{displayName}</div>
+                <button type="button" className="ns-canvas-button" disabled={busy}
+                  onClick={() => coordinator.inspectBackgroundDirtyItem(item)}>{text.viewCanvas}</button>
+              </div>
+              <div className="ns-canvas-subhint">{formatMessage(text.sourceLabelPrefix, { source: sourceText })}</div>
+              {!item.bound && <label className="ns-canvas-field">{text.projectNameLabel}
+                <input className="ns-canvas-input" value={currentName} disabled={busy}
+                  placeholder={text.projectNamePlaceholder}
+                  onChange={event => coordinator.setPromptProjectName(item.editorInstanceId, event.currentTarget.value)} />
+              </label>}
+              <div className="ns-canvas-subhint" title={previewPath}>{formatMessage(text.saveLocationHint, { path: previewPath })}</div>
+              {errorText && <div className="ns-canvas-error" role="alert">{errorText}</div>}
+            </div>
+          })}
+        </div>
+        <div className="ns-canvas-guard-actions">
+          <button type="button" className="ns-canvas-button ns-canvas-primary" disabled={busy}
+            onClick={() => void coordinator.saveAndCloseBackgroundDirty()}>{busy ? text.saving : text.saveAndCloseAll}</button>
+          <button type="button" className="ns-canvas-button" disabled={busy}
+            onClick={() => coordinator.dismissBackgroundDirtyPrompt()}>{text.notNow}</button>
         </div>
       </div>
     </dialog>, document.body)

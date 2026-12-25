@@ -43,6 +43,7 @@ export const NOVOSENSE_TOOL_CATALOG = [
   { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_open', headlessAvailable: false, label: '打开/检查画布 (canvas_open)', source: 'plugins/novosense-analog-canvas', description: '主会话打开或新建并配对画布；子助手静默检查配对就绪状态' },
   { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_read', headlessAvailable: false, label: '读取画布 (canvas_read)', source: 'plugins/novosense-analog-canvas', description: '读取电路上下文、引脚/连通性、ERC 校验或网表并建立版本基线' },
   { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_edit', headlessAvailable: false, label: '编辑画布 (canvas_edit)', source: 'plugins/novosense-analog-canvas', description: '批量放置连线或执行结构事务（受 FIFO 排队与乐观版本锁保护）' },
+  { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_save', headlessAvailable: false, label: '保存画布 (canvas_save)', source: 'plugins/novosense-analog-canvas', description: '为已配对画布命名并保存为本地 .icproj.json 工程文件（与 UI 复用同一保存事务与排队门禁）' },
   { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_export', headlessAvailable: false, label: '导出画布 (canvas_export)', source: 'plugins/novosense-analog-canvas', description: '导出 SVG、SPICE/Spectre 网表或 eda-source/v3 结构化原理图（按调用者目录隔离并防并发覆盖）' },
   { group: '模拟电路画布工具（novosense-analog-canvas）', id: 'canvas_describe', headlessAvailable: false, label: '查询画布契约 (canvas_describe)', source: 'plugins/novosense-analog-canvas', description: '按工具名、动作或编辑类型查询离线画布参数契约' },
 ]

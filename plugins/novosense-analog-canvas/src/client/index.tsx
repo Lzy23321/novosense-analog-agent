@@ -5,7 +5,7 @@ import { CanvasClient } from './canvas-client.ts'
 import { CanvasOverlay } from './CanvasOverlay.tsx'
 import { CanvasPanel } from './CanvasPanel.tsx'
 import { CanvasSessionManager } from './canvas-session-manager.ts'
-import { getOptionalService, type ClientContext, type LayoutService, type Sidebar, type ViewerProps } from './client-context.ts'
+import { getOptionalService, type ClientContext, type LayoutService, type SessionsService, type Sidebar, type SidebarRightService, type UiWorkspaceService, type ViewerProps } from './client-context.ts'
 import { CloseCoordinator } from './close-coordinator.ts'
 import { errorKey, messages, pluginId, registerLocale, useMessages, type Message } from './locales.ts'
 import { StandaloneCanvasPage } from './StandaloneCanvasPage.tsx'
@@ -78,13 +78,49 @@ export function apply(ctx: ClientContext): void {
 
   let layoutService: LayoutService | undefined
   let sidebarService: Sidebar | undefined
+  let sidebarRightService: SidebarRightService | undefined
+  let sessionsService: SessionsService | undefined
+  let uiWorkspaceService: UiWorkspaceService | undefined
   let sidebarClient: CanvasClient | undefined
   let workspaceRef: StandaloneWorkspace | undefined
+
+  const getForegroundSessionId = (): string | null => {
+    const activePanelId = layoutService?.panelInfo?.getSnapshot().activePanelId ?? null
+    if (activePanelId === pluginId) return STANDALONE_SESSION_ID
+    if (activePanelId !== null) return null
+    return sidebarRightService?.mounted?.getSnapshot() ?? null
+  }
+
+  const describeSession = (targetSessionId: string): string | undefined => {
+    if (targetSessionId === STANDALONE_SESSION_ID) return messages(ctx.locale).standaloneWorkbench
+    const summary = sessionsService?.list?.getSnapshot().byId?.[targetSessionId]
+    return summary?.displayTitle || summary?.title || undefined
+  }
+
+  const isSessionRunning = (targetSessionId: string): boolean => {
+    if (targetSessionId === STANDALONE_SESSION_ID) return false
+    const byId = sessionsService?.list?.getSnapshot().byId
+    if (!byId) return false
+    if (byId[targetSessionId]?.running === true) return true
+    const visited = new Set<string>()
+    for (const entry of Object.values(byId)) {
+      if (!entry?.running || !entry.parentId) continue
+      visited.clear()
+      let cursor: string | undefined = entry.parentId
+      while (cursor && !visited.has(cursor)) {
+        if (cursor === targetSessionId) return true
+        visited.add(cursor)
+        cursor = byId[cursor]?.parentId
+      }
+    }
+    return false
+  }
 
   const coordinator = new CloseCoordinator(sessions, {
     removeMainTab: tabId => workspaceRef?.removeTab(tabId),
     focusMainTab: tabId => workspaceRef?.select(tabId),
     returnToMainPanel: () => layoutService?.selectPanel(pluginId),
+    findMainTabByInstance: editorInstanceId => workspaceRef?.findTabByInstance(editorInstanceId),
     reopenSidebarTab: (sessionId, editorInstanceId, title) => {
       sidebarService?.openTab({
         type: pluginId,
@@ -93,7 +129,19 @@ export function apply(ctx: ClientContext): void {
         meta: { editorInstanceId },
       }, { sessionId })
     },
+    closeSidebarTab: (sessionId, tabId) => {
+      if (sidebarService?.closeTab) sidebarService.closeTab(tabId, { sessionId })
+      else sidebarRightService?.closeIn?.(sessionId, tabId)
+    },
+    navigateToSession: sessionId => {
+      layoutService?.selectPanel(null)
+      uiWorkspaceService?.openSession?.(sessionId)
+    },
+    describeSession,
+    isSessionRunning,
+    getForegroundSessionId,
   })
+  ctx.effect(() => sessions.onStateChange(record => coordinator.onSessionStateChange(record)), `${pluginId}: session-state-watch`)
   ctx.effect(() => () => coordinator.dispose(), `${pluginId}: coordinator`)
 
   const workspace = new StandaloneWorkspace(ctx, sessions, coordinator)
@@ -112,11 +160,21 @@ export function apply(ctx: ClientContext): void {
     name: 'shell.overlay', id: `${pluginId}-overlay`, locale: pluginId,
   }, () => <CanvasOverlay sessions={sessions} coordinator={coordinator} getClient={getClient} locale={ctx.locale} />))
 
+  let lastForeground = getForegroundSessionId()
+  const syncForeground = () => {
+    const next = getForegroundSessionId()
+    if (next === lastForeground) return
+    const prev = lastForeground
+    lastForeground = next
+    coordinator.notifyForegroundChange(next, prev)
+  }
+
   ctx.inject(['layout'], scope => {
     const layout = scope?.layout
     if (!layout?.panelInfo) return
     layoutService = layout
     let previous = layout.panelInfo.getSnapshot().activePanelId
+    syncForeground()
     scope.effect(() => {
       const unsub = layout.panelInfo.subscribe(() => {
         const next = layout.panelInfo.getSnapshot().activePanelId
@@ -124,6 +182,7 @@ export function apply(ctx: ClientContext): void {
           void coordinator.handleMainPanelLeave()
         }
         previous = next
+        syncForeground()
       })
       return () => {
         unsub()
@@ -134,10 +193,41 @@ export function apply(ctx: ClientContext): void {
 
   ctx.inject(['sidebarRight'], scope => {
     const sidebarRight = scope?.sidebarRight
-    if (!sidebarRight?.registerCloseHandler) return
-    scope.effect(() => sidebarRight.registerCloseHandler(pluginId, (sessionId, record) => {
-      void coordinator.requestCloseByTab(sessionId, record.id, 'sidebar')
-    }), `${pluginId}: sidebar-close-handler`)
+    if (!sidebarRight) return
+    sidebarRightService = sidebarRight
+    syncForeground()
+    scope.effect(() => () => {
+      if (sidebarRightService === sidebarRight) sidebarRightService = undefined
+    }, `${pluginId}: sidebar-right-cleanup`)
+    if (sidebarRight.registerCloseHandler) {
+      scope.effect(() => sidebarRight.registerCloseHandler(pluginId, (sessionId, record) => {
+        void coordinator.requestCloseByTab(sessionId, record.id, 'sidebar')
+      }), `${pluginId}: sidebar-close-handler`)
+    }
+    if (sidebarRight.mounted) {
+      scope.effect(() => sidebarRight.mounted!.subscribe(syncForeground), `${pluginId}: sidebar-mounted-watch`)
+    }
+  })
+
+  ctx.inject(['sessions'], scope => {
+    const listService = scope?.sessions
+    if (!listService) return
+    sessionsService = listService
+    scope.effect(() => () => {
+      if (sessionsService === listService) sessionsService = undefined
+    }, `${pluginId}: sessions-cleanup`)
+    if (listService.list) {
+      scope.effect(() => listService.list!.subscribe(() => coordinator.onSessionsListChange()), `${pluginId}: sessions-watch`)
+    }
+  })
+
+  ctx.inject(['uiWorkspace'], scope => {
+    const uiWorkspace = scope?.uiWorkspace
+    if (!uiWorkspace) return
+    uiWorkspaceService = uiWorkspace
+    scope.effect(() => () => {
+      if (uiWorkspaceService === uiWorkspace) uiWorkspaceService = undefined
+    }, `${pluginId}: ui-workspace-cleanup`)
   })
 
   ctx.inject(['betterSidebar'], scope => {

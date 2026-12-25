@@ -51,7 +51,11 @@ export function errorKey(error: unknown, fallback: Message): Message {
     case 'WORKSPACE_REQUIRED': return 'sessionRequired'
     case 'POPUP_BLOCKED': return 'popupBlocked'
     case 'HANDOFF_BUSY':
-    case 'EDITOR_BUSY': return 'busy'
+    case 'EDITOR_BUSY':
+    case 'EDITOR_PAIRED':
+    case 'INSTANCE_STALE': return 'busy'
+    case 'EDITOR_DISCONNECTED': return 'loadFailed'
+    case 'STANDALONE_ACTIVE': return 'detached'
     case 'CANVAS_DISABLED': return 'disabled'
     default: return fallback
   }

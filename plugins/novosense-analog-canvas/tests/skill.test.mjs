@@ -139,3 +139,8 @@ test('the Canvas editor applies both inverter batches and reports the intended n
   expect(part('PIN_IN').cellTerminal.direction).toBe('input')
   expect(part('PIN_OUT').cellTerminal.direction).toBe('output')
 }, 20_000)
+
+test('the Canvas skill documents naming and saving finished schematics with canvas_save', () => {
+  expect(skill).toContain('canvas_save')
+  expect(skill).toContain('projectName')
+})

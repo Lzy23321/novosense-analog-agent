@@ -8,29 +8,30 @@ metadata:
 ---
 # 模拟电路画布绘制与检查
 
-Analog Canvas 是 DSH 的离线原理图编辑器。会话画布保存在工作区的 `.analog-canvas` 或用户选择的文件中；左侧主页面可独立作图（默认 `~/AnalogCanvas`），聊天工具只访问本会话画布，不跨会话接管独立工作台。
+Analog Canvas 是 DSH 离线原理图编辑器。会话画布默认存在工作区 `.analog-canvas`，左侧主页面可独立作图（默认 `~/AnalogCanvas`）；聊天工具仅访问本会话画布。
 
 ## 1. 边界与防走弯路
 
 - 画布不同步到 Virtuoso；查连接用 `virtuoso_list_instances` / `virtuoso_check_connection`。
 - 高级动作参数按 `action` 查 `canvas_describe`。
-- **视觉检查**：导出 `svg` 后直接调 `capture_screenshot(source="svg", svg_path=...)` 查遮挡与标注，不用 bash 转图或启浏览器；截图不代替连通性检查。
+- **视觉检查**：导出 `svg` 后调 `capture_screenshot(source="svg", svg_path=...)` 查遮挡标注，勿用 bash 转图；截图不代连通性检查。
 
 ## 2. 标准 3 步高效绘图法
 
 1. **连接画布并确认目标实例**
    - 先调 `canvas_status` 看 `data.editors`。无画布时用 `canvas_open`；只有一张且目标明确时直接选它。
-   - **主会话有 2 张及以上画布或目标不明时**，用 `ask_user_question` 展示选项：`fileName`/`projectTitle`（缺失写「未命名画布」），附 `surface`（侧栏/主页面/独立标签页）与非空 `partCount`，重名加序号、不用 UUID，并**始终附「新建一张空白画布」**（选中调 `canvas_open(createNew: true)`）。
-   - 选定画布后带 `editorInstanceId` 调 `canvas_open`/`canvas_read`/`canvas_edit`/`canvas_export`；遇 `PAIRING_REQUIRED` 等待配对，配对后先 `canvas_read(operation="get_context")`。
+   - **有 2 张以上画布或目标不明时**，用 `ask_user_question` 列选项：`fileName`/`projectTitle`（缺写「未命名画布」）+ `surface` + 非空 `partCount`（重名加序号、禁 UUID），并附「新建一张空白画布」（`canvas_open(createNew: true)`）。
+   - 选定后带 `editorInstanceId` 调 `canvas_open`/`canvas_read`/`canvas_edit`/`canvas_save`/`canvas_export`；遇 `PAIRING_REQUIRED` 等配对，先 `get_context`。
 
 2. **按需批量放置与连线（小电路通常 2 次 `canvas_edit`）**
-   - 第 1 次 `canvas_edit(operation="apply_actions", input={"actions":[...]})` 批量放器件、供电和端口，指定唯一 `id` 与网格 `position`；中等以上电路或照图/网表翻画时，先读 [references/circuit-style-knowledge.md](references/circuit-style-knowledge.md) 按标准节距与经典拓扑排版，大图按模块分批。
+   - 第 1 次 `canvas_edit(operation="apply_actions", input={"actions":[...]})` 批量放器件/供电/端口，指定唯一 `id` 与网格 `position`；中等以上电路先读 [references/circuit-style-knowledge.md](references/circuit-style-knowledge.md) 排版，大图分批。
    - 需核对引脚坐标时调一次 `canvas_read(operation="inspect", input={"target":{"kind":"pins","instanceIds":[...]}})`。
    - 第 2 次 `canvas_edit(operation="apply_actions")` 打包提交 `connect`、`add-power-rail`、`set-port-direction`、`set-property`。
 
-3. **结构校验与交付**
-   - 调 `canvas_read(operation="verify")` 查 ERC/悬空引脚，再调 `canvas_read(operation="inspect", input={"target":{"kind":"connectivity"}})` 核对关键网络连通性。
-   - 导出调 `canvas_export(format="svg"|"spice"|"spectre"|"eda-source"|"eda-source-v3", outputPath="<相对路径>")`（含总线/向量信号用 `eda-source-v3`）；仅读网表调 `canvas_read(operation="netlist_code", input={"action":"read","format":"spectre"})`。
+3. **结构校验、命名保存与交付**
+   - 调 `canvas_read(operation="verify")` 查 ERC/悬空，再调 `canvas_read(operation="inspect", input={"target":{"kind":"connectivity"}})` 核连通性。
+   - **画完并校验后及时命名保存**：起可读工程名（如 `cmos_inverter`），调 `canvas_save(editorInstanceId, projectName="<工程名>")` 保存（已绑定文件可省略 `projectName` 直接保存），避免长期未保存占用内存与写锁。
+   - 导出用 `canvas_export(format="svg"|"spice"|"spectre"|"eda-source"|"eda-source-v3", outputPath="<相对路径>")`（总线用 `v3`）；仅读网表用 `canvas_read(operation="netlist_code", input={"action":"read","format":"spectre"})`。
 
 ## 3. 常用符号与实测批量模板（CMOS 反相器示例）
 
@@ -79,18 +80,18 @@ Analog Canvas 是 DSH 的离线原理图编辑器。会话画布保存在工作�
 }
 ```
 
-回读核对栅极接 `IN`、漏极接 `OUT`、MP1 源体接 `VDD`、MN1 源体接 `0`。未绑 MOS 模型会报 `MISSING_MODEL_TARGET`，导出网表前按工艺补齐模型再验。
+回读核对栅接 `IN`、漏接 `OUT`、MP1 源体接 `VDD`、MN1 源体接 `0`。未绑 MOS 模型报 `MISSING_MODEL_TARGET`，导出网表前按工艺补齐。
 
 ## 4. 多画布与子助手协作
 
-- **开图配对**：子助手禁调 `ask_user_question`/`canvas_open(createNew: true)`；调 `canvas_open(editorInstanceId)` 仅静默验就绪（未配对报 `PAIRING_REQUIRED`）。
-- **并发基线**：多模块建议 1:1 独立画布并行；同画布 FIFO 排队，子助手须先 `canvas_read` 建基线再 `canvas_edit`，禁工程级 `undo`/`redo`，遇 `CANVAS_WRITE_CONFLICT` 须重读重算、禁盲目重放。
-- **导出隔离**：子助手相对路径落自身工作目录（不越主工作区），并发同目标触发 `EXPORT_CONFLICT`。
+- **开图配对**：子助手禁调 `ask_user_question`/`canvas_open(createNew: true)`，仅静默验 `canvas_open(editorInstanceId)`。
+- **并发基线**：多模块 1:1 独立画布并行；同画布 FIFO 排队，先 `canvas_read` 再 `canvas_edit`，禁工程级 `undo`/`redo`，遇 `CANVAS_WRITE_CONFLICT` 重读重算。
+- **导出隔离**：子助手相对路径落自身目录，并发同目标报 `EXPORT_CONFLICT`。
 
 ## 5. 深入参考（按需读取）
 
 | 遇到什么问题再读 | 文件 |
 |---|---|
-| 模拟电路排版美学（节距、留白、差分对/电流镜/折叠共源共栅布局、SVG 目视验收清单） | [references/circuit-style-knowledge.md](references/circuit-style-knowledge.md) |
-| 旋转/镜像几何、MOS 衬底、总线/向量、开关/耦合电感、标签一键整理、层次化 Cell 与扩展符号 | [references/actions-and-symbols.md](references/actions-and-symbols.md) |
-| 多画布并行、同画布乐观锁基线、冲突/不确定回执恢复与子助手导出隔离细则 | [references/multi-agent-collaboration.md](references/multi-agent-collaboration.md) |
+| 排版美学（节距、差分对/电流镜/折叠共源共栅、SVG 目视清单） | [references/circuit-style-knowledge.md](references/circuit-style-knowledge.md) |
+| 旋转镜像、MOS 衬底、总线向量、开关/电感、标签整理、层次化 Cell 与扩展符号 | [references/actions-and-symbols.md](references/actions-and-symbols.md) |
+| 多画布并行、乐观锁基线、冲突恢复与导出隔离细则 | [references/multi-agent-collaboration.md](references/multi-agent-collaboration.md) |

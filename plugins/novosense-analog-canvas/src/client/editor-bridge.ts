@@ -8,7 +8,7 @@ export type WorkbenchBridgeMessage =
   | { type: 'new-canvas'; editorInstanceId: string }
   | { type: 'export-file'; editorInstanceId: string; requestId: string; suggestedName: string; mediaType: string; bytesBase64: string }
   | { type: 'import-file'; editorInstanceId: string; requestId: string; accept: string[]; multiple: boolean; label: string }
-  | { type: 'state'; editorInstanceId: string; state: EditorLiveState }
+  | { type: 'state'; editorInstanceId: string; state: EditorLiveState; ownerGeneration?: number }
   | { type: 'return-to-sidebar' }
 
 function isValidState(value: unknown): value is EditorLiveState {
@@ -63,7 +63,10 @@ export function parseBridgeMessage(data: unknown, expectedInstanceId: string): W
     }
   }
   if (record.type === 'state' && isValidState(record.state)) {
-    return { type: 'state', editorInstanceId: expectedInstanceId, state: record.state }
+    const ownerGeneration = typeof record.ownerGeneration === 'number' && Number.isSafeInteger(record.ownerGeneration) && record.ownerGeneration >= 0
+      ? record.ownerGeneration
+      : undefined
+    return { type: 'state', editorInstanceId: expectedInstanceId, state: record.state, ...(ownerGeneration !== undefined ? { ownerGeneration } : {}) }
   }
   return null
 }

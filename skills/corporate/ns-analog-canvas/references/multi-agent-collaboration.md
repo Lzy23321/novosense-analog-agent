@@ -11,7 +11,7 @@
 ## 2. 多画布 1:1 并行（推荐）
 
 - 并行设计 2–4 个独立子模块时，主会话为每个模块各创建一张独立画布并分配不同 `editorInstanceId`。
-- 不同画布实例互不阻塞，多个子助手可真正并行执行 `canvas_read`、`canvas_edit` 与 `canvas_export`。
+- 不同画布实例互不阻塞，多个子助手可真正并行执行 `canvas_read`、`canvas_edit`、`canvas_save` 与 `canvas_export`；每个子模块校验通过后，建议以模块名调用 `canvas_save(editorInstanceId, projectName="<模块名>")` 落盘保存。
 
 ## 3. 同画布多助手协作与并发保护
 

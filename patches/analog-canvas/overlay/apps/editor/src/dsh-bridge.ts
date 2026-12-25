@@ -176,7 +176,7 @@ export function registerWorkspaceFactory(factory: typeof createWorkspace) {
   workspace = factory(state => {
     if (!owner || released || control.readyState !== WebSocket.OPEN) return;
     send('editor-state', { state });
-    postToParent({ ...envelope, type: 'state', state });
+    postToParent({ ...envelope, type: 'state', state, ownerGeneration: owner.ownerGeneration });
   });
 }
 export function setDetailsPending(pending: boolean) {
@@ -387,7 +387,7 @@ function cancelClose() {
   tryAutoPair();
 }
 
-async function editorCommand(type: string, requestId: string, projectName: unknown) {
+async function editorCommand(type: string, requestId: string, projectName: unknown, reason?: unknown) {
   const grant = owner;
   const reply = (fields: Record<string, unknown>) => {
     if (owner === grant && control.readyState === WebSocket.OPEN)
@@ -443,6 +443,14 @@ async function editorCommand(type: string, requestId: string, projectName: unkno
         unmount = undefined;
         closing = undefined;
         root.inert = false;
+        if (reason === 'move') {
+          renderNoticeCard(
+            environment.locale === 'en' ? 'Moved to another window' : '画布已移至其他窗口',
+            environment.locale === 'en'
+              ? 'This project is now open in another session or window. You can close this tab.'
+              : '此工程已在其他会话或窗口中打开，你可以关闭此标签页。',
+          );
+        }
         reply({ ok: true, result: { closed: true } });
         control.close(1000, 'EDITOR_CLOSED');
         return;
@@ -511,7 +519,7 @@ export function connectControl(container: HTMLElement, mount: Mount) {
       if (typeof requestId !== 'string' || !requestId.trim() || released) return;
       if (typeof message.type === 'string' && message.type.startsWith('editor-')) {
         if (message.ownerGeneration === owner.ownerGeneration)
-          await editorCommand(message.type, requestId, message.projectName);
+          await editorCommand(message.type, requestId, message.projectName, message.reason);
         return;
       }
       switch (message.type) {

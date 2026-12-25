@@ -47,7 +47,7 @@
 
 ### 标签与交接
 
-每个 DSH 页面通过原生认证 WebSocket `/novosense-analog-canvas/api/ws` 接收 `{type:"open"|"focus",editorInstanceId,sessionId,title,sequence}`。Host 在内存中为最近 128 个实例各保留一条待处理通知，重连时按序重发。侧栏通过 `status` 核对会话、工作区与实例，只有收到 `claimed: true` 的页面才打开或聚焦标签。未挂载该实例的后台页面等到可见时再处理，已有侧栏连接的实例由原面板处理。已在独立浏览器标签页连接的实例收到 `open` 时，可用 `handoff.return` 取回。卸载时关闭连接。独立主页面不接收或发送会话事件。
+每个 DSH 页面通过原生认证 WebSocket `/novosense-analog-canvas/api/ws` 接收 `{type:"open"|"focus"|"closed",editorInstanceId,sessionId,title,sequence}`（`closed` 仅实时广播给在线页面同步清理已关闭标签，不写入待重放队列）。跨会话或跨网页重复打开同一工程时，`project.openExternal` 的 `FILE_CONFLICT` 响应附带 `owner` 占用信息，同会话直接聚焦、跨会话/跨网页可安全保存并移交；后台已空闲的干净画布受全局 LRU 上限（6 张）自动关闭释放，未保存画布受保护并在后台积压达到 5 张时集中提示批量保存并关闭。Host 在内存中为最近 128 个实例各保留一条待处理通知，重连时按序重发。侧栏通过 `status` 核对会话、工作区与实例，只有收到 `claimed: true` 的页面才打开或聚焦标签。未挂载该实例的后台页面等到可见时再处理，已有侧栏连接的实例由原面板处理。已在独立浏览器标签页连接的实例收到 `open` 时，可用 `handoff.return` 取回。卸载时关闭连接。独立主页面不接收或发送会话事件。
 
 标签的 `meta` 只保存 `editorInstanceId`。跨工作区打开后，新面板用同一 ID 请求新票据，原票据随之失效。文件查看器使用低优先级的 `fsRead` 适配器识别复合后缀 `.icproj.json`；普通 JSON 交回代码查看器。文件树操作也只匹配工程文件。
 
@@ -62,4 +62,5 @@
 - **主会话独占开图与配对**：新建画布、发起人工配对与 `ask_user_question` 选图均由主会话负责（有多张画布或目标不明时列出「文件名或工程名（位置，器件数）」并附加「新建一张空白画布」）。子助手禁止调用 `canvas_open(createNew: true)`；子助手调用 `canvas_open(editorInstanceId)` 仅静默检查控制连接与配对是否在线，不触发切页、聚焦或配对请求，未就绪时返回 `PAIRING_REQUIRED`。
 - **多画布真并行 + 同画布有界排队**：不同 `editorInstanceId` 互不阻塞，支持多模块 1:1 并发读写与导出。同一画布实例上的并发请求进入有界 FIFO 队列（最多 16 个等待者、排队超时 15 秒）有序串行执行；`canvas_status` 器件数探活不进入队列，关闭、撤销配对或窗口交接时自动排空排队请求并阻止新写入插队。
 - **端到端防覆盖乐观锁**：`canvas_read`（支持 `get_context`、`inspect`、`verify`、只读 `netlist_code`；其中 `inspect(activity)` 除外）通过前后一致的 `bootstrapSnapshot` 为调用者建立文档/工程结构版本基线；`canvas_edit`（支持 `apply_actions` 和 `advanced_transact`）在入口同步捕获基线并经由离线编辑器补丁（`patches/analog-canvas/runtime-overlay.mjs`）原子校验 `expectedRevision`、`expectedStructureRevision` 与 `expectedDocumentRevisions`（含拆分批次与跨文档结构编辑）。子助手写入前必先 `canvas_read`（否则返回 `BASELINE_REQUIRED`）；主会话仅在初始单写入者且未发生冲突或不确定写入时的单文档编辑中允许直接写入；子助手及多写入者协作模式下禁止工程级 `undo`/`redo`。遇到 `CANVAS_WRITE_CONFLICT` 或写入取消/超时/回执不可用（`REQUEST_RESULT_UNAVAILABLE`）时，FIFO 保持写锁直至底层落定并失效受影响基线，严禁直接重放原事务，必须重新 `canvas_read` 核对。
+- **命名保存**：`canvas_save` 复用与界面一致的 `editor-save` 事务并接入同实例 FIFO 队列，支持可选 `projectName`（1–200 字）为未命名画布命名或更新标题并原子保存至 `.analog-canvas`（或已绑定文件），不向模型返回原始磁盘路径。
 - **查询与隔离导出**：`canvas_describe` 用 `tool` 加可选的 `action` 或 `field` 查询离线参数契约，也可以单独指定 `editKind`（与 `tool` 互斥）。`canvas_export` 必填 `outputPath`，可选 `format`（默认 `eda-source` 标量 v2，另支持 `eda-source-v3`、`svg`、`spice`、`spectre`）、`documentId` 和 `editorInstanceId`。相对路径解析到调用者自身工作目录，且规范路径（路径解析前后双重检查）必须位于主会话工作区内，禁止覆盖 `.icproj.json` 与 `.analog-canvas`；同一目标文件的并发导出由规范路径锁拦截并返回 `EXPORT_CONFLICT`。

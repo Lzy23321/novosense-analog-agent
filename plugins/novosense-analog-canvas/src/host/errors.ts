@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
 export class CanvasError extends Error {
-  constructor(readonly code: string, message: string, readonly status = 409) { super(message) }
+  constructor(readonly code: string, message: string, readonly status = 409, readonly details?: Record<string, unknown>) { super(message) }
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -44,7 +44,8 @@ export function failure(res: ServerResponse, error: unknown, report: (error: unk
   if (res.destroyed || res.writableEnded) return
   if (res.headersSent) return res.destroy()
   const issue = error instanceof CanvasError ? error : new CanvasError('CANVAS_FAILED', '画布操作失败，请重试', 500)
-  send(res, issue.status, { ok: false, error: { code: issue.code, message: issue.message } })
+  const publicDetails = issue.details && 'owner' in issue.details ? { owner: issue.details.owner } : {}
+  send(res, issue.status, { ok: false, error: { code: issue.code, message: issue.message, ...publicDetails } })
 }
 
 export function abortable<Result>(work: Promise<Result>, signal: AbortSignal): Promise<Result> {

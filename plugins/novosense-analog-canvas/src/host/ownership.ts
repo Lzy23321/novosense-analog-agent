@@ -211,6 +211,22 @@ export class EditorInstance {
     return Boolean(this.handoff || this.handoffPending)
   }
 
+  get agentActive() {
+    return Boolean(
+      this.active ||
+      this.editing ||
+      this.claiming ||
+      this.writePending ||
+      this.inFlightWrite ||
+      this.waiters.length > 0 ||
+      this.binding?.baselineBlocked,
+    )
+  }
+
+  get agentBusy() {
+    return this.agentActive || this.pairing === 'pending'
+  }
+
   isAgentReady() {
     return Boolean(
       this.control?.readyState === 1 &&
@@ -417,12 +433,22 @@ export class EditorInstance {
     }
   }
 
-  async requestCommand(type: Command, payload: { projectName?: string }, signal: AbortSignal, timeoutMs: number) {
+  async requestCommand(
+    type: Command,
+    payload: { projectName?: string; reason?: 'evict' | 'move' },
+    signal: AbortSignal,
+    timeoutMs: number,
+    options?: { fromAgent?: boolean },
+  ) {
     requireThat(!this.handoff && !this.handoffPending, 'HANDOFF_BUSY', '窗口正在交接', 409)
     requireThat(this.control?.readyState === 1, 'EDITOR_DISCONNECTED', '编辑器已断开', 409)
     if (type === 'editor-save') {
-      requireThat(!this.closing && !this.saving && !this.editing, 'EDITOR_BUSY', '编辑器忙，请稍后重试', 409)
-      this.rejectWaiters('EDITOR_BUSY', '编辑器正在保存，请稍后重试', waiter => waiter.editing)
+      if (options?.fromAgent) {
+        requireThat(!this.closing && !this.saving, 'EDITOR_BUSY', '编辑器忙，请稍后重试', 409)
+      } else {
+        requireThat(!this.closing && !this.saving && !this.editing, 'EDITOR_BUSY', '编辑器忙，请稍后重试', 409)
+        this.rejectWaiters('EDITOR_BUSY', '编辑器正在保存，请稍后重试', waiter => waiter.editing)
+      }
     }
     const requestId = randomUUID()
     return new Promise<unknown>((resolve, reject) => {
@@ -456,6 +482,55 @@ export class EditorInstance {
     const result = saveResultSchema.safeParse(await this.requestCommand('editor-save', { projectName }, signal, 30_000))
     requireThat(result.success, 'INVALID_EDITOR_RESPONSE', '编辑器保存结果无效', 502)
     return result.data
+  }
+
+  async saveForAgent(binding: Binding, projectName: string | undefined, signal: AbortSignal) {
+    requireThat(this.binding === binding, 'PAIRING_REQUIRED', '画布连接已变更，请重新配对', 409)
+    requireThat(
+      this.control?.readyState === 1 && binding.session.online && !this.handoff && !this.handoffPending && !this.closing,
+      'TAB_NOT_ACTIVE',
+      '请先激活已配对的项目标签页',
+      409,
+    )
+    requireThat(!this.saving, 'EDITOR_BUSY', '编辑器正在保存，请稍后重试', 409)
+    signal.throwIfAborted()
+
+    const renaming = Boolean(projectName)
+    this.writePending = true
+    this.writeSettled = 'unresolvable'
+    if (renaming) this.writeDispatched = true
+
+    const raw = this.requestCommand('editor-save', { projectName }, this.lifetime.signal, 30_000, { fromAgent: true })
+    let tracked!: Promise<WriteSettlement>
+    const settled = raw.then(
+      value => {
+        const parsed = saveResultSchema.safeParse(value)
+        const outcome: WriteSettlement = parsed.success && parsed.data.status === 'saved' && !parsed.data.dirty
+          ? 'committed'
+          : (renaming ? 'settled-uncertain' : 'refused')
+        if (this.inFlightWrite === tracked) {
+          this.writePending = false
+          this.writeSettled = outcome
+        }
+        if (renaming && this.binding === binding) this.invalidateAllBaselines(binding)
+        requireThat(parsed.success, 'INVALID_EDITOR_RESPONSE', '编辑器保存结果无效', 502)
+        return parsed.data
+      },
+      error => {
+        if (this.inFlightWrite === tracked) {
+          this.writePending = false
+          this.writeSettled = 'unresolvable'
+        }
+        if (renaming && this.binding === binding) this.invalidateAllBaselines(binding)
+        throw error
+      },
+    )
+    tracked = settled.then(
+      data => (data.status === 'saved' && !data.dirty ? 'committed' : (renaming ? 'settled-uncertain' : 'refused')),
+      () => 'unresolvable',
+    )
+    this.inFlightWrite = tracked
+    return abortable(settled, signal)
   }
 
   accept(socket: WebSocket, proof: string | null) {
@@ -888,7 +963,7 @@ export class EditorInstance {
       return result
     } catch (error) {
       const actual = this.fetchGuardError ?? error
-      if (this.writeDispatched && (this.writePending || this.writeSettled !== 'refused')) {
+      if ((this.writeDispatched && (this.writePending || this.writeSettled !== 'refused')) || (this.writePending && this.inFlightWrite)) {
         this.invalidateAllBaselines(binding)
         if (this.writePending && this.inFlightWrite) {
           binding.baselineBlocked = true

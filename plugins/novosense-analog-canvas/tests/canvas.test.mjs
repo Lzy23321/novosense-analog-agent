@@ -90,9 +90,9 @@ function editorSocket(page, session, route = 'socket') {
     ['icm-agent-session', session.editorSecret], { origin: page.origin, headers: { cookie: page.cookie } })
 }
 
-test('native six-tool declarations stay under the 4-char/token budget', () => {
+test('native seven-tool declarations stay under the 4-char/token budget', () => {
   expect(process.version).toBe('v26.13.1')
-  expect(tools.size).toBe(6)
+  expect(tools.size).toBe(7)
   const declarations = [...tools.values()].map(item => projectToolSchema(item, true))
   for (const { description, parameters } of declarations) {
     expect(description).toMatch(/\p{Script=Han}/u)
@@ -289,7 +289,7 @@ test('status names files and createNew selects a fresh blank instance even with 
 
 test('Cordis unload unregisters routes, tools and live resources without waiting for the 8s deadline', async () => {
   const { registered, ctx, cleanup } = installPlugin(() => ({ peer: { principal: { kind: 'owner' } } }))
-  expect(registered.size).toBe(8)
+  expect(registered.size).toBe(9)
   const opened = await ctx.analogCanvas.open({ sessionId })
   const result = await bootstrap(opened.url)
   const socket = control(new URL(opened.url).origin, result.headers.get('set-cookie').split(';')[0], opened.editorInstanceId)
@@ -2416,4 +2416,195 @@ test('R6 invariant: subagent preflight conflict disables root bypass for queued 
   } finally {
     page.listener.relay.fetch = origFetch
   }
+})
+
+test('openExternal FILE_CONFLICT includes owner metadata, guarded close enforces safety redlines, and close broadcasts closed notice without pending replay', async context => {
+  const server = createServer()
+  let upgradeHandler
+  const dispose = registerRoutes({
+    registerUpgrade(route) {
+      upgradeHandler = route.handler
+      return () => { upgradeHandler = undefined }
+    },
+    register(route) {
+      server.on('request', route.handler)
+      return () => server.off('request', route.handler)
+    },
+  }, service, () => true, report)
+  const peer = new AbortController()
+  server.on('upgrade', (req, socket, head) => {
+    upgradeHandler?.(req, socket, head, { principal: { kind: 'owner' }, signal: peer.signal })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const origin = `http://127.0.0.1:${server.address().port}`
+  const post = async (method, body = {}) => {
+    const response = await fetch(`${origin}/novosense-analog-canvas/api/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, ...body }),
+    })
+    return { status: response.status, ...(await response.json()) }
+  }
+  context.onTestFinished(async () => {
+    peer.abort()
+    dispose()
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+  })
+
+  const path = join(other, 'shared-conflict.icproj.json')
+  await writeFile(path, bytes('SharedConflict'))
+  const opened = await post('project.openExternal', { path })
+  const { socket, send, target, owner } = await connect(opened.data)
+  const ws = new WebSocket(`${origin.replace('http:', 'ws:')}/novosense-analog-canvas/api/ws`)
+  await once(ws, 'open')
+
+  // Conflict returns structured owner info without leaking internal ownerInstanceId
+  const conflictRes = await post('project.openExternal', { sessionId: 'other-chat', path })
+  expect(conflictRes.status).toBe(409)
+  expect(conflictRes.error.code).toBe('FILE_CONFLICT')
+  expect(conflictRes.error.ownerInstanceId).toBeUndefined()
+  expect(conflictRes.error.owner).toMatchObject({
+    editorInstanceId: target.editorInstanceId,
+    sessionId: target.sessionId,
+    surface: 'sidebar',
+    ownerGeneration: owner.ownerGeneration,
+    filePath: path,
+    agentBusy: false,
+  })
+
+  // Guarded close rejects force: true, missing/stale generation, wrong expectedFilePath
+  expect((await post('editor.close', { ...target, reason: 'evict', force: true, expectedGeneration: owner.ownerGeneration })).status).toBe(400)
+  expect((await post('editor.close', { ...target, reason: 'evict' })).error.code).toBe('INSTANCE_STALE')
+  expect((await post('editor.close', { ...target, reason: 'evict', expectedGeneration: owner.ownerGeneration + 9 })).error.code).toBe('INSTANCE_STALE')
+  expect((await post('editor.close', { ...target, reason: 'move', expectedGeneration: owner.ownerGeneration, expectedFilePath: join(other, 'wrong.icproj.json') })).error.code).toBe('INSTANCE_STALE')
+
+  // Guarded evict rejects paired editor unless allowPaired: true is passed
+  const instance = service.current.instances.get(target.editorInstanceId)
+  instance.pairing = 'paired'
+  expect((await post('editor.close', { ...target, reason: 'evict', expectedGeneration: owner.ownerGeneration, expectedFilePath: path })).error.code).toBe('EDITOR_PAIRED')
+
+  // Guarded move succeeds, forwards reason:'move' to editor-commit-close, and broadcasts closed notice
+  const closedNotice = message(ws)
+  const moving = post('editor.close', { ...target, reason: 'move', expectedGeneration: owner.ownerGeneration, expectedFilePath: path })
+  const prepare = await message(socket)
+  expect(prepare.type).toBe('editor-prepare-close')
+  send('editor-command-result', { requestId: prepare.requestId, result: { ...state, bound: true, filePath: path }, ok: true })
+  const commit = await message(socket)
+  expect(commit).toMatchObject({ type: 'editor-commit-close', reason: 'move' })
+  send('editor-command-result', { requestId: commit.requestId, result: { closed: true }, ok: true })
+  expect((await moving).data).toEqual({ ...target, closed: true })
+  expect(await closedNotice).toMatchObject({ type: 'closed', sessionId: target.sessionId, editorInstanceId: target.editorInstanceId })
+
+  // New WS client does not receive closed event as pending replay
+  const ws2 = new WebSocket(`${origin.replace('http:', 'ws:')}/novosense-analog-canvas/api/ws`)
+  await once(ws2, 'open')
+  const replayed = []
+  ws2.on('message', data => replayed.push(JSON.parse(data.toString())))
+  await new Promise(resolve => setTimeout(resolve, 40))
+  expect(replayed.some(item => item.type === 'closed')).toBe(false)
+  ws.close()
+  ws2.close()
+})
+
+test('guarded editor.save validates generation/path and canvas_save names and saves paired canvas without leaking raw path', async () => {
+  const project = runtime.model.createEmptyProject('proj-save', 'Untitled', 'main')
+  const page = await pair(project)
+  const { target, owner, socket, send } = page
+
+  // HTTP editor.save rejects stale generation and wrong expectedFilePath
+  await expect(service.save({ ...target, expectedGeneration: owner.ownerGeneration + 1 }, signal)).rejects.toMatchObject({ code: 'INSTANCE_STALE' })
+  await expect(service.save({ ...target, expectedFilePath: '/nonexistent/a.icproj.json' }, signal)).rejects.toMatchObject({ code: 'INSTANCE_STALE' })
+
+  // Invalid projectName rejected cleanly
+  expect(await call('save', { editorInstanceId: target.editorInstanceId, projectName: '   ' })).toMatchObject({ ok: false, code: 'INVALID_REQUEST' })
+
+  // Valid canvas_save sends editor-save with projectName and returns safe summary without raw filePath
+  const saving = call('save', { editorInstanceId: target.editorInstanceId, projectName: 'bandgap_v1' })
+  const saveReq = await message(socket)
+  expect(saveReq).toMatchObject({ type: 'editor-save', projectName: 'bandgap_v1' })
+  const savedFilePath = join(root, '.analog-canvas', 'bandgap_v1', 'project.icproj.json')
+  send('editor-command-result', {
+    requestId: saveReq.requestId, ok: true,
+    result: { status: 'saved', dirty: false, filePath: savedFilePath, projectTitle: 'bandgap_v1' },
+  })
+  const outcome = await saving
+  expect(outcome).toEqual({
+    ok: true,
+    data: { status: 'saved', projectTitle: 'bandgap_v1', fileName: 'project.icproj.json', dirty: false },
+  })
+  expect(JSON.stringify(outcome)).not.toContain(savedFilePath)
+
+  // Raw path inside editor warning or failure message is sanitized and never leaked
+  const failSaving = call('save', { editorInstanceId: target.editorInstanceId, projectName: 'renamed_fail' })
+  const failReq = await message(socket)
+  send('editor-command-result', {
+    requestId: failReq.requestId, ok: true,
+    result: { status: 'failed', dirty: true, message: `EACCES: ${savedFilePath}` },
+  })
+  const failedOutcome = await failSaving
+  expect(failedOutcome).toMatchObject({ ok: false, code: 'SAVE_FAILED' })
+  expect(JSON.stringify(failedOutcome)).not.toContain(savedFilePath)
+
+  // canvas_save keeps queued FIFO canvas_edit waiters alive instead of rejecting them with EDITOR_BUSY
+  const firstSave = call('save', { editorInstanceId: target.editorInstanceId })
+  const firstSaveReq = await message(socket)
+  const queuedRead = call('read', { editorInstanceId: target.editorInstanceId, operation: 'get_context' })
+  send('editor-command-result', {
+    requestId: firstSaveReq.requestId, ok: true,
+    result: { status: 'saved', dirty: false, filePath: savedFilePath, projectTitle: 'bandgap_v1', warning: `History write failed at ${savedFilePath}` },
+  })
+  const savedAgain = await firstSave
+  expect(savedAgain.ok).toBe(true)
+  expect(savedAgain.data.warning).toBeTruthy()
+  expect(JSON.stringify(savedAgain)).not.toContain(savedFilePath)
+  const queuedOutcome = await queuedRead
+  expect(queuedOutcome.ok).toBe(true)
+
+  // Aborting canvas_save keeps FIFO blocked until the in-flight editor-save actually settles
+  const cancelController = new AbortController()
+  const abortedSave = service.target({ sessionId, editorInstanceId: target.editorInstanceId }).then(({ instance }) =>
+    instance.execute(cancelController.signal, true, (binding, current) => instance.saveForAgent(binding, 'cancel_test', current)),
+  )
+  const abortedReq = await message(socket)
+  cancelController.abort(new Error('caller cancelled'))
+  await expect(abortedSave).rejects.toThrow('caller cancelled')
+  const inst = service.current.instances.get(target.editorInstanceId)
+  expect(inst.saving).toBe(true)
+  expect(inst.binding.baselineBlocked).toBe(true)
+  send('editor-command-result', {
+    requestId: abortedReq.requestId, ok: true,
+    result: { status: 'saved', dirty: false, filePath: savedFilePath, projectTitle: 'cancel_test' },
+  })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(inst.saving).toBe(false)
+  expect(inst.binding.baselineBlocked).toBe(false)
+})
+
+test('guarded move close aborts if editor-prepare-close reports drifted filePath', async () => {
+  const pathA = join(other, 'drift-a.icproj.json')
+  const pathB = join(other, 'drift-b.icproj.json')
+  await writeFile(pathA, bytes('DriftA'))
+  await writeFile(pathB, bytes('DriftB'))
+  const opened = await service.openExternal({ sessionId, path: pathA })
+  const { socket, send, target, owner } = await connect(opened)
+  const closing = service.close({
+    ...target,
+    reason: 'move',
+    expectedGeneration: owner.ownerGeneration,
+    expectedFilePath: pathA,
+  }, signal)
+  const prepare = await message(socket)
+  expect(prepare.type).toBe('editor-prepare-close')
+  const cancel = message(socket)
+  send('editor-command-result', {
+    requestId: prepare.requestId, ok: true,
+    result: { ...state, bound: true, filePath: pathB },
+  })
+  const cancelled = await cancel
+  expect(cancelled.type).toBe('editor-cancel-close')
+  send('editor-command-result', { requestId: cancelled.requestId, ok: true, result: { ...state, bound: true, filePath: pathB } })
+  await expect(closing).rejects.toMatchObject({ code: 'INSTANCE_STALE' })
+  expect(service.current.instances.has(target.editorInstanceId)).toBe(true)
 })

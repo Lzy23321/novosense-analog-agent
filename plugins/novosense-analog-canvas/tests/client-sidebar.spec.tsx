@@ -5,7 +5,7 @@ import { ApiError } from '../src/client/api.ts'
 import { CanvasClient } from '../src/client/canvas-client.ts'
 import { CanvasSessionManager } from '../src/client/canvas-session-manager.ts'
 import { getOptionalService, type ClientContext, type LayoutService, type Sidebar, type SidebarRightService } from '../src/client/client-context.ts'
-import { CloseCoordinator } from '../src/client/close-coordinator.ts'
+import { CloseCoordinator, DIRTY_BACKGROUND_PROMPT_THRESHOLD, MAX_BACKGROUND_CANVASES, STUCK_LOADING_TIMEOUT_MS } from '../src/client/close-coordinator.ts'
 import { BRIDGE_CHANNEL, BRIDGE_VERSION, parseBridgeMessage } from '../src/client/editor-bridge.ts'
 import type { Connection } from '../src/client/event-socket.ts'
 import { apply, inject as pluginInject } from '../src/client/index.tsx'
@@ -770,4 +770,405 @@ test('strict Cordis Proxy & CanvasClient.listen: partial init failure rolls back
   const signal = (visCall?.[2] as AddEventListenerOptions | undefined)?.signal
   expect(signal?.aborted).toBe(true)
   runtime.disposeAll()
+})
+
+test('parseBridgeMessage accepts ownerGeneration on state messages', () => {
+  const parsed = parseBridgeMessage({
+    channel: BRIDGE_CHANNEL,
+    version: BRIDGE_VERSION,
+    editorInstanceId: 'ed-gen',
+    type: 'state',
+    ownerGeneration: 4,
+    state: { projectTitle: 'Amp', filePath: '/lab/amp.icproj.json', dirty: false, unsafe: false, busy: false, pendingEdits: false, bound: true, sequence: 2 },
+  }, 'ed-gen')
+  expect(parsed).toMatchObject({ type: 'state', editorInstanceId: 'ed-gen', ownerGeneration: 4 })
+})
+
+test('same-session openExternal FILE_CONFLICT focuses existing tab and StandaloneWorkspace dedupes by editorInstanceId', async () => {
+  const { ctx, sidebar, openTab, fetchMock, cleanup } = setup()
+  const sessions = new CanvasSessionManager()
+  const coordinator = new CloseCoordinator(sessions, {
+    removeMainTab: vi.fn(), focusMainTab: vi.fn(), returnToMainPanel: vi.fn(), reopenSidebarTab: vi.fn(),
+  })
+  sessions.register({ editorInstanceId: 'ed-same', sessionId: 'session-a', tabId: 'tab-same', title: 'Amp', filePath: file, ownerGeneration: 2 })
+  sessions.updateState('ed-same', { projectTitle: 'Amp', filePath: file, dirty: false, unsafe: false, busy: false, pendingEdits: false, bound: true, sequence: 1 })
+  fetchMock.mockResolvedValueOnce(Response.json({
+    ok: false,
+    error: { code: 'FILE_CONFLICT', message: 'already open', owner: { editorInstanceId: 'ed-same', sessionId: 'session-a', surface: 'sidebar', ownerGeneration: 2, projectTitle: 'Amp', filePath: file, dirty: false } },
+  }, { status: 409 }))
+
+  const client = new CanvasClient(ctx, sidebar, sessions, coordinator)
+  await expect(client.openExternal('session-a', file)).resolves.toBeUndefined()
+  expect(coordinator.snapshot().prompt).toBeNull()
+  expect(openTab).toHaveBeenCalledWith(expect.objectContaining({ meta: { editorInstanceId: 'ed-same' } }), { sessionId: 'session-a' })
+
+  // StandaloneWorkspace dedupes openTab by meta.editorInstanceId even when tab IDs differ
+  const workspace = new StandaloneWorkspace(ctx, sessions, coordinator)
+  workspace.client.sidebar.openTab({ type: pluginId, id: 'uuid-1', meta: { editorInstanceId: 'ed-main' }, title: 'MainAmp' }, { sessionId: STANDALONE_SESSION_ID })
+  workspace.client.sidebar.openTab({ type: pluginId, id: `${pluginId}:ed-main`, meta: { editorInstanceId: 'ed-main' }, title: 'MainAmp' }, { sessionId: STANDALONE_SESSION_ID })
+  expect(workspace.snapshot().tabs).toHaveLength(1)
+  expect(workspace.snapshot().active).toBe('uuid-1')
+  coordinator.dispose()
+  sessions.dispose()
+  cleanup()
+})
+
+test('cross-session conflict handover supports clean move, dirty save-and-move, UNSAVED_CHANGES upgrade, and busy/standalone guards', async () => {
+  const { ctx, sidebar, openTab, fetchMock, cleanup } = setup()
+  const sessions = new CanvasSessionManager()
+  const closeSidebarTab = vi.fn()
+  const navigateToSession = vi.fn()
+  const reopenSidebarTab = vi.fn()
+  const coordinator = new CloseCoordinator(sessions, {
+    removeMainTab: vi.fn(),
+    focusMainTab: vi.fn(),
+    returnToMainPanel: vi.fn(),
+    reopenSidebarTab,
+    closeSidebarTab,
+    navigateToSession,
+    describeSession: sid => sid === 'session-a' ? '放大器设计' : undefined,
+  })
+  sessions.register({ editorInstanceId: 'ed-a', sessionId: 'session-a', tabId: 'tab-a', title: 'Amp', filePath: file, ownerGeneration: 3 })
+  sessions.updateState('ed-a', { projectTitle: 'Amp', filePath: file, dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: true, sequence: 2 })
+
+  const dirtyOwner = {
+    editorInstanceId: 'ed-a', sessionId: 'session-a', surface: 'sidebar' as const, ownerGeneration: 3,
+    projectTitle: 'Amp', filePath: file, dirty: true, pairing: 'paired' as const, agentBusy: false,
+  }
+  fetchMock
+    .mockResolvedValueOnce(Response.json({ ok: false, error: { code: 'FILE_CONFLICT', message: 'busy', owner: dirtyOwner } }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json({ ok: true, data: { sessionId: 'session-a', editorInstanceId: 'ed-a', ownerGeneration: 3, state: { projectTitle: 'Amp', filePath: file, dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: true, sequence: 3 } } }))
+    .mockResolvedValueOnce(Response.json({ ok: true, data: { sessionId: 'session-a', editorInstanceId: 'ed-a', result: { status: 'saved', dirty: false, filePath: file, projectTitle: 'Amp' } } }))
+    .mockResolvedValueOnce(Response.json({ ok: true, data: { sessionId: 'session-a', editorInstanceId: 'ed-a', closed: true } }))
+    .mockResolvedValueOnce(Response.json({ ok: true, data: { sessionId: 'session-b', editorInstanceId: 'ed-b', title: 'Amp', surface: 'sidebar', connected: false, pairing: 'unpaired' } }))
+
+  const client = new CanvasClient(ctx, sidebar, sessions, coordinator)
+  await client.openExternal('session-b', file)
+  expect(coordinator.snapshot().prompt).toMatchObject({
+    kind: 'conflict-move',
+    sourceLabel: '放大器设计',
+    dirty: true,
+    paired: true,
+    inCurrentPage: true,
+  })
+
+  await coordinator.confirmConflictMove()
+  expect(coordinator.snapshot().prompt).toBeNull()
+  expect(sessions.get('ed-a')).toBeUndefined()
+  expect(closeSidebarTab).toHaveBeenCalledWith('session-a', 'tab-a')
+  expect(openTab).toHaveBeenCalledWith(expect.objectContaining({ meta: { editorInstanceId: 'ed-b' } }), { sessionId: 'session-b' })
+
+  // Standalone active owner blocks move and allows jumping to source
+  const standaloneOwner = { ...dirtyOwner, editorInstanceId: 'ed-det', surface: 'standalone' as const }
+  fetchMock.mockResolvedValueOnce(Response.json({ ok: false, error: { code: 'FILE_CONFLICT', message: 'busy', owner: standaloneOwner } }, { status: 409 }))
+  sessions.register({ editorInstanceId: 'ed-det', sessionId: 'session-a', tabId: 'tab-det', detached: true, ownerGeneration: 3 })
+  await client.openExternal('session-b', file)
+  expect(coordinator.snapshot().prompt).toMatchObject({ kind: 'conflict-move', standaloneActive: true, canNavigateSource: true })
+  coordinator.jumpToConflictSource()
+  expect(navigateToSession).toHaveBeenCalledWith('session-a')
+  expect(reopenSidebarTab).toHaveBeenCalledWith('session-a', 'ed-det', 'Amp')
+
+  coordinator.dispose()
+  sessions.dispose()
+  cleanup()
+})
+
+test('global background LRU evicts overflow beyond 6 across multiple pages, protects running/dirty/foreground, and cleans stuck zombies', async () => {
+  const { fetchMock, cleanup } = setup()
+  const channels = new Set<{ onmessage: ((ev: MessageEvent) => void) | null; postMessage(data: unknown): void; close(): void }>()
+  class FakeBroadcastChannel {
+    onmessage: ((ev: MessageEvent) => void) | null = null
+    constructor() { channels.add(this) }
+    postMessage(data: unknown) {
+      for (const peer of channels) {
+        if (peer !== this) peer.onmessage?.({ data } as MessageEvent)
+      }
+    }
+    close() { channels.delete(this) }
+  }
+  vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel)
+
+  let fg1: string | null = 'fg-page1'
+  const runningSessions = new Set<string>(['running-session'])
+  const closedTabs1: string[] = []
+  const sessions1 = new CanvasSessionManager()
+  const coord1 = new CloseCoordinator(sessions1, {
+    removeMainTab: vi.fn(), focusMainTab: vi.fn(), returnToMainPanel: vi.fn(), reopenSidebarTab: vi.fn(),
+    closeSidebarTab: (sid, tid) => closedTabs1.push(`${sid}:${tid}`),
+    isSessionRunning: sid => runningSessions.has(sid),
+    getForegroundSessionId: () => fg1,
+  })
+
+  const fg2 = 'fg-page2'
+  const closedTabs2: string[] = []
+  const sessions2 = new CanvasSessionManager()
+  const coord2 = new CloseCoordinator(sessions2, {
+    removeMainTab: vi.fn(), focusMainTab: vi.fn(), returnToMainPanel: vi.fn(), reopenSidebarTab: vi.fn(),
+    closeSidebarTab: (sid, tid) => closedTabs2.push(`${sid}:${tid}`),
+    getForegroundSessionId: () => fg2,
+  })
+
+  const addClean = (mgr: CanvasSessionManager, id: string, sid: string, ts: number) => {
+    const rec = mgr.register({ editorInstanceId: id, sessionId: sid, tabId: `tab-${id}`, ownerGeneration: 1 })
+    mgr.updateState(id, { projectTitle: id, filePath: `/lab/${id}.icproj.json`, dirty: false, unsafe: false, busy: false, pendingEdits: false, bound: true, sequence: 1 })
+    rec.lastActiveAt = ts
+    return rec
+  }
+
+  // Page 1 has 4 clean bg canvases (ts 100..400), 1 running-session clean canvas (ts 50), 1 dirty bg canvas (ts 60), 1 fg-page2 canvas (ts 70), 1 stuck zombie
+  addClean(sessions1, 'p1-1', 'bg-1', 100)
+  addClean(sessions1, 'p1-2', 'bg-2', 200)
+  addClean(sessions1, 'p1-3', 'bg-3', 300)
+  addClean(sessions1, 'p1-4', 'bg-4', 400)
+  addClean(sessions1, 'p1-run', 'running-session', 50)
+  const dirtyRec = sessions1.register({ editorInstanceId: 'p1-dirty', sessionId: 'dirty-session', tabId: 'tab-dirty', ownerGeneration: 1 })
+  sessions1.updateState('p1-dirty', { projectTitle: 'Dirty', filePath: null, dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: false, sequence: 2 })
+  dirtyRec.lastActiveAt = 60
+  addClean(sessions1, 'p1-peerfg', 'fg-page2', 70)
+  const zombie = sessions1.register({ editorInstanceId: 'p1-zombie', sessionId: 'zombie-session', tabId: 'tab-zombie', ownerGeneration: 0 })
+  zombie.createdAt = Date.now() - STUCK_LOADING_TIMEOUT_MS - 1000
+
+  // Page 2 has 4 clean bg canvases (ts 150, 250, 350, 450) -> total clean bg = 8 > MAX_BACKGROUND_CANVASES (6)
+  // Oldest 2 globally are p1-1 (ts 100) and p2-1 (ts 150)
+  addClean(sessions2, 'p2-1', 'bg-5', 150)
+  addClean(sessions2, 'p2-2', 'bg-6', 250)
+  addClean(sessions2, 'p2-3', 'bg-7', 350)
+  addClean(sessions2, 'p2-4', 'bg-8', 450)
+
+  fetchMock.mockImplementation(async (input, init) => {
+    const endpoint = String(input).split('/').at(-1)
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    if (endpoint === 'status' && body.sessionId === 'zombie-session') {
+      return Response.json({ ok: true, data: { workspaceRoot: '/lab', defaultLibraryPath: '/lab/.analog-canvas', instances: [], editors: [] } })
+    }
+    if (endpoint === 'editor.close') {
+      return Response.json({ ok: true, data: { sessionId: body.sessionId, editorInstanceId: body.editorInstanceId, closed: true } })
+    }
+    return Response.json({ ok: true, data: {} })
+  })
+
+  expect(MAX_BACKGROUND_CANVASES).toBe(6)
+  coord1.notifyForegroundChange(fg1, null)
+  coord2.notifyForegroundChange(fg2, null)
+  await coord1.reconcileBackground()
+  await coord2.reconcileBackground()
+
+  // Global oldest 2 clean bg canvases evicted, zombie cleaned, protected ones preserved
+  expect(sessions1.get('p1-1')).toBeUndefined()
+  expect(closedTabs1).toContain('bg-1:tab-p1-1')
+  expect(sessions1.get('p1-zombie')).toBeUndefined()
+  expect(closedTabs1).toContain('zombie-session:tab-zombie')
+  expect(sessions2.get('p2-1')).toBeUndefined()
+  expect(closedTabs2).toContain('bg-5:tab-p2-1')
+
+  expect(sessions1.get('p1-2')).toBeDefined()
+  expect(sessions1.get('p1-run')).toBeDefined()
+  expect(sessions1.get('p1-dirty')).toBeDefined()
+  expect(sessions1.get('p1-peerfg')).toBeDefined()
+  expect(sessions2.get('p2-2')).toBeDefined()
+
+  coord1.dispose()
+  coord2.dispose()
+  sessions1.dispose()
+  sessions2.dispose()
+  cleanup()
+})
+
+test('background dirty threshold (5) prompts batch save-and-close, respects dismiss, and remote closed WS tears down cleanly', async () => {
+  const { ctx, sidebar, fetchMock, streams, cleanup } = setup()
+  const sessions = new CanvasSessionManager()
+  const closedTabs: string[] = []
+  const coordinator = new CloseCoordinator(sessions, {
+    removeMainTab: vi.fn(), focusMainTab: vi.fn(), returnToMainPanel: vi.fn(), reopenSidebarTab: vi.fn(),
+    closeSidebarTab: (sid, tid) => closedTabs.push(`${sid}:${tid}`),
+    getForegroundSessionId: () => 'active-session',
+    describeSession: sid => `会话-${sid}`,
+  })
+
+  for (let i = 1; i <= DIRTY_BACKGROUND_PROMPT_THRESHOLD; i++) {
+    sessions.register({ editorInstanceId: `d-${i}`, sessionId: `s-${i}`, tabId: `tab-${i}`, ownerGeneration: 1 })
+    sessions.updateState(`d-${i}`, { projectTitle: `Ckt${i}`, filePath: `/lab/ckt${i}.icproj.json`, dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: true, sequence: 2 })
+  }
+
+  fetchMock.mockImplementation(async (input, init) => {
+    const endpoint = String(input).split('/').at(-1)
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    if (endpoint === 'editor.inspect') {
+      const rec = sessions.get(body.editorInstanceId)
+      return Response.json({ ok: true, data: { sessionId: body.sessionId, editorInstanceId: body.editorInstanceId, ownerGeneration: 1, state: rec?.state } })
+    }
+    if (endpoint === 'editor.save') {
+      return Response.json({ ok: true, data: { sessionId: body.sessionId, editorInstanceId: body.editorInstanceId, result: { status: 'saved', dirty: false, filePath: `/lab/${body.editorInstanceId}.icproj.json`, projectTitle: 'Saved' } } })
+    }
+    if (endpoint === 'editor.close') {
+      return Response.json({ ok: true, data: { sessionId: body.sessionId, editorInstanceId: body.editorInstanceId, closed: true } })
+    }
+    return Response.json({ ok: true, data: {} })
+  })
+
+  await coordinator.checkBackgroundDirtyPrompt()
+  expect(coordinator.snapshot().prompt).toMatchObject({ kind: 'background-dirty' })
+  const dirtyPrompt = coordinator.snapshot().prompt
+  if (dirtyPrompt?.kind === 'background-dirty') {
+    expect(dirtyPrompt.items).toHaveLength(DIRTY_BACKGROUND_PROMPT_THRESHOLD)
+  }
+
+  // Dismissing suppresses repeat prompt at the same count
+  coordinator.dismissBackgroundDirtyPrompt()
+  expect(coordinator.snapshot().prompt).toBeNull()
+  await coordinator.checkBackgroundDirtyPrompt()
+  expect(coordinator.snapshot().prompt).toBeNull()
+
+  // Adding a 6th dirty canvas re-triggers prompt, and batch saveAndCloseBackgroundDirty clears all 6
+  sessions.register({ editorInstanceId: 'd-6', sessionId: 's-6', tabId: 'tab-6', ownerGeneration: 1 })
+  sessions.updateState('d-6', { projectTitle: 'Ckt6', filePath: '/lab/ckt6.icproj.json', dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: true, sequence: 2 })
+  await coordinator.checkBackgroundDirtyPrompt()
+  expect(coordinator.snapshot().prompt?.kind).toBe('background-dirty')
+  await coordinator.saveAndCloseBackgroundDirty()
+  expect(coordinator.snapshot().prompt).toBeNull()
+  expect(sessions.list()).toHaveLength(0)
+  expect(closedTabs).toHaveLength(6)
+
+  // Remote closed event over WS tears down local session and closes tab cleanly
+  sessions.register({ editorInstanceId: 'ed-remote', sessionId: 's-rem', tabId: 'tab-rem', ownerGeneration: 1 })
+  const client = new CanvasClient(ctx, sidebar, sessions, coordinator)
+  const stopListen = client.listen()
+  streams.at(-1)!.emit(JSON.stringify({ type: 'closed', sessionId: 's-rem', editorInstanceId: 'ed-remote', title: 'Rem', sequence: 1 }))
+  expect(sessions.get('ed-remote')).toBeUndefined()
+  expect(closedTabs).toContain('s-rem:tab-rem')
+
+  stopListen()
+  coordinator.dispose()
+  sessions.dispose()
+  cleanup()
+})
+
+
+test('guards conflict drift, batch dirty state drift, INSTANCE_NOT_FOUND, live zombie, and presence bye on dispose', async () => {
+  const { fetchMock, cleanup } = setup()
+  const postedMessages: unknown[] = []
+  const bus = new Set<(event: { data: unknown }) => void>()
+  class FakeChannel {
+    onmessage: ((event: { data: unknown }) => void) | null = null
+    constructor(readonly name: string) {
+      bus.add(this.dispatch)
+    }
+    private dispatch = (event: { data: unknown }) => {
+      this.onmessage?.(event)
+    }
+    postMessage(data: unknown) {
+      postedMessages.push(data)
+      for (const listener of bus) {
+        if (listener !== this.dispatch) listener({ data })
+      }
+    }
+    close() {
+      bus.delete(this.dispatch)
+    }
+  }
+  vi.stubGlobal('BroadcastChannel', FakeChannel)
+
+  const closedTabs: string[] = []
+  let runningSession: string | null = null
+  const sessions = new CanvasSessionManager()
+  const coordinator = new CloseCoordinator(sessions, {
+    removeMainTab: vi.fn(), focusMainTab: vi.fn(), returnToMainPanel: vi.fn(), reopenSidebarTab: vi.fn(),
+    closeSidebarTab: (sid, tid) => closedTabs.push(`${sid}:${tid}`),
+    getForegroundSessionId: () => 'chat-target',
+    isSessionRunning: sid => sid === runningSession,
+  })
+
+  // 1. Conflict handover aborts when inspect returns drifted generation/filePath
+  fetchMock.mockImplementation(async (input, init) => {
+    const endpoint = String(input).split('/').at(-1)
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    if (endpoint === 'editor.inspect') {
+      return Response.json({
+        ok: true,
+        data: {
+          sessionId: body.sessionId,
+          editorInstanceId: body.editorInstanceId,
+          ownerGeneration: 2,
+          state: { projectTitle: 'ProjB', filePath: '/lab/b.icproj.json', dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: true, sequence: 9 },
+        },
+      })
+    }
+    if (endpoint === 'status') {
+      return Response.json({ ok: true, data: { workspaceRoot: '/lab', defaultLibraryPath: '/lab/.analog-canvas', instances: [{ editorInstanceId: 'inst-live-disc', connected: false }], editors: [] } })
+    }
+    if (endpoint === 'editor.close') {
+      return Response.json({ ok: false, error: { code: 'INSTANCE_NOT_FOUND', message: 'not in session' } }, { status: 404 })
+    }
+    return Response.json({ ok: true, data: {} })
+  })
+
+  await coordinator.handleOpenConflict({
+    targetSessionId: 'chat-target',
+    path: '/lab/a.icproj.json',
+    owner: {
+      editorInstanceId: 'inst-drift', sessionId: 'chat-src', surface: 'sidebar', ownerGeneration: 1,
+      projectTitle: 'ProjA', filePath: '/lab/a.icproj.json', dirty: true, unsafe: false, pendingEdits: false, busy: false, pairing: 'unpaired', agentBusy: false,
+    },
+    revealLocal: vi.fn(),
+    retryOpen: vi.fn(),
+  })
+  expect(coordinator.snapshot().prompt).toBeNull()
+  expect(coordinator.snapshot().toasts.some(t => t.message === 'busy')).toBe(true)
+
+  // 2. INSTANCE_NOT_FOUND on evict keeps local session; disconnected Host instance is NOT deleted as zombie
+  const z = sessions.register({ editorInstanceId: 'inst-live-disc', sessionId: 'chat-z', tabId: 'tab-z' })
+  z.createdAt = Date.now() - STUCK_LOADING_TIMEOUT_MS - 5000
+  for (let i = 0; i < MAX_BACKGROUND_CANVASES + 1; i++) {
+    const rec = sessions.register({ editorInstanceId: `inst-ev-${i}`, sessionId: `chat-ev-${i}`, tabId: `tab-ev-${i}`, ownerGeneration: 1 })
+    rec.lastActiveAt = 1000 + i
+    sessions.updateState(`inst-ev-${i}`, { projectTitle: `P${i}`, filePath: `/lab/p${i}.icproj.json`, dirty: false, unsafe: false, busy: false, pendingEdits: false, bound: true, sequence: 2 })
+  }
+  await coordinator.reconcileBackground(Date.now())
+  expect(sessions.get('inst-live-disc')).toBeDefined()
+  expect(sessions.get('inst-ev-0')).toBeDefined()
+  expect(closedTabs).toHaveLength(0)
+
+  // 3. Batch dirty freezes ownerGeneration/filePath, skips mutated/running items, and avoids double closeTab on early WS closed
+  for (let i = 0; i < DIRTY_BACKGROUND_PROMPT_THRESHOLD; i++) {
+    sessions.register({ editorInstanceId: `inst-bd-${i}`, sessionId: `chat-bd-${i}`, tabId: `tab-bd-${i}`, ownerGeneration: 3 })
+    sessions.updateState(`inst-bd-${i}`, { projectTitle: `D${i}`, filePath: `/lab/d${i}.icproj.json`, dirty: true, unsafe: false, busy: false, pendingEdits: false, bound: true, sequence: 4 })
+  }
+  const savedCalls: Array<{ id: string; expectedGeneration?: number; expectedFilePath?: string | null }> = []
+  fetchMock.mockImplementation(async (input, init) => {
+    const endpoint = String(input).split('/').at(-1)
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    if (endpoint === 'editor.inspect') {
+      const rec = sessions.get(body.editorInstanceId)
+      return Response.json({ ok: true, data: { sessionId: body.sessionId, editorInstanceId: body.editorInstanceId, ownerGeneration: rec?.ownerGeneration ?? 3, state: rec?.state } })
+    }
+    if (endpoint === 'editor.save') {
+      savedCalls.push({ id: body.editorInstanceId, expectedGeneration: body.expectedGeneration, expectedFilePath: body.expectedFilePath })
+      return Response.json({ ok: true, data: { sessionId: body.sessionId, editorInstanceId: body.editorInstanceId, result: { status: 'saved', dirty: false, filePath: body.expectedFilePath, projectTitle: 'Saved' } } })
+    }
+    if (endpoint === 'editor.close') {
+      if (body.editorInstanceId === 'inst-bd-2') {
+        coordinator.handleRemoteClosed(body.sessionId, body.editorInstanceId)
+      }
+      return Response.json({ ok: true, data: { sessionId: body.sessionId, editorInstanceId: body.editorInstanceId, closed: true } })
+    }
+    return Response.json({ ok: true, data: {} })
+  })
+
+  await coordinator.checkBackgroundDirtyPrompt()
+  expect(coordinator.snapshot().prompt?.kind).toBe('background-dirty')
+  sessions.get('inst-bd-0')!.ownerGeneration = 9
+  runningSession = 'chat-bd-1'
+  await coordinator.saveAndCloseBackgroundDirty()
+
+  expect(savedCalls.map(c => c.id)).toEqual(['inst-bd-2', 'inst-bd-3', 'inst-bd-4'])
+  expect(savedCalls[0]).toEqual({ id: 'inst-bd-2', expectedGeneration: 3, expectedFilePath: '/lab/d2.icproj.json' })
+  expect(closedTabs.filter(item => item === 'chat-bd-2:tab-bd-2')).toHaveLength(1)
+  expect(coordinator.snapshot().prompt?.kind).toBe('background-dirty')
+
+  // 4. dispose() broadcasts bye before marking disposed
+  postedMessages.length = 0
+  coordinator.dispose()
+  expect(postedMessages.some(msg => (msg as { type?: string })?.type === 'bye')).toBe(true)
+  sessions.dispose()
+  cleanup()
 })

@@ -9,7 +9,7 @@ import { localeCode, pluginId } from './locales.ts'
 function parseEvent(data: string): CanvasNotice | undefined {
   try {
     const event = JSON.parse(data)
-    if ((event?.type === 'open' || event?.type === 'focus') &&
+    if ((event?.type === 'open' || event?.type === 'focus' || event?.type === 'closed') &&
       Number.isSafeInteger(event.sequence) && event.sequence > 0 &&
       typeof event.editorInstanceId === 'string' && event.editorInstanceId &&
       typeof event.sessionId === 'string' && event.sessionId && typeof event.title === 'string') {
@@ -82,9 +82,13 @@ export class CanvasClient {
       globalThis.document?.addEventListener?.('visibilitychange', flush, { signal })
       stopSocket = eventSocket(this.connection, apiPrefix + '/ws', text => {
         const value = parseEvent(text)
-        if (!value || value.sequence <= sequence || value.sessionId === STANDALONE_SESSION_ID ||
-            this.sidebar.isTabEnabled?.(pluginId) === false) return
+        if (!value || value.sequence <= sequence) return
         sequence = value.sequence
+        if (value.type === 'closed') {
+          this.coordinator?.handleRemoteClosed(value.sessionId, value.editorInstanceId)
+          return
+        }
+        if (value.sessionId === STANDALONE_SESSION_ID || this.sidebar.isTabEnabled?.(pluginId) === false) return
         void reconcile(value)
       }, () => {
         // A fresh Host can restart numbering. It replays unclaimed events in sequence order.
@@ -180,7 +184,26 @@ export class CanvasClient {
 
   async openExternal(sessionId: string, path: string) {
     if (this.sidebar.isTabEnabled?.(pluginId) === false) throw new ApiError('CANVAS_DISABLED')
-    const result = await post('project.openExternal', { sessionId, path, theme: this.theme, locale: this.locale })
-    this.reveal(result)
+    try {
+      const result = await post('project.openExternal', { sessionId, path, theme: this.theme, locale: this.locale })
+      this.reveal(result)
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 'FILE_CONFLICT' && error.owner && this.coordinator) {
+        const handled = await this.coordinator.handleOpenConflict({
+          targetSessionId: sessionId,
+          path,
+          owner: error.owner,
+          revealLocal: (ownerSessionId, editorInstanceId, title) => {
+            this.reveal({ sessionId: ownerSessionId, editorInstanceId, title })
+          },
+          retryOpen: async () => {
+            const reopened = await post('project.openExternal', { sessionId, path, theme: this.theme, locale: this.locale })
+            this.reveal(reopened)
+          },
+        })
+        if (handled) return
+      }
+      throw error
+    }
   }
 }

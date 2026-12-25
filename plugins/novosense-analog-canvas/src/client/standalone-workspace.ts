@@ -32,8 +32,10 @@ export class StandaloneWorkspace {
   constructor(ctx: ClientContext, sessions?: CanvasSessionManager, coordinator?: CloseCoordinator) {
     this.client = new CanvasClient(ctx, {
       openTab: ({ id = crypto.randomUUID(), title, meta }) => {
-        const tabs = this.state.tabs.some(tab => tab.id === id) ? this.state.tabs : [...this.state.tabs, { id, title, meta }]
-        this.publish({ ...this.state, tabs, active: id, initialized: true, empty: false, error: undefined })
+        const existing = this.state.tabs.find(tab => tab.id === id || (meta?.editorInstanceId && tab.meta?.editorInstanceId === meta.editorInstanceId))
+        const targetId = existing?.id ?? id
+        const tabs = existing ? this.state.tabs : [...this.state.tabs, { id: targetId, title, meta }]
+        this.publish({ ...this.state, tabs, active: targetId, initialized: true, empty: false, error: undefined })
       },
       updateTab: (id, patch) => {
         this.publish({ ...this.state, tabs: this.state.tabs.map(tab => tab.id === id ? { ...tab, ...patch } : tab) })
@@ -69,6 +71,10 @@ export class StandaloneWorkspace {
 
   select(id: string) {
     if (this.state.tabs.some(tab => tab.id === id)) this.publish({ ...this.state, active: id })
+  }
+
+  findTabByInstance(editorInstanceId: string) {
+    return this.state.tabs.find(tab => tab.meta?.editorInstanceId === editorInstanceId)?.id
   }
 
   removeTab(id: string) {

@@ -55,7 +55,22 @@ export interface EditorInfo extends Omit<InstanceInfo, 'surface'> {
   partCount: number | null
 }
 
-export type CanvasEvent = Pick<InstanceInfo, 'editorInstanceId' | 'sessionId' | 'title'> & { type: 'open' | 'focus' }
+export interface FileConflictOwner {
+  editorInstanceId: string
+  sessionId: string
+  surface: BridgeSurface
+  ownerGeneration: number
+  projectTitle?: string | null
+  filePath?: string | null
+  dirty?: boolean
+  unsafe?: boolean
+  pendingEdits?: boolean
+  busy?: boolean
+  pairing?: Pairing
+  agentBusy?: boolean
+}
+
+export type CanvasEvent = Pick<InstanceInfo, 'editorInstanceId' | 'sessionId' | 'title'> & { type: 'open' | 'focus' | 'closed' }
 export type CanvasNotice = CanvasEvent & { sequence: number }
 export interface OpenResult extends InstanceInfo { url?: string; expiresAt?: number; defaultLibraryPath?: string }
 export interface Root { path: string; kind: 'current' | 'registered' | 'home' | 'custom' }
@@ -86,8 +101,8 @@ export interface CanvasApi {
   'handoff.cancel': [Target & { requestId: string; reason?: 'open-failed' }, InstanceInfo]
   'handoff.return': [Target, OpenResult & { requestId?: string }]
   'editor.inspect': [Target, { sessionId: string; editorInstanceId: string; ownerGeneration: number; state: EditorLiveState }]
-  'editor.save': [Target & { projectName?: string }, { sessionId: string; editorInstanceId: string; result: EditorSaveResult }]
-  'editor.close': [Target & { force?: boolean; expectedGeneration?: number }, { sessionId: string; editorInstanceId: string; closed: boolean }]
+  'editor.save': [Target & { projectName?: string; expectedGeneration?: number; expectedFilePath?: string | null }, { sessionId: string; editorInstanceId: string; result: EditorSaveResult }]
+  'editor.close': [Target & { force?: boolean; expectedGeneration?: number; expectedFilePath?: string | null; reason?: 'evict' | 'move'; allowPaired?: boolean }, { sessionId: string; editorInstanceId: string; closed: boolean }]
   'roots.list': [Session, { roots: Root[]; defaultLibrary: DefaultLibraryInfo }]
   'roots.browse': [Session & { path: string; remember?: boolean; extensions?: string[] }, BrowseResult]
   'roots.favorite': [Session & { path: string }, { roots: Root[] }]
@@ -100,4 +115,4 @@ export interface CanvasApi {
 export type CanvasRequest<Method extends keyof CanvasApi> = CanvasApi[Method][0]
 export type CanvasResponse<Method extends keyof CanvasApi> =
   | { ok: true; data: CanvasApi[Method][1] }
-  | { ok: false; error: { code: string; message: string } }
+  | { ok: false; error: { code: string; message: string; owner?: FileConflictOwner } }

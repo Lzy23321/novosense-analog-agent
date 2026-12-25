@@ -1,6 +1,6 @@
 import { basename, isAbsolute, join } from 'node:path'
 import { client as messages } from '../../locale/zh.json' with { type: 'json' }
-import { STANDALONE_SESSION_ID, type BridgeSurface, type CanvasEvent, type CanvasRequest, type EditorInfo, type OpenResult } from '../shared/types.ts'
+import { STANDALONE_SESSION_ID, type BridgeSurface, type CanvasEvent, type CanvasRequest, type EditorInfo, type FileConflictOwner, type OpenResult } from '../shared/types.ts'
 import { locateArtifacts } from './artifact-locator.ts'
 import { CanvasListener, type ListenerOptions } from './canvas-listener.ts'
 import { CanvasError, codeOf, isRecord, requireThat } from './errors.ts'
@@ -140,7 +140,7 @@ export class CanvasService {
   }
 
   private emit = (event: CanvasEvent) => {
-    if (event.sessionId === STANDALONE_SESSION_ID) return
+    if (event.sessionId === STANDALONE_SESSION_ID && event.type !== 'closed') return
     for (const subscriber of this.subscribers) subscriber(event)
   }
 
@@ -219,10 +219,10 @@ export class CanvasService {
   }
 
   async target({ sessionId, editorInstanceId }: CanvasRequest<'handoff.start'>) {
-    const { root } = await this.workspace(sessionId)
+    const { root, store } = await this.workspace(sessionId)
     const instance = this.list(sessionId, root).find(item => item.id === editorInstanceId)
     requireThat(instance && this.current, 'INSTANCE_NOT_FOUND', '编辑器不属于此会话或工作区', 404)
-    return { listener: this.current, instance }
+    return { listener: this.current, instance, store }
   }
 
   async inspectDelegatedOpen(caller: CallerContext, editorInstanceId?: string) {
@@ -274,6 +274,32 @@ export class CanvasService {
       return listener.ticket(instance)
     } catch (error) {
       listener.remove(instance)
+      if (error instanceof CanvasError && error.code === 'FILE_CONFLICT' && typeof error.details?.ownerInstanceId === 'string') {
+        const holder = listener.instances.get(error.details.ownerInstanceId)
+        if (holder) {
+          const info = holder.info()
+          const fileMeta = store.metadata(holder.id, info.projectId)
+          const conflictPath = typeof error.details.filePath === 'string' ? error.details.filePath : null
+          const pathMismatch = Boolean(conflictPath && info.filePath && info.filePath !== conflictPath)
+          const filePath = conflictPath ?? info.filePath ?? null
+          const owner: FileConflictOwner = {
+            editorInstanceId: holder.id,
+            sessionId: holder.sessionId,
+            surface: holder.surface,
+            ownerGeneration: holder.generation,
+            projectTitle: info.projectTitle ?? fileMeta?.projectTitle ?? holder.binding?.name ?? null,
+            filePath,
+            dirty: info.dirty,
+            unsafe: info.unsafe,
+            pendingEdits: info.pendingEdits,
+            busy: info.busy,
+            pairing: holder.pairing,
+            agentBusy: holder.agentBusy || holder.handoffBusy || holder.closing || holder.saving || pathMismatch,
+          }
+          throw new CanvasError('FILE_CONFLICT', error.message, 409, { owner })
+        }
+        throw new CanvasError('FILE_CONFLICT', error.message, 409)
+      }
       throw error
     }
   }
@@ -298,45 +324,88 @@ export class CanvasService {
     return { sessionId: input.sessionId, editorInstanceId: instance.id, ownerGeneration, state }
   }
 
+  private assertExpectedPath(store: ProjectStore, instance: EditorInstance, expectedFilePath: string | null | undefined) {
+    if (expectedFilePath === undefined) return
+    if (expectedFilePath === null) {
+      requireThat(!instance.liveState?.filePath && !store.hasAnyWriter(instance.id), 'INSTANCE_STALE', '画布打开的工程已变更', 409)
+      return
+    }
+    const livePath = instance.liveState?.filePath
+    requireThat(
+      store.writerOf(expectedFilePath) === instance.id && (livePath === undefined || livePath === expectedFilePath),
+      'INSTANCE_STALE',
+      '画布打开的工程已变更',
+      409,
+    )
+  }
+
   async save(input: CanvasRequest<'editor.save'>, signal: AbortSignal) {
-    const { listener, instance } = await this.target(input)
+    const { listener, instance, store } = await this.target(input)
+    requireThat(input.expectedGeneration === undefined || input.expectedGeneration === instance.generation, 'INSTANCE_STALE', '编辑器已重新连接', 409)
+    this.assertExpectedPath(store, instance, input.expectedFilePath)
+    requireThat(!instance.closing && !instance.handoffBusy && !instance.agentActive, 'EDITOR_BUSY', '编辑器忙，请稍后重试', 409)
     const result = await listener.track(instance.save(input.projectName, signal))
     return { sessionId: input.sessionId, editorInstanceId: instance.id, result }
   }
 
   async close(input: CanvasRequest<'editor.close'>, signal: AbortSignal) {
-    const { sessionId, editorInstanceId, expectedGeneration, force } = input
-    const { root } = await this.workspace(sessionId)
+    const { sessionId, editorInstanceId, expectedGeneration, expectedFilePath, force, reason, allowPaired } = input
+    const { root, store } = await this.workspace(sessionId)
     const listener = this.current
     const instance = listener?.instances.get(editorInstanceId)
     const closed = { sessionId, editorInstanceId, closed: true }
     if (!instance || !listener) return closed
     requireThat(instance.sessionId === sessionId && instance.root === root, 'INSTANCE_NOT_FOUND', '编辑器不属于此会话或工作区', 404)
-    requireThat(expectedGeneration === undefined || expectedGeneration === instance.generation, 'INSTANCE_STALE', '编辑器已重新连接', 409)
-    requireThat(!instance.handoff, 'HANDOFF_BUSY', '窗口正在交接', 409)
-    requireThat(!instance.closing && !instance.editing && !instance.saving, 'EDITOR_BUSY', '编辑器忙，请稍后重试', 409)
-    requireThat(instance.surface !== 'standalone', 'STANDALONE_ACTIVE', '请先返回原窗口', 409)
+    const protectedClose = reason === 'evict' || reason === 'move'
+    if (protectedClose) {
+      requireThat(!force, 'INVALID_REQUEST', '受保护关闭不支持强制模式', 400)
+      requireThat(expectedGeneration !== undefined && expectedGeneration === instance.generation, 'INSTANCE_STALE', '编辑器已重新连接', 409)
+      requireThat(instance.control?.readyState === 1, 'EDITOR_DISCONNECTED', '编辑器已断开', 409)
+      requireThat(!instance.handoffBusy, 'HANDOFF_BUSY', '窗口正在交接', 409)
+      requireThat(!instance.closing && !instance.saving && !instance.agentBusy, 'EDITOR_BUSY', '编辑器忙，请稍后重试', 409)
+      requireThat(instance.surface !== 'standalone', 'STANDALONE_ACTIVE', '请先返回原窗口', 409)
+      if (reason === 'evict' && !allowPaired) {
+        requireThat(instance.pairing !== 'paired', 'EDITOR_PAIRED', '画布已配对助手，跳过自动回收', 409)
+      }
+      this.assertExpectedPath(store, instance, expectedFilePath)
+    } else {
+      requireThat(expectedGeneration === undefined || expectedGeneration === instance.generation, 'INSTANCE_STALE', '编辑器已重新连接', 409)
+      requireThat(!instance.handoffBusy, 'HANDOFF_BUSY', '窗口正在交接', 409)
+      requireThat(!instance.closing && !instance.editing && !instance.saving, 'EDITOR_BUSY', '编辑器忙，请稍后重试', 409)
+      requireThat(instance.surface !== 'standalone', 'STANDALONE_ACTIVE', '请先返回原窗口', 409)
+      this.assertExpectedPath(store, instance, expectedFilePath)
+    }
     instance.beginClosing()
     let prepared = false
     try {
       if (!force && instance.control) {
         const state = await listener.track(instance.requestCommand('editor-prepare-close', {}, signal, 5000)) as {
-          dirty: boolean; unsafe: boolean; pendingEdits: boolean; busy: boolean
+          dirty: boolean; unsafe: boolean; pendingEdits: boolean; busy: boolean; filePath?: string | null; bound?: boolean
         }
         prepared = true
+        requireThat(expectedGeneration === undefined || expectedGeneration === instance.generation, 'INSTANCE_STALE', '编辑器已重新连接', 409)
+        if (expectedFilePath !== undefined) {
+          if (expectedFilePath === null) {
+            requireThat(!state.filePath && !state.bound && !store.hasAnyWriter(instance.id), 'INSTANCE_STALE', '画布打开的工程已变更', 409)
+          } else {
+            requireThat(state.filePath === expectedFilePath && store.writerOf(expectedFilePath) === instance.id, 'INSTANCE_STALE', '画布打开的工程已变更', 409)
+          }
+        }
         requireThat(!(state.dirty || state.unsafe || state.pendingEdits || state.busy), 'UNSAVED_CHANGES', '工程有未保存的修改或操作尚未完成', 409)
       }
       signal.throwIfAborted()
       if (instance.control) {
         try {
-          await listener.track(instance.requestCommand('editor-commit-close', {}, signal, force ? 400 : 3000))
+          await listener.track(instance.requestCommand('editor-commit-close', reason ? { reason } : {}, signal, force ? 400 : 3000))
         } catch (error) {
           if (!force && codeOf(error) === 'EDITOR_COMMAND_TIMEOUT') throw error
           if (!['EDITOR_DISCONNECTED', 'EDITOR_COMMAND_TIMEOUT', 'EDITOR_COMMAND_CANCELLED'].includes(codeOf(error))) throw error
         }
       }
       prepared = false
+      const closingTitle = instance.liveState?.projectTitle || instance.title
       listener.remove(instance)
+      this.emit({ type: 'closed', sessionId: instance.sessionId, editorInstanceId: instance.id, title: closingTitle })
       return closed
     } finally {
       if (prepared && instance.control?.readyState === 1) {

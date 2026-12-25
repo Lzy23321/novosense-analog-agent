@@ -172,6 +172,10 @@ export function CanvasPanel({ client, scope, tab, visible, onControlsChange }: P
   }, [detached, handoff, loading, onControlsChange, tab.id, transferring, url])
 
   useEffect(() => {
+    if (visible && target) sessions?.touch(target.editorInstanceId)
+  }, [visible, target, sessions])
+
+  useEffect(() => {
     if (!target) return
     const unwatch = client.watch(target, () => void handoff('reclaim'))
     return () => { unwatch(); transfer.current?.abort() }

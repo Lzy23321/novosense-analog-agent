@@ -1,12 +1,21 @@
-import { apiPrefix, STANDALONE_SESSION_ID, standaloneRoute, type CanvasApi, type CanvasRequest, type CanvasResponse, type OpenResult } from '../shared/types.ts'
+import { apiPrefix, STANDALONE_SESSION_ID, standaloneRoute, type CanvasApi, type CanvasRequest, type CanvasResponse, type FileConflictOwner, type OpenResult } from '../shared/types.ts'
 import { hostRouteUrl } from './host-route-url.ts'
 
 export type Target = CanvasRequest<'handoff.start'>
 
 export class ApiError extends Error {
-  constructor(readonly code: string, message = code) {
+  constructor(readonly code: string, message = code, readonly owner?: FileConflictOwner) {
     super(message)
   }
+}
+
+function validConflictOwner(value: unknown): value is FileConflictOwner {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  return typeof record.editorInstanceId === 'string' && record.editorInstanceId.length > 0 &&
+    typeof record.sessionId === 'string' && record.sessionId.length > 0 &&
+    (record.surface === 'sidebar' || record.surface === 'standalone') &&
+    typeof record.ownerGeneration === 'number' && Number.isSafeInteger(record.ownerGeneration) && record.ownerGeneration >= 0
 }
 
 export function bootstrapUrl(result: OpenResult): string {
@@ -43,7 +52,8 @@ export async function post<Method extends keyof CanvasApi>(method: Method, body:
   })
   const envelope: CanvasResponse<Method> = await response.json().catch(() => { throw new ApiError('INVALID_RESPONSE') })
   if (envelope?.ok === false && typeof envelope.error?.code === 'string' && typeof envelope.error.message === 'string') {
-    throw new ApiError(envelope.error.code, envelope.error.message)
+    const owner = validConflictOwner(envelope.error.owner) ? envelope.error.owner : undefined
+    throw new ApiError(envelope.error.code, envelope.error.message, owner)
   }
   if (!response.ok || envelope?.ok !== true || !envelope.data || typeof envelope.data !== 'object' || Array.isArray(envelope.data)) {
     throw new ApiError('INVALID_RESPONSE')

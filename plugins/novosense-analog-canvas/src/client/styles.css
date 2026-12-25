@@ -436,6 +436,24 @@
   overflow-wrap: anywhere;
 }
 
+.ns-canvas-guard-item-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ns-canvas-guard-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--ns-canvas-line);
+  background: var(--dsw-alias-bg-secondary, var(--dsw-alias-bg-base));
+  color: var(--ns-canvas-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .ns-canvas-guard-actions {
   display: flex;
   flex-wrap: wrap;

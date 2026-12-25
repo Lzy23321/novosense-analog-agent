@@ -32,6 +32,7 @@ export interface Sidebar {
     component(props: { scope: Scope; tab: Tab; visible: boolean }): ReactNode
   }): () => void
   openTab(seed: { type: string; id?: string; title?: string; meta?: Tab['meta'] }, scope: Scope): void
+  closeTab?(tabId: string, scope?: Scope): void
   updateTab(tabId: string, patch: { meta?: Tab['meta']; title?: string }, sessionId: string): void
   isTabEnabled?(id: string): boolean
   registerFileViewer?(descriptor: Viewer): () => void
@@ -54,6 +55,30 @@ export interface LayoutService {
 
 export interface SidebarRightService {
   registerCloseHandler(kind: string, handler: (sessionId: string, tab: { id: string; address?: string }) => void): () => void
+  readonly mounted?: {
+    getSnapshot(): string | undefined
+    subscribe(listener: () => void): () => void
+  }
+  closeIn?(sessionId: string, tabId: string): void
+}
+
+export interface SessionSummaryInfo {
+  readonly id: string
+  readonly displayTitle?: string
+  readonly title?: string
+  readonly parentId?: string
+  readonly running?: boolean
+}
+
+export interface SessionsService {
+  readonly list?: {
+    getSnapshot(): { readonly byId?: Readonly<Record<string, SessionSummaryInfo | undefined>> }
+    subscribe(listener: () => void): () => void
+  }
+}
+
+export interface UiWorkspaceService {
+  openSession?(target: string): void
 }
 
 interface Effects {
@@ -81,6 +106,8 @@ export interface ClientContext extends Effects {
   inject(services: ['betterSidebar'], setup: (scope: Effects & { betterSidebar: Sidebar }) => void): void
   inject(services: ['layout'], setup: (scope: Effects & { layout: LayoutService }) => void): void
   inject(services: ['sidebarRight'], setup: (scope: Effects & { sidebarRight: SidebarRightService }) => void): void
+  inject(services: ['sessions'], setup: (scope: Effects & { sessions: SessionsService }) => void): void
+  inject(services: ['uiWorkspace'], setup: (scope: Effects & { uiWorkspace: UiWorkspaceService }) => void): void
 }
 
 export function getOptionalService<K extends keyof OptionalServices>(

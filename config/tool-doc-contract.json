@@ -164,6 +164,13 @@
       ],
       "internalParams": []
     },
+    "canvas_save": {
+      "docs": [
+        "skills/corporate/ns-analog-canvas/SKILL.md",
+        "skills/corporate/ns-analog-canvas/references/multi-agent-collaboration.md"
+      ],
+      "internalParams": []
+    },
     "canvas_export": {
       "docs": [
         "skills/corporate/ns-analog-canvas/SKILL.md",

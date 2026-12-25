@@ -130,3 +130,31 @@ test('validates editor.inspect, editor.save, editor.close, and roots.favorite/un
   await expect(post('roots.unfavorite', { sessionId: target.sessionId, path: '/lab/fav' })).resolves.toEqual({ roots: [] })
   await expect(post('editor.close', target)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
 })
+
+test('preserves structured FILE_CONFLICT owner on ApiError and ignores malformed owner payloads', async () => {
+  vi.stubGlobal('fetch', fetchMock)
+  const owner = {
+    editorInstanceId: 'editor-old',
+    sessionId: 'session-old',
+    surface: 'sidebar',
+    ownerGeneration: 2,
+    projectTitle: 'Bandgap',
+    filePath: '/lab/bandgap.icproj.json',
+    dirty: true,
+    pairing: 'paired',
+    agentBusy: false,
+  }
+  fetchMock
+    .mockResolvedValueOnce(Response.json({ ok: false, error: { code: 'FILE_CONFLICT', message: 'busy', owner } }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json({ ok: false, error: { code: 'FILE_CONFLICT', message: 'busy', owner: { bad: true } } }, { status: 409 }))
+
+  await expect(post('project.openExternal', { sessionId: 'session-new', path: '/lab/bandgap.icproj.json' }))
+    .rejects.toMatchObject({ code: 'FILE_CONFLICT', owner })
+  try {
+    await post('project.openExternal', { sessionId: 'session-new', path: '/lab/bandgap.icproj.json' })
+    throw new Error('expected rejection')
+  } catch (error) {
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).owner).toBeUndefined()
+  }
+})

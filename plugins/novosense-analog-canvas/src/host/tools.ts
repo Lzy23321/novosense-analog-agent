@@ -27,6 +27,8 @@ const declarations = [
     parameters: { ...target, operation: { type: 'string', enum: reads, required: true, description: '读取操作名。' }, input } },
   { name: 'canvas_edit', description: '先检查实时状态，再对已配对的当前工程提交一次编辑事务。若提交结果不确定，禁止重复提交。',
     parameters: { ...target, operation: { type: 'string', enum: writes, required: true, description: '编辑操作名。' }, input: { ...input, required: true } } },
+  { name: 'canvas_save', description: '为已配对画布设置工程名称（可选）并将当前电路保存到工作区 .analog-canvas 目录或已绑定的 .icproj.json 文件。画完电路并通过校验后，应命名并保存。',
+    parameters: { ...target, projectName: { type: 'string', description: '工程名称（如 cmos_inverter、bandgap_v1）。首次保存未命名画布时建议提供清晰名称；已绑定文件时传入会同步更新工程标题。' } } },
   { name: 'canvas_export', description: '将配对画布电路导出并原子写入工作区，支持 svg 矢量图、spectre/spice 网表及结构化交换文件（普通单线用 eda-source v2，含总线/向量如 D<7:0> 须用 eda-source-v3）。',
     parameters: { ...target, format: { type: 'string', enum: formats, default: 'eda-source', description: '导出格式：svg、spectre、spice、eda-source（单线 v2 默认）、eda-source-v3（含总线/向量）。' },
       documentId: { type: 'string', description: '要导出的文档 ID，默认使用首个文档。' },
@@ -217,6 +219,35 @@ async function invoke(service: CanvasService, name: string, args: Args, caller: 
   }
   requireThat(editorInstanceId, 'PAIRING_REQUIRED', '请先打开画布并授权')
   const { listener, instance } = await service.target({ sessionId: caller.ownerSessionId, editorInstanceId })
+
+  if (name === 'canvas_save') {
+    const rawName = args.projectName
+    requireThat(rawName === undefined || (typeof rawName === 'string' && rawName.trim().length > 0 && rawName.trim().length <= 200), 'INVALID_REQUEST', '工程名称须为 1–200 字的非空字符串', 400)
+    const projectName = typeof rawName === 'string' ? rawName.trim() : undefined
+    return listener.track(instance.execute(signal, true, async (binding, current) => {
+      await verifyLiveAccess(service, caller.agent, caller.ownerSessionId, ownerRoot)
+      const result = await instance.saveForAgent(binding, projectName, current)
+      if (result.status !== 'saved' || result.dirty) {
+        const code = result.status === 'conflict' ? 'FILE_CONFLICT'
+          : result.status === 'pending-edits' ? 'PENDING_EDITS'
+          : result.status === 'busy' ? 'EDITOR_BUSY'
+          : 'SAVE_FAILED'
+        const safeMessage = result.status === 'conflict' ? '工程文件存在外部冲突，请刷新或重新打开后重试'
+          : result.status === 'pending-edits' ? '画布存在未提交的界面编辑，请完成后重试'
+          : result.status === 'busy' ? '画布正忙，请稍后重试'
+          : result.status === 'cancelled' ? '保存已取消'
+          : '保存画布失败，请检查画布状态后重试'
+        throw new CanvasError(code, safeMessage, 409)
+      }
+      return {
+        status: result.status,
+        projectTitle: result.projectTitle ?? null,
+        fileName: result.filePath ? basename(result.filePath) : null,
+        dirty: result.dirty,
+        ...(result.warning ? { warning: '工程已保存，但历史快照写入未完全成功' } : {}),
+      }
+    }))
+  }
 
   if (name === 'canvas_export') {
     const exportTarget = await resolveExportTarget(ownerRoot, callerRoot, args.outputPath)

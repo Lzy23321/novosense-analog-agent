@@ -45,8 +45,18 @@ async function dispatch(service: CanvasService, method: string, input: unknown, 
       return instance.info()
     }
     case 'editor.inspect': return service.inspect(target.parse(input), signal)
-    case 'editor.save': return service.save(target.extend({ projectName: z.string().min(1).max(200).optional() }).parse(input), signal)
-    case 'editor.close': return service.close(target.extend({ force: z.boolean().optional(), expectedGeneration: z.int().nonnegative().optional() }).parse(input), signal)
+    case 'editor.save': return service.save(target.extend({
+      projectName: z.string().min(1).max(200).optional(),
+      expectedGeneration: z.int().nonnegative().optional(),
+      expectedFilePath: z.string().min(1).max(4096).nullable().optional(),
+    }).parse(input), signal)
+    case 'editor.close': return service.close(target.extend({
+      force: z.boolean().optional(),
+      expectedGeneration: z.int().nonnegative().optional(),
+      expectedFilePath: z.string().min(1).max(4096).nullable().optional(),
+      reason: z.enum(['evict', 'move']).optional(),
+      allowPaired: z.boolean().optional(),
+    }).parse(input), signal)
     case 'roots.list': return service.roots(session.parse(input).sessionId)
     case 'roots.browse': return service.browse(session.extend({ path, remember: z.boolean().optional(), extensions: z.array(z.string().min(2).max(24)).max(16).optional() }).parse(input))
     case 'roots.favorite':
@@ -155,6 +165,15 @@ export function registerRoutes(server: WebServer, service: CanvasService, admit:
     throw error
   }
   const unsubscribe = service.subscribe(event => {
+    if (event.type === 'closed') {
+      pending.delete(event.editorInstanceId)
+      const notice: CanvasNotice = {
+        sessionId: event.sessionId, editorInstanceId: event.editorInstanceId, title: event.title.slice(0, 256),
+        type: 'closed', sequence: ++sequence,
+      }
+      for (const ws of wss.clients) sendNotice(ws, notice)
+      return
+    }
     const previous = pending.get(event.editorInstanceId)
     const notice: CanvasNotice = {
       sessionId: event.sessionId, editorInstanceId: event.editorInstanceId, title: event.title.slice(0, 256),

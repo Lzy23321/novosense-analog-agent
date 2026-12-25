@@ -47,6 +47,7 @@ function checkRoots(path: string, roots?: readonly Root[]) {
 }
 
 interface InstanceFiles {
+  id: string
   root: string
   grants: Map<string, Grant>
   approved: Map<string, string>
@@ -273,7 +274,16 @@ export class ProjectStore {
   }
 
   attach(instanceId: string, root: string) {
-    this.grantsByInstance.set(instanceId, { root, grants: new Map(), approved: new Map(), summaries: new Map() })
+    this.grantsByInstance.set(instanceId, { id: instanceId, root, grants: new Map(), approved: new Map(), summaries: new Map() })
+  }
+
+  writerOf(path: string) {
+    return this.writers.get(path)?.id
+  }
+
+  hasAnyWriter(instanceId: string) {
+    for (const writer of this.writers.values()) if (writer.id === instanceId) return true
+    return false
   }
 
   metadata(id: string, projectId?: string) {
@@ -378,7 +388,8 @@ export class ProjectStore {
       throw new CanvasError('INVALID_PROJECT', `项目格式无效，请选择有效的项目文件（${codeOf(error)}）`, 400)
     }
     requireThat(this.grantsByInstance.get(id) === instance)
-    if (this.writers.has(path)) throw conflict()
+    const holder = this.writers.get(path)
+    if (holder) throw new CanvasError('FILE_CONFLICT', messages.alreadyOpen, 409, { ownerInstanceId: holder.id, filePath: path })
     this.writers.set(path, instance)
     instance.launch = randomUUID()
     instance.approved.set(instance.launch, path)
