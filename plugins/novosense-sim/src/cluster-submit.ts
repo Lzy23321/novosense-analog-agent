@@ -60,13 +60,14 @@ export async function prepareCluster(
   )
   signal.throwIfAborted()
   const selected = preflight.partitions.find((p) => p.name === preflight.selected_queue)
+  const cpuLimit = selected?.cpu_limit ?? (selected?.cpu_limit_unlimited ? selected.total_cpu : undefined)
   if (
     preflight.cluster_id !== site.config.cluster_id ||
     preflight.revision !== site.snapshot.revision ||
     preflight.account !== username ||
     preflight.quota_source !== 'live' ||
     selected?.state !== 'ready' ||
-    !selected.cpu_limit
+    !cpuLimit
   ) {
     const reasons = new Set(preflight.partitions.flatMap((p) => p.reasons))
     throw Error(`集群预检未通过，${preflight.status} ${[...reasons].join(', ')}`)
@@ -76,7 +77,7 @@ export async function prepareCluster(
     account: username,
     queue: selected.name,
     spectre,
-    cpu_limit: selected.cpu_limit,
+    cpu_limit: cpuLimit,
     cpu_remaining: selected.cpu_remaining,
     threads: input.threads,
     siteKey: siteKey(site),

@@ -379,6 +379,56 @@ it('stops before the solver when another user gains write access while queued', 
   expect(read('qsub.log')).toContain('directory')
 })
 
+it('submits via Cadence-style symlinked spectre binary preserving argv0 and supports unlimited FastOne partitions', async () => {
+  const realDir = join(root, 'tools.lnx86', 'bin')
+  const shareDir = join(root, 'share', 'bin')
+  mkdirSync(realDir, { recursive: true, mode: 0o755 })
+  mkdirSync(shareDir, { recursive: true, mode: 0o755 })
+  const cdnWrapper = join(shareDir, 'cdnWrapper')
+  writeFileSync(cdnWrapper, '#!/bin/bash\nprintf "%s\\n" "$0" "$@" > spectre.argv\n', { mode: 0o755 })
+  symlinkSync('tools.lnx86', join(root, 'tools'))
+  symlinkSync('../../share/bin/cdnWrapper', join(realDir, 'spectre'))
+  const linkedSpectre = join(root, 'tools', 'bin', 'spectre')
+  config({ spectre_bins: { [version]: linkedSpectre } })
+  environment.dispose()
+  environment = new SimulationEnvironment(shared, async (program, args) => {
+    if (program.endsWith('/fsquota'))
+      return JSON.stringify({
+        user: username,
+        unlimited: false,
+        qos_associations: [
+          { account: '_fsched_all', partition: 'lab', resources: { cpu: { available: null, limit: null, used: 0 } } },
+        ],
+      })
+    if (program.endsWith('/sinfo')) return 'lab|n1|8|8192|test|idle|0/8/0/8'
+    if (args[1] === 'config') return 'ClusterName = lab'
+    return 'PartitionName=lab State=UP TotalNodes=1 AllocNodes=ALL AllowAccounts=ALL AllowGroups=ALL AllowQos=ALL'
+  })
+  const { target, submit, read } = await prepare(2)
+  expect(target).toMatchObject({ queue: 'lab', cpu_limit: 8, cpu_remaining: 8, threads: 2 })
+  expect(await submit()).toBe('12345')
+  const argv = read('spectre.argv').trim().split('\n')
+  expect(argv[0]).toBe(linkedSpectre)
+  expect(argv).toContain('+mt=2')
+  // Making the symlink's real target world-writable still blocks submission.
+  chmodSync(cdnWrapper, 0o777)
+  await expect(prepareCluster(environment, { threads: 1 }, signal)).rejects.toThrow('权限')
+  chmodSync(cdnWrapper, 0o755)
+  // Relative symlink `link/../bin/prog` resolves via real target of `link`, catching writable real parent.
+  const evilRoot = join(root, 'evil-parent')
+  const evilSub = join(evilRoot, 'sub')
+  const evilBin = join(evilRoot, 'bin')
+  mkdirSync(evilSub, { recursive: true, mode: 0o755 })
+  mkdirSync(evilBin, { recursive: true, mode: 0o755 })
+  writeFileSync(join(evilBin, 'spectre'), '#!/bin/bash\nexit 0\n', { mode: 0o755 })
+  symlinkSync(evilSub, join(root, 'dirlink'))
+  symlinkSync('dirlink/../bin/spectre', join(root, 'tricky-spectre'))
+  config({ spectre_bins: { [version]: join(root, 'tricky-spectre') } })
+  chmodSync(evilRoot, 0o777)
+  await expect(prepareCluster(environment, { threads: 1 }, signal)).rejects.toThrow('权限')
+  chmodSync(evilRoot, 0o755)
+})
+
 it('recovers old pending records only when their original SHA-256 values still match', async () => {
   const model = join(models, 'old.scs')
   writeFileSync(model, '// tt')

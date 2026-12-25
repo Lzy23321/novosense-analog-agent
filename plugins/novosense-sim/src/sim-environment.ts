@@ -83,7 +83,7 @@ export class SimulationEnvironment {
           ...store.identity,
           revision: site.snapshot.revision,
           updated_at: new Date(at).toISOString(),
-          partitions: quota.map(({ name, allowed, cpu_limit }) => ({ name, allowed, cpu_limit })),
+          partitions: quota.map(({ name, allowed, cpu_limit, unlimited }) => ({ name, allowed, cpu_limit, ...(unlimited ? { unlimited } : {}) })),
         }
         await store.save(data)
       }
@@ -157,9 +157,12 @@ export class SimulationEnvironment {
     }
     const partitions = selected.map((p) => {
       const live = observation?.live?.get(p.name)
+      const totalCpu = p.nodes.reduce((n, v) => n + v.cpus, 0)
       const limit = quotas?.find((q) => q.name === p.name)
       const used = currentQuota?.find((q) => q.name === p.name)?.cpu_used
-      const remaining = used === undefined || limit?.cpu_limit == null ? undefined : Math.max(0, limit.cpu_limit - used)
+      const unlimited = Boolean(limit?.allowed && limit.unlimited && limit.cpu_limit == null)
+      const effectiveLimit = limit?.cpu_limit ?? (unlimited ? totalCpu : undefined)
+      const remaining = used === undefined || effectiveLimit == null ? undefined : Math.max(0, effectiveLimit - used)
       const blocked = [...(live?.blocked ?? [])]
       const unknown = [...(live?.unknown ?? [])]
       if (stale) unknown.push('topology_expired')
@@ -168,8 +171,8 @@ export class SimulationEnvironment {
       if (observation) {
         if (!currentQuota || limit?.allowed == null) unknown.push('access_unknown')
         else if (!limit.allowed) blocked.push('access_denied')
-        if (!currentQuota || limit?.cpu_limit == null) unknown.push('cpu_limit_unknown')
-        else if (preflight && threads * jobs > limit.cpu_limit) blocked.push('cpu_limit_exceeded')
+        if (!currentQuota || effectiveLimit == null) unknown.push('cpu_limit_unknown')
+        else if (preflight && threads * jobs > effectiveLimit) blocked.push('cpu_limit_exceeded')
       }
       const physicalMax = p.nodes.reduce((n, v) => Math.max(n, v.cpus), 0)
       const max = Math.min(physicalMax, live?.maxCpu ?? physicalMax)
@@ -204,7 +207,7 @@ export class SimulationEnvironment {
               if (policy.method !== 'LBS') unknown.push('policy_unverified')
               if (
                 policy.cpuPerJob > max ||
-                (currentQuota && limit?.cpu_limit != null && policy.maxJobs * policy.cpuPerJob > limit.cpu_limit)
+                (currentQuota && effectiveLimit != null && policy.maxJobs * policy.cpuPerJob > effectiveLimit)
               )
                 blocked.push('policy_capacity_exceeded')
               const matches = policies.filter(
@@ -231,11 +234,12 @@ export class SimulationEnvironment {
         verified_spectre_versions:
           action === 'list' || maestro ? undefined : [...new Set(verified.map((r) => r.spectre))].sort(),
         node_count: p.nodes.length,
-        total_cpu: p.nodes.reduce((n, v) => n + v.cpus, 0),
+        total_cpu: totalCpu,
         max_cpu_per_node: max,
         idle_cpu: live?.idle,
         max_idle_per_node: live?.maxIdle,
         cpu_limit: limit?.cpu_limit ?? undefined,
+        cpu_limit_unlimited: unlimited ? true : undefined,
         allowed: limit?.allowed ?? undefined,
         cpu_used: used,
         cpu_remaining: remaining,

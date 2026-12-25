@@ -146,7 +146,7 @@ test('unknown schemas, invalid fingerprints and non-site identities fail closed 
   assert.equal(read(calls), 'config\ninfo\n')
 })
 
-test('reject writable paths, executable links and linked config, topology and history', t => {
+test('reject writable paths and linked config/topology/history, allow safe software links only', t => {
   const { ok, fail, root, config, snapshot, history, info } = fixture(t)
   for (const path of [root, config, info]) {
     const mode = statSync(path).mode
@@ -154,13 +154,41 @@ test('reject writable paths, executable links and linked config, topology and hi
     fail('refresh', /unsafe write/)
     chmodSync(path, mode)
   }
-  for (const path of [root, config, info]) {
+  for (const path of [root, config]) {
     renameSync(path, path + '-real')
     symlinkSync(path + '-real', path)
     fail('refresh', /link/)
     rmSync(path)
     renameSync(path + '-real', path)
   }
+  // Safe admin/IT software symlink succeeds, but writable target or cyclic link fails closed.
+  renameSync(info, info + '-real')
+  symlinkSync(info + '-real', info)
+  assert.equal(ok('refresh').status, 'updated')
+  chmodSync(info + '-real', 0o777)
+  fail('refresh', /unsafe write/)
+  chmodSync(info + '-real', 0o755)
+  rmSync(info)
+  symlinkSync(info, info)
+  fail('refresh', /link/)
+  rmSync(info)
+  // Relative symlink `link/../bin/sinfo` resolves via real target of `link`, catching writable real parent.
+  const evilRoot = join(root, '..', 'evil-parent')
+  const evilSub = join(evilRoot, 'sub')
+  const evilBin = join(evilRoot, 'bin')
+  mkdirSync(evilSub, { recursive: true, mode: 0o755 })
+  mkdirSync(evilBin, { recursive: true, mode: 0o755 })
+  writeFileSync(join(evilBin, 'sinfo'), read(info + '-real'), { mode: 0o755 })
+  const dirLink = join(info, '..', 'dirlink')
+  symlinkSync(evilSub, dirLink)
+  symlinkSync('dirlink/../bin/sinfo', info)
+  chmodSync(evilRoot, 0o777)
+  fail('refresh', /unsafe write/)
+  chmodSync(evilRoot, 0o755)
+  rmSync(info)
+  rmSync(dirLink)
+  renameSync(info + '-real', info)
+  rmSync(snapshot)
   linkSync(config, snapshot)
   fail('refresh', /link/)
   rmSync(snapshot)

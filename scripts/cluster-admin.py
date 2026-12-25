@@ -121,18 +121,69 @@ class Site:
                 f"untrusted owner: {path}")
         if not managed and directory and info.st_uid == 0 and info.st_mode & stat.S_ISVTX:
             return  # e.g. root-owned /tmp
-        require(not info.st_mode & 0o002 and (not info.st_mode & 0o020 or info.st_gid == self.group),
+        require(not info.st_mode & 0o002 and (not info.st_mode & 0o020 or info.st_gid == 0 or info.st_gid == self.group),
                 f"unsafe write permissions: {path}")
         if managed and self.group is not None:
             require(info.st_gid == self.group and (not directory or info.st_mode & stat.S_ISGID),
                     f"invalid administrator group or SGID: {path}")
 
+    def check_software_mode(self, path, info, *, directory, under_sticky_world):
+        if under_sticky_world:
+            require(info.st_uid == 0 or info.st_uid in self.owners, f"untrusted owner: {path}")
+        if directory and info.st_uid == 0 and (info.st_mode & 0o1002) == 0o1002:
+            return
+        require(not info.st_mode & 0o002 and (not info.st_mode & 0o020 or info.st_gid == 0 or info.st_gid == self.group),
+                f"unsafe write permissions: {path}")
+
+    def check_software_path(self, path):
+        raw = str(path)
+        require(os.path.isabs(raw) and raw != "/", f"unsafe type or link: {path}")
+        self.check_software_mode("/", os.lstat("/"), directory=True, under_sticky_world=False)
+        ancestors = [("/", False)]
+        pending = [s for s in raw.split("/") if s]
+        hops = 0
+        verified_leaf = False
+        while pending:
+            seg = pending.pop(0)
+            verified_leaf = False
+            if seg == ".":
+                continue
+            if seg == "..":
+                if len(ancestors) > 1:
+                    ancestors.pop()
+                continue
+            parent_path, parent_sticky = ancestors[-1]
+            nxt = f"/{seg}" if parent_path == "/" else f"{parent_path}/{seg}"
+            info = os.lstat(nxt)
+            if stat.S_ISLNK(info.st_mode):
+                if parent_sticky:
+                    require(info.st_uid == 0 or info.st_uid in self.owners, f"untrusted owner: {nxt}")
+                hops += 1
+                require(hops <= 16, f"unsafe type or link: {nxt}")
+                link = os.readlink(nxt)
+                require(bool(link), f"unsafe type or link: {nxt}")
+                if link.startswith("/"):
+                    ancestors = [("/", False)]
+                pending = [s for s in link.split("/") if s] + pending
+                continue
+            leaf = not pending
+            valid = stat.S_ISREG(info.st_mode) if leaf else stat.S_ISDIR(info.st_mode)
+            require(valid, f"unsafe type or link: {nxt}")
+            self.check_software_mode(nxt, info, directory=not leaf, under_sticky_world=parent_sticky)
+            if leaf:
+                require(os.access(nxt, os.X_OK), f"not executable: {nxt}")
+                verified_leaf = True
+            else:
+                ancestors.append((nxt, info.st_uid == 0 and (info.st_mode & 0o1002) == 0o1002))
+        require(verified_leaf, f"unsafe type or link: {path}")
+
     def check_path(self, path, executable=False):
+        if executable:
+            self.check_software_path(path)
+            return
         for parent in reversed(path.parents):
             self.check(parent, parent.lstat(), managed=False)
-        self.check(path, path.lstat(), directory=not executable, managed=False)
-        if executable:
-            require(os.access(path, os.X_OK), f"not executable: {path}")
+        self.check(path, path.lstat(), directory=True, managed=False)
 
     def read(self, name, limit=LIMIT):
         path = self.root / name

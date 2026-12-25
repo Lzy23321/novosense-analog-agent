@@ -884,3 +884,44 @@ test('--stage and --promote enforce safety rails, consecutive-stage rollback saf
   rmSync(candidate);
   rmSync(bogus, { recursive: true });
 });
+
+test('deploy-base tolerates post-commit NFSv3 silly-rename cleanup failure on unpack directory', t => {
+  const { root, base, releases, shared, prepare } = fixture(t);
+  prepare();
+  const archiveDir = join(root, 'archives');
+  const fakeBin = join(root, 'fake-bin');
+  mkdirSync(archiveDir, { recursive: true });
+  mkdirSync(fakeBin, { recursive: true });
+
+  const archive = join(archiveDir, 'novalab-base-v1.tar.gz');
+  const pack = spawnSync('tar', ['-C', root, '-czf', archive, '--transform', 's|^base|novalab-base-v1|', 'base'], { encoding: 'utf8' });
+  assert.equal(pack.status, 0, pack.stderr);
+  const sha = spawnSync('sha256sum', ['novalab-base-v1.tar.gz'], { cwd: archiveDir, encoding: 'utf8' });
+  assert.equal(sha.status, 0, sha.stderr);
+  write(archive + '.sha256', sha.stdout);
+
+  // Simulate NFSv3 silly-rename: rm refuses removing .deploy-unpack.* with Directory not empty.
+  const rmWrapper = join(fakeBin, 'rm');
+  write(rmWrapper, `#!/usr/bin/env bash
+for arg in "$@"; do
+  case "$arg" in
+    */.deploy-unpack.*)
+      printf 'rm: cannot remove %s: Directory not empty\n' "$arg" >&2
+      exit 1
+      ;;
+  esac
+done
+exec /bin/rm "$@"
+`, 0o755);
+
+  const res = spawnSync(
+    'bash',
+    [script, '--archive', archive, '--releases-dir', releases, '--shared-dir', shared, '--stage', '--keep', '5'],
+    { encoding: 'utf8', env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` } },
+  );
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stderr, /WARNING: release committed, but temporary unpack directory is still busy/);
+  assert.doesNotMatch(res.stderr, /failed at line/);
+  assert.equal(readlinkSync(join(releases, 'candidate')), 'releases/v1');
+  assert.equal(existsSync(join(releases, 'releases/v1/manifest/BASE_MARKER')), true);
+});

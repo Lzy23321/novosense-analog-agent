@@ -347,10 +347,181 @@ it('executes the registered tool against real fixed-argument mock programs and b
   const response = await invokeTool(tool, pre)
   expect(response.value).toMatchObject({ status: 'ready', selected_queue: 'custom' })
   expect((await live.query(pre)).status).toBe('ready')
+  // Safe software symlink chain works; writable symlink target or broken link fails closed.
+  const realQuota = join(base, 'fsquota-real')
+  writeFileSync(realQuota, readFileSync(join(base, 'fsquota')), { mode: 0o755 })
   rmSync(join(base, 'fsquota'))
-  symlinkSync(join(base, 'sinfo'), join(base, 'fsquota'))
+  symlinkSync(realQuota, join(base, 'fsquota'))
+  expect((await live.query(pre)).status).toBe('ready')
+  chmodSync(realQuota, 0o777)
+  expect((await live.query(pre)).status).toBe('not_ready')
+  chmodSync(realQuota, 0o755)
+  rmSync(join(base, 'fsquota'))
+  symlinkSync(join(base, 'fsquota'), join(base, 'fsquota'))
   expect((await live.query(pre)).status).toBe('not_ready')
   live.dispose()
+})
+
+it('natively parses FastOne qos_associations with multi-assoc aggregation and unlimited partitions', async () => {
+  const rockyNodes = [{ name: 'r01', cpus: 256, memory_mb: 891289, features: '(null)' }]
+  const rocky = { name: 'rocky8', nodes: rockyNodes, fingerprint: fingerprint(rockyNodes) }
+  const analogNodes = [{ name: 'a01', cpus: 96, memory_mb: 891289, features: '(null)' }]
+  const analog = { name: 'analog01', nodes: analogNodes, fingerprint: fingerprint(analogNodes) }
+  save('cluster-topology', {
+    updated_at: new Date().toISOString(),
+    revision: 2,
+    source_host: hostname(),
+    partitions: [analog, rocky],
+  })
+  save('eda-compatibility', {
+    records: [
+      { ...record, partition: 'analog01', fingerprint: analog.fingerprint, shared_root: base },
+      { ...record, partition: 'rocky8', fingerprint: rocky.fingerprint, shared_root: base },
+    ],
+  })
+  output.sinfo = 'analog01|a01|96|891289|(null)|mix|10/86/0/96\nrocky8|r01|256|891289|(null)|idle|0/256/0/256'
+  output.partition = [
+    'PartitionName=analog01 State=UP TotalNodes=1 AllocNodes=ALL AllowAccounts=ALL AllowGroups=ALL AllowQos=ALL',
+    `PartitionName=rocky8 State=UP TotalNodes=1 AllocNodes=${hostname()},other-login AllowAccounts=ALL AllowGroups=ALL AllowQos=ALL`,
+  ].join('\n')
+  output.fsquota = JSON.stringify({
+    user: username,
+    unlimited: false,
+    qos_associations: [
+      {
+        account: '_fsched_all',
+        partition: 'analog01',
+        qos: 'example-_fsched_all-analog01',
+        resources: { cpu: { available: null, limit: null, source: '(no limit)', used: 0 } },
+      },
+      {
+        account: 'analog',
+        partition: 'analog01',
+        qos: 'core120',
+        resources: { cpu: { available: 100, limit: 120, source: 'QoS(PU)', used: 20 } },
+      },
+      {
+        account: '_fsched_all',
+        partition: 'rocky8',
+        qos: 'example-_fsched_all-rocky8',
+        resources: { cpu: { available: null, limit: null, source: '(no limit)', used: 4 } },
+      },
+    ],
+  })
+  // Verify DSH output schema pipeline accepts cpu_limit_unlimited on rocky8.
+  const toolRes = await invokeTool(createEnvironmentTool(service, () => []), pre)
+  const res = toolRes.value as Awaited<ReturnType<SimulationEnvironment['query']>>
+  expect(res.status).toBe('ready')
+  expect(res.partitions).toMatchObject([
+    { name: 'analog01', state: 'ready', allowed: true, cpu_limit: 120, cpu_used: 20, cpu_remaining: 100 },
+    {
+      name: 'rocky8',
+      state: 'ready',
+      allowed: true,
+      cpu_limit_unlimited: true,
+      cpu_used: 4,
+      cpu_remaining: 252,
+    },
+  ])
+  expect(res.partitions[1]).not.toHaveProperty('cpu_limit')
+
+  // Top-level unlimited: true must not override explicit zero or positive per-partition caps.
+  output.fsquota = JSON.stringify({
+    user: username,
+    unlimited: true,
+    qos_associations: [
+      { account: 'analog', partition: 'analog01', resources: { cpu: { available: 0, limit: 0, used: 0 } } },
+      { account: 'analog', partition: 'rocky8', resources: { cpu: { available: 16, limit: 16, used: 0 } } },
+    ],
+  })
+  const capped = await service.query(pre)
+  expect(capped.partitions).toMatchObject([
+    { name: 'analog01', state: 'blocked', allowed: false },
+    { name: 'rocky8', state: 'ready', allowed: true, cpu_limit: 16 },
+  ])
+  expect(capped.partitions[0].reasons).toContain('access_denied')
+
+  // Native fsquota always requires current Linux username even if another account was requested.
+  output.fsquota = JSON.stringify({
+    user: username + '_other',
+    unlimited: false,
+    qos_associations: [
+      { account: 'a', partition: 'rocky8', resources: { cpu: { available: null, limit: null, used: 0 } } },
+    ],
+  })
+  expect((await service.query({ ...pre, queue: 'rocky8', account: username + '_other' })).status).toBe('not_ready')
+
+  // Zero limit denies access; wrong user or empty associations fail closed.
+  output.fsquota = JSON.stringify({
+    user: username,
+    unlimited: false,
+    qos_associations: [
+      { account: 'analog', partition: 'analog01', resources: { cpu: { available: 0, limit: 0, used: 0 } } },
+    ],
+  })
+  const denied = await service.query({ ...pre, queue: 'analog01' })
+  expect(denied.partitions[0]).toMatchObject({ state: 'blocked', allowed: false })
+  expect(denied.partitions[0].reasons).toContain('access_denied')
+
+  for (const bad of [
+    { user: username + '_other', unlimited: false, qos_associations: [{ account: 'a', partition: 'rocky8', resources: { cpu: { limit: null, used: 0 } } }] },
+    { user: username, unlimited: false, qos_associations: [] },
+  ]) {
+    output.fsquota = JSON.stringify(bad)
+    const fail = await service.query({ ...pre, queue: 'rocky8' })
+    expect(fail.status).toBe('not_ready')
+    expect(fail.partitions[0].reasons).toContain('access_unknown')
+  }
+})
+
+it('verifies AllowGroups against the current Linux process groups', async () => {
+  const myGroup = execFileSync('/usr/bin/id', ['-gn'], { encoding: 'utf8' }).trim()
+  output.partition = rule.replace('AllowGroups=ALL', `AllowGroups=nonexistent_group_xyz,${myGroup}`)
+  expect(await service.query(pre)).toMatchObject({ status: 'ready', selected_queue: 'custom' })
+
+  output.partition = rule.replace('AllowGroups=ALL', 'AllowGroups=nonexistent_group_xyz')
+  const blocked = await service.query(pre)
+  expect(blocked.status).toBe('not_ready')
+  expect(blocked.partitions[0]).toMatchObject({ state: 'blocked', reasons: ['AllowGroups'] })
+
+  output.partition = rule.replace('AllowGroups=ALL', 'AllowGroups=bad*expr')
+  const unknown = await service.query(pre)
+  expect(unknown.status).toBe('not_ready')
+  expect(unknown.partitions[0]).toMatchObject({ state: 'unverified', reasons: ['AllowGroups'] })
+})
+
+it('plans Maestro LBS on an unlimited FastOne partition capped by total_cpu', async () => {
+  const v = {
+    ic: 'IC251', isr: 'ISR8', version: 'IC25.1-64b.ISR8.24', installRoot: '/apps/Cadence/IC251',
+    functions: ['maeRunSimulation'], mode: 'LSCS',
+  }
+  const combo = { ...record, ic: v.ic, isr: v.isr, shared_root: base, mode: v.mode }
+  save('eda-compatibility', { records: [combo] })
+  save('maestro-capabilities', { records: [{ ...combo, functions: v.functions }] })
+  save('job-policies', { records: [{ ...combo, name: 'novosns', method: 'LBS', max_jobs: 8, cpu_per_job: 4 }] })
+  output.fsquota = JSON.stringify({
+    user: username,
+    unlimited: false,
+    qos_associations: [
+      { account: '_fsched_all', partition: 'custom', resources: { cpu: { available: null, limit: null, used: 0 } } },
+    ],
+  })
+  const snap = snapshotSchema.parse({
+    design: ['lib', 'cell', 'maestro'], tests: ['AC'], corners: ['tt', 'ss'], results_dir: base,
+    netlist_dirs: [base], threads: { AC: null },
+    policies: [null, 'AC'].flatMap(test => ['simulation', 'netlisting'].map(jobType =>
+      ({ test, jobType, method: 'Local', name: '', queue: '', maxJobs: 1, cpuPerJob: 1 }))),
+  })
+  const planned = await planRun(
+    runInput.parse({ instance_id: 'gui', session: 's1' }),
+    snap,
+    v,
+    service,
+    new AbortController().signal,
+  )
+  expect(planned).toMatchObject({
+    target: { execution: 'cluster', queue: 'custom', policy: 'novosns', cpu_per_job: 4, max_jobs: 8 },
+  })
 })
 
 it('automatic selection respects a private preference only among fully verified partitions', async () => {

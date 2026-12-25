@@ -178,13 +178,13 @@ $DSH_HOME/simulation/
 
 ### 个人调度器接口和版本证据
 
-[个人查询](../../plugins/novosense-sim/src/cluster-scheduler.ts)还核验 `scontrol show partition -o` 中的分区状态、AllocNodes、账号限制、RootOnly、MaxCPUsPerNode 和节点总数。无法解析的主机表达式、组或 QoS 限制保留待验证。以下为本项目接收的 `fsquota -f json` 约定，可返回单对象或账号对象数组，必须唯一匹配集群、UID 和账号。允许 `allowed`、`cpu_limit` 为 null，`cpu_used` 可省略。仅在已知上限和用量时计算个人余量。
+[个人查询](../../plugins/novosense-sim/src/cluster-scheduler.ts)还核验 `scontrol show partition -o` 中的分区状态、AllocNodes、账号限制、`AllowGroups`（通过 NSS 核对当前进程真实主组与附加组）、RootOnly、MaxCPUsPerNode 和节点总数。无法解析的主机表达式、异常组名或 QoS 限制保留待验证。以下为本项目接收的 `fsquota -f json` 约定，可返回单对象或账号对象数组，必须唯一匹配集群、UID 和账号。允许 `allowed`、`cpu_limit` 为 null，`cpu_used` 可省略。仅在已知上限和用量时计算个人余量。
 
 ```json
 {"cluster_id":"example","uid":1001,"account":"analog","partitions":[{"name":"queue-a","allowed":true,"cpu_limit":16,"cpu_used":6}]}
 ```
 
-上述单对象/数组格式为当前版本 `cluster-scheduler.ts` 已实现的接口约定。2026-12-25 现场已补齐真实 `fsquota -f json` 的 `qos_associations` 原始结构（见第 3.1 节）；在底座原生适配完成前，若需临时验证须由管理员在独立可执行目录提供只读转换脚本（输出 `account` 须为当前 Linux 用户名，勿放进 `simulation/` 以免部署收权去掉 `+x`）。下一轮底座适配将直接原生解析该格式并支持已核实的无上限分区。
+`cluster-scheduler.ts` 同时支持上述标准格式与 FastOne 原生 `fsquota -f json`（`qos_associations` 多条关联按分区聚合取最严正整数上限，并识别明确无硬上限 `limit: null` 的分区如 `rocky8`，安全并发上限封顶于分区 `total_cpu`）；无需再外挂转换脚本。无法解析、空关联或用户名不匹配时仍按未知拦截，绝不将可见性当成允许提交。
 
 [连接工具](../../plugins/novosense-sim/src/virtuoso-guard.ts)在已有探活中批量读取真实版本和安装路径。Maestro 预检按实例、进程启动身份和租约重新核验编辑会话。运行时查管理员小表，不启动手册检索。排障时使用 [分版本严格检索](../../scripts/build-python-runtime.sh)，普通离线模式仍允许回退。WSL 实测 IC261 的构建号为 `IC26.1-64b.42`，不能当作 ISR42。独立 Spectre 不依赖 IC 的 ISR。三期运行的版本核验见第 6 节。
 
@@ -263,9 +263,9 @@ WSL 本地复现见[模拟调度器与真实 Spectre 验收](fsched-lab.md)。�
 - 新镜像或挂载变化时，先验证最小跨节点读写及二进制，再测小网表、日志与 PSF。新 IC 或策略组合另验两 Corner、测试级覆盖、退出重连和仅停一个 History。许可与外部 Broker 按实际采用路径核实。
 - 本地自动化使用脱敏样例覆盖分区增删、混合节点、权限变化、记账延迟、回执丢失、取消失真和进程标识重用。生产探测须在获得相应授权的测试目录运行。
 
-### 7.0 2026-12-25 现场实测暴露的 4 项底座待适配项（下轮优先改造）
+### 7.0 2026-12-25 现场实测 4 项底座适配（已落地）
 
-基于第 3.1 节现场输出对照现版代码，确认以下 4 项在正式上线集群仿真前须先在底座代码中一次性适配，使现场部署做到零外挂脚本：
+基于第 3.1 节现场输出，以下 4 项已在底座代码中完成适配并补齐单元测试（待真实生产机冒烟验收）：
 
 1. **原生 `fsquota -f json`（`qos_associations`）解析与无硬上限分区支持**（`cluster-scheduler.ts`、`sim-environment.ts`、`cluster-submit.ts`、`maestro-plan.ts`）：核对 `user === 当前登录用户名`，按分区聚合多条 `qos_associations`（取最严正整数 `min(limit)` 与保守 `max(used)`）；对调度器明确返回 `limit=null`（`"(no limit)"`，如 `rocky8`）且允许访问的分区，将其安全并发上限封顶于分区 `total_cpu`（而非按 `!cpu_limit` 拦截）。
 2. **`AllowGroups` 真实 Linux 属组核验**（`cluster-scheduler.ts`）：`nova01` 与 `analog01` 均设非 `ALL` 的 `AllowGroups`，须通过当前用户真实主组/附加组与 `AllowGroups` 列表比对——命中即放行，合法组均未命中判 `blocked`，避免全员误判 `unverified`。

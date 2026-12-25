@@ -223,7 +223,8 @@ export async function planRun(
     throw Error('集群拓扑、账号或实时配额未核实')
   const choices = []
   for (const p of view.partitions) {
-    if (p.reasons.length || !p.allowed || !p.cpu_limit || (queue && queue !== 'auto' && p.name !== queue)) continue
+    const cpuLimit = p.cpu_limit ?? (p.cpu_limit_unlimited ? p.total_cpu : undefined)
+    if (p.reasons.length || !p.allowed || !cpuLimit || (queue && queue !== 'auto' && p.name !== queue)) continue
     const fp = site.snapshot.partitions.find((x) => x.name === p.name)?.fingerprint
     const evidence = compat.filter(
       (c) => c.partition === p.name && c.fingerprint === fp && (!input.spectre || input.spectre === c.spectre),
@@ -235,7 +236,7 @@ export async function planRun(
     for (const r of candidates) {
       if (candidates.filter((other) => other.name === r.name).length !== 1) continue
       const cpu = input.cpu_per_job ?? r.cpu_per_job
-      const max = Math.min(r.max_jobs, Math.floor(p.cpu_limit / cpu))
+      const max = Math.min(r.max_jobs, Math.floor(cpuLimit / cpu))
       const jobs = input.max_jobs ?? (current ? sim.maxJobs : Math.min(max, sim.method === 'LBS' ? sim.maxJobs : max))
       if (cpu !== r.cpu_per_job || cpu > p.max_cpu_per_node || !jobs || jobs > max || (input.threads ?? 1) > cpu)
         continue

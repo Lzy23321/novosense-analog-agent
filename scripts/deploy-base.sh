@@ -1081,8 +1081,22 @@ NODE
 }
 
 
+remove_temp_dir() {
+  local dir=$1 attempt
+  [[ -n $dir && -d $dir ]] || return 0
+  chmod -R u+w -- "$dir" 2>/dev/null || true
+  for attempt in 1 2 3; do
+    if rm -rf -- "$dir" 2>/dev/null; then
+      return 0
+    fi
+    (( attempt < 3 )) && sleep 0.2
+  done
+  rm -rf -- "$dir"
+}
+
 cleanup_all() {
   local status=$?
+  trap - ERR
   local restore_failed=false
   if [[ -n $new_site ]]; then rm -f -- "$new_site" || status=1; fi
   if [[ -n $tmp_link ]]; then rm -f -- "$tmp_link" || status=1; fi
@@ -1105,17 +1119,27 @@ cleanup_all() {
       fi
     fi
     if [[ $restore_failed == false ]]; then
-      if [[ -d $previous ]]; then chmod -R u+w -- "$previous" || status=1; fi
-      if [[ -d $copy ]]; then chmod -R u+w -- "$copy" || status=1; fi
-      if ! rm -rf -- "$stage"; then
-        log "could not remove staging directory: $stage"
-        status=1
+      if [[ -d $previous ]]; then chmod -R u+w -- "$previous" 2>/dev/null || true; fi
+      if [[ -d $copy ]]; then chmod -R u+w -- "$copy" 2>/dev/null || true; fi
+      if ! remove_temp_dir "$stage"; then
+        if [[ $committed == true ]]; then
+          log "WARNING: release committed, but temporary staging directory is still busy (e.g. NFS silly-rename); remove later: $stage"
+        else
+          log "could not remove staging directory: $stage"
+          status=1
+        fi
       fi
     fi
   fi
   if [[ -n $extract_stage && -d $extract_stage ]]; then
-    chmod -R u+w -- "$extract_stage" 2>/dev/null || true
-    rm -rf -- "$extract_stage" || status=1
+    if ! remove_temp_dir "$extract_stage"; then
+      if [[ $committed == true ]]; then
+        log "WARNING: release committed, but temporary unpack directory is still busy (e.g. NFS silly-rename); remove later: $extract_stage"
+      else
+        log "could not remove temporary unpack directory: $extract_stage"
+        status=1
+      fi
+    fi
   fi
   return "$status"
 }

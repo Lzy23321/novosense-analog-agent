@@ -70,6 +70,7 @@ export function createEnvironmentTool(
                 max_idle_per_node: { type: 'integer' },
                 allowed: { type: 'boolean' },
                 cpu_limit: { type: 'integer' },
+                cpu_limit_unlimited: { type: 'boolean' },
                 cpu_used: { type: 'integer' },
                 cpu_remaining: { type: 'integer' },
                 state: { type: 'string', required: true },

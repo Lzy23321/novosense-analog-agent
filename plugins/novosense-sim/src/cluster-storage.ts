@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, type Stats } from 'node:fs'
-import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises'
+import { lstat, mkdir, open, readlink, realpath, rename, unlink } from 'node:fs/promises'
 import { hostname, userInfo } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
@@ -78,7 +78,7 @@ const policies = records(
     cpu_per_job: positive,
   }),
 )
-export const quotaRow = z.object({ name: identifier, allowed: z.boolean().nullable(), cpu_limit: positive.nullable() })
+export const quotaRow = z.object({ name: identifier, allowed: z.boolean().nullable(), cpu_limit: positive.nullable(), unlimited: z.boolean().optional() })
 const personal = z.object({
   ...header,
   uid: z.number().int(),
@@ -121,17 +121,62 @@ export async function loadSite() {
     !(st.mode & 2) &&
     (!(st.mode & 0o020) || group?.gid === st.gid) &&
     (!group || (group.gid === st.gid && (!st.isDirectory() || !!(st.mode & 0o2000))))
+  function assertSoftwareMode(st: Stats, part: string, isDir: boolean, underStickyWorld: boolean) {
+    if (underStickyWorld && st.uid !== 0 && !admins.includes(st.uid)) throw Error('不可信的站点权限 ' + part)
+    if (isDir && st.uid === 0 && (st.mode & 0o1002) === 0o1002) return
+    if (st.mode & 2 || (st.mode & 0o020 && st.gid !== 0 && group?.gid !== st.gid))
+      throw Error('不可信的站点权限 ' + part)
+  }
+  async function checkSoftwarePath(targetPath: string) {
+    if (!isAbsolute(targetPath) || targetPath === '/') throw Error('不可信的站点路径 ' + targetPath)
+    assertSoftwareMode(await lstat('/'), '/', true, false)
+    const ancestors: Array<{ path: string; stickyWorld: boolean }> = [{ path: '/', stickyWorld: false }]
+    const pending = targetPath.split('/').filter(Boolean)
+    let hops = 0
+    let verifiedLeaf = false
+    while (pending.length) {
+      const seg = pending.shift()!
+      verifiedLeaf = false
+      if (seg === '.') continue
+      if (seg === '..') {
+        if (ancestors.length > 1) ancestors.pop()
+        continue
+      }
+      const parent = ancestors[ancestors.length - 1]
+      const next = parent.path === '/' ? '/' + seg : parent.path + '/' + seg
+      const st = await lstat(next)
+      if (st.isSymbolicLink()) {
+        if (parent.stickyWorld && st.uid !== 0 && !admins.includes(st.uid))
+          throw Error('不可信的站点权限 ' + next)
+        if (++hops > 16) throw Error('不可信的站点路径 ' + next)
+        const link = await readlink(next)
+        if (!link) throw Error('不可信的站点路径 ' + next)
+        if (link.startsWith('/')) ancestors.length = 1
+        pending.unshift(...link.split('/').filter(Boolean))
+        continue
+      }
+      const isLeaf = pending.length === 0
+      if (isLeaf ? !st.isFile() || !(st.mode & 0o111) : !st.isDirectory())
+        throw Error('不可信的站点路径 ' + next)
+      assertSoftwareMode(st, next, !isLeaf, parent.stickyWorld)
+      if (isLeaf) {
+        verifiedLeaf = true
+      } else {
+        ancestors.push({ path: next, stickyWorld: st.uid === 0 && (st.mode & 0o1002) === 0o1002 })
+      }
+    }
+    if (!verifiedLeaf) throw Error('不可信的站点路径 ' + targetPath)
+  }
   async function checkPath(path: string, executable = false) {
+    if (executable) return checkSoftwarePath(path)
     for (let part = path; part !== '/'; part = dirname(part)) {
       const stat = await lstat(part)
-      const program = executable && part === path
-      if (program ? !stat.isFile() || stat.nlink !== 1 || !(stat.mode & 0o111) : !stat.isDirectory())
-        throw Error('不可信的站点路径 ' + part)
-      if (!program && stat.uid === 0 && stat.mode & 0o1000) continue
+      if (!stat.isDirectory()) throw Error('不可信的站点路径 ' + part)
+      if (stat.uid === 0 && stat.mode & 0o1000) continue
       if (
         (stat.uid !== 0 && !admins.includes(stat.uid)) ||
         stat.mode & 2 ||
-        (stat.mode & 0o020 && group?.gid !== stat.gid)
+        (stat.mode & 0o020 && stat.gid !== 0 && group?.gid !== stat.gid)
       )
         throw Error('不可信的站点权限 ' + part)
     }
