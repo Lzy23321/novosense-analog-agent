@@ -4,7 +4,7 @@
 
 > 记录公司生产服务器的实测环境基线、速石（fastHub）内网网关契约、EDA/PDK 目录规范、部署红线与本地模拟同事验收流程。所有开发、配置模板与打包均以“公司生产服务器基线”为最低兼容底线。
 >
-> **实机基线来源**：2026-12-03 交接资料 + **2026-12-07 生产服务器 `shns186`（普通无 `sudo` 账号 `ns503`）只读实测调研**（所有密钥、账户 ID 与余额数值已脱敏）。
+> **实机基线来源**：2026-12-03 交接资料 + **2026-12-07 与 2026-12-25 生产服务器 `shns186`（普通无 `sudo` 账号 `ns503`）只读实测调研**（所有密钥、账户 ID 与余额数值已脱敏）。
 
 ## 1. 公司内网生产服务器（`shns186`） vs 本机 WSL 开发机对照表
 
@@ -107,8 +107,9 @@
 - **Cadence 工具与环境初始化**：
   - 由 **Environment Modules** 管理（模块路径 `/home/.modules/cadence_modules`），通过 `madd` 别名加载（定义于 `/home/project/cad_data/utility/shell/madd.csh`）；
   - 模拟环境初始化脚本：`/home/.cshrc/analog.cshrc`（加载 `sge spectre xcelium virtuoso qrc aether alpsae iwave calibre matlab sos`）；公共别名在 `/home/.cshrc.alias`；
-  - 安装目录 `/apps/Cadence/`（如 `IC251`、`IC618.320`、`SPECTRE231`、`SPECTRE251`、`QUANTUS*`、`XCELIUM*`），License 目录 `/apps/license/`；
-  - 可选版本：Virtuoso `ic51 / ic614 / ic615 / ic617 / ic618 / ic618.320 / ic231 / ic251 / ic261`；Spectre `191 / 201 / 211 / 231 / 251 / 261 / mmsim131 / mmsim151`。不同节点环境的默认版本可能不同。
+  - 安装目录 `/apps/Cadence/`（`/apps` 属主 `cad01:cad` `0755`，`/apps/Cadence` 属主 `root:root` `0775`），实测主力构建版本：`IC618.320`（`IC6.1.8-64b.500.32` / ISR32）、`IC231`（`IC23.1-64b.ISR17.40` / ISR17）、`IC251`（`IC25.1-64b.ISR8.24` / ISR8）、`IC261`（`IC26.1-64b.42` / BASE），配套 `SPECTRE201/211/231/251/261`、`QUANTUS*`、`XCELIUM*`，License 目录 `/apps/license/`；
+  - 可选版本：Virtuoso `ic51 / ic614 / ic615 / ic617 / ic618 / ic618.320 / ic231 / ic251 / ic261`；Spectre `191 / 201 / 211 / 231 / 251 / 261 / mmsim131 / mmsim151`。不同节点环境的默认版本可能不同；
+  - **纯净版本切换档位（`NOVOSENSE_EDA_PROFILES` 实测写法）**：`/home/project/cad_data/utility/shell/ic618.csh` 等传统脚本含 `mpurge`、删除 `.cadence` 并直接启动 `virtuoso`，**严禁**作为 `NOVOSENSE_EDA_PROFILES` 档位脚本。实测在 `csh -f` 下应使用独立只读 `.csh` 脚本（权限 `0644`，无 `o+w`）：`source /etc/profile.d/module.csh` → `module use /home/.modules/cadence_modules /home/.modules/novosns_modules` → `module load nslic sge` → 分行执行 `module unload virtuoso` 与 `module unload spectre` → `module load spectre/<ver> virtuoso/<ver>`（注意 `module unload` 须独立成行，避免 `csh -f -c` 别名展开异常）。
 
 集群的实际版本组合、共享目录、fsched 参数和 Maestro 策略见[集群仿真环境与接入设计](cluster-simulation.md)。登录机可启动的版本仍需核对计算节点兼容性。
 
@@ -121,6 +122,8 @@
 3. **NFS v3 家目录与挂载适配**：
    - `/home` 与 `/apps` 均为 NFS v3，文件监控必须支持轮询兜底；锁文件、PID、Socket、Firefox XDG 缓存与高频缓存必须放到本机 xfs 临时目录（`/tmp/novalab-$USER/`，`0700`），严禁在 NFS 家目录使用 SQLite WAL 或 `mmap` `dconf/user`（详见 [firefox-ime.md](firefox-ime.md)）。
    - **系统挂载软链（`/nashome -> /home`）**：`scripts/deploy-base.sh` 通过 `canonicalize_safe_shared_dir` 允许共享目录祖先路径中属主为 `root` 且父目录安全的系统挂载软链，但始终拒绝原始 `..` 穿越、用户自建软链及叶目录软链。
+   - **NFS v3 临时目录 silly-rename**：`shns186` 实测 `deploy-base.sh --stage` 提交完成后，退出清理 `.deploy-unpack.*/runtime/node/{bin,lib}` 可能出现 NFS v3 `Directory not empty` 延迟释放；脚本层需对已提交后的临时目录清理做重试与非致命降级。
+   - **两种生产使用形态**：① 多位同事各自以本人 Linux 账号登录同一台共享 Rocky 8.9 节点（如 `shns186`）共用只读底座；② 同事将个人登录机升级至 Rocky 8.9（或登录 `rockey8-9v2` 等其他 Rocky 8 节点）通过 NFS 挂载同一只读底座。两种形态均按 Linux 账号隔离端口、`/tmp/novalab-<USER>` 与 `/simulation/<USER>/ai_sim`，个人集群缓存另按 `hostname` 隔离；同一 Linux 账号切勿在同一时刻于两台主机并发写入同一份 NFS `~/.novalab/dsh`。
    - **站点管理员**。启动器只取只读底座 `config/site.env` 的 `NOVOSENSE_ADMIN_USERS` 和 `NOVOSENSE_ADMIN_GROUP`，清除调用者同名环境变量并忽略 `user.env` 对这两项的设置。组名留空时沿用单发布者模式。启用专用组前须确认 NSS 支持完整枚举，使用 `getent group <组名>` 和 `getent passwd` 检查所有附加成员和主 GID 成员都在名单内。拒绝 GID 0、普通员工公共组、账号映射异常和 NSS 失败。发布者和管理员必须同时在名单、NSS 成员及真实进程组中。原属主首次迁移和复核命令见[部署指南第 3.1 节](../ops/server-deploy-guide.md#31-多管理员共管和存量站点迁移)。
    - **共管权限**。发布根、`releases/`、共享根、`shared-skills/`、其下的 `current/`、`backup/` 及技能目录使用专用组和 `2775`。共享站点配置、索引、普通文件用 `0664`，可执行脚本用 `0775`。`.reviews/` 使用 `2731`，`0664` 回执可由提交人按完整提报编号的哈希读取。跨管理员操作只认可名单 UID、匹配 GID 且无其他人写权限的对象，拒绝软链及多链接普通文件。单个 `releases/<id>` 保持目录及可执行文件 `0555`、普通文件 `0444`。`--keep` 只清理本人版本并列出保留、清理和跳过的版本。
    - **NFS v3 无 POSIX ACL 回退**。共管站点的 `skills-submissions/` 和 `telemetry/` 是仅有的全员写入口，必须为专用组 `3777`（SGID 加粘滞位）。单发布者默认用 `1777` 和管理员读取 ACL。缺少 `setfacl` 或明确返回 ENOTSUP 时，仅对核验后的私有组或管理员组启用 `3777`。用量文件核验继承的 GID，无默认 ACL、缺少 `getfacl` 或 ENOTSUP 时补齐 `g+r`。拒绝权限错误、超时及其他异常。
@@ -151,7 +154,7 @@
 2. 限流统计窗口与触发 `429` 时的具体报错 JSON 格式（模型站点模板 `maxTokens` 已在 `shns186` 实机调至 `65536`）。
 3. 网关是否会记录请求体里的 `user` 字段，或是否有约定的员工审计字段？
 4. 速石门户是否开放部门/管理员视角的全员用量只读汇总接口？（已实测个人/公开定价/余额接口详见 [fasthub-and-project-dirs.md](fasthub-and-project-dirs.md)）
-5. 申请团队可写、全员只读的共享发布目录（建议 `/apps/ai_studio/dsh/`，组使用独立的 `novalab-admin`，权限 `2775`）以及 NFS POSIX ACL 支持（未开启前临时发布在 `/nashome/ns503/novalab/`）。
+5. IT 已创建专用共管组 `novalab-admin`（待正式切流时同步启用 `NOVOSENSE_ADMIN_GROUP`）；中长期仍可申请公共只读发布目录（如 `/apps/ai_studio/dsh/`，组 `novalab-admin`，权限 `2775`）以及 NFS POSIX ACL 支持（目前发布在 `/home/ns503/novalab/`，`/home/ns503` 为 `0755` 全员可读）。
 6. `/etc/sysconfig/nftables.conf` 规则是否对本机回环 `127.0.0.1` 端口存在限制。
 7. 生产机模拟团队默认 Virtuoso 版本以 `ic251` 还是 `ic618` 为准（需 `module avail` 实机确认）。
 

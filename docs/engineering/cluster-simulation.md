@@ -1,6 +1,6 @@
 # Spectre 与 Maestro 集群环境及接入设计
 
-> 2026-12-23，生产站点调研。第 1～3 节记录现场事实，第 4 节说明只读查询与预检，第 5 节说明二期独立 Spectre，第 6 节说明三期 Maestro 与统一作业管理，第 7 节为服务器专项验收计划。**新版 NovaLab 在真实生产站点的端到端运行尚未验证。**节点数、队列名、默认版本、策略及配额均为当日观测，不能作为程序常量。
+> 2026-12-23 生产站点调研 + 2026-12-25 `shns186` 现场只读实测补齐（权限、分区规则、真实 `fsquota` JSON、最小环境 `sacct`/`qsub`/`spectre` 与 modulefile）。第 1～3 节记录现场事实，第 4 节说明只读查询与预检，第 5 节说明二期独立 Spectre，第 6 节说明三期 Maestro 与统一作业管理，第 7 节为服务器专项验收计划与待适配项。**新版 NovaLab 在真实生产站点的端到端运行尚未验证。**节点数、队列名、默认版本、策略及配额均为当日观测，不能作为程序常量。
 
 初次调研来自工程师提供的 19 张脱敏截图。补充截图 175～181 用于核实 LSCS 首跑目录的创建时机。按文件名末尾编号，154～162 为静态调查，163～167 为命令矩阵，149～153 为随后受控作业实测。冲突时优先采用同一环境下的实测，并保留适用范围。IC26.1 接口另核对本机 `maeSKILLref`。未在 WSL 重新提交生产作业。
 
@@ -47,6 +47,33 @@ qsub -b y -V -wd <DIR> -q <QUEUE> [-pe smp N] -N <UNIQUE_NAME> -j y -o <LOG> "/b
 - **成功组合**（151、153）。托管 IC25.1 中使用 LSCS，基于 `novosns` 的策略配置 LBS、`rocky8`、`maxjobs=2`。Nominal、C_25、C_85 共三点均完成，日志无错误，History 数据库写入节点名和 `statusCode=20 / simulation finished`。这证明了此组合的分发，未验证所有指标或其他 IC 版本。
 - **进度及退出**。现场结果示例为 `/simulation/<USER>/<LIB>/<CELL>/maestro/results/maestro/<history>.rdb`，SQLite 中观察到 `point`、`testStatus`、`error`、`host`、`simResourceInfo`。主 Virtuoso 退出后曾有两个执行作业仍存活，实测人员随后手动清理。不能承诺 GUI 退出后剩余点都会启动、回调必达或结果完整。
 - **需向 CAD 复核**。现场有版本相关队列排除规则和字符串版本判断疑点，IC25.1 启动日志还出现过 `continueICRPRunOnAbruptGUIExit` 未绑定。应读取当前会话的实际设置，不照抄初始化脚本的推断。安装包有 `maeBroker`，未见集中 Broker 配置；`ADE_Sim_Manager` 查询同时出现不支持的许可告警。95267、独立 Simulation Manager 和外部 Broker 的可用性仍未确认，不作为已通过 LBS 路径的先决条件。
+
+### 3.1 2026-12-25 `shns186` 生产现场只读实测补齐
+
+在 `shns186`（Rocky Linux 8.9，`hostname` 返回短名 `shns186`）以普通无 `sudo` 账号完成 6 组只读实测（未提交作业、未启动 Virtuoso），补齐以下关键工程事实：
+
+1. **目录属主、权限与软链布局**：
+   - 调度与配额程序全为 `root:root` 普通目录/ELF 64-bit 真文件（零软链，`drwxr-xr-x` / `-rwxr-xr-x`）：
+     - `/opt/fsched-10.129/slurm-2.6.32-2.12/bin/{scontrol,sinfo,sacct,squeue}`
+     - `/opt/fsched-10.129/wrappers-2.6.32-2.12/sge/bin/{qsub,qdel}`
+     - `/opt/fsched-10.129/wrappers-2.6.32-2.12/fsutils/bin/fsquota`
+   - 共享盘 `/simulation`、`/home` 为 `root:root`（`0755`），个人目录 `/simulation/<USER>`、`/home/<USER>` 为 `<USER>:analog`（`0755`）；
+   - 软件根 `/apps` 属主为 **`cad01:cad`（`0755`）**，`/apps/Cadence` 为 **`root:root`（`0775`，`drwxrwxr-x`）**；Cadence 目录含官方软链 `SPECTRE231/tools -> tools.lnx86` 及 `tools.lnx86/bin/spectre -> ../spectre/bin/spectre`（经 `share/bin/cdnWrapper` 依 `argv[0]` 分发，不可直接调用 `cdnWrapper`）。
+2. **最小环境变量实测（`env -i PATH=/usr/bin:/bin LC_ALL=C USER=$USER HOME=$HOME`）**：
+   - `scontrol show config`（`ClusterName = fastone-1`）、`scontrol show partition -o`、`sinfo -h -N -o '%P|%N|%c|%m|%f|%t|%C'`、`squeue -h --local -u "$USER" -o '%i|%j|%u|%U|%P|%V|%T|%S'`、`fsquota -f json`、`qsub -help`、`/apps/Cadence/SPECTRE231/tools/bin/spectre -V` 均直接返回退出码 `0`，无需额外注入 `SGE_ROOT` / `SGE_CELL` / `MMSIM`；
+   - `sacct -nP -X -D --local -u "$USER" -S YYYY-MM-DDTHH:MM:SS -o 'JobID,JobName,User,UID,Partition,Submit,State,Start,End,ExitCode,Cluster'` 返回精确 11 列（含 `COMPLETED`、`CANCELLED by <UID>`、`0:0`、`fastone-1`），与 [cluster-accounting.ts](../../plugins/novosense-sim/src/cluster-accounting.ts) 契约一致；该版本 Slurm 不接受 `-S now-30days` 等相对时间，必须传绝对时间 `YYYY-MM-DDTHH:MM:SS`。
+3. **`scontrol show partition -o` 完整访问控制规则（与 `sinfo` 节点数一致）**：
+   - `nova01`（默认，55 节点，1760 CPU）：`AllowGroups=analog,layout,digital,cad,vip`、`AllowAccounts=ALL`、`AllowQos=ALL`、`AllocNodes=ALL`、`QOS=N/A`、`State=UP`；
+   - `analog01`（15 节点，1440 CPU）：`AllowGroups=analog,cad`、`AllowAccounts=ALL`、`AllowQos=ALL`、`AllocNodes=ALL`、`QOS=N/A`、`State=UP`；
+   - `rocky8`（1 节点，256 CPU）：`AllowGroups=ALL`、`AllowAccounts=ALL`、`AllowQos=ALL`、`AllocNodes=shns186,rockey8-9v2`、`QOS=N/A`、`State=UP`。
+4. **真实 `fsquota -f json` 原始结构**：
+   - 顶层为 `{"qos_associations": [...], "unlimited": false, "user": "<USER>"}`（无顶层 `cluster_id`、`uid`、`partitions`）；
+   - **同一分区存在多条关联**：例如 `analog01` 同时返回 `account="_fsched_all"`（`qos="fastone-1-_fsched_all-analog01"`, `cpu.limit=null`, `source="(no limit)"`）与 `account="analog"`（`qos="core120"`, `cpu.limit=120`, `cpu.available=120`, `source="QoS(PU)"`）；`nova01` 为 `account="analog"`、`cpu.limit=60`；`rocky8` 仅有 `_fsched_all` 条目，**`cpu.limit=null`（无硬上限）**；
+   - 每条关联的 `resources` 含 `accrue_jobs / cpu / gpu / memory_gb / memory_mb / nodes / running_jobs / submit_jobs`，每项结构为 `{"available": int|null, "limit": int|null, "source": string, "used": int}`。
+5. **IC 安装构建号与 modulefile 实测**：
+   - `IC_README` / 安装目录实测：`IC618.320` = `IC6.1.8 ISR32`（`IC6.1.8-64b.500.32`）、`IC231` = `IC23.1 ISR17`（`IC23.1-64b.ISR17.40`）、`IC251` = `IC25.1 ISR8`（`IC25.1-64b.ISR8.24`）、`IC261` = `IC26.1 BASE`（`IC26.1-64b.42`，无 ISR 标签）；
+   - `/home/.modules/novosns_modules/sge` 设置 `SGE_ROOT=/opt/fsched/wrappers/sge/home`、`SGE_CELL=default`、`LBS_BASE_SYSTEM=LBS_SGE`；
+   - `/home/.modules/cadence_modules/spectre/{231,251}` 设置 `MMSIM=/apps/Cadence/SPECTRE{231,251}`、`SPECTRE_FEATURE_FILE=$env(MMSIM)/tools/spectre/etc/files/spectre.dat` 并前置 `tools/bin` 与 `tools/spectre/bin` 到 `PATH`。
 
 ## 4. 第一期已实现的只读接口
 
@@ -157,7 +184,7 @@ $DSH_HOME/simulation/
 {"cluster_id":"example","uid":1001,"account":"analog","partitions":[{"name":"queue-a","allowed":true,"cpu_limit":16,"cpu_used":6}]}
 ```
 
-现场截图未提供完整 JSON，以上为接口样例。上线前用普通账号核对，如字段不符，由管理员在 `fsquota` 绝对路径提供只读转换程序，保留账号、权限和单位语义。无法解析时显示未知，不能将可见性当成允许提交。
+上述单对象/数组格式为当前版本 `cluster-scheduler.ts` 已实现的接口约定。2026-12-25 现场已补齐真实 `fsquota -f json` 的 `qos_associations` 原始结构（见第 3.1 节）；在底座原生适配完成前，若需临时验证须由管理员在独立可执行目录提供只读转换脚本（输出 `account` 须为当前 Linux 用户名，勿放进 `simulation/` 以免部署收权去掉 `+x`）。下一轮底座适配将直接原生解析该格式并支持已核实的无上限分区。
 
 [连接工具](../../plugins/novosense-sim/src/virtuoso-guard.ts)在已有探活中批量读取真实版本和安装路径。Maestro 预检按实例、进程启动身份和租约重新核验编辑会话。运行时查管理员小表，不启动手册检索。排障时使用 [分版本严格检索](../../scripts/build-python-runtime.sh)，普通离线模式仍允许回退。WSL 实测 IC261 的构建号为 `IC26.1-64b.42`，不能当作 ISR42。独立 Spectre 不依赖 IC 的 ISR。三期运行的版本核验见第 6 节。
 
@@ -235,6 +262,15 @@ WSL 本地复现见[模拟调度器与真实 Spectre 验收](fsched-lab.md)。�
 - 变更记录附日期、账号类型、提交主机类别、调度器版本、目标节点类别、IC/ISR、Spectre、策略及脱敏结果。保留旧证据，只给新组合补测。实时数量、负载和配额留在查询结果，不随扩容手改本文。
 - 新镜像或挂载变化时，先验证最小跨节点读写及二进制，再测小网表、日志与 PSF。新 IC 或策略组合另验两 Corner、测试级覆盖、退出重连和仅停一个 History。许可与外部 Broker 按实际采用路径核实。
 - 本地自动化使用脱敏样例覆盖分区增删、混合节点、权限变化、记账延迟、回执丢失、取消失真和进程标识重用。生产探测须在获得相应授权的测试目录运行。
+
+### 7.0 2026-12-25 现场实测暴露的 4 项底座待适配项（下轮优先改造）
+
+基于第 3.1 节现场输出对照现版代码，确认以下 4 项在正式上线集群仿真前须先在底座代码中一次性适配，使现场部署做到零外挂脚本：
+
+1. **原生 `fsquota -f json`（`qos_associations`）解析与无硬上限分区支持**（`cluster-scheduler.ts`、`sim-environment.ts`、`cluster-submit.ts`、`maestro-plan.ts`）：核对 `user === 当前登录用户名`，按分区聚合多条 `qos_associations`（取最严正整数 `min(limit)` 与保守 `max(used)`）；对调度器明确返回 `limit=null`（`"(no limit)"`，如 `rocky8`）且允许访问的分区，将其安全并发上限封顶于分区 `total_cpu`（而非按 `!cpu_limit` 拦截）。
+2. **`AllowGroups` 真实 Linux 属组核验**（`cluster-scheduler.ts`）：`nova01` 与 `analog01` 均设非 `ALL` 的 `AllowGroups`，须通过当前用户真实主组/附加组与 `AllowGroups` 列表比对——命中即放行，合法组均未命中判 `blocked`，避免全员误判 `unverified`。
+3. **站点软件路径校验分层放宽**（`cluster-storage.ts`、`scripts/cluster-admin.py`）：`simulation/*.json` 配置文件与用户仿真运行目录继续禁止软链/硬链以防掉包；对 `site-config.json` 中由管理员声明的调度器与 EDA 软件路径（`/opt/fsched/...`、`/apps/Cadence/...`），允许安全软链、CAD 软件账号属主（如 `cad01:cad 0755`）及 `root:root 0775`，守住“软链与真实目标均不可被普通无关用户写入”的防篡改底线，不再需要手工包装脚本。
+4. **NFS v3 临时解压目录清理容错**（`scripts/deploy-base.sh`）：生产机实测 `deploy-base.sh --stage` 在版本已成功提交并校验通过后，退出清理 `.deploy-unpack.*/runtime/node/{bin,lib}` 时可能触发 NFS v3 silly-rename（`Directory not empty`）导致误报 `exit 1`；需在版本提交后对清理阶段做短暂重试并降级为告警。
 
 ### 7.1 管理员准备与灰度落地
 
