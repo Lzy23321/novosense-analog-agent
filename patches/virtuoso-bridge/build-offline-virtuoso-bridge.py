@@ -23,7 +23,7 @@ import shutil
 import tempfile
 import zipfile
 
-WHEEL_VERSION = "1.0.0+ns8"
+WHEEL_VERSION = "1.0.0+ns9"
 WHEEL_NAME = f"virtuoso_bridge-{WHEEL_VERSION}-py3-none-any.whl"
 DIST_INFO = f"virtuoso_bridge-{WHEEL_VERSION}.dist-info"
 
@@ -38,6 +38,7 @@ EXPECTED_UPSTREAM_SHA256 = {
     "virtuoso_bridge/spectre/parsers_fast.py": "8b00aee36306582526513013eb622608c2ca032f5ae76297f0689ecdcbd3468e",
     "virtuoso_bridge/spectre/psf.py": "da12f2084dd2b9afee18f18cd3d0aa2f80e48f9d9903008ba3a97128fc10d357",
     "virtuoso_bridge/virtuoso/basic/bridge.py": "3a01ea1dc70123580d4297d7a98459fad2db63d061db52cbe6b16f55e2655229",
+    "virtuoso_bridge/virtuoso/requests.py": "ab69d5b043292f7b183fa70df11006675f0563ade2ff19d1b4b1494884495aa3",
     "virtuoso_bridge/virtuoso/schematic/params.py": "7035c2c0da5856675b2f8f3d9d1280dd603796510fb0264519737c475659f3a9",
     "virtuoso_bridge/virtuoso/schematic/editor.py": "b1d5de2681703c92d711be7c8b3e2bc0385fc81c2d5f068de4b0f0d78fc85324",
     "virtuoso_bridge/virtuoso/schematic/manifest.py": "bf5c4f5d239685e9eb38e55659ee098af382061993a2b245498d9a5ca4aab1d7",
@@ -291,6 +292,171 @@ def patch_skill_ascii(package: Path) -> None:
 """ + anchor, "daemon:legacy")
         daemon.write_text(text, encoding="utf-8")
 
+
+
+def patch_skill_guard(package: Path) -> None:
+    policy = PATCH_DIR / "skill_guard.py"
+    shutil.copy2(policy, package / policy.name)
+    basic = package / "virtuoso/basic"
+    bridge = basic / "bridge.py"
+    text = bridge.read_text(encoding="utf-8")
+    text = replace_once(
+        text,
+        "from virtuoso_bridge.skill_ascii import reject_skill, reject_il\n",
+        "from virtuoso_bridge.skill_ascii import reject_skill, reject_il\n"
+        "from virtuoso_bridge.skill_guard import active_review_context, current_verified_new, set_current_verified_new, reject_skill_guard, reject_guard_il\n",
+        "guard:sdk:import",
+    )
+    anchor = "        invalid = reject_skill(skill_code)\n        if invalid is not None:\n            return invalid\n"
+    text = replace_once(
+        text,
+        anchor,
+        anchor + (
+            "        guarded, verified_new = reject_skill_guard(skill_code, client=self)\n"
+            "        if guarded is not None:\n"
+            "            return guarded\n"
+            "        prev_verified = set_current_verified_new(verified_new)\n"
+            "        try:\n"
+            "            return self._execute_skill_guarded_inner(skill_code, timeout=timeout, retry_connect=retry_connect)\n"
+            "        finally:\n"
+            "            set_current_verified_new(prev_verified)\n\n"
+            "    def _execute_skill_guarded_inner(self, skill_code, timeout=None, retry_connect=True):\n"
+        ),
+        "guard:sdk:execute_skill",
+    )
+
+    # execute_operations delegates directly to self.execute_skill(script), avoiding duplicate checks.
+
+    for label, anchor_il in (
+        ("load_il", "        invalid = reject_il(path)\n        if invalid is not None:\n            return invalid\n        try:\n            prepared, uploaded = self._prepare_il_path(path)"),
+        ("run_il_file", "        invalid = reject_il(path)\n        if invalid is not None:\n            return invalid\n        opened = self.open_cell_view("),
+    ):
+        insert_after = "        invalid = reject_il(path)\n        if invalid is not None:\n            return invalid\n"
+        text = replace_once(
+            text,
+            anchor_il,
+            insert_after
+            + "        guarded_il = reject_guard_il(path, client=self)\n"
+            + "        if guarded_il is not None:\n"
+            + "            return guarded_il\n"
+            + anchor_il[len(insert_after):],
+            "guard:sdk:" + label,
+        )
+
+    anchor_payload = (
+        "        payload: dict[str, Any] = {\n"
+        "            \"proto\": daemon_auth.PROTOCOL_VERSION,\n"
+        "            \"skill\": skill_code,\n"
+        "            \"timeout\": request_timeout,\n"
+        "        }"
+    )
+    text = replace_once(
+        text,
+        anchor_payload,
+        anchor_payload
+        + "\n        review_ctx = active_review_context(current_verified_new())\n"
+        + "        if review_ctx is not None:\n"
+        + "            payload[\"review_context\"] = review_ctx",
+        "guard:sdk:legacy_payload",
+    )
+    bridge.write_text(text, encoding="utf-8")
+
+    reqs = package / "virtuoso/requests.py"
+    rtext = reqs.read_text(encoding="utf-8")
+    rtext = replace_once(
+        rtext,
+        "from virtuoso_bridge import daemon_auth\n",
+        "from virtuoso_bridge import daemon_auth\nfrom virtuoso_bridge.skill_guard import active_review_context, current_verified_new\n",
+        "guard:requests:import",
+    )
+    anchor_sub = '        if op == "submit":\n            payload["skill"] = skill\n'
+    rtext = replace_once(
+        rtext,
+        anchor_sub,
+        anchor_sub
+        + '            review_ctx = active_review_context(current_verified_new())\n'
+        + '            if review_ctx is not None:\n'
+        + '                payload["review_context"] = review_ctx\n',
+        "guard:requests:submit_payload",
+    )
+    reqs.write_text(rtext, encoding="utf-8")
+
+    cli = package / "cli.py"
+    ctext = cli.read_text(encoding="utf-8")
+    for label, marker, call in (
+        (
+            "eval",
+            "    from virtuoso_bridge.skill_ascii import reject_skill\n    invalid = reject_skill(skill)\n",
+            "    from virtuoso_bridge.skill_guard import reject_skill_guard\n"
+            "    guarded, _ = reject_skill_guard(skill)\n"
+            "    if guarded is not None:\n"
+            "        if not quiet:\n"
+            "            print(json.dumps(guarded.model_dump(mode=\"json\"), ensure_ascii=False))\n"
+            "        return 1\n",
+        ),
+        (
+            "load",
+            "    from virtuoso_bridge.skill_ascii import reject_il\n    invalid = reject_il(p)\n",
+            "    from virtuoso_bridge.skill_guard import reject_guard_il\n"
+            "    guarded = reject_guard_il(p)\n"
+            "    if guarded is not None:\n"
+            "        if not quiet:\n"
+            "            print(json.dumps(guarded.model_dump(mode=\"json\"), ensure_ascii=False))\n"
+            "        return 1\n",
+        ),
+    ):
+        idx = ctext.find(marker)
+        if idx < 0:
+            raise RuntimeError(f"Missing CLI anchor {label}")
+        end_block = ctext.find("\n\n", idx)
+        if end_block < 0:
+            raise RuntimeError(f"Missing CLI block end {label}")
+        ctext = ctext[:end_block] + "\n" + call + ctext[end_block:]
+    cli.write_text(ctext, encoding="utf-8")
+
+    shared, marker, _ = policy.read_text(encoding="utf-8").partition("# SDK only")
+    if not marker or not shared.isascii():
+        raise RuntimeError("Missing standalone ASCII guard policy")
+    for version in ("3", "27"):
+        daemon = basic / "resources" / f"ramic_bridge_daemon_{version}.py"
+        dtext = daemon.read_text(encoding="utf-8")
+        dtext = replace_once(
+            dtext,
+            "def _prepare_skill(skill_code):",
+            shared + "\ndef _prepare_skill(skill_code):",
+            f"guard:daemon{version}:policy",
+        )
+        rec_anchor = "                reply = _RECOVERY.submit("
+        dtext = replace_once(
+            dtext,
+            rec_anchor,
+            (
+                "                guard_issue = skill_guard_issue(request_data[\"skill\"], request_data.get(\"review_context\"))\n"
+                "                if guard_issue:\n"
+                "                    _send_recovery_reply(conn, request_nonce, {\n"
+                "                        \"request_id\": request_id,\n"
+                "                        \"daemon_instance\": _RECOVERY.instance_id,\n"
+                "                        \"state\": \"rejected\",\n"
+                "                        \"diagnostic\": skill_guard_message(guard_issue),\n"
+                "                    })\n"
+                "                    return\n"
+            ) + rec_anchor,
+            f"guard:daemon{version}:recoverable",
+        )
+        leg_anchor = "        acquired, diagnostic = _RECOVERY.try_begin_legacy()"
+        dtext = replace_once(
+            dtext,
+            leg_anchor,
+            (
+                "        guard_issue = skill_guard_issue(request_data[\"skill\"], request_data.get(\"review_context\"))\n"
+                "        if guard_issue:\n"
+                "            raw = b\"\\x15\" + skill_guard_message(guard_issue).encode(\"ascii\")\n"
+                "            _safe_sendall(conn, _signed_response(request_nonce, raw))\n"
+                "            return\n\n"
+            ) + leg_anchor,
+            f"guard:daemon{version}:legacy",
+        )
+        daemon.write_text(dtext, encoding="utf-8")
 
 def patch_analysis(maestro: Path) -> None:
     shutil.copy2(PATCH_DIR / "analysis_feedback.py", maestro / "analysis_feedback.py")
@@ -1164,6 +1330,8 @@ def apply_patches(pkg_root: Path) -> list[str]:
     applied.append("patch:basic/bridge.py:screenshot_universal_export")
     patch_skill_ascii(pkg_root / "virtuoso_bridge")
     applied.append("patch:printable-ascii:sdk+cli+daemon3+daemon27")
+    patch_skill_guard(pkg_root / "virtuoso_bridge")
+    applied.append("patch:skill-guard:sdk+cli+requests+daemon3+daemon27")
 
     # 8. Guard open_gui_session() against nonexistent maestro views:
     #    Cadence deOpenCellView(..., "a") pops a blocking modal "Not Found"
