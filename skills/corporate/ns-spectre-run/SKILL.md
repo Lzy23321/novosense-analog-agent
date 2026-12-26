@@ -55,8 +55,9 @@ metadata:
    - 如果本机长仿真有较长时间不刷日志的求解阶段，可在 `spectre_run` 中把 `stall_timeout_sec` 调大或设为 `0`（总时长上限 `timeout_sec` 默认为 `0`，仍受站点上限约束）。
 3. **怎么判断仿真真的成功了 + 后处理画图**
    - 异步任务先用 `sim_job` 查本次结果。逐个确认 `run_id` 对应的仿真终态为 `status: "ok"`，同步 `spectre_run` 还应返回 `ok: true`。报错后不要读取残留的 `.raw`。即使有波形，指标仍须逐点测量。
-   - 直接在 `bash` 里用默认 `python3`（底座已自带 Python 3.11 + `numpy` / `matplotlib` / `Pillow` + `virtuoso_bridge`）读取 `raw_dir` 里的 PSF 波形，算指标并用 `matplotlib(Agg)` 画图。因为当前会话已自动放行热盘目录，直接读写 `raw_dir` 和 `<heavy_dir>/` 即可。
-   - 长瞬态、大小未知或超限时，先读 [大波形后处理示例](references/psf-and-parallel.md)。用 `iter_psf_ascii` 按精确键和可选窗口逐点算指标，读完并确认无截断后再发布。画图只保留有界的极值预览。不要整文件读取、转列表或用 fast 绕过上限。
+   - **波形和器件工作点**（含 AC、DC、短瞬态）优先用内置库，首次读取先看 [PSF 示例](references/psf-and-parallel.md)。用 `from virtuoso_bridge.spectre.psf import read_psf_ascii, result_file, scalar, vector, frequency_hz` 读取 PSF ASCII，无需手写解析器。缺键先核对分析名、文件和保存设置。
+   - 用 `bash` 中的 `python3`（3.11，含 numpy、matplotlib、Pillow）从 `raw_dir` 读数、计算指标，用 `matplotlib(Agg)` 画图。可直接读写 `raw_dir` 和 `<heavy_dir>/`。
+   - 长瞬态、大小未知或超限时，按上述示例用 `iter_psf_ascii` 按精确键和可选窗口逐点算指标，读完并确认无截断后再发布。画图只保留有界的极值预览。不要整文件读取、转列表或用 fast 绕过上限。
    - 提示：如果当前对话模型不支持图片输入，不要调用 `read_image` 去验收 PNG（会直接报错），用 Python 检查图像尺寸和关键数值指标，再用 `present` 把图呈给用户。
 4. **简明汇报**
    说清执行位置、运行模式、任务或批次编号、网表来源（`pdk_netlist_gen` / 种子网表 / 手写理想器件）、核心指标、波形图路径，以及是否出现了 `clamped_params` 或 `pdk_warnings`。
@@ -71,7 +72,7 @@ metadata:
      {instance_name:"MP0", lib:"<pdk_lib>", cell:"<pmos_cell>", params:{w:"2u", l:"180n"}, pin_nets:{D:"out",G:"in",S:"vdd",B:"vdd"}}
    ]) -> 核对 clamped_params，取两条 netlist_line
 2) 拼上 include 模型、电源激励、save 和 dc/tran，调 spectre_run(mode="scratch", netlist_content=...)
-3) 用 python3 读 raw_dir（可 import virtuoso_bridge.spectre 复用 PSF 解析器），算 VTC/延时并用 matplotlib(Agg) 存 PNG 到 <heavy_dir>/inv.png，最后 present 展示
+3) 用 python3 读 raw_dir，算 VTC/延时并用 matplotlib(Agg) 存 PNG 到 <heavy_dir>/inv.png，最后 present 展示
 ```
 
 ## 4. 常见问题与原因

@@ -824,7 +824,7 @@ export function createSpectreTool(
   return defineTool({
     name: 'spectre_run',
     description:
-      '在本机或集群运行独立 Spectre 网表。异步提交返回 run_id 和任务状态，完成后返回波形、日志路径、仿真错误和 PDK 越界警告。优先于直接用 bash 调用 spectre。',
+      '在本机或集群运行独立 Spectre 网表。异步提交返回 run_id 和任务状态，完成后返回波形、日志路径、仿真错误和 PDK 越界警告。优先于直接用 bash 调用 spectre。默认 PSF ASCII 结果优先用 Python 的 virtuoso_bridge.spectre.psf 读取，波形与器件工作点示例见 ns-spectre-run 的 references/psf-and-parallel.md。',
     isConcurrencySafe: () => true,
     parameters: {
       execution: { type: 'string', enum: ['local', 'cluster'], default: 'local', description: '执行位置：轻量单点调试默认 local（本机），大网表/多点/长仿真在站点已配集群时可选 cluster；集群任务不会回退到本机。' },

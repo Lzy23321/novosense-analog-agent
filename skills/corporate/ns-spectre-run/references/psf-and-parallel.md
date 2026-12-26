@@ -32,15 +32,24 @@ from virtuoso_bridge.spectre.psf import (
 
 raw_dir = Path("<spectre_run 返回的 raw_dir>")
 
+# 按实际分析名和保存的信号选用下列片段，键名区分大小写。
+# ac ac ... 生成 ac.ac，示例输出节点名为 out。
 # 读取 AC 曲线（freq 严格实数递增；vout 为复数向量）
 ac = read_psf_ascii(result_file(raw_dir, "ac.ac"))
 freq = frequency_hz(ac)
-vout = vector(ac, r"VOUT")
+vout = vector(ac, "out")
 
-# 读取 DC 工作点标量（严格单个有限实数）
+# dcOp dc 的节点电压和已保存的支路电流
 dc = read_psf_ascii(result_file(raw_dir, "dcOp.dc"))
-gm = scalar(dc, r"M0:gm")
+vout_dc = scalar(dc, "out")
+
+# dcOpInfo info what=oppoint where=rawfile 的器件工作点
+op = read_psf_ascii(result_file(raw_dir, "dcOpInfo.info"))
+gm = scalar(op, "M1:gm")
+gds = scalar(op, "M1:gds")
 ```
+
+分析名、输出文件、器件层级和保存设置随网表变化。缺少 `M1:gm` 时先核对是否输出了器件工作点、实际文件和原始键名（可用 `list(op)[:20]` 预览）。仅有 `dcOp.dc` 不保证其中含有 MOS 工作点，缺失时不要填零。
 
 **接口约定**：
 - `result_file(raw_psf, filename)`：要求在 `raw_psf` 目录树下**恰好匹配唯一文件**，找不到或多于一个均抛异常。
